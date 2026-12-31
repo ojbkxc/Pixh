@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -145,6 +147,65 @@ class CandidateTests(unittest.TestCase):
         os.link(outside,link)
         with self.assertRaisesRegex(audit.AuditError,"nonordinary-candidate-entry"):
             self.run_audit()
+
+    def test_windows_312_cross_api_ctime_semantics_only(self):
+        fields = dict(st_dev=5,st_ino=19,st_mode=0o100666,st_nlink=1,st_size=12,
+                      st_mtime_ns=200,st_ctime_ns=100,st_birthtime_ns=100)
+        by_path = SimpleNamespace(**fields)
+        by_fd = SimpleNamespace(**dict(fields,st_ctime_ns=250))
+        self.assertTrue(audit.opened_state_matches(by_path,by_fd,windows=True))
+        self.assertFalse(audit.opened_state_matches(by_path,by_fd,windows=False))
+        for key,value in (("st_dev",6),("st_ino",20),("st_mode",0o100444),("st_nlink",2),
+                          ("st_size",13),("st_mtime_ns",201),("st_birthtime_ns",101)):
+            with self.subTest(key=key):
+                wrong=SimpleNamespace(**dict(vars(by_fd),**{key:value}))
+                self.assertFalse(audit.opened_state_matches(by_path,wrong,windows=True))
+        no_birth=SimpleNamespace(**vars(by_fd))
+        del no_birth.st_birthtime_ns
+        self.assertFalse(audit.opened_state_matches(by_path,no_birth,windows=True))
+        wrong_path=SimpleNamespace(**dict(fields,st_ctime_ns=110))
+        self.assertFalse(audit.opened_state_matches(wrong_path,by_fd,windows=True))
+        zero_identity=SimpleNamespace(**dict(fields,st_ino=0))
+        self.assertFalse(audit.opened_state_matches(zero_identity,
+                         SimpleNamespace(**dict(vars(by_fd),st_ino=0)),windows=True))
+        # The same-descriptor change-time comparison is intentionally strict.
+        self.assertNotEqual(audit.state(by_fd),
+                            audit.state(SimpleNamespace(**dict(vars(by_fd),st_ctime_ns=251))))
+
+    def test_real_file_read_after_metadata_change(self):
+        # Exercises the native filesystem and native CPython stat semantics.
+        # On Windows 3.12, path ctime may be creation while FD ctime is change.
+        # Sleep briefly so writing after creation can produce distinct times.
+        path=self.root/"fresh-copy.txt"
+        path.write_bytes(b"before")
+        time.sleep(0.03)
+        expected=b"exact original bytes after write\r\n"
+        path.write_bytes(expected)
+        row,_,captured=audit.read_file(path,self.root,path.lstat(),capture=True)
+        self.assertEqual(captured,expected)
+        self.assertEqual(row["sha256"],audit.sha(expected))
+        self.assertEqual(row["bytes"],len(expected))
+
+    def test_same_descriptor_mutation_is_refused(self):
+        path=self.root/"changed.txt"
+        path.write_bytes(b"exact")
+        old=os.fstat
+        calls=0
+        def changed(fd):
+            nonlocal calls
+            value=old(fd)
+            calls+=1
+            if calls==2:
+                attrs={k:getattr(value,k) for k in (
+                    "st_dev","st_ino","st_mode","st_nlink","st_size","st_mtime_ns","st_ctime_ns")}
+                attrs["st_ctime_ns"]+=1
+                if hasattr(value,"st_birthtime_ns"):
+                    attrs["st_birthtime_ns"]=value.st_birthtime_ns
+                return SimpleNamespace(**attrs)
+            return value
+        with patch.object(audit.os,"fstat",side_effect=changed):
+            with self.assertRaisesRegex(audit.AuditError,"candidate-file-changed"):
+                audit.read_file(path,self.root,path.lstat())
 
     def test_bounds_and_duplicate_json_refused(self):
         with patch.object(audit,"MAX_FILE_BYTES",2):

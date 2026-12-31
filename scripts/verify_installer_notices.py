@@ -52,6 +52,29 @@ def state(st):
             st.st_mtime_ns, st.st_ctime_ns)
 
 
+def opened_state_matches(by_path, by_fd, *, windows):
+    """Compare the same opened file across path/descriptor metadata APIs.
+
+    CPython v3.12.10 Windows win32_xstat maps st_ctime to st_birthtime
+    for compatibility, whereas _Py_fstat_noraise uses FILE_BASIC_INFO
+    ChangeTime. Cross-API ctime equality is not a valid invariant there.
+    Preserve every other identity/metadata field, require matching available
+    birthtimes, and only recognize the proven compatibility substitution.
+    Same-API snapshots below still compare full change-time state.
+    """
+    path_state, fd_state = state(by_path), state(by_fd)
+    birth = getattr(by_path, "st_birthtime_ns", None)
+    fd_birth = getattr(by_fd, "st_birthtime_ns", None)
+    if path_state == fd_state:
+        return not windows or birth == fd_birth
+    if not windows or path_state[:-1] != fd_state[:-1]:
+        return False
+    return (type(birth) is int and birth > 0 and type(fd_birth) is int
+            and birth == fd_birth and by_path.st_ctime_ns == birth
+            and by_fd.st_ctime_ns >= birth
+            and by_path.st_dev != 0 and by_path.st_ino != 0)
+
+
 def ordinary(st, directory=False):
     # On Windows, junctions and other reparse entries are not ordinary files.
     reparse = getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
@@ -72,7 +95,9 @@ def read_file(path, root, before, *, capture=False, limit=MAX_FILE_BYTES):
     fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as f:
         opened = os.fstat(f.fileno())
-        require(state(opened) == state(before), "candidate-file-changed")
+        ordinary(opened)
+        require(opened_state_matches(before, opened, windows=os.name == "nt"),
+                "candidate-file-opened-state-mismatch")
         h = hashlib.sha256()
         gh = hashlib.sha1(f"blob {before.st_size}\0".encode())
         count = 0
@@ -87,9 +112,16 @@ def read_file(path, root, before, *, capture=False, limit=MAX_FILE_BYTES):
             gh.update(chunk)
             if captured is not None:
                 captured.extend(chunk)
-        require(count == before.st_size and state(os.fstat(f.fileno())) == state(before),
+        ended = os.fstat(f.fileno())
+        ordinary(ended)
+        require(count == before.st_size and state(ended) == state(opened)
+                and getattr(ended, "st_birthtime_ns", None) == getattr(opened, "st_birthtime_ns", None),
                 "candidate-file-changed")
-    require(state(path.lstat()) == state(before), "candidate-file-changed")
+    named = path.lstat()
+    ordinary(named)
+    require(state(named) == state(before)
+            and getattr(named, "st_birthtime_ns", None) == getattr(before, "st_birthtime_ns", None),
+            "candidate-file-changed")
     canonical_inside(path, root)
     row = {"bytes": count, "sha256": h.hexdigest(), "gitBlobSha1": gh.hexdigest(),
            "mode": format(stat.S_IMODE(before.st_mode), "04o")}

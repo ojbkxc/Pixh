@@ -45,6 +45,70 @@ def rows(result):
     return {r["path"]:(r["bytes"],r["sha256"]) for r in result["inventory"] if r["path"].startswith(PREFIX)}
 
 
+# Parse only the verifier's bounded, fixed-code refusal report. Never expose
+# subprocess arguments, paths, arbitrary stdout/stderr, or exception strings.
+REFUSAL_CODES = {
+    "archive-gap-list",
+    "archive-manifest-scope",
+    "archive-notice-list",
+    "candidate-byte-limit",
+    "candidate-directory-changed",
+    "candidate-directory-limit",
+    "candidate-entry-limit",
+    "candidate-file-changed",
+    "candidate-file-limit",
+    "candidate-file-opened-state-mismatch",
+    "candidate-file-size",
+    "candidate-root-not-absolute",
+    "duplicate-manifest-json-key",
+    "invalid-expected-hashes",
+    "invalid-or-unavailable-candidate",
+    "invalid-project-license-expectation",
+    "nonordinary-candidate-entry",
+    "notice-git-blob-mismatch",
+    "notice-manifest-changed",
+    "notice-manifest-hash",
+    "notice-package-count",
+    "notice-package-duplicate",
+    "notice-package-identity",
+    "notice-ref-count",
+    "notice-ref-invalid",
+    "notice-text-missing-or-mismatch",
+    "notice-total-size",
+    "portable-path-collision",
+    "project-license-byte-mismatch",
+    "project-license-expectation-pair",
+    "redirected-candidate-entry",
+    "remaining-source-binding",
+    "remaining-source-depth",
+    "remaining-source-gap-mismatch",
+    "remaining-source-gap-scope",
+    "remaining-source-storage",
+    "repository-supplement-binding",
+    "supplement-gap-mismatch",
+    "supplement-gap-scope",
+    "unbound-notice-text",
+    "unbound-remaining-source-evidence",
+    "unsafe-archive-path",
+    "unsafe-portable-path",
+    "unsupported-platform",
+}
+
+
+def verifier_refusal(stdout):
+    if not isinstance(stdout, bytes) or len(stdout) > 4096:
+        return "notice-verifier-unavailable"
+    try:
+        report = json.loads(stdout)
+    except (ValueError, UnicodeError, RecursionError):
+        return "notice-verifier-unavailable"
+    if (type(report) is dict and set(report) == {"status", "code", "licenseComplianceVerified"}
+            and report["status"] == "refused" and report["licenseComplianceVerified"] is False
+            and type(report["code"]) is str and report["code"] in REFUSAL_CODES):
+        return report["code"]
+    return "notice-verifier-unavailable"
+
+
 def audit(root, plan, platform):
     args = [sys.executable, str(plan.verifier), "--candidate", str(root.resolve(strict=True)),
             "--platform", platform, "--notice-dir", NOTICE_DIR,
@@ -52,8 +116,19 @@ def audit(root, plan, platform):
     for k in ("lock", "archive", "supplement", "remaining"):
         if k in plan.expected:
             args += ["--"+k+"-sha256", plan.expected[k]]
-    run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=120)
-    result = json.loads(run.stdout)
+    try:
+        run = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise ValueError("notice-verifier-timeout") from None
+    except OSError:
+        raise ValueError("notice-verifier-unavailable") from None
+    if run.returncode != 0:
+        raise ValueError("notice-verifier-refused:" + verifier_refusal(run.stdout))
+    try:
+        result = json.loads(run.stdout)
+    except (ValueError, UnicodeError, RecursionError):
+        raise ValueError("notice-verifier-invalid-result") from None
+    require(type(result) is dict, "notice-verifier-invalid-result")
     require(result.get("status") == "candidate-notice-bytes-and-resource-inventory-verified" and
             result.get("licenseComplianceVerified") is False and
             result.get("projectLicense", {}).get("verified") is True, "notice-audit")

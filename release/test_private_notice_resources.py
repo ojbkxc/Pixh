@@ -1,15 +1,56 @@
 import io
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 import tarfile
 import tempfile
 import unittest
 
-from private_notice_resources import NoticePlan, extract_deb_notice_member, extract_nsis_notices, nsis_member_types
+from private_notice_resources import (NoticePlan, extract_deb_notice_member, extract_nsis_notices,
+    nsis_member_types, verifier_refusal, audit, prepare_notice_resources, verify_notice_readback)
 
 
 class NoticeExtractionTests(unittest.TestCase):
     def plan(self):
         return NoticePlan({}, {"pixh-notices/LICENSE": (3,"a"*64)}, {}, Path("unused"), "a"*64)
+
+    def test_real_tracked_notice_source_stage_on_native_filesystem(self):
+        # This runs on the Windows native matrix with the actual tracked source
+        # lock/notices and a real copy/reopen on NTFS, not a fake Windows flag.
+        source=Path(__file__).resolve().parent.parent
+        platform={"win32":"windows","darwin":"macos"}.get(sys.platform,"linux")
+        with tempfile.TemporaryDirectory() as tmp:
+            stage=Path(tmp).resolve()/"notice-stage"
+            plan=prepare_notice_resources(source,stage,platform)
+            result=verify_notice_readback(stage,plan,platform)
+            self.assertEqual(result["inventorySha256"],plan.inventory_sha256)
+            self.assertEqual(result["files"],len(plan.files))
+            self.assertTrue(result["projectLicenseVerified"])
+            self.assertFalse(result["licenseComplianceVerified"])
+
+    def test_verifier_refusal_reports_only_fixed_bounded_code(self):
+        good={"status":"refused","code":"candidate-file-opened-state-mismatch",
+              "licenseComplianceVerified":False}
+        self.assertEqual(verifier_refusal(json.dumps(good).encode()),good["code"])
+        sentinel="SYNTHETIC-DO-NOT-LOG"
+        for raw in (b"bad json "+sentinel.encode(), b"x"*4097,
+                    json.dumps(dict(good,code=sentinel)).encode(),
+                    json.dumps(dict(good,extra=sentinel)).encode(),
+                    json.dumps(dict(good,licenseComplianceVerified=True)).encode()):
+            with self.subTest(raw_size=len(raw)):
+                self.assertEqual(verifier_refusal(raw),"notice-verifier-unavailable")
+        with tempfile.TemporaryDirectory() as tmp, patch(
+                "private_notice_resources.subprocess.run",
+                return_value=SimpleNamespace(returncode=1,stdout=json.dumps(good).encode(),
+                                             stderr=sentinel.encode())):
+            plan=NoticePlan({}, {}, {"license":"a"*64}, Path("unused"), "b"*64)
+            with self.assertRaisesRegex(ValueError,
+                    "notice-verifier-refused:candidate-file-opened-state-mismatch") as error:
+                audit(Path(tmp),plan,"windows")
+            self.assertNotIn(sentinel,str(error.exception))
 
     def test_deb_notice_member_exact_bytes_and_duplicate_refusal(self):
         plan=self.plan()
