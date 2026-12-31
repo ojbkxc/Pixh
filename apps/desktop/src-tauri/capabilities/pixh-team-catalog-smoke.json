@@ -1,0 +1,13 @@
+{
+  "identifier": "pixh-team-catalog-smoke",
+  "description": "Private fixed synthetic team catalog rehearsal IPC; no normal profile, provider, execution or review.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-snapshot",
+    "allow-get-team-catalog-capabilities",
+    "allow-read-team-catalog",
+    "allow-edit-team-catalog",
+    "allow-team-catalog-smoke-diagnostic",
+    "allow-team-catalog-smoke-finish"
+  ]
+}

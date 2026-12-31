@@ -15,8 +15,9 @@ MODES = {
     "catalog": ("--pixh-native-smoke", b"PIXH_NATIVE_SMOKE_VERIFIED_V1"),
     "transcript": ("--pixh-native-transcript-smoke", b"PIXH_NATIVE_TRANSCRIPT_SMOKE_VERIFIED_V1"),
     "runtime": ("--pixh-native-runtime-smoke", b"PIXH_NATIVE_RUNTIME_SMOKE_VERIFIED_V1"),
+    "team-webview": ("--pixh-native-team-catalog-smoke", b"PIXH_NATIVE_TEAM_CATALOG_SMOKE_VERIFIED_V1"),
 }
-DIAGNOSTIC = re.compile(rb"PIXH_(?:RUNTIME_)?SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
+DIAGNOSTIC = re.compile(rb"PIXH_(?:RUNTIME_|TEAM_CATALOG_)?SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
 MAX_LOG = 65536
 # This is a distinct post-exit curtain, never an extension of the native
 # 40-second functional watchdog or the existing 75-second launch timeout.
@@ -82,6 +83,30 @@ def fixed_diagnostics(root):
                 print(line.decode("ascii"))
 
 
+def team_webview_receipt(root, platform):
+    """Exact private team marker is necessary but not sufficient: the fixed
+    native + DOM diagnostics must prove every phase without a failure."""
+    stdout, stderr = root / "stdout.log", root / "stderr.log"
+    if any(not path.is_file() or path.stat().st_size > MAX_LOG for path in (stdout, stderr)):
+        return False
+    lines = stderr.read_bytes().splitlines()
+    if any(DIAGNOSTIC.fullmatch(line) and b"_FAILURE_" in line
+           for line in lines + stdout.read_bytes().splitlines()):
+        return False
+    prefix = b"PIXH_TEAM_CATALOG_SMOKE_STAGE_"
+    stages = [int(line[len(prefix):]) for line in lines
+              if line.startswith(prefix) and DIAGNOSTIC.fullmatch(line)]
+    native = [stage for stage in stages if stage < 100 and stage != 83]
+    observer = [stage for stage in stages if stage >= 100]
+    if native != [1, 2, 8, 9, 10] or observer != list(range(100, 111)):
+        return False
+    if stages.index(100) < stages.index(1) or stages.index(110) > stages.index(8):
+        return False
+    # Shared cleanup may emit bounded Windows-only transient retries after
+    # actual native exit and cold reopen; they cannot settle an earlier phase.
+    return 83 not in stages or (platform == "Windows" and stages.index(83) > stages.index(10))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
@@ -92,7 +117,7 @@ def main():
     if platform not in ("Windows", "Linux", "macOS"):
         raise SystemExit("unexpected runner")
     flag, marker = MODES[args.mode]
-    executable = "pixh-runtime-smoke" if args.mode == "runtime" else "pixh"
+    executable = {"runtime": "pixh-runtime-smoke", "team-webview": "pixh-team-catalog-smoke"}.get(args.mode, "pixh")
     binary = Path("target/debug") / (executable + (".exe" if platform == "Windows" else ""))
     binary = binary.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="pixh-native-ci-", dir=os.environ["RUNNER_TEMP"]))
@@ -133,7 +158,9 @@ def main():
                 child.kill()
             status = child.wait(timeout=10)
     stdout = root / "stdout.log"
-    if timed_out or status != 0 or stdout.stat().st_size > MAX_LOG or stdout.read_bytes().splitlines().count(marker) != 1:
+    if (timed_out or status != 0 or stdout.stat().st_size > MAX_LOG
+            or stdout.read_bytes().splitlines().count(marker) != 1
+            or (args.mode == "team-webview" and not team_webview_receipt(root, platform))):
         fixed_diagnostics(root)
         raise SystemExit("PIXH native smoke timed out" if timed_out else f"PIXH native smoke failed (exit {status})")
     if platform == "Linux":

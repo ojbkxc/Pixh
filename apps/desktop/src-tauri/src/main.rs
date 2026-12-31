@@ -188,10 +188,16 @@ fn main() {
 
 #[cfg(not(feature = "native-smoke"))]
 fn main() {
+    // The private team WebView feature belongs only to its distinct binary.
+    // Never open even an isolated app-local normal profile from this binary.
+    if cfg!(feature = "native-team-webview-smoke") {
+        std::process::exit(2);
+    }
     if std::env::args_os().skip(1).any(|arg| {
         arg == "--pixh-native-smoke"
             || arg == "--pixh-native-transcript-smoke"
             || arg == "--pixh-native-runtime-smoke"
+            || arg == "--pixh-native-team-catalog-smoke"
     }) {
         std::process::exit(2);
     }
