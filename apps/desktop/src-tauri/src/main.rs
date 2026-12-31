@@ -8,7 +8,9 @@ mod rehearsal_custody;
 mod smoke;
 use host::NativeHost;
 use native_origin::{allowed_main, local_asset_url};
-use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Manager, State, WebviewWindow};
+#[cfg(not(feature = "native-smoke"))]
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 #[tauri::command]
 async fn get_snapshot(
