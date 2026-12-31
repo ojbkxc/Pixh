@@ -2491,6 +2491,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pixh-team"
+version = "1.0.1"
+dependencies = [
+ "pixh-core",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
