@@ -21,6 +21,9 @@ import sys
 import tarfile
 import tempfile
 
+from private_notice_resources import (prepare_notice_resources, extract_deb_notice_member,
+    extract_nsis_notices, verify_notice_readback, nsis_member_types)
+
 ROOT = Path(__file__).resolve().parent.parent
 CLI = "@tauri-apps/cli@2.12.1"
 LIMIT = 2 * 1024 * 1024 * 1024
@@ -63,11 +66,15 @@ def assert_arch(path, platform):
             expected = b"x86_64" if platform == "macos-x64" else b"arm64"
             require(command("lipo", "-archs", str(path)).strip() == expected, "not-exact-macos-architecture")
 
-def inspect_deb(artifact, work, version):
+def inspect_deb(artifact, work, version, notice_plan=None):
     require(command("dpkg-deb", "-f", str(artifact), "Architecture").strip() == b"amd64", "deb-architecture")
     require(command("dpkg-deb", "-f", str(artifact), "Version").decode().strip() == version, "deb-version")
     out = work / "pixh"
     count = 0
+    notice_seen = set()
+    notice_root = work / "notice-readback"
+    if notice_plan is not None:
+        notice_root.mkdir()
     proc = subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(artifact)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|*") as tar:
@@ -78,8 +85,12 @@ def inspect_deb(artifact, work, version):
                     with out.open("xb") as file:
                         shutil.copyfileobj(tar.extractfile(item), file)
                     count += 1
+                if notice_plan is not None:
+                    extract_deb_notice_member(tar,item,notice_root,notice_plan,notice_seen)
         proc.stdout.close()
         require(proc.wait() == 0 and count == 1, "deb-payload-missing")
+        if notice_plan is not None:
+            require(notice_seen == set(notice_plan.files), "deb-notice-member-missing")
     finally:
         proc.stdout.close()
         if proc.poll() is None:
@@ -87,7 +98,7 @@ def inspect_deb(artifact, work, version):
             proc.wait()
     return out
 
-def inspect_nsis(artifact, work):
+def inspect_nsis(artifact, work, notice_plan=None):
     seven = shutil.which("7z") or str(Path(os.environ["ProgramFiles"]) / "7-Zip" / "7z.exe")
     listing = command(seven, "l", "-slt", "-ba", str(artifact)).decode("utf-8", "strict")
     members = [line[len("Path = "):] for line in listing.splitlines() if line.startswith("Path = ")]
@@ -98,9 +109,11 @@ def inspect_nsis(artifact, work):
     with out.open("xb") as file:
         proc = subprocess.run([seven, "x", "-so", "-spd", str(artifact), exact[0]], stdout=file, stderr=subprocess.PIPE)
     require(proc.returncode == 0, "nsis-readback")
+    if notice_plan is not None:
+        return out, extract_nsis_notices(seven,artifact,members,work,notice_plan,command,nsis_member_types(listing))
     return out
 
-def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=False):
+def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=False, notice_plan=None):
     mount = work / "mount"
     mount.mkdir()
     command("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(artifact))
@@ -115,13 +128,17 @@ def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=Fa
         native = contents / "MacOS" / "pixh"
         require(file_digest(native) == expected_digest, "dmg-native-byte-mismatch")
         assert_arch(native, platform)
+        notice_result = verify_notice_readback(contents/"Resources",notice_plan,"macos") if notice_plan is not None else None
+        copied = None
         if copy_app:
             destination = work / "PIXH.app"
             require(not destination.exists(), "private-app-destination-exists")
             command("ditto", str(app), str(destination))
             copied = destination / "Contents" / "MacOS" / "pixh"
             require(file_digest(copied) == expected_digest, "dmg-copied-native-mismatch")
-            return copied
+            if notice_plan is not None:
+                require(verify_notice_readback(destination/"Contents"/"Resources",notice_plan,"macos")==notice_result,"copied-dmg-notices-mismatch")
+        return (copied,notice_result) if notice_plan is not None else copied
     finally:
         command("hdiutil", "detach", str(mount))
 
@@ -163,6 +180,8 @@ def main():
     require(command(*cli, "--version", cwd=app_dir).decode().strip() == "tauri-cli 2.12.1", "tauri-cli-version")
     with tempfile.TemporaryDirectory(prefix="pixh-bundle-config-", dir=os.environ["RUNNER_TEMP"]) as config_dir:
         config_root = Path(config_dir)
+        notice_plan = prepare_notice_resources(ROOT,config_root/"notice-stage",host_os.lower())
+        overlay["bundle"]["resources"] = notice_plan.resources
         if host_os == "macOS":
             # Existing product artwork is preserved; prepare the required ICNS container.
             iconset = config_root / "PIXH.iconset"
@@ -193,15 +212,16 @@ def main():
         candidate = work / asset_name
         shutil.copyfile(actual, candidate)
         if bundle == "deb":
-            payload = inspect_deb(candidate, work, ident["version"])
+            payload = inspect_deb(candidate, work, ident["version"],notice_plan)
+            notice_result = verify_notice_readback(work/"notice-readback",notice_plan,"linux")
             assert_arch(payload, platform)
             require(file_digest(payload) == before, "deb-payload-byte-mismatch")
         elif bundle == "nsis":
-            payload = inspect_nsis(candidate, work)
+            payload,notice_result = inspect_nsis(candidate, work, notice_plan)
             assert_arch(payload, platform)
             require(file_digest(payload) == before, "nsis-payload-byte-mismatch")
         else:
-            payload = inspect_dmg(candidate, work, ident, platform, before, args.normal_launch)
+            payload,notice_result = inspect_dmg(candidate, work, ident, platform, before, args.normal_launch,notice_plan)
         record = {"schemaVersion":1,"version":ident["version"],"tag":"v"+ident["version"],"sourceCommit":source,"target":platform,"asset":asset_name,"bytes":size,"sha256":digest}
         manifest = work / "candidate.json"
         manifest.write_text(json.dumps(record, separators=(",",":")),encoding="utf-8")
@@ -215,6 +235,7 @@ def main():
         print(json.dumps({"status":"verified-unsigned-candidate-byte-inspection","candidate":record,
                           "nativeSha256":before[1],"sourceTree":tree,
                           "runId":os.environ["GITHUB_RUN_ID"],"runAttempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                          "noticeResources":notice_result,
                           "signatureStatus":"not-verified","actualSystemInstallation":False,
                           **normal,"functionalSmokeScope":"separate-feature-workflow-gate",
                           "publication":"disabled"},separators=(",",":")))
