@@ -102,13 +102,13 @@ jobs:
           PIXH_PRIVATE_JOB_CONTEXT: ${{ steps.private_job_context.outputs.context }}
         run: |
           set -euo pipefail
-          install_args=()
+          set --
           if [[ "$GITHUB_REF" == refs/heads/release-candidate/* ]]; then
             export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1
-            install_args=(--system-install)
+            set -- --system-install
           fi
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "${install_args[@]}"
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "$@"
           else
-            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "${install_args[@]}"
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "$@"
           fi
