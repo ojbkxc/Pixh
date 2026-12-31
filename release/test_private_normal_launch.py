@@ -80,6 +80,91 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                     self.assertEqual(argv[0],tool)
                     self.assertEqual(argv[-2:],["7","Pixh"])
                     self.assertIn(expected_code,(work/script_name).read_text())
+    def test_windows_cleanup_sharing_violation_then_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            root.mkdir()
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            error=PermissionError("synthetic sharing violation")
+            error.winerror=32
+            def remove_then_release(path):
+                if attempt.call_count==1:
+                    raise error
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=remove_then_release) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_persistent_sharing_violation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            root.mkdir()
+            observed=normal.cleanup_identity(root,"windows-x64")
+            error=PermissionError("synthetic sharing violation")
+            error.winerror=32
+            with patch.object(normal.shutil,"rmtree",side_effect=error) as remove, \
+                 patch.object(normal.time,"monotonic",side_effect=[0,0,0.2,5.1]), \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(PermissionError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertTrue(root.exists())
+
+    def test_windows_cleanup_replaced_root_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            root.mkdir()
+            observed=normal.cleanup_identity(root,"windows-x64")
+            displaced=root.with_name("displaced")
+            error=PermissionError("synthetic sharing violation")
+            error.winerror=32
+            def replace_root(path):
+                root.rename(displaced)
+                root.mkdir()
+                (root/"untouched").write_text("keep")
+                raise error
+            with patch.object(normal.shutil,"rmtree",side_effect=replace_root) as remove, \
+                 patch.object(normal.time,"sleep"):
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-identity"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                remove.assert_called_once_with(root)
+            self.assertEqual((root/"untouched").read_text(),"keep")
+
+    def test_windows_cleanup_creation_time_mismatch_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            root.mkdir()
+            observed=normal.cleanup_identity(root,"windows-x64")
+            meta=root.lstat()
+            self.assertEqual(observed[2],getattr(meta,"st_birthtime_ns",meta.st_ctime_ns))
+            with patch.object(normal,"cleanup_identity",return_value=observed[:2]+(observed[2]+1,)), \
+                 patch.object(normal.shutil,"rmtree") as remove:
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-identity"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                remove.assert_not_called()
+            self.assertTrue(root.exists())
+
+    def test_cleanup_other_errors_and_non_windows_not_retried(self):
+        for platform,code in (("windows-x64",5),("linux-x64",32),("macos-x64",32)):
+            with tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()/"owned"
+                root.mkdir()
+                observed=normal.cleanup_identity(root,platform)
+                error=PermissionError("synthetic denied")
+                error.winerror=code
+                with patch.object(normal.shutil,"rmtree",side_effect=error) as remove, \
+                     patch.object(normal.time,"sleep") as sleep:
+                    with self.assertRaises(PermissionError):
+                        normal.remove_owned_profile(root,platform,observed)
+                    remove.assert_called_once_with(root)
+                    sleep.assert_not_called()
+                self.assertTrue(root.exists())
+
     @unittest.skipUnless(os.name != "nt", "unprivileged symlink fixture")
     def test_profile_lock_symlink_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -92,6 +92,7 @@ pub enum RegistryError {
     StaleRevision,
     WrongApproval,
     WrongRegistry,
+    ConfigurationLocked,
     ModelMismatch,
     Credential(CredentialError),
     Profile(ProfileError),
@@ -144,6 +145,17 @@ pub struct Approval {
     incarnation: Arc<()>,
 }
 
+/// Native input is wrapped immediately and never exposed or serialized.
+/// An abandoned/stale activation drops this value, including its secret.
+#[cfg(feature = "persisted-activation")]
+pub struct ActivationCredential(Option<Zeroizing<String>>);
+#[cfg(feature = "persisted-activation")]
+impl ActivationCredential {
+    pub fn from_native_input(key: Option<String>) -> Self {
+        Self(key.map(Zeroizing::new))
+    }
+}
+
 struct Entry {
     version: ProfileVersion,
     model: ModelId,
@@ -171,6 +183,9 @@ pub struct ProviderRegistry {
     // Pointer identity is process-local, private and held alive by admitted
     // values. Equal profile numbers from a different registry never match.
     incarnation: Arc<()>,
+    // Persisted-profile activation is a fixed, single-generation registry.
+    // Ordinary ephemeral create/mutations cannot invent durable identity.
+    configuration_locked: bool,
     next_id: u64,
     entries: BTreeMap<ProfileId, Entry>,
 }
@@ -178,6 +193,7 @@ impl Default for ProviderRegistry {
     fn default() -> Self {
         Self {
             incarnation: Arc::new(()),
+            configuration_locked: false,
             next_id: 1,
             entries: BTreeMap::new(),
         }
@@ -186,6 +202,48 @@ impl Default for ProviderRegistry {
 impl ProviderRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Trusted native owner constructs one exact persisted profile generation
+    /// in memory. Caller must validate the durable owner/version and keep this
+    /// registry private until that generation's exact commit is confirmed.
+    /// No credential persistence, network, old registry reuse or mutations.
+    #[cfg(feature = "persisted-activation")]
+    pub fn from_persisted_activation(
+        scope: ProfileVersion,
+        approved: ApprovedProfile,
+        credential: ActivationCredential,
+    ) -> Result<Self, RegistryError> {
+        const MAX_DURABLE_ID: u64 = 9_007_199_254_740_991;
+        if scope.id.get() > MAX_DURABLE_ID || scope.revision > MAX_DURABLE_ID {
+            return Err(RegistryError::InvalidIdentity);
+        }
+        let mut profile = ProviderProfile::new(approved.endpoint, approved.authentication);
+        match (approved.authentication, credential.0) {
+            (AuthenticationMode::Anonymous, None) => {}
+            (AuthenticationMode::Anonymous, Some(_)) => {
+                return Err(RegistryError::Credential(CredentialError::AnonymousProfile));
+            }
+            (AuthenticationMode::BearerRequired, None) => {
+                return Err(RegistryError::Credential(CredentialError::MissingBearer));
+            }
+            (AuthenticationMode::BearerRequired, Some(mut key)) => {
+                profile
+                    .set_bearer(std::mem::take(&mut *key))
+                    .map_err(RegistryError::Credential)?;
+            }
+        }
+        let entry = Entry {
+            version: scope,
+            model: approved.model,
+            profile,
+        };
+        Ok(Self {
+            incarnation: Arc::new(()),
+            configuration_locked: true,
+            next_id: scope.id.get() + 1,
+            entries: BTreeMap::from([(scope.id, entry)]),
+        })
     }
 
     /// Trusted host attests this exact operation and version for this registry
@@ -199,6 +257,9 @@ impl ProviderRegistry {
     }
 
     pub fn create(&mut self, approved: ApprovedProfile) -> Result<ProfileSummary, RegistryError> {
+        if self.configuration_locked {
+            return Err(RegistryError::ConfigurationLocked);
+        }
         if self.entries.len() >= MAX_PROFILES {
             return Err(RegistryError::Capacity);
         }
@@ -256,6 +317,9 @@ impl ProviderRegistry {
         // Wrap immediately, including wrong/stale authorization refusal. The
         // successful path moves the owned buffer, without cloning its bytes.
         let mut key = Zeroizing::new(key);
+        if self.configuration_locked {
+            return Err(RegistryError::ConfigurationLocked);
+        }
         let id = self.checked(approval, Operation::SetBearer)?;
         let entry = self
             .entries
@@ -270,6 +334,9 @@ impl ProviderRegistry {
         Ok(entry.summary())
     }
     pub fn clear_bearer(&mut self, approval: Approval) -> Result<ProfileSummary, RegistryError> {
+        if self.configuration_locked {
+            return Err(RegistryError::ConfigurationLocked);
+        }
         let id = self.checked(approval, Operation::ClearBearer)?;
         let entry = self
             .entries
@@ -281,6 +348,9 @@ impl ProviderRegistry {
         Ok(entry.summary())
     }
     pub fn remove(&mut self, approval: Approval) -> Result<(), RegistryError> {
+        if self.configuration_locked {
+            return Err(RegistryError::ConfigurationLocked);
+        }
         let id = self.checked(approval, Operation::Remove)?;
         self.entries
             .remove(&id)

@@ -140,6 +140,41 @@ def launch_once(native, platform, work, env, expected_title):
             proc.kill()
             proc.wait(timeout=10)
 
+def cleanup_identity(root, platform):
+    meta=root.lstat()
+    require(stat.S_ISDIR(meta.st_mode) and not root.is_symlink() and
+            not getattr(meta,"st_file_attributes",0)&0x400,"profile-cleanup-identity")
+    identity=(meta.st_dev,meta.st_ino)
+    if platform=="windows-x64":
+        # Python 3.12 exposes Windows creation time as birthtime; older
+        # supported Python reports it as ctime. Neither changes as files are
+        # removed from this directory. Reject aliases/redirected parents.
+        require(root.resolve(strict=True)==root.absolute(),"profile-cleanup-identity")
+        identity+=(getattr(meta,"st_birthtime_ns",meta.st_ctime_ns),)
+    return identity
+
+def remove_owned_profile(root, platform, observed):
+    deadline=time.monotonic()+5 if platform=="windows-x64" else None
+    while True:
+        require(cleanup_identity(root,platform)==observed,"profile-cleanup-identity")
+        try:
+            shutil.rmtree(root)
+            break
+        except PermissionError as err:
+            # The normal process has exited and both launches were verified.
+            # A fresh WebView2 child may still hold a temporary cache handle.
+            # Retry only the observed Windows sharing violation, with the
+            # same exact root identity checked again before each attempt.
+            if platform!="windows-x64" or getattr(err,"winerror",None)!=32:
+                raise
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise
+            time.sleep(min(0.2,remaining))
+            if time.monotonic()>=deadline:
+                raise
+    require(not root.exists() and not root.is_symlink(),"profile-cleanup")
+
 def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False):
     require(same_repository(os.environ.get("GITHUB_REPOSITORY")) and os.environ.get("CI")=="true","not-pixh-ci")
     require(file_digest(native)==expected_digest,"normal-binary-digest")
@@ -163,7 +198,8 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
             require(wm.poll() is None,"linux-window-manager")
         launch_once(native,platform,work,env,expected_title)
         first=profile_identity(root)
-        observed_root=first[:2]
+        observed_root=cleanup_identity(root,platform)
+        require(observed_root[:2]==first[:2],"profile-cleanup-identity")
         launch_once(native,platform,work,env,expected_title)
         require(profile_identity(root)==first,"profile-not-reopened-exactly")
         require(file_digest(native)==expected_digest,"normal-binary-modified")
@@ -176,10 +212,7 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
         # On a failed run retain only the disposable runner's isolated profile;
         # the job cannot pass and the runner is destroyed.
         if clean and observed_root is not None:
-            meta=root.lstat()
-            require(stat.S_ISDIR(meta.st_mode) and (meta.st_dev,meta.st_ino)==observed_root and not getattr(meta,"st_file_attributes",0)&0x400,"profile-cleanup-identity")
-            shutil.rmtree(root)
-            require(not root.exists() and not root.is_symlink(),"profile-cleanup")
+            remove_owned_profile(root,platform,observed_root)
     require(clean,"normal-launch-failed")
     return {"normalBinaryExecution":True,"normalWindowObserved":True,"normalExitVerified":True,
             "profileReopenVerified":True,"profileRemoved":True,"systemInstallationPerformed":False,

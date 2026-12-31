@@ -1,6 +1,8 @@
 //! Native model orchestration. No IPC, boot replay, provider registry mutation,
 //! executable process, automatic retry or model invocation in default app.
 //! Only a fresh durable admission can produce the single-use ActiveRun.
+#[cfg(feature = "native-profile-activation")]
+pub mod profile_activation;
 #[cfg(feature = "native-worker")]
 pub mod worker;
 

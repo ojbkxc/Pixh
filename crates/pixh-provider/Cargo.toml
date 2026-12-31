@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+persisted-activation = []
+
 [dependencies]
 serde_json.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }

@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 native-worker = ["dep:tokio"]
+native-profile-activation = ["pixh-store/provider-profile-metadata", "pixh-provider/persisted-activation"]
 
 [dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"], optional = true }

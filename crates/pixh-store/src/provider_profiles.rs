@@ -585,6 +585,42 @@ impl<'a> ProviderCatalog<'a> {
         state.revision += 1;
         self.commit(state, version.id, false, receipt, before_digest)
     }
+    /// Record a new explicitly authorized in-memory activation generation.
+    /// No secret is stored; callers still own/manage volatile credentials.
+    /// Disabled or removed metadata cannot create an activation generation.
+    pub fn record_activation(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProviderCommit, StoreError> {
+        let mut state = self.current()?;
+        if state.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        let before_digest = state.digest();
+        let row = state
+            .rows
+            .iter_mut()
+            .find(|r| r.summary.version.id == version.id)
+            .ok_or(StoreError::InvalidInput)?;
+        if row.summary.version != version {
+            return Err(StoreError::RevisionConflict);
+        }
+        if row.summary.state != ProfileState::Enabled {
+            return Err(StoreError::InvalidInput);
+        }
+        if expected >= MAX_REV || version.revision >= MAX_REV {
+            return Err(StoreError::Bound);
+        }
+        row.summary.version.revision += 1;
+        state.revision += 1;
+        let receipt = ProviderCommit {
+            catalog_revision: state.revision,
+            version: row.summary.version,
+            state: ProfileState::Enabled,
+        };
+        self.commit(state, version.id, false, receipt, before_digest)
+    }
     fn commit(
         &mut self,
         state: State,
