@@ -1,0 +1,6 @@
+{
+  "identifier": "pixh-main",
+  "description": "Read native readiness snapshot from PIXH's local workbench only.",
+  "windows": ["main"],
+  "permissions": ["allow-get-snapshot"]
+}

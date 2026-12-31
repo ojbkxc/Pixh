@@ -14,3 +14,13 @@ test("workspace version matches canonical release identity", () => {
     assert.match(contents, /^version\.workspace = true$/m);
   }
 });
+
+test("native shell identity mirrors canonical release and packaging remains disabled", () => {
+  const identity = JSON.parse(readFileSync(new URL("./identity.json", import.meta.url), "utf8"));
+  const conf = JSON.parse(readFileSync(new URL("../apps/desktop/src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  assert.equal(conf.version, identity.version);
+  assert.equal(conf.productName, identity.product);
+  assert.equal(conf.identifier, identity.appIdentifier);
+  assert.equal(conf.bundle.active, false);
+  assert.equal(conf.bundle.createUpdaterArtifacts, false);
+});

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PIXH",
+  "version": "1.0.1",
+  "identifier": "com.ojbkxc.pixh",
+  "build": {
+    "frontendDist": [
+      "../index.html", "../styles.css", "../app.mjs", "../bridge.mjs", "../state.mjs"
+    ]
+  },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "capabilities": ["pixh-main"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "createUpdaterArtifacts": false,
+    "icon": ["icons/icon.png", "icons/icon.ico"]
+  }
+}

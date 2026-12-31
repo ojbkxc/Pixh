@@ -1,0 +1,66 @@
+name: PIXH native build
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'release/identity.json'
+      - '.github/workflows/native.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    name: Desktop compilation (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+            host: x86_64-pc-windows-msvc
+          - platform: macos-x64
+            runner: macos-26-intel
+            arch: X64
+            host: x86_64-apple-darwin
+          - platform: macos-arm64
+            runner: macos-26
+            arch: ARM64
+            host: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    concurrency:
+      group: pixh-native-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Verify native host architecture and source
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD^{tree}
+      - run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p pixh-desktop --all-targets
+      - run: cargo build --locked -p pixh-desktop --release
