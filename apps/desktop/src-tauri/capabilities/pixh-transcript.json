@@ -1,0 +1,6 @@
+{
+  "identifier": "pixh-transcript",
+  "description": "Read and append selected-workspace user transcript in the local native window.",
+  "windows": ["main"],
+  "permissions": ["allow-read-transcript", "allow-append-user-message"]
+}

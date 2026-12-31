@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -29,6 +29,7 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
+let transcriptView;
 
 const notify = (message) => {
   $("notice").textContent = message;
@@ -125,8 +126,9 @@ function show(next, focus = true) {
   for (const p of document.querySelectorAll("[data-panel]")) {
     p.hidden = p.id !== next;
   }
-  $("heading").textContent = { chat: "对话", team: "团队任务", settings: "设置" }[next];
+  $("heading").textContent = { chat: "对话", "native-chat": "工作区对话", team: "团队任务", settings: "设置" }[next];
   closeNav(false);
+  transcriptView?.update();
   if (focus) $("main").focus();
 }
 
@@ -248,6 +250,7 @@ function render() {
 }
 
 function renderNative(){
+  transcriptView?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
@@ -315,6 +318,99 @@ function mutateNative(kind,id){
   if(kind==="cancel"&&r&&cancellationAllowed(snapshot,r))return nativeOperation(()=>bridge.cancel(snapshot,id),{mutation:true,label:"取消"});
 }
 function refreshNative(){return nativeOperation(()=>bridge.snapshot())}
+
+/** Authoritative native records; drafts stay in memory and are never migrated
+ * into or read from the existing browser local-note store. */
+function createTranscriptView(){
+  const panel=$("native-chat"),input=$("transcript-input"),refresh=$("transcript-refresh"),more=$("transcript-more"),save=$("transcript-save"),reconcile=$("transcript-reconcile");
+  const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null;
+  const keyOf=scope=>scope?scope.id+":"+scope.workspaceEpoch:null;
+  const currentScope=()=>transcriptScope(snapshot);
+  const draft=key=>{if(!states.has(key))states.set(key,{text:"",pending:null});return states.get(key)};
+  const currentLoaded=()=>loaded&&loaded.key===shownKey&&loaded.revision===snapshot?.revision;
+  function acceptPage(s,scope,prior,page){
+    const key=keyOf(scope),entries=[...prior,...page.entries];
+    const box=draft(key);
+    // A receipt that contradicts the stored row is not admitted to the view.
+    if(box.pending?.receipt){
+      const found=entries.find(e=>e.id===box.pending.receipt.messageId);
+      if(found&&(found.revision!==box.pending.receipt.revision||found.role!=="user"||found.replyTo!==null||found.text!==box.pending.text))throw Error("stored message receipt mismatch");
+      if(found){box.pending=null;box.text=""}
+    }
+    loaded={key,revision:s.revision,entries,next:page.nextAfterRevision};
+  }
+  function update(){
+    const scope=currentScope(),key=keyOf(scope);
+    if(shownKey!==key){shownKey=key;if(loaded?.key!==key)loaded=null;rendered=undefined;}
+    const box=key?draft(key):null,active=view==="native-chat";
+    if(!active)focusIntent=null;
+    if(active&&bridgeBusy&&panel.contains(document.activeElement))focusIntent=document.activeElement.id;
+    $("transcript-scope").textContent=scope?scope.title+" · #"+scope.id:"原生工作区记录";
+    panel.setAttribute("aria-busy",String(bridgeBusy));
+    const fresh=currentLoaded(),tail=fresh&&loaded.next===null;
+    let status;
+    if(!bridge)status="未连接原生服务。本地记录仍可独立使用。";
+    else if(bridgeBusy)status="等待原生服务…";
+    else if(!snapshot)status="原生状态未确认，请读取原生记录。";
+    else if(snapshot.capabilities.transcript!==true)status="当前服务未开放原生记录能力。";
+    else if(!scope)status="尚未选择原生工作区，请到团队任务中创建或选择。";
+    else if(box.pending)status=box.pending.receipt?"原生提交回执已取得，记录尚待核验。仅可读取，不会重发。":"保存结果未确认。请读取原生记录并人工核对，不会重发。";
+    else if(!fresh)status="原生记录尚未读取或版本已变更，请读取当前记录。";
+    else if(!tail)status="仍有后续记录，请加载到末尾后保存。";
+    else status=loaded.entries.length?"原生记录已核验。不会调用模型。":"此工作区尚无原生记录。";
+    $("transcript-status").textContent=status;
+    const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending;
+    input.disabled=!canEdit;
+    if(input.value!==(box?.text??""))input.value=box?.text??"";
+    $("transcript-count").textContent=transcriptTextBytes(input.value)+" / 2000 UTF-8 字节 · Ctrl / ⌘ + Enter";
+    try{transcriptText(input.value);save.disabled=!canEdit}catch{save.disabled=true}
+    refresh.disabled=!bridge||bridgeBusy;
+    more.hidden=!fresh||loaded.next===null;
+    more.disabled=bridgeBusy||loaded?.entries.length>=10000;
+    reconcile.hidden=!(box?.pending&&tail&&!bridgeBusy);
+    // A deliberate reset discards the unknown draft, never resends it.
+    if(rendered!==loaded){
+      const entries=$("transcript-entries");entries.replaceChildren();
+      for(const e of loaded?.entries??[]){
+        const item=el("article",e.text,"message"+(e.role==="assistant"?" assistant-entry":""));
+        item.append(el("small",e.role==="user"?"我的原生记录 · 未调用模型":"原生已确认回复"));
+        entries.append(item);
+      }
+      rendered=loaded;
+    }
+    if(active&&!bridgeBusy&&focusIntent){
+      const last=$(focusIntent);if(document.activeElement===document.body||panel.contains(document.activeElement)){(last&&!last.disabled&&!last.hidden?last:refresh).focus()}focusIntent=null;
+    }
+  }
+  refresh.onclick=()=>nativeOperation(async()=>{
+    const fresh=await bridge.snapshot(),scope=transcriptScope(fresh);
+    if(scope){const page=await bridge.readTranscript(fresh);acceptPage(fresh,scope,[],page)}
+    return fresh;
+  });
+  more.onclick=()=>{const s=snapshot,scope=currentScope(),known=loaded;if(!scope||!currentLoaded()||known.next===null||bridgeBusy||known.entries.length>=10000)return;
+    return nativeOperation(async()=>{const page=await bridge.readTranscript(s,known.next,Math.min(100,10000-known.entries.length),known.entries);acceptPage(s,scope,known.entries,page);return s});
+  };
+  input.oninput=()=>{if(shownKey&&!input.disabled){draft(shownKey).text=input.value;update()}};
+  $("transcript-form").onsubmit=e=>{
+    e.preventDefault();const s=snapshot,scope=currentScope(),known=loaded;
+    if(!scope||!currentLoaded()||known.next!==null||bridgeBusy||bridgeUncertain||save.disabled)return;
+    const box=draft(keyOf(scope));if(box.pending)return;
+    let text;try{text=transcriptText(box.text)}catch{return}
+    return nativeOperation(async()=>{
+      box.pending={text,receipt:null};
+      const receipt=await bridge.appendUserMessage(s,text);box.pending.receipt=receipt;
+      const fresh=await bridge.snapshot(),nextScope=transcriptScope(fresh);
+      if(keyOf(nextScope)!==keyOf(scope)||fresh.revision<receipt.revision)throw Error("transcript scope or revision changed");
+      const prior=known.entries,after=prior.at(-1)?.revision??0;
+      const page=await bridge.readTranscript(fresh,after,100,prior);
+      acceptPage(fresh,scope,prior,page);
+      return fresh;
+    },{mutation:true,label:"保存原生记录"});
+  };
+  input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();$("transcript-form").requestSubmit()}};
+  reconcile.onclick=()=>{const scope=currentScope();if(!scope||!currentLoaded()||loaded.next!==null||bridgeBusy)return;const box=draft(keyOf(scope));if(!box.pending)return;box.pending=null;box.text="";update();notify("已人工清除待确认草稿，未重发。")};
+  return {update};
+}
 
 $("open-nav").onclick = openNav;
 $("close-nav").onclick = () => closeNav();
@@ -403,6 +499,7 @@ $("export").onclick = () => {
   notify("已生成本地导出文件。");
 };
 
+transcriptView=createTranscriptView();
 render();
 show(view, false);
 if (bridge) refreshNative();

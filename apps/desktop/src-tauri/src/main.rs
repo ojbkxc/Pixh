@@ -127,6 +127,54 @@ async fn select_workspace(
     .map_err(|_| "native workspace selection outcome unknown")?
 }
 
+#[cfg(not(feature = "native-smoke"))]
+#[tauri::command]
+async fn read_transcript(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+    after_revision: u64,
+    limit: usize,
+) -> Result<pixh_store::TranscriptPage, &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.read_transcript(
+            &workspace_id,
+            &workspace_epoch,
+            expected_revision,
+            after_revision,
+            limit,
+        )
+    })
+    .await
+    .map_err(|_| "native transcript unavailable")?
+}
+#[cfg(not(feature = "native-smoke"))]
+#[tauri::command]
+async fn append_user_message(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+    text: String,
+) -> Result<host::AppendMessageReceipt, &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.append_user_message(&workspace_id, &workspace_epoch, expected_revision, &text)
+    })
+    .await
+    .map_err(|_| "native message outcome unknown; refresh state")?
+}
+
 const BRIDGE: &str = r#"(() => {
     if (window.top !== window) return;
     const bridge = Object.freeze({
@@ -135,7 +183,9 @@ const BRIDGE: &str = r#"(() => {
                 command === 'queue_run' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
                 command === 'request_cancel' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] :
                 command === 'create_workspace' ? ['title','expectedRevision'] :
-                command === 'select_workspace' ? ['workspaceId','workspaceEpoch','expectedRevision'] : null;
+                command === 'select_workspace' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'read_transcript' ? ['workspaceId','workspaceEpoch','expectedRevision','afterRevision','limit'] :
+                command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;
             if (!keys || !payload || Object.keys(payload).length !== keys.length ||
                 !keys.every(key => Object.hasOwn(payload, key)))
                 return Promise.reject(new Error('native command unavailable'));
@@ -166,7 +216,9 @@ fn main() {
             queue_run,
             request_cancel,
             create_workspace,
-            select_workspace
+            select_workspace,
+            read_transcript,
+            append_user_message
         ])
         .setup(|app| {
             let app_root = app.path().app_local_data_dir()?;

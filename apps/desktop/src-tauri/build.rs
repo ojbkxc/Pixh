@@ -31,6 +31,8 @@ fn main() {
             "request_cancel",
             "create_workspace",
             "select_workspace",
+            "read_transcript",
+            "append_user_message",
         ]
     };
     tauri_build::try_build(

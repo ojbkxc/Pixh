@@ -33,6 +33,7 @@
       </div>
       <nav aria-label="工作区">
         <button data-view="chat" type="button" aria-current="page">对话</button>
+        <button data-view="native-chat" type="button">工作区对话</button>
         <button data-view="team" type="button">团队任务</button>
         <button data-view="settings" type="button">设置</button>
       </nav>
@@ -72,6 +73,21 @@
             </button>
           </div>
         </form>
+      </section>
+      <section id="native-chat" data-panel hidden aria-label="工作区原生对话">
+        <div class="transcript-toolbar">
+          <h2 id="transcript-scope">原生工作区记录</h2>
+          <button id="transcript-refresh" type="button">读取原生记录</button>
+        </div>
+        <p id="transcript-status" role="status" aria-live="polite"></p>
+        <div id="transcript-entries" class="messages" role="log" aria-label="原生对话记录"></div>
+        <button id="transcript-more" type="button" hidden>加载后续记录</button>
+        <form id="transcript-form">
+          <label for="transcript-input">原生记录内容（不会发送给模型）</label>
+          <textarea id="transcript-input" rows="3" aria-describedby="transcript-count transcript-status"></textarea>
+          <div class="composer-row"><p id="transcript-count">0 / 2000 UTF-8 字节 · Ctrl / ⌘ + Enter</p><button class="primary" id="transcript-save" type="submit">保存原生记录</button></div>
+        </form>
+        <button id="transcript-reconcile" type="button" hidden>已人工核对，清除待确认草稿（不重发）</button>
       </section>
       <section id="team" data-panel hidden aria-label="团队任务">
         <h2>原生团队运行</h2>

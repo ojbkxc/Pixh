@@ -3,10 +3,27 @@
 use pixh_core::{RunId, RunKey, WorkspaceEpoch, WorkspaceId};
 use pixh_host::HostProfile;
 use pixh_store::{CatalogActor, HostCapabilities, HostSnapshot};
+#[cfg(not(feature = "native-smoke"))]
+use pixh_store::{
+    Disposition, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_TEXT_BYTES, TranscriptPage, TranscriptRead,
+    TranscriptScope,
+};
+#[cfg(not(feature = "native-smoke"))]
+use serde::Serialize;
 use std::{fs, io, path::Path, sync::Arc};
 
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const DEFAULT_TITLE: &str = "本地工作区";
+
+#[cfg(not(feature = "native-smoke"))]
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AppendMessageReceipt {
+    workspace_id: String,
+    workspace_epoch: String,
+    message_id: String,
+    revision: u64,
+}
 
 #[derive(Clone)]
 pub(crate) struct NativeHost {
@@ -103,7 +120,92 @@ impl NativeHost {
         {
             return Err("native snapshot capability collision");
         }
+        #[cfg(not(feature = "native-smoke"))]
+        if capabilities
+            .insert("transcript".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
         Ok(value)
+    }
+
+    #[cfg(not(feature = "native-smoke"))]
+    fn selected_transcript_scope(
+        &self,
+        workspace: &str,
+        epoch: &str,
+        revision: u64,
+    ) -> Result<TranscriptScope, &'static str> {
+        let (workspace_id, workspace_epoch) = scope(workspace, epoch, revision)?;
+        let snapshot = self.snapshot()?;
+        if snapshot.revision != revision
+            || snapshot.selected_workspace_id.as_deref() != Some(workspace)
+            || !snapshot
+                .workspaces
+                .iter()
+                .any(|w| w.id == workspace && w.workspace_epoch == epoch)
+        {
+            return Err("native transcript scope or revision refused");
+        }
+        Ok(TranscriptScope {
+            workspace: workspace_id,
+            epoch: workspace_epoch,
+        })
+    }
+
+    #[cfg(not(feature = "native-smoke"))]
+    pub(crate) fn read_transcript(
+        &self,
+        workspace: &str,
+        epoch: &str,
+        revision: u64,
+        after_revision: u64,
+        limit: usize,
+    ) -> Result<TranscriptPage, &'static str> {
+        if after_revision > revision || !(1..=MAX_TRANSCRIPT_PAGE).contains(&limit) {
+            return Err("native transcript cursor refused");
+        }
+        let scope = self.selected_transcript_scope(workspace, epoch, revision)?;
+        self.catalog
+            .read_transcript(TranscriptRead {
+                scope,
+                expected_revision: revision,
+                after_revision,
+                limit,
+            })
+            .map_err(|_| "native transcript unavailable; refresh state")
+    }
+
+    #[cfg(not(feature = "native-smoke"))]
+    pub(crate) fn append_user_message(
+        &self,
+        workspace: &str,
+        epoch: &str,
+        revision: u64,
+        text: &str,
+    ) -> Result<AppendMessageReceipt, &'static str> {
+        if text.len() > MAX_TRANSCRIPT_TEXT_BYTES || text.trim().is_empty() || text.contains('\0') {
+            return Err("native message text refused");
+        }
+        let scope = self.selected_transcript_scope(workspace, epoch, revision)?;
+        let receipt = self
+            .catalog
+            .append_user_message_local(revision, scope, text)
+            .map_err(|_| "native message not confirmed; refresh state")?;
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || revision.checked_add(1) != Some(receipt.revision)
+            || receipt.revision > MAX_REVISION
+        {
+            return Err("native message outcome unknown; refresh state");
+        }
+        Ok(AppendMessageReceipt {
+            workspace_id: scope.workspace.get().to_string(),
+            workspace_epoch: scope.epoch.get().to_string(),
+            message_id: receipt.request_id.get().to_string(),
+            revision: receipt.revision,
+        })
     }
 
     pub(crate) fn create_workspace(&self, title: &str, revision: u64) -> Result<(), &'static str> {
@@ -365,6 +467,11 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("workspaces");
+        #[cfg(not(feature = "native-smoke"))]
+        restored["capabilities"]
+            .as_object_mut()
+            .unwrap()
+            .remove("transcript");
         assert_eq!(restored, serde_json::to_value(initial).unwrap());
         assert!(host.create_workspace("   ", 2).is_err());
         assert!(host.create_workspace(&"😀".repeat(129), 2).is_err());
@@ -395,5 +502,88 @@ mod tests {
         let reopened = NativeHost::open(&path).unwrap();
         assert_eq!(reopened.snapshot().unwrap(), selected);
         reopened.shutdown();
+    }
+    #[cfg(not(feature = "native-smoke"))]
+    #[test]
+    fn native_transcript_is_scoped_cas_bound_and_reopens_exactly() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("app");
+        let host = NativeHost::open(&path).unwrap();
+        assert_eq!(
+            host.snapshot_wire().unwrap()["capabilities"]["transcript"],
+            true
+        );
+        let first = host.read_transcript("1", "1", 2, 0, 1).unwrap();
+        assert!(first.entries.is_empty());
+        assert_eq!(first.revision, 2);
+        assert!(host.read_transcript("1", "2", 2, 0, 1).is_err());
+        assert!(host.read_transcript("1", "1", 2, 0, 0).is_err());
+        assert!(host.read_transcript("1", "1", 2, 0, 101).is_err());
+        assert!(host.append_user_message("1", "1", 2, " ").is_err());
+        assert!(host.append_user_message("1", "1", 2, "a\0b").is_err());
+        assert!(
+            host.append_user_message("1", "1", 2, &"😀".repeat(501))
+                .is_err()
+        );
+        assert!(
+            host.append_user_message("1", "2", 2, "wrong epoch")
+                .is_err()
+        );
+        let message = " 你好\nhello ";
+        let one = host.append_user_message("1", "1", 2, message).unwrap();
+        assert_eq!(one.revision, 3);
+        assert_eq!(one.workspace_id, "1");
+        assert_eq!(one.workspace_epoch, "1");
+        assert!(host.append_user_message("1", "1", 2, message).is_err());
+        let two = host.append_user_message("1", "1", 3, message).unwrap();
+        assert_ne!(one.message_id, two.message_id);
+        assert_eq!(two.revision, 4);
+        assert!(host.read_transcript("1", "1", 3, 0, 1).is_err());
+        assert!(host.read_transcript("1", "1", 4, 2, 1).is_err());
+        let first = host.read_transcript("1", "1", 4, 0, 1).unwrap();
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.entries[0].id, one.message_id);
+        assert_eq!(first.entries[0].text, message);
+        assert_eq!(first.entries[0].role, "user");
+        assert_eq!(first.entries[0].reply_to, None);
+        assert_eq!(first.next_after_revision, Some(3));
+        let second = host.read_transcript("1", "1", 4, 3, 1).unwrap();
+        assert_eq!(second.entries[0].id, two.message_id);
+        assert_eq!(second.entries[0].text, message);
+        assert_eq!(second.next_after_revision, None);
+        host.create_workspace("Other", 4).unwrap();
+        assert!(host.read_transcript("2", "2", 5, 0, 1).is_err());
+        assert!(host.append_user_message("2", "2", 5, "inactive").is_err());
+        host.select_workspace("2", "2", 5).unwrap();
+        assert!(host.read_transcript("1", "1", 6, 0, 1).is_err());
+        assert!(host.append_user_message("1", "1", 6, "inactive").is_err());
+        assert!(
+            host.read_transcript("2", "2", 6, 0, 1)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        host.select_workspace("1", "1", 6).unwrap();
+        let expected = host.read_transcript("1", "1", 7, 0, 10).unwrap();
+        assert_eq!(expected.entries.len(), 2);
+        host.shutdown();
+        let reopened = NativeHost::open(&path).unwrap();
+        assert_eq!(
+            reopened.read_transcript("1", "1", 7, 0, 10).unwrap(),
+            expected
+        );
+        reopened.shutdown();
+    }
+    #[cfg(feature = "native-smoke")]
+    #[test]
+    fn private_smoke_does_not_advertise_transcript() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        assert!(
+            host.snapshot_wire().unwrap()["capabilities"]
+                .get("transcript")
+                .is_none()
+        );
+        host.shutdown();
     }
 }
