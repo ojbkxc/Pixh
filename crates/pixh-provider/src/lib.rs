@@ -1,0 +1,553 @@
+//! Incremental, bounded OpenAI-compatible Chat Completions SSE decoder.
+//! Transport, authentication and retries belong to a separate adapter. A
+//! callback observes an event once; an error never invites replay.
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_EVENT_BYTES: usize = 256 * 1024;
+pub const MAX_CHOICES: usize = 64;
+pub const MAX_TOOL_CALLS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Active,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    Closed,
+    LineTooLong,
+    EventTooLong,
+    InvalidUtf8,
+    InvalidJson,
+    InvalidChunk,
+    ProviderError,
+    UnsupportedDelta,
+    DuplicateFinish,
+    DuplicateUsage,
+    Incomplete,
+    TrailingData,
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    pub id: Option<String>,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub arguments: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delta {
+    pub index: u32,
+    pub role: Option<String>,
+    pub content: Option<String>,
+    pub refusal: Option<String>,
+    pub reasoning: Option<String>,
+    pub tools: Vec<ToolCallDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Delta(Delta),
+    Finish { index: u32, reason: String },
+    Usage(Usage),
+    Done,
+}
+
+#[derive(Debug)]
+pub struct Decoder {
+    state: State,
+    line: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+    first_line: bool,
+    skip_lf: bool,
+    choices: BTreeMap<u32, bool>,
+    usage_seen: bool,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            state: State::Active,
+            line: Vec::new(),
+            data: Vec::new(),
+            has_data: false,
+            first_line: true,
+            skip_lf: false,
+            choices: BTreeMap::new(),
+            usage_seen: false,
+        }
+    }
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Cancellation is local and terminal. The transport still owns request
+    /// abort and resource cleanup; this method cannot retract emitted events.
+    pub fn cancel(&mut self) {
+        if self.state == State::Active {
+            self.state = State::Cancelled;
+            self.clear_buffers();
+        }
+    }
+
+    /// Feed any byte partition. Earlier successfully decoded events remain
+    /// delivered if a later record fails in the same input buffer.
+    pub fn feed(&mut self, bytes: &[u8], mut emit: impl FnMut(Event)) -> Result<(), DecodeError> {
+        if matches!(self.state, State::Failed | State::Cancelled) {
+            return Err(DecodeError::Closed);
+        }
+        let result = self.feed_inner(bytes, &mut emit);
+        if result.is_err() {
+            self.state = State::Failed;
+            self.clear_buffers();
+        }
+        result
+    }
+
+    /// EOF is successful only after a real terminal marker. A finish reason
+    /// alone or a partially received event is not stream completion.
+    pub fn eof(&mut self) -> Result<(), DecodeError> {
+        match self.state {
+            State::Completed => Ok(()),
+            State::Active => {
+                self.state = State::Failed;
+                self.clear_buffers();
+                Err(DecodeError::Incomplete)
+            }
+            State::Cancelled | State::Failed => Err(DecodeError::Closed),
+        }
+    }
+
+    fn clear_buffers(&mut self) {
+        self.line.clear();
+        self.data.clear();
+        self.has_data = false;
+    }
+
+    fn feed_inner(
+        &mut self,
+        bytes: &[u8],
+        emit: &mut impl FnMut(Event),
+    ) -> Result<(), DecodeError> {
+        for &byte in bytes {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            if self.state == State::Completed {
+                if !matches!(byte, b'\r' | b'\n' | b' ' | b'\t') {
+                    return Err(DecodeError::TrailingData);
+                }
+                continue;
+            }
+            match byte {
+                b'\r' | b'\n' => {
+                    self.skip_lf = byte == b'\r';
+                    self.line_complete(emit)?;
+                }
+                _ => {
+                    if self.line.len() == MAX_LINE_BYTES {
+                        return Err(DecodeError::LineTooLong);
+                    }
+                    self.line.push(byte);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn line_complete(&mut self, emit: &mut impl FnMut(Event)) -> Result<(), DecodeError> {
+        let mut line = self.line.as_slice();
+        if self.first_line {
+            self.first_line = false;
+            if line.starts_with(&[0xef, 0xbb, 0xbf]) {
+                line = &line[3..];
+            }
+        }
+        // Check every complete line, including comments/ignored fields.
+        std::str::from_utf8(line).map_err(|_| DecodeError::InvalidUtf8)?;
+        if line.is_empty() {
+            if self.has_data {
+                self.dispatch(emit)?;
+                self.data.clear();
+                self.has_data = false;
+            }
+        } else if line == b"data" || line.starts_with(b"data:") {
+            let mut value = if line == b"data" { &[][..] } else { &line[5..] };
+            if value.first() == Some(&b' ') {
+                value = &value[1..];
+            }
+            let extra = usize::from(self.has_data);
+            if self.data.len() + extra + value.len() > MAX_EVENT_BYTES {
+                return Err(DecodeError::EventTooLong);
+            }
+            if self.has_data {
+                self.data.push(b'\n');
+            }
+            self.data.extend_from_slice(value);
+            self.has_data = true;
+        }
+        self.line.clear();
+        Ok(())
+    }
+
+    fn dispatch(&mut self, emit: &mut impl FnMut(Event)) -> Result<(), DecodeError> {
+        if self.data == b"[DONE]" {
+            if self.choices.is_empty() || self.choices.values().any(|done| !done) {
+                return Err(DecodeError::Incomplete);
+            }
+            self.state = State::Completed;
+            emit(Event::Done);
+            return Ok(());
+        }
+
+        let value: Value =
+            serde_json::from_slice(&self.data).map_err(|_| DecodeError::InvalidJson)?;
+        let object = value.as_object().ok_or(DecodeError::InvalidChunk)?;
+        if object.get("error").is_some_and(|v| !v.is_null()) {
+            return Err(DecodeError::ProviderError);
+        }
+        let choices = object
+            .get("choices")
+            .and_then(Value::as_array)
+            .ok_or(DecodeError::InvalidChunk)?;
+        if choices.len() > MAX_CHOICES {
+            return Err(DecodeError::InvalidChunk);
+        }
+        // Validate the complete JSON record before emitting any part of it.
+        let mut next_choices = self.choices.clone();
+        let mut events = Vec::new();
+        let mut indexes = std::collections::BTreeSet::new();
+        for choice in choices {
+            let index = index_at(choice)?;
+            if !indexes.insert(index) {
+                return Err(DecodeError::InvalidChunk);
+            }
+            if next_choices.get(&index) == Some(&true) {
+                return Err(DecodeError::DuplicateFinish);
+            }
+            next_choices.entry(index).or_insert(false);
+            if next_choices.len() > MAX_CHOICES {
+                return Err(DecodeError::InvalidChunk);
+            }
+            let delta = parse_delta(index, choice.get("delta").ok_or(DecodeError::InvalidChunk)?)?;
+            if delta.role.is_some()
+                || delta.content.is_some()
+                || delta.refusal.is_some()
+                || delta.reasoning.is_some()
+                || !delta.tools.is_empty()
+            {
+                events.push(Event::Delta(delta));
+            }
+            if let Some(reason) = optional_string(choice, "finish_reason")? {
+                if reason.is_empty() {
+                    return Err(DecodeError::InvalidChunk);
+                }
+                next_choices.insert(index, true);
+                events.push(Event::Finish { index, reason });
+            }
+        }
+        let mut usage_seen = self.usage_seen;
+        if let Some(usage) = object.get("usage").filter(|v| !v.is_null()) {
+            if usage_seen {
+                return Err(DecodeError::DuplicateUsage);
+            }
+            usage_seen = true;
+            events.push(Event::Usage(Usage {
+                prompt_tokens: count_at(usage, "prompt_tokens")?,
+                completion_tokens: count_at(usage, "completion_tokens")?,
+                total_tokens: count_at(usage, "total_tokens")?,
+            }));
+        }
+        if choices.is_empty() && events.is_empty() {
+            return Err(DecodeError::InvalidChunk);
+        }
+        self.choices = next_choices;
+        self.usage_seen = usage_seen;
+        for event in events {
+            emit(event);
+        }
+        Ok(())
+    }
+}
+
+fn index_at(value: &Value) -> Result<u32, DecodeError> {
+    u32::try_from(count_at(value, "index")?).map_err(|_| DecodeError::InvalidChunk)
+}
+
+fn count_at(value: &Value, field: &str) -> Result<u64, DecodeError> {
+    value
+        .get(field)
+        .and_then(Value::as_u64)
+        .ok_or(DecodeError::InvalidChunk)
+}
+
+fn optional_string(value: &Value, field: &str) -> Result<Option<String>, DecodeError> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        _ => Err(DecodeError::InvalidChunk),
+    }
+}
+
+fn parse_delta(index: u32, value: &Value) -> Result<Delta, DecodeError> {
+    let object = value.as_object().ok_or(DecodeError::InvalidChunk)?;
+    // Refuse known unsupported non-null payload fields rather than silently
+    // treating an audio or legacy function response as text-only success.
+    for field in ["audio", "function_call"] {
+        if object.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(DecodeError::UnsupportedDelta);
+        }
+    }
+    let mut tools = Vec::new();
+    if let Some(calls) = object.get("tool_calls").filter(|v| !v.is_null()) {
+        let calls = calls.as_array().ok_or(DecodeError::InvalidChunk)?;
+        if calls.len() > MAX_TOOL_CALLS {
+            return Err(DecodeError::InvalidChunk);
+        }
+        let mut indexes = std::collections::BTreeSet::new();
+        for tool in calls {
+            let index = index_at(tool)?;
+            if !indexes.insert(index) {
+                return Err(DecodeError::InvalidChunk);
+            }
+            let function = tool.get("function").unwrap_or(&Value::Null);
+            if !function.is_null() && !function.is_object() {
+                return Err(DecodeError::InvalidChunk);
+            }
+            tools.push(ToolCallDelta {
+                index,
+                id: optional_string(tool, "id")?,
+                kind: optional_string(tool, "type")?,
+                name: optional_string(function, "name")?,
+                arguments: optional_string(function, "arguments")?,
+            });
+        }
+    }
+    Ok(Delta {
+        index,
+        role: optional_string(value, "role")?,
+        content: optional_string(value, "content")?,
+        refusal: optional_string(value, "refusal")?,
+        reasoning: optional_string(value, "reasoning_content")?,
+        tools,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STREAM: &str = concat!(
+        "\u{feff}: connected\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"你好🙂\"},\"finish_reason\":null}]}\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\n",
+        "data: \"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\r\r",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+        "data: [DONE]\r\n\r\n"
+    );
+
+    fn all_chunks(parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> (Decoder, Vec<Event>) {
+        let mut d = Decoder::new();
+        let mut events = Vec::new();
+        for part in parts {
+            d.feed(part.as_ref(), |event| events.push(event)).unwrap();
+        }
+        (d, events)
+    }
+
+    #[test]
+    fn every_byte_boundary_produces_identical_typed_lifecycle() {
+        let bytes = STREAM.as_bytes();
+        let (mut d, expected) = all_chunks([bytes]);
+        assert_eq!(d.eof(), Ok(()));
+        assert_eq!(d.state(), State::Completed);
+        assert_eq!(expected.len(), 5);
+        assert!(
+            matches!(&expected[0], Event::Delta(delta) if delta.content.as_deref()==Some("你好🙂") && delta.role.as_deref()==Some("assistant"))
+        );
+        assert!(
+            matches!(&expected[1], Event::Delta(delta) if delta.tools[0].arguments.as_deref()==Some("{"))
+        );
+        assert_eq!(
+            expected[2],
+            Event::Finish {
+                index: 0,
+                reason: "tool_calls".into()
+            }
+        );
+        assert_eq!(
+            expected[3],
+            Event::Usage(Usage {
+                prompt_tokens: 3,
+                completion_tokens: 2,
+                total_tokens: 5
+            })
+        );
+        assert_eq!(expected[4], Event::Done);
+        for split in 0..=bytes.len() {
+            let (mut d, actual) = all_chunks([&bytes[..split], &bytes[split..]]);
+            assert_eq!(actual, expected, "split {split}");
+            assert_eq!(d.eof(), Ok(()));
+        }
+        let (mut d, actual) = all_chunks(bytes.chunks(1));
+        assert_eq!(actual, expected);
+        assert_eq!(d.eof(), Ok(()));
+    }
+
+    #[test]
+    fn eof_and_done_require_complete_choices() {
+        let mut d = Decoder::new();
+        assert_eq!(d.eof(), Err(DecodeError::Incomplete));
+        let mut d = Decoder::new();
+        assert_eq!(
+            d.feed(b"data: [DONE]\n\n", |_| {}),
+            Err(DecodeError::Incomplete)
+        );
+        let mut d = Decoder::new();
+        d.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(d.eof(), Err(DecodeError::Incomplete));
+        let mut d = Decoder::new();
+        d.feed(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n", |_| {}).unwrap();
+        assert_eq!(d.eof(), Err(DecodeError::Incomplete));
+    }
+
+    #[test]
+    fn multiple_choices_each_must_finish_and_no_replay() {
+        let mut d = Decoder::new();
+        let mut events = Vec::new();
+        d.feed(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{\"content\":\"b\"}}]}\n\n", |e| events.push(e)).unwrap();
+        assert_eq!(
+            d.feed(b"data: [DONE]\n\n", |_| panic!("premature terminal")),
+            Err(DecodeError::Incomplete)
+        );
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            d.feed(STREAM.as_bytes(), |_| panic!("replayed")),
+            Err(DecodeError::Closed)
+        );
+    }
+
+    #[test]
+    fn cancellation_is_terminal_without_false_completion() {
+        let mut d = Decoder::new();
+        let mut events = Vec::new();
+        d.feed(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"first\"}}]}\n\ndata: {",
+            |e| events.push(e),
+        )
+        .unwrap();
+        d.cancel();
+        d.cancel();
+        assert_eq!(events.len(), 1);
+        assert_eq!(d.state(), State::Cancelled);
+        assert_eq!(
+            d.feed(STREAM.as_bytes(), |_| panic!("post cancel")),
+            Err(DecodeError::Closed)
+        );
+        assert_eq!(d.eof(), Err(DecodeError::Closed));
+        assert!(d.data.is_empty() && d.line.is_empty());
+    }
+
+    #[test]
+    fn malformed_or_provider_error_never_emits_partial_record() {
+        for (record, expected) in [
+            ("data: not-json\n\n", DecodeError::InvalidJson),
+            (
+                "data: {\"error\":{\"message\":\"secret\"}}\n\n",
+                DecodeError::ProviderError,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"valid\"}},{\"index\":1,\"delta\":{\"audio\":{}}}]}\n\n",
+                DecodeError::UnsupportedDelta,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":4}}]}\n\n",
+                DecodeError::InvalidChunk,
+            ),
+        ] {
+            let mut d = Decoder::new();
+            assert_eq!(
+                d.feed(record.as_bytes(), |_| panic!("partial event")),
+                Err(expected)
+            );
+            assert_eq!(d.state(), State::Failed);
+        }
+        let mut d = Decoder::new();
+        assert_eq!(d.feed(b":\xff\n", |_| {}), Err(DecodeError::InvalidUtf8));
+    }
+
+    #[test]
+    fn oversized_lines_and_multiline_records_are_bounded() {
+        let mut d = Decoder::new();
+        assert_eq!(
+            d.feed(&vec![b'x'; MAX_LINE_BYTES + 1], |_| {}),
+            Err(DecodeError::LineTooLong)
+        );
+        let mut d = Decoder::new();
+        let mut line = b"data: ".to_vec();
+        line.resize(MAX_LINE_BYTES, b'x');
+        line.push(b'\n');
+        for _ in 0..4 {
+            d.feed(&line, |_| {}).unwrap();
+        }
+        assert_eq!(d.feed(&line, |_| {}), Err(DecodeError::EventTooLong));
+        assert!(d.data.is_empty());
+    }
+
+    #[test]
+    fn duplicate_finish_usage_and_trailing_bytes_fail_closed() {
+        let mut d = Decoder::new();
+        let finish =
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        d.feed(finish, |_| {}).unwrap();
+        assert_eq!(d.feed(finish, |_| {}), Err(DecodeError::DuplicateFinish));
+        let mut d = Decoder::new();
+        let usage = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n";
+        d.feed(usage, |_| {}).unwrap();
+        assert_eq!(d.feed(usage, |_| {}), Err(DecodeError::DuplicateUsage));
+        let (mut d, _) = all_chunks([STREAM.as_bytes()]);
+        assert_eq!(
+            d.feed(b"data: unexpected", |_| {}),
+            Err(DecodeError::TrailingData)
+        );
+        assert_eq!(d.eof(), Err(DecodeError::Closed));
+    }
+}

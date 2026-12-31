@@ -1,18 +1,12 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use plugin_contract::{PluginId, PluginManifestV1, SignerId};
 use plugin_package::{
-    assemble_verified, sha256_hex, verify_package, ApprovedInstallIntent, ApprovedRollbackIntent,
-    ApprovedStateChangeIntent, InstallState, PackageError, PluginStore, SourceId, TrustStore,
+    assemble_verified, sha256_hex, verify_package, PackageError, SourceId, TrustStore,
     TrustedSource, VerifiedPackage, PACKAGE_HEADER_BYTES, PACKAGE_SIGNATURE_BYTES,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
-static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
 // Public deterministic test-only signing seeds; NEVER trusted in production.
 const SEED_PRIMARY: [u8; 32] = [0x11; 32];
-const SEED_ROTATED: [u8; 32] = [0x22; 32];
 
 fn keypair(seed: &[u8; 32]) -> (Ed25519KeyPair, [u8; 32]) {
     let kp = Ed25519KeyPair::from_seed_unchecked(seed).expect("deterministic test seed");
@@ -198,11 +192,19 @@ fn verifies_signed_wasm_and_data_pack_and_rejects_tampering_or_wrong_trust() {
 
 #[cfg(target_os = "linux")]
 mod linux_store_tests {
+    use plugin_package::{
+        ApprovedInstallIntent, ApprovedRollbackIntent, ApprovedStateChangeIntent, InstallState,
+        PluginStore,
+    };
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+    const SEED_ROTATED: [u8; 32] = [0x22; 32];
 
     struct TempPrivateDir(PathBuf);
 
@@ -708,4 +710,14 @@ mod linux_store_tests {
             PackageError::ObjectMissingOrTampered
         );
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unsupported_store_refuses_before_touching_path() {
+    use std::path::Path;
+    assert!(matches!(
+        plugin_package::PluginStore::open(Path::new("must-not-open")),
+        Err(PackageError::UnsupportedPlatform)
+    ));
 }

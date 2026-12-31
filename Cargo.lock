@@ -130,6 +130,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pixh-provider"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "plugin-contract"
 version = "1.0.1"
 dependencies = [

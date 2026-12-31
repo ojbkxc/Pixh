@@ -1,6 +1,8 @@
 {
-  "scope": "registry-source-license-notices-for-plugin-contract-plugin-package-language-service",
+  "scope": "cargo-lock-registry-source-license-notices-not-legal-clearance",
+  "lockSha256": "70aa58367feba17698a8e80b5a9cf2d0a685a0be0274c7daabbb7e8ce4385e5d",
   "licenseComplianceVerified": false,
+  "missingOriginalNotices": [],
   "packages": [
     {
       "package": "block-buffer",

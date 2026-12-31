@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use plugin_contract::{PluginAbi, PluginId, PluginKind, PluginVersion, Sha256Hex, SignerId};
 use serde::{Deserialize, Serialize};
 
-use crate::package::{sha256_hex, SourceId, VerifiedPackage};
+#[cfg(any(target_os = "linux", test))]
+use crate::package::VerifiedPackage;
+use crate::package::{sha256_hex, SourceId};
 use crate::PackageError;
 
 pub const CATALOG_SCHEMA_VERSION: u16 = 1;
@@ -252,6 +254,7 @@ impl CatalogSnapshot {
     }
 
     /// Compute the next catalog after installing or upgrading `pkg`.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn plan_install_or_update(
         &self,
         pkg: &VerifiedPackage,
@@ -369,6 +372,7 @@ impl CatalogSnapshot {
         Self::from_parts(next_rev, next)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn plan_disable(&self, id: &PluginId) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
@@ -386,6 +390,7 @@ impl CatalogSnapshot {
         Self::from_parts(next_rev, next)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn plan_reopen_inactive(&self, id: &PluginId) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
@@ -403,6 +408,7 @@ impl CatalogSnapshot {
         Self::from_parts(next_rev, next)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn plan_remove(&self, id: &PluginId) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
@@ -427,6 +433,7 @@ impl CatalogSnapshot {
 
     /// Consume the retained single-step rollback record, preserving `Disabled`
     /// state and leaving `highest_version` + `highest_pack_sha256` intact.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn plan_rollback(&self, id: &PluginId) -> Result<(Self, Sha256Hex), PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
@@ -449,5 +456,93 @@ impl CatalogSnapshot {
             .checked_add(1)
             .ok_or(PackageError::CapacityExceeded)?;
         Ok((Self::from_parts(next_rev, next)?, restored_pack))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::{assemble_verified, TrustStore, TrustedSource, PACKAGE_SIGNATURE_BYTES};
+    use plugin_contract::PluginManifestV1;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    // Synthetic test-only signing seed. No production trust or store access.
+    fn package(version: &str, payload: &[u8]) -> VerifiedPackage {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[0x35; 32]).unwrap();
+        let source = SourceId::parse("pixh_test").unwrap();
+        let signer = SignerId::parse("test_signer").unwrap();
+        let id = PluginId::parse("pixh.test.data").unwrap();
+        let public: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let trust =
+            TrustStore::new([TrustedSource::new(source.clone(), signer, public, [id]).unwrap()])
+                .unwrap();
+        let json = format!(
+            concat!(
+                r#"{{"schema_version":1,"id":"pixh.test.data","version":"{}","kind":"data_pack","abi":"data_v1","#,
+                r#""host_api":{{"major":1,"min_minor":0,"max_minor":0}},"payload_bytes":{},"payload_sha256":"{}","#,
+                r#""signer_id":"test_signer","entrypoints":[],"required_capabilities":[],"optional_capabilities":[],"#,
+                r#""ceilings":{{"input_bytes":0,"output_bytes":0,"memory_pages":0,"fuel":0,"wall_ms":0}},"license":"MIT","source_sha256":"{}"}}"#
+            ),
+            version,
+            payload.len(),
+            sha256_hex(payload).as_str(),
+            sha256_hex(b"test-source").as_str()
+        );
+        let manifest = PluginManifestV1::decode_canonical(json.as_bytes()).unwrap();
+        let signature: [u8; PACKAGE_SIGNATURE_BYTES] = key
+            .sign(&manifest.signing_message())
+            .as_ref()
+            .try_into()
+            .unwrap();
+        assemble_verified(&source, json.as_bytes(), payload, signature, &trust).unwrap()
+    }
+
+    #[test]
+    fn pure_catalog_lifecycle_preserves_rollback_watermark_and_disabled_state() {
+        let v1 = package("1.0.0", b"first");
+        let v2 = package("2.0.0", b"second");
+        let id = v1.manifest().id();
+        let initial = CatalogSnapshot::empty();
+        let first = initial.plan_install_or_update(&v1).unwrap();
+        assert_eq!(initial.revision(), 0);
+        assert_eq!(
+            first.entry(id).unwrap().state,
+            InstallState::InstalledInactive
+        );
+        let disabled = first.plan_disable(id).unwrap();
+        let updated = disabled.plan_install_or_update(&v2).unwrap();
+        assert_eq!(updated.entry(id).unwrap().state, InstallState::Disabled);
+        let (rolled, digest) = updated.plan_rollback(id).unwrap();
+        assert_eq!(&digest, v1.pack_sha256());
+        let e = rolled.entry(id).unwrap();
+        assert_eq!(&e.highest_pack_sha256, v2.pack_sha256());
+        assert_eq!(e.state, InstallState::Disabled);
+        assert!(matches!(
+            rolled.plan_rollback(id),
+            Err(PackageError::NoRollbackAvailable)
+        ));
+        let reopened = rolled.plan_reopen_inactive(id).unwrap();
+        let removed = reopened.plan_remove(id).unwrap();
+        assert_eq!(
+            removed.entry(id).unwrap().state,
+            InstallState::RemovedTombstone
+        );
+        assert!(removed.referenced_pack_digests().is_empty());
+        assert!(matches!(
+            removed.plan_install_or_update(&v1),
+            Err(PackageError::RollbackOrDowngradeRejected)
+        ));
+        let reinstalled = removed.plan_install_or_update(&v2).unwrap();
+        assert_eq!(reinstalled.revision(), 7);
+        assert_eq!(
+            reinstalled.entry(id).unwrap().state,
+            InstallState::InstalledInactive
+        );
+        assert_eq!(
+            CatalogSnapshot::decode_canonical(reinstalled.canonical_bytes())
+                .unwrap()
+                .stamp(),
+            reinstalled.stamp()
+        );
     }
 }
