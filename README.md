@@ -20,3 +20,9 @@ node --test apps/desktop/*.test.mjs release/*.test.mjs
 ```
 
 See [architecture](docs/architecture.md) for the boundaries and next acceptance steps.
+
+## License / 许可证
+
+PIXH's original source is licensed under the [MIT License](LICENSE). Third-party dependencies and incorporated third-party material retain their respective licenses and notices.
+
+PIXH 原创代码采用 [MIT 许可证](LICENSE)。第三方依赖及材料保留各自的许可证和署名。
