@@ -7,6 +7,8 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -17,14 +19,15 @@ ATTRS = ".gitattributes"
 INPUTS = ("LICENSE", "Cargo.lock", NOTICE_ROOT)
 
 
-def git(root, *args, data=None):
+def git(root, *args, data=None, timeout=None):
     env = dict(os.environ)
     for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
         env.pop(name, None)
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+               LC_ALL="C")
     return subprocess.run(["git", "-C", str(root), *args], input=data, env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=timeout).stdout
 
 
 # Only fixed categories may escape the synthetic clone subprocess, never
@@ -33,12 +36,46 @@ def local_clone_failure_category(stderr):
     if not isinstance(stderr, bytes) or len(stderr) > 65536:
         return "stderr-unavailable-or-over-limit"
     value = stderr.lower()
+    # Fixed English message fragments from Git v2.55.0 builtin/clone.c,
+    # transport.c, setup.c, copy.c and object-file.c; specificity before
+    # generic copy/index/checkout classes. LC_ALL=C stabilizes Git's output.
     categories = (
         (b"transport 'file' not allowed", "file-transport-denied"),
         (b"detected dubious ownership", "ownership-refused"),
         (b"permission denied", "permission-denied"),
         (b"no space left on device", "disk-space"),
         (b"operation not permitted", "operation-not-permitted"),
+        (b"operation not supported", "operation-not-supported"),
+        (b"invalid argument", "invalid-argument"),
+        (b"too many open files", "file-descriptor-limit"),
+        (b"file name too long", "path-length"),
+        (b"read-only file system", "read-only-filesystem"),
+        (b"resource temporarily unavailable", "resource-unavailable"),
+        (b"file exists", "already-exists"),
+        (b"no such file or directory", "missing-path"),
+        (b"refusing to clone with --local", "local-symlink-refused"),
+        (b"failed to copy file to", "local-object-copy"),
+        (b"copy-fd:", "local-object-copy"),
+        (b"failed to start iterator over", "local-object-iterator"),
+        (b"failed to iterate over", "local-object-iterator"),
+        (b"failed to stat", "local-object-stat"),
+        (b"failed to unlink", "local-object-unlink"),
+        (b"failed to create link", "local-object-link"),
+        (b"hardlink different from source", "local-object-link"),
+        (b"hardlink cannot be checked", "local-object-link"),
+        (b"could not create leading directories", "create-directory"),
+        (b"could not create work tree dir", "create-directory"),
+        (b"failed to create directory", "create-directory"),
+        (b"unable to write new index file", "index-write"),
+        (b"unable to update head", "head-update"),
+        (b"head not found below refs/heads", "head-not-found"),
+        (b"unable to parse commit", "commit-parse"),
+        (b"unable to write parameters to config file", "config-write"),
+        (b"remote did not send all necessary objects", "object-missing"),
+        (b"corrupt loose object", "object-corrupt"),
+        (b"hash mismatch for", "object-corrupt"),
+        (b"source repository is shallow", "shallow-source-refused"),
+        (b"remote transport reported error", "transport-error"),
         (b"not a git repository", "repository-not-recognized"),
         (b"does not exist", "repository-or-path-missing"),
         (b"index-pack failed", "index-pack-failed"),
@@ -48,10 +85,81 @@ def local_clone_failure_category(stderr):
     for fragment, category in categories:
         if fragment in value:
             return category
-    return "unclassified"
+    # Even an unexpected message yields a useful fixed shape, without raw
+    # stderr, path, object ID, or configuration detail.
+    for prefix, shape in (
+        (b"fatal:", "unclassified-fatal"),
+        (b"error:", "unclassified-error"),
+        (b"warning:", "unclassified-warning"),
+        (b"usage:", "unclassified-usage"),
+    ):
+        if any(line.startswith(prefix) for line in value.splitlines()):
+            return shape
+    return "unclassified" if value.strip() else "stderr-empty"
+
+
+def path_kind(path):
+    try:
+        meta = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unavailable"
+    if stat.S_ISLNK(meta.st_mode) or getattr(meta, "st_file_attributes", 0) & 0x400:
+        return "link-or-reparse"
+    if stat.S_ISDIR(meta.st_mode):
+        return "directory"
+    if stat.S_ISREG(meta.st_mode):
+        return "regular-file"
+    return "other"
+
+
+def git_probe(root, *args):
+    # Read-only diagnostic, bounded even if the failed Git fixture has an
+    # underlying filesystem or process problem. Never report command output.
+    try:
+        git(root, *args, timeout=10)
+        return "ok"
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except subprocess.CalledProcessError:
+        return "error"
+    except OSError:
+        return "unavailable"
+
+
+def clone_failure_state(base, fixture, checkout, target_before):
+    base_kind, source_kind = path_kind(base), path_kind(fixture)
+    source_git = path_kind(fixture / ".git")
+    safe_scope = (base_kind == source_kind == source_git == "directory"
+                  and fixture.parent == base and checkout.parent == base)
+    if safe_scope:
+        head = git_probe(fixture, "rev-parse", "--verify", "HEAD^{commit}")
+        tree = git_probe(fixture, "cat-file", "-e", "HEAD^{tree}")
+        integrity = git_probe(fixture, "fsck", "--full", "--no-dangling", "--no-progress")
+    else:
+        head = tree = integrity = "not-probed"
+    try:
+        free = shutil.disk_usage(base).free
+        disk = "under-64mib" if free < 64 * 1024**2 else (
+            "under-512mib" if free < 512 * 1024**2 else "at-least-512mib")
+    except OSError:
+        disk = "unavailable"
+    # Names only from this fixed list; no environment values ever exposed.
+    possible_flags = ("GIT_ALLOW_PROTOCOL", "GIT_PROTOCOL_FROM_USER",
+                      "GIT_TEST_ASSUME_DIFFERENT_OWNER", "GIT_TEMPLATE_DIR",
+                      "GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL",
+                      "GIT_CONFIG_NOSYSTEM", "GIT_TEST_DEFAULT_HASH")
+    flags = ",".join(key for key in possible_flags if key in os.environ) or "none"
+    return (
+        f"base={base_kind}; source={source_kind}; git-dir={source_git}; "
+        f"target-before={target_before}; target-after={path_kind(checkout)}; "
+        f"head={head}; tree={tree}; fsck={integrity}; disk={disk}; env-present={flags}"
+    )
 
 
 def clone_fixture(base, fixture, checkout):
+    target_before = path_kind(checkout)
     try:
         git(base, "clone", "--quiet", "--no-hardlinks", "-c", "core.autocrlf=true",
             "--", str(fixture), str(checkout))
@@ -59,8 +167,9 @@ def clone_fixture(base, fixture, checkout):
         # Preserve fail-closed behavior and the exact clone command. No
         # policy override, retry, or weakened byte-preservation assertion.
         category = local_clone_failure_category(exc.stderr or b"")
+        state = clone_failure_state(base, fixture, checkout, target_before)
         raise AssertionError(
-            f"notice-checkout-local-clone-failed: exit={exc.returncode}; category={category}"
+            f"notice-checkout-local-clone-failed: exit={exc.returncode}; category={category}; {state}"
         ) from None
 
 
@@ -108,12 +217,39 @@ class NoticeCheckoutTests(unittest.TestCase):
         self.assertEqual(local_clone_failure_category(
             b"unknown secret or runner path"), "unclassified")
         self.assertEqual(local_clone_failure_category(b"x" * 65537), "stderr-unavailable-or-over-limit")
+        self.assertEqual(local_clone_failure_category(b"fatal: failed to copy file to '/private'"),
+                         "local-object-copy")
+        self.assertEqual(local_clone_failure_category(b"fatal: failed to iterate over '/private'"),
+                         "local-object-iterator")
+        self.assertEqual(local_clone_failure_category(b"fatal: unknown private path"), "unclassified-fatal")
+        self.assertEqual(local_clone_failure_category(b""), "stderr-empty")
         with mock.patch(__name__ + ".git", side_effect=subprocess.CalledProcessError(
             128, ["git"], stderr=b"fatal: transport 'file' not allowed; private path token marker"
-        )):
+        )), mock.patch(__name__ + ".clone_failure_state", return_value="fixed-state"):
             with self.assertRaisesRegex(AssertionError,
-                    r"^notice-checkout-local-clone-failed: exit=128; category=file-transport-denied$"):
+                    r"^notice-checkout-local-clone-failed: exit=128; category=file-transport-denied; fixed-state$"):
                 clone_fixture(Path("."), Path("source"), Path("checkout"))
+
+    def test_failure_state_only_fixed_categories_from_real_source_repo(self):
+        with tempfile.TemporaryDirectory(prefix="pixh-notice-diagnostic-") as temporary:
+            base = Path(temporary).resolve()
+            fixture, checkout = base / "source", base / "target"
+            fixture.mkdir()
+            git(fixture, "init", "-q")
+            git(fixture, "config", "user.name", "Synthetic diagnostic")
+            git(fixture, "config", "user.email", "diagnostic@example.invalid")
+            git(fixture, "config", "commit.gpgsign", "false")
+            (fixture / "file").write_bytes(b"synthetic")
+            git(fixture, "add", "--", "file")
+            git(fixture, "commit", "-qm", "Synthetic diagnostic")
+            with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "SYNTHETIC-DO-NOT-LOG"}):
+                state = clone_failure_state(base, fixture, checkout, path_kind(checkout))
+            self.assertIn("base=directory; source=directory; git-dir=directory", state)
+            self.assertIn("target-before=missing; target-after=missing", state)
+            self.assertIn("head=ok; tree=ok; fsck=ok", state)
+            self.assertIn("GIT_ALLOW_PROTOCOL", state)
+            self.assertNotIn("SYNTHETIC-DO-NOT-LOG", state)
+            self.assertNotIn(str(base), state)
 
     def test_core_autocrlf_true_keeps_all_notice_inputs_and_original_crlf(self):
         raw = raw_tracked_inputs(ROOT)
