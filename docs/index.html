@@ -22,13 +22,13 @@
   <main id="main">
     <section class="hero">
       <div class="hero-inner">
-        <p class="kicker"><span class="ring" aria-hidden="true"></span> 独立开源 · 首版准备中 <span lang="en">Open source · First release in preparation</span></p>
+        <p class="kicker"><span class="ring" aria-hidden="true"></span> 独立开源 · v1.0.1 已发布 <span lang="en">Open source · v1.0.1 available</span></p>
         <h1>让想法成为行动<span class="period">。</span></h1>
         <p class="hero-en" lang="en">From thought to action.</p>
         <p class="lede">一个属于你的 AI Agent 桌面工作台。将对话、工作区和团队协作放在一起，专注于正在解决的问题。</p>
         <p class="lede en" lang="en">An independent AI agent workbench for conversations, workspaces and team collaboration, built around a Rust core.</p>
         <div class="actions">
-          <a class="button primary" href="#release">查看版本计划 <span aria-hidden="true">↓</span></a>
+          <a class="button primary" href="#release">下载 v1.0.1 <span aria-hidden="true">↓</span></a>
           <a class="button secondary" href="https://github.com/ojbkxc/Pixh">查看源码 / Source <span aria-hidden="true">↗</span></a>
         </div>
         <p class="fine"><span lang="en">v1.0.1</span> · 目标平台 Windows、macOS、Linux · MIT 原创代码</p>
@@ -73,15 +73,21 @@
         <p lang="en">Four desktop targets. One independent project.</p>
       </div>
       <div class="release-card">
-        <div class="release-title"><div><span class="status">准备中 / In preparation</span><h3>v1.0.1</h3><p>首个独立版本 · <span lang="en">First independent release</span></p></div><a class="button secondary" href="https://github.com/ojbkxc/Pixh/releases">GitHub Releases <span aria-hidden="true">↗</span></a></div>
-        <ul class="platforms" aria-label="目标平台 / Target platforms">
-          <li><strong>Windows</strong><span>x64 · NSIS</span></li>
-          <li><strong>macOS</strong><span>Intel · DMG</span></li>
-          <li><strong>macOS</strong><span>Apple Silicon · DMG</span></li>
-          <li><strong>Linux</strong><span>x64 · DEB</span></li>
+        <div class="release-title">
+          <div><span class="status">已发布（未签名） / Released (unsigned)</span><h3>v1.0.1</h3><p>首个独立版本 · <span lang="en">First independent release</span></p></div>
+          <div class="release-actions">
+            <a class="button secondary" href="https://github.com/ojbkxc/Pixh/releases/tag/v1.0.1">v1.0.1 Release <span aria-hidden="true">↗</span></a>
+            <a class="button secondary" href="https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/SHA256SUMS.txt">SHA256SUMS.txt</a>
+          </div>
+        </div>
+        <ul class="platforms" aria-label="下载平台 / Download platforms">
+          <li><a class="platform-link" href="https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-windows-x64.exe"><strong>Windows</strong><span>x64 · NSIS · 简体中文</span></a></li>
+          <li><a class="platform-link" href="https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-macos-arm64.dmg"><strong>macOS</strong><span>Apple Silicon · DMG</span></a></li>
+          <li><a class="platform-link" href="https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-macos-x64.dmg"><strong>macOS</strong><span>Intel · DMG</span></a></li>
+          <li><a class="platform-link" href="https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-linux-x64.deb"><strong>Linux</strong><span>x64 · DEB</span></a></li>
         </ul>
-        <p class="release-note">以上是计划目标，不代表当前已有公开安装包。正式发布以实际平台验收、最终资产校验及 GitHub Releases 为准。原兼容版继续独立维护。</p>
-        <p class="release-note en" lang="en">These are planned targets, not available downloads. Public assets depend on platform acceptance and final artifact verification. The compatibility edition remains separate.</p>
+        <p class="release-note">v1.0.1 为未签名构建，不含 Windows Authenticode 或 Apple 签名/公证，自动更新未启用。校验和仅用于验证下载文件一致性，不证明发布者身份。原兼容版继续独立维护。</p>
+        <p class="release-note en" lang="en">v1.0.1 is an unsigned release without Windows Authenticode or Apple signing/notarization, and automatic updates remain disabled. Checksums verify download consistency only, not publisher identity. The compatibility edition remains separate.</p>
       </div>
     </section>
   </main>

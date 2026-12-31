@@ -84,12 +84,16 @@ h1 { margin-bottom: 8px; font-size: clamp(2.4rem, 7vw, 5rem); line-height: 1.17;
 .feature p[lang=en]:not(.feature-en) { font-size: .85rem; color: var(--muted); margin-bottom: 0; }
 .release-card { padding: clamp(18px, 3.5vw, 36px); }
 .release-title { display: flex; justify-content: space-between; align-items: center; gap: 20px; flex-wrap: wrap; }
+.release-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .status { display: inline-flex; border: 1px solid var(--border); border-radius: 20px; color: var(--sub); font-size: .8rem; padding: 4px 10px; font-weight: 550; }
 .release-title h3 { font-size: 2.2rem; line-height: 1.2; letter-spacing: -.06em; font-weight: 630; margin: 10px 0 3px; }
 .release-title p { color: var(--muted); font-size: .9rem; margin-bottom: 0; }
 .platforms { list-style: none; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); padding: 0; margin: 24px 0 15px; border: 1px solid var(--border); border-radius: 15px; overflow: hidden; }
-.platforms li { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); padding: 15px; gap: 4px; }
+.platforms li { min-width: 0; border-right: 1px solid var(--border); padding: 0; }
 .platforms li:last-child { border: 0; }
+.platform-link { display: flex; flex-direction: column; gap: 4px; padding: 15px; width: 100%; height: 100%; transition: background-color 120ms ease, color 120ms ease; }
+.platform-link:hover { background: var(--accent-soft); color: var(--accent); }
+.platform-link:hover span { color: var(--accent); }
 .platforms strong { font-weight: 620; }
 .platforms span { font-size: .86rem; color: var(--muted); }
 .release-note { font-size: .87rem; color: var(--sub); margin-bottom: 5px; }

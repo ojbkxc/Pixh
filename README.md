@@ -2,7 +2,7 @@
 
 Pixh is an independent AI agent desktop workbench for Windows, macOS, and Linux, with a GPT-style workspace and team collaboration.
 
-**First release: v1.0.1 (in preparation).** Pixh is an independently authored project with a fresh source history. Third-party dependencies are pinned and attributed. The compatibility edition remains available in [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop).
+**Latest release: [v1.0.1](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.1) (unsigned).** Pixh is an independently authored project with a fresh source history. Third-party dependencies are pinned and attributed. The compatibility edition remains available in [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop).
 
 [Releases](https://github.com/ojbkxc/Pixh/releases) · [Architecture](docs/architecture.md) · [Website source](docs/index.html)
 
@@ -10,7 +10,17 @@ Pixh is an independent AI agent desktop workbench for Windows, macOS, and Linux,
 
 Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，采用 GPT 风格界面并保留团队协作能力。
 
-**首版：v1.0.1（准备中）。** Pixh 采用独立实现和全新源码历史；必要的第三方依赖固定版本并保留署名。原 [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop) 仓库继续保留兼容版。正式安装包将在真实平台验收及最终资产校验完成后发布；当前不提供虚构下载地址。
+**最新版本：[v1.0.1](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.1)（未签名构建）。** Pixh 采用独立实现和全新源码历史；必要的第三方依赖固定版本并保留署名。原 [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop) 仓库继续保留兼容版。
+
+| 平台 / Platform | 下载 / Download | 说明 / Note |
+| --- | --- | --- |
+| Windows x64 | [Pixh-1.0.1-windows-x64.exe](https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-windows-x64.exe) | NSIS · 简体中文 · `currentUser` |
+| macOS Apple Silicon (arm64) | [Pixh-1.0.1-macos-arm64.dmg](https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-macos-arm64.dmg) | 未签名 / 未公证 DMG |
+| macOS Intel (x64) | [Pixh-1.0.1-macos-x64.dmg](https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-macos-x64.dmg) | 未签名 / 未公证 DMG |
+| Linux x64 | [Pixh-1.0.1-linux-x64.deb](https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-linux-x64.deb) | Debian 包 |
+| SHA-256 校验和 | [SHA256SUMS.txt](https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/SHA256SUMS.txt) | 校验下载字节一致性 |
+
+> `v1.0.1` 为未签名构建（无付费 Windows Authenticode 或 Apple 签名/公证证书），自动更新未启用；校验和仅验证下载一致性，不证明发布者身份。第三方审计范围见 [installer-resource-audit.md](docs/installer-resource-audit.md)。
 
 [版本](https://github.com/ojbkxc/Pixh/releases) · [架构](docs/architecture.md) · [官网源码](docs/index.html)
 
