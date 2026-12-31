@@ -121,6 +121,113 @@ def failure_reason(error):
     return "UNCLASSIFIED"
 
 
+
+def cleanup_path_category(root, callback_path, error_filename):
+    # Pure lexical classification of the original callback path; never
+    # probe, resolve, open, delete, display or authorize it. Categorize only
+    # fixed known names/patterns; never return path strings or UUID values.
+    if not all(isinstance(p, (str, Path)) for p in (root, callback_path, error_filename)):
+        return "PATH_UNAVAILABLE"
+    root, path, filename = Path(root), Path(callback_path), Path(error_filename)
+    if not root.is_absolute() or not path.is_absolute():
+        return "NOT_ABSOLUTE"
+    if path != filename:
+        return "FILENAME_MISMATCH"
+    if path == root:
+        return "ROOT"
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return "OUTSIDE_ROOT"
+    if not parts or any(p in (".", "..") or ":" in p for p in parts):
+        return "UNSAFE_COMPONENT"
+    folded = tuple(p.casefold() for p in parts)
+    if folded[:1] != ("ebwebview",):
+        scope = "OTHER_ROOT_CHILD"
+    elif folded[:2] != ("ebwebview", "default"):
+        scope = "OTHER_WEBVIEW"
+    elif len(folded) <= 2:
+        scope = "DEFAULT_DIRECTORY"
+    elif len(folded) == 3:
+        scope = "DEFAULT_DIRECT"
+    elif folded[2] == "network":
+        scope = "NETWORK_DIRECT" if len(folded) == 4 else "NETWORK_NESTED"
+    elif folded[2] == "cache":
+        scope = "CACHE_DIRECT" if len(folded) == 4 else "CACHE_NESTED"
+    else:
+        scope = "OTHER_DEFAULT_CHILD"
+    leaf = folded[-1]
+    uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    if leaf == "snapshot-new.baf":
+        kind = "SNAPSHOT_NEW_BAF"
+    elif re.fullmatch(uuid + r"\.tmp", leaf):
+        kind = "UUID_TMP"
+    elif re.fullmatch(r"sdch dictionaries" + uuid + r"\.tmp", leaf):
+        kind = "SDCH_UUID_TMP"
+    elif re.fullmatch(r".+" + uuid + r"\.tmp", leaf):
+        kind = "OTHER_PREFIX_UUID_TMP"
+    elif leaf.endswith(".tmp"):
+        kind = "OTHER_TMP"
+    elif leaf.endswith(".baf"):
+        kind = "OTHER_BAF"
+    else:
+        kind = "OTHER_LEAF"
+    return scope + "_" + kind
+
+
+def cleanup_failure_detail(error):
+    # The pinned helper already retains its exact callback and proof results
+    # in the traceback. Use only its trusted code object and those captured
+    # values. Do not rerun a probe: that could misstate a transient race.
+    tb = error.__traceback__
+    frame = None
+    retry_frame = None
+    while tb is not None:
+        if tb.tb_frame.f_code is normal_launch._windows_cleanup_error.__code__:
+            frame = tb.tb_frame
+        if tb.tb_frame.f_code is normal_launch.remove_owned_profile.__code__:
+            retry_frame = tb.tb_frame
+        tb = tb.tb_next
+    if frame is None:
+        # When the callback accepted the missing leaf it raises a private
+        # retry sentinel from the original OS error, not the error itself.
+        # If the retry loop subsequently propagates that same error, the
+        # exact pending proof is retained by remove_owned_profile instead.
+        facts = retry_frame.f_locals if retry_frame is not None else {}
+        missing = facts.get("missing")
+        if type(missing) is tuple and len(missing) == 2 and facts.get("error") is error:
+            category = cleanup_path_category(facts.get("root"), missing[0],
+                                             getattr(error, "filename", None))
+            return "UNLINK_ACCEPTED_RETRY_PENDING_" + category
+        return "NO_CALLBACK"
+    facts = frame.f_locals
+    func = facts.get("func")
+    op = next((label for name, label in (
+        ("unlink", "UNLINK"), ("rmdir", "RMDIR"), ("scandir", "SCANDIR"),
+        ("open", "OPEN"), ("lstat", "LSTAT"))
+        if func is not None and func is getattr(os, name, None)), "OTHER_OPERATION")
+    original = facts.get("error")
+    if op != "UNLINK":
+        decision = "NOT_UNLINK"
+    elif not isinstance(original, FileNotFoundError) or getattr(original, "winerror", None) != 2:
+        decision = "NOT_WIN_FILE_NOT_FOUND"
+    elif "child" not in facts:
+        decision = "PATH_DECISION_UNAVAILABLE"
+    elif facts["child"] is None:
+        decision = "PATH_REJECTED"
+    elif "parents" not in facts:
+        decision = "MISSING_PROOF_INTERRUPTED"
+    elif facts["parents"] is None:
+        decision = "MISSING_PROOF_REJECTED"
+    else:
+        # Accepted by original callback, but no successful cleanup receipt.
+        # It may have exhausted the existing retry; do not assume reason.
+        decision = "MISSING_PROOF_ACCEPTED"
+    category = cleanup_path_category(facts.get("root"), facts.get("path"),
+                                     getattr(original, "filename", None))
+    return op + "_" + decision + "_" + category
+
+
 @contextmanager
 def audit_failure_boundary(stage):
     # Only two fixed call sites. Not a retry/suppression mechanism; original
@@ -140,7 +247,14 @@ def audit_failure_boundary(stage):
                 if label and phase != "NORMAL_PROFILE_CLEANUP":
                     phase = label
                 tb = tb.tb_next
-        print("PIXH_PUBLIC_AUDIT_FAILURE_" + phase + "_" + failure_reason(error), flush=True)
+        reason = failure_reason(error)
+        print("PIXH_PUBLIC_AUDIT_FAILURE_" + phase + "_" + reason, flush=True)
+        if phase == "NORMAL_PROFILE_CLEANUP" and reason == "WIN_FILE_NOT_FOUND":
+            try:
+                detail = cleanup_failure_detail(error)
+            except Exception:
+                detail = "UNAVAILABLE"
+            print("PIXH_PUBLIC_AUDIT_CLEANUP_" + detail, flush=True)
         raise
 
 

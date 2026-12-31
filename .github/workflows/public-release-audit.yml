@@ -14,6 +14,14 @@ on:
         type: choice
         options:
           - verify-public-byte-install
+      audit_platform:
+        description: 'Independent audit target (defaults to all four public assets)'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - windows-x64
 
 permissions:
   contents: read
@@ -29,19 +37,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x64
-            runner: ubuntu-24.04
-            arch: X64
-          - platform: windows-x64
-            runner: windows-2025
-            arch: X64
-          - platform: macos-x64
-            runner: macos-26-intel
-            arch: X64
-          - platform: macos-arm64
-            runner: macos-26
-            arch: ARM64
+        # Invalid/unrecognized input selects a nonempty matrix so the first
+        # step explicitly fails rather than reporting a green empty run.
+        include: >-
+          ${{ fromJSON(inputs.audit_platform == 'windows-x64'
+            && '[{"platform":"windows-x64","runner":"windows-2025","arch":"X64"}]'
+            || '[{"platform":"linux-x64","runner":"ubuntu-24.04","arch":"X64"},{"platform":"windows-x64","runner":"windows-2025","arch":"X64"},{"platform":"macos-x64","runner":"macos-26-intel","arch":"X64"},{"platform":"macos-arm64","runner":"macos-26","arch":"ARM64"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
@@ -55,8 +56,14 @@ jobs:
         shell: bash
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
+          AUDIT_SELECTION: ${{ inputs.audit_platform }}
         run: |
           set -euo pipefail
+          case "$AUDIT_SELECTION" in
+            all) ;;
+            windows-x64) test "$PIXH_TARGET_PLATFORM" = windows-x64 ;;
+            *) exit 1 ;;
+          esac
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
@@ -88,6 +95,7 @@ jobs:
           set -euo pipefail
           python -m unittest discover -s release -p 'test_public_release_audit_fetch.py'
           python -m unittest discover -s release -p 'test_private_public_audit_install.py'
+          python -m unittest discover -s release -p 'test_staging_public_release_audit_workflow.py'
       - name: Resolve authoritative current audit job identity
         id: audit_context
         working-directory: audit-harness

@@ -4,6 +4,7 @@ The only paths are temporary synthetic local fixtures. The real system
 installer core is mocked and must never be reached on a refusal.
 """
 from contextlib import redirect_stdout
+import errno
 import io
 import json
 import os
@@ -225,13 +226,16 @@ class InstallGuardTests(unittest.TestCase):
 
 
 class DiagnosticBoundaryTests(unittest.TestCase):
-    def capture_refusal(self, stage, action, error, expected):
+    def capture_refusal(self, stage, action, error, expected, *, cleanup=None):
         out = io.StringIO()
         with redirect_stdout(out), self.assertRaises(type(error)) as raised:
             with audit.audit_failure_boundary(stage):
                 action()
         self.assertIs(raised.exception, error)
-        self.assertEqual(out.getvalue(), "PIXH_PUBLIC_AUDIT_FAILURE_" + expected + "\n")
+        wanted = "PIXH_PUBLIC_AUDIT_FAILURE_" + expected + "\n"
+        if cleanup is not None:
+            wanted += "PIXH_PUBLIC_AUDIT_CLEANUP_" + cleanup + "\n"
+        self.assertEqual(out.getvalue(), wanted)
 
     def test_asset_changed_vs_unknown_exact_error_no_raw_data(self):
         for error, expected in (
@@ -253,7 +257,64 @@ class DiagnosticBoundaryTests(unittest.TestCase):
                     self.capture_refusal("EXTRACTED_NORMAL",
                         lambda: audit.normal_launch.remove_owned_profile(
                             Path("never-touched"), "windows-x64", (1, 2, 3)),
-                        error, "NORMAL_PROFILE_CLEANUP_" + expected)
+                        error, "NORMAL_PROFILE_CLEANUP_" + expected,
+                        cleanup="NO_CALLBACK" if code == 2 else None)
+
+    def test_exact_callback_operation_path_and_missing_proof_categories(self):
+        # Synthetic callback only: no real directory or installer is used.
+        root = (Path.cwd() / "SECRET-OWNER").absolute()
+        token = "12345678-aaaa-bbbb-cccc-123456789abc"
+        known = root / "EBWebView/Default/Network" / (token + ".tmp")
+        other = root / "EBWebView/Default/Network" / ("SECRET" + token + ".tmp")
+        cases = (
+            (os.unlink, other, False, "UNLINK_PATH_REJECTED_NETWORK_DIRECT_OTHER_PREFIX_UUID_TMP"),
+            (os.unlink, known, False, "UNLINK_MISSING_PROOF_REJECTED_NETWORK_DIRECT_UUID_TMP"),
+            (os.rmdir, known, False, "RMDIR_NOT_UNLINK_NETWORK_DIRECT_UUID_TMP"),
+            (os.scandir, root, False, "SCANDIR_NOT_UNLINK_ROOT"),
+        )
+        for func, path, accepted, expected in cases:
+            with self.subTest(expected=expected):
+                error = FileNotFoundError(errno.ENOENT, "SECRET", str(path))
+                error.winerror = 2
+                def fake_rmtree(_root, *, onerror):
+                    onerror(func, str(path), (type(error), error, None))
+                with mock.patch.object(audit.normal_launch.shutil, "rmtree", side_effect=fake_rmtree), \
+                        mock.patch.object(audit.normal_launch, "cleanup_identity", return_value=(1,2,3)), \
+                        mock.patch.object(audit.normal_launch, "_missing_owned_leaf",
+                                          return_value=((4,5),) if accepted else None):
+                    self.capture_refusal("EXTRACTED_NORMAL",
+                        lambda: audit.normal_launch.remove_owned_profile(root, "windows-x64", (1,2,3)),
+                        error, "NORMAL_PROFILE_CLEANUP_WIN_FILE_NOT_FOUND", cleanup=expected)
+
+    def test_accepted_callback_retry_retains_pending_proof_no_raw_path(self):
+        root = (Path.cwd() / "SECRET-OWNER").absolute()
+        path = root / "EBWebView/Default/Network/12345678-aaaa-bbbb-cccc-123456789abc.tmp"
+        error = FileNotFoundError(errno.ENOENT, "SECRET", str(path))
+        error.winerror = 2
+        def fake_rmtree(_root, *, onerror):
+            onerror(os.unlink, str(path), (type(error), error, None))
+        with mock.patch.object(audit.normal_launch.shutil,"rmtree",side_effect=fake_rmtree), \
+                mock.patch.object(audit.normal_launch,"cleanup_identity",return_value=(1,2,3)), \
+                mock.patch.object(audit.normal_launch,"_missing_owned_leaf",return_value=((4,5),)), \
+                mock.patch.object(audit.normal_launch.time,"monotonic",side_effect=[0,6]):
+            self.capture_refusal("EXTRACTED_NORMAL",
+                lambda: audit.normal_launch.remove_owned_profile(root,"windows-x64",(1,2,3)),
+                error,"NORMAL_PROFILE_CLEANUP_WIN_FILE_NOT_FOUND",
+                cleanup="UNLINK_ACCEPTED_RETRY_PENDING_NETWORK_DIRECT_UUID_TMP")
+
+    def test_lexical_categories_never_contain_raw_path(self):
+        root = (Path.cwd() / "SECRET-OWNER").absolute()
+        leaf = root / "EBWebView/Default/Cache/no_vary_search/snapshot-new.baf"
+        self.assertEqual(audit.cleanup_path_category(root, leaf, leaf),
+                         "CACHE_NESTED_SNAPSHOT_NEW_BAF")
+        self.assertEqual(audit.cleanup_path_category(root, leaf, root),
+                         "FILENAME_MISMATCH")
+        self.assertEqual(audit.cleanup_path_category(root, root.parent, root.parent),
+                         "OUTSIDE_ROOT")
+        self.assertEqual(audit.cleanup_path_category(root, Path("SECRET"), Path("SECRET")),
+                         "NOT_ABSOLUTE")
+        self.assertEqual(audit.cleanup_path_category(root, None, None),
+                         "PATH_UNAVAILABLE")
 
     def test_launch_subprocess_class_without_arguments_or_stderr(self):
         for error, expected in (
