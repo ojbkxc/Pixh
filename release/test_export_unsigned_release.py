@@ -50,6 +50,28 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     exporter.check_tag(bad)
 
+    def test_publication_disabled_required_for_identity_and_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "release").mkdir()
+            path = root / "release/identity.json"
+            for state in (None, "enabled", "draft"):
+                with self.subTest(state=state):
+                    identity = exporter.load_identity()
+                    if state is None:
+                        identity["publication"].pop("state")
+                    else:
+                        identity["publication"]["state"] = state
+                    path.write_text(json.dumps(identity), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "release-publication-policy"):
+                        exporter.load_identity(root)
+        identity = exporter.load_identity()
+        for state in (None, "enabled", "draft"):
+            with self.subTest(receipt_state=state):
+                receipt = make_receipt("windows-x64", b"synthetic", publication=state)
+                with self.assertRaisesRegex(ValueError, "release-receipt-publication-policy"):
+                    exporter.validate_receipt(identity, receipt, "windows-x64")
+
     def test_check_tag_rejects_version_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -177,6 +199,10 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             notes = (out / "RELEASE_NOTES.md").read_text(encoding="utf-8")
             self.assertIn("未签名构建", notes)
             self.assertIn("SmartScreen", notes)
+            self.assertNotIn("仍要运行", notes)
+            self.assertIn("不证明发布者身份", notes)
+            self.assertIn("不代表已完成系统安装验收", notes)
+            self.assertIn("不是最终链接范围或法律合规确认", notes)
             self.assertIn("pixh-notices/", notes)
             self.assertNotIn("尚未包含的目标架构", notes)
 

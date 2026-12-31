@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 NOTICE_ROOT = "third-party-notices/rust"
@@ -24,6 +25,43 @@ def git(root, *args, data=None):
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
     return subprocess.run(["git", "-C", str(root), *args], input=data, env=env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+
+
+# Only fixed categories may escape the synthetic clone subprocess, never
+# raw stderr (which can include runner paths, Git config, or environment).
+def local_clone_failure_category(stderr):
+    if not isinstance(stderr, bytes) or len(stderr) > 65536:
+        return "stderr-unavailable-or-over-limit"
+    value = stderr.lower()
+    categories = (
+        (b"transport 'file' not allowed", "file-transport-denied"),
+        (b"detected dubious ownership", "ownership-refused"),
+        (b"permission denied", "permission-denied"),
+        (b"no space left on device", "disk-space"),
+        (b"operation not permitted", "operation-not-permitted"),
+        (b"not a git repository", "repository-not-recognized"),
+        (b"does not exist", "repository-or-path-missing"),
+        (b"index-pack failed", "index-pack-failed"),
+        (b"unable to checkout", "checkout-failed"),
+        (b"invalid path", "invalid-path"),
+    )
+    for fragment, category in categories:
+        if fragment in value:
+            return category
+    return "unclassified"
+
+
+def clone_fixture(base, fixture, checkout):
+    try:
+        git(base, "clone", "--quiet", "--no-hardlinks", "-c", "core.autocrlf=true",
+            "--", str(fixture), str(checkout))
+    except subprocess.CalledProcessError as exc:
+        # Preserve fail-closed behavior and the exact clone command. No
+        # policy override, retry, or weakened byte-preservation assertion.
+        category = local_clone_failure_category(exc.stderr or b"")
+        raise AssertionError(
+            f"notice-checkout-local-clone-failed: exit={exc.returncode}; category={category}"
+        ) from None
 
 
 def raw_tracked_inputs(root):
@@ -62,6 +100,21 @@ def raw_tracked_inputs(root):
 
 
 class NoticeCheckoutTests(unittest.TestCase):
+    def test_local_clone_failure_categories_are_fixed(self):
+        self.assertEqual(local_clone_failure_category(
+            b"fatal: transport 'file' not allowed; private path token marker"), "file-transport-denied")
+        self.assertEqual(local_clone_failure_category(
+            b"fatal: cannot create work tree: Permission denied"), "permission-denied")
+        self.assertEqual(local_clone_failure_category(
+            b"unknown secret or runner path"), "unclassified")
+        self.assertEqual(local_clone_failure_category(b"x" * 65537), "stderr-unavailable-or-over-limit")
+        with mock.patch(__name__ + ".git", side_effect=subprocess.CalledProcessError(
+            128, ["git"], stderr=b"fatal: transport 'file' not allowed; private path token marker"
+        )):
+            with self.assertRaisesRegex(AssertionError,
+                    r"^notice-checkout-local-clone-failed: exit=128; category=file-transport-denied$"):
+                clone_fixture(Path("."), Path("source"), Path("checkout"))
+
     def test_core_autocrlf_true_keeps_all_notice_inputs_and_original_crlf(self):
         raw = raw_tracked_inputs(ROOT)
         for name in (ATTRS, "LICENSE", "Cargo.lock",
@@ -96,8 +149,7 @@ class NoticeCheckoutTests(unittest.TestCase):
             git(fixture,"add","--",ATTRS,*INPUTS,ordinary)
             git(fixture,"commit","-qm","Synthetic checkout byte-preservation fixture")
             checkout = base/"windows-style"
-            git(base,"clone","--quiet","--no-hardlinks","-c","core.autocrlf=true",
-                "--",str(fixture),str(checkout))
+            clone_fixture(base, fixture, checkout)
             self.assertEqual(git(checkout,"config","--get","core.autocrlf").strip(),b"true")
             # Negative-control witness proves the clone really applied CRLF.
             self.assertEqual((checkout/ordinary).read_bytes(),ordinary_bytes.replace(b"\n",b"\r\n"))

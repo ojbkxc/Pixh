@@ -1,9 +1,10 @@
-"""Unsigned release staging and finalization helper matching hint's model.
+"""Offline unsigned candidate staging and metadata helper.
 
 Stages exact installers already verified by release/private_candidate.py
 (--no-sign, no Windows Authenticode or Apple notarization certificates),
 generates LF-only SHA256SUMS.txt, and writes honest unsigned RELEASE_NOTES.md.
-Never signs, uploads, or overwrites an existing installer asset.
+Never signs, uploads, or overwrites an existing installer asset. Candidate
+metadata is not approval to publish or evidence of OS system installation.
 """
 import argparse
 import json
@@ -68,6 +69,7 @@ def load_identity(root=ROOT):
     publication = identity.get("publication")
     require(
         isinstance(publication, dict)
+        and publication.get("state") == "disabled"
         and publication.get("signingEnabled") is False
         and publication.get("updateEndpoint") is None
         and publication.get("updaterPublicKey") is None,
@@ -146,6 +148,7 @@ def validate_receipt(identity, receipt, platform, expected_commit=None):
     require(platform in identity["targets"], "release-unknown-target")
     require(receipt.get("status") == "verified-unsigned-candidate-byte-inspection", "release-receipt-status")
     require(receipt.get("signatureStatus") == "not-verified", "release-receipt-signature-status")
+    require(receipt.get("publication") == "disabled", "release-receipt-publication-policy")
     require(all(receipt.get(flag) is True for flag in NORMAL_FLAGS), "release-receipt-normal-launch")
     notices = receipt.get("noticeResources")
     require(
@@ -264,8 +267,9 @@ def render_release_notes(identity, tag, commit, all_sums):
         f"Pixh `{tag}`（Windows / macOS / Linux 独立桌面工作台）。",
         "",
         f"- 源码提交：`{commit}`",
-        "- 签名状态：**未签名构建（与 `hint` 发布方式一致）** — 不含付费 Windows Authenticode 证书或 Apple 签名/公证。",
-        "- 安装提示：Windows 首次运行可能弹出 SmartScreen，核对校验和无误后点击「更多信息 → 仍要运行」；macOS 未公证 DMG 需在系统设置中手动放行。",
+        "- 签名状态：**未签名构建** — 未经过独立 Authenticode、Apple 签名或公证验证。",
+        "- 安装提示：Windows SmartScreen 或 macOS Gatekeeper 可能拒绝未签名的安装包。校验和仅用于验证下载文件一致性，不证明发布者身份或安全性，不应仅因校验和一致而绕过系统安全提示。",
+        "- 验收边界：此离线导出记录只核对候选文件，不代表已完成系统安装验收、签名或授权公开发布。",
         "- 自动更新：未启用（后续如需更新签名，可通过免费 Tauri Updater Ed25519 密钥单独接入）。",
         "",
         "## 安装包与校验和",
@@ -279,7 +283,7 @@ def render_release_notes(identity, tag, commit, all_sums):
     if missing_targets:
         lines.extend([
             "",
-            "> 尚未包含的目标架构：" + "、".join(missing_targets) + "（可基于同一 tag 提交通过 `workflow_dispatch` 单独补齐，不会覆盖已有资产）。",
+            "> 尚未包含的目标架构：" + "、".join(missing_targets) + "（尚未提供；后续补齐需单独验收和授权，不会覆盖已接受的资产）。",
         ])
     lines.extend([
         "",
@@ -302,7 +306,7 @@ def render_release_notes(identity, tag, commit, all_sums):
         "",
         "## 许可证与第三方声明",
         "",
-        "Pixh 原创代码采用 MIT 许可证；第三方依赖许可证与声明随安装包内 `pixh-notices/` 目录一并保留。",
+        "Pixh 原创代码采用 MIT 许可证；第三方依赖来源锁定范围的许可证与声明保存在安装包内 `pixh-notices/` 目录。资源检查不是最终链接范围或法律合规确认。",
     ])
     return "\n".join(lines) + "\n"
 
