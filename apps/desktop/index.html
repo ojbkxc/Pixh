@@ -1,26 +1,120 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>PIXH</title><link rel="stylesheet" href="./styles.css"></head>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PIXH</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
 <body>
-<a class="skip" href="#main">跳到工作区</a>
-<div class="layout">
-<aside id="sidebar" aria-label="工作区导航">
-  <div class="brand"><span aria-hidden="true">◉</span> PIXH <button id="close-nav" class="mobile" aria-label="关闭导航">×</button></div>
-  <button id="new-chat" class="primary">＋ 新对话</button>
-  <nav aria-label="工作区"><button data-view="chat" aria-current="page">对话</button><button data-view="team">团队任务</button><button data-view="settings">设置</button></nav>
-  <h2 class="minor">对话历史</h2><ul id="history" class="history"></ul>
-  <p class="local-label">本地工作区 · 非联网模型</p>
-</aside>
-<main id="main" tabindex="-1">
-<header><button class="mobile" id="open-nav" aria-controls="sidebar" aria-expanded="false">☰ <span>菜单</span></button><h1 id="heading">对话</h1><span id="connection">本地原型</span></header>
-<div id="notice" role="status" aria-live="polite"></div>
-<section id="chat" data-panel aria-label="对话">
-  <div id="messages" class="messages" aria-live="polite"></div>
-  <form id="composer"><label for="prompt">消息</label><textarea id="prompt" rows="3" placeholder="记录想法、设计方案或任务…" maxlength="20000" required></textarea><div class="composer-row"><p>本地保存，不会调用模型。Ctrl / ⌘ + Enter</p><button class="primary" type="submit">保存消息</button></div></form>
-</section>
-<section id="team" data-panel hidden aria-label="团队任务">
-  <h2>原生团队运行</h2><div id="native-teams" role="region" aria-label="原生团队运行"><p>尚未连接 Rust 服务。</p></div><h2>本地手动任务看板</h2><p>在本地记录任务与状态；不会自动启动智能体。</p>
-  <form id="task-form"><label for="task-title">任务名称</label><input id="task-title" required maxlength="160"><label for="task-owner">负责人（可选）</label><input id="task-owner" maxlength="80"><button class="primary">创建任务</button></form><div id="task-list" class="task-list"></div>
-</section>
-<section id="settings" data-panel hidden aria-label="设置"><h2>界面</h2><label for="theme">外观</label><select id="theme"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select><h2>模型连接</h2><p>尚未接入 Rust 服务。此版本仅保存本地记录，不会自动发送请求或生成虚构回复。</p><h2>数据</h2><p>对话和任务保存在当前浏览器本地存储。请勿将这里用作密钥存储。</p><button id="export">导出本地工作区 JSON</button></section>
-</main></div>
-<script type="module" src="./app.mjs"></script></body></html>
+  <a class="skip" href="#main">跳到工作区</a>
+  <div class="layout">
+    <aside id="sidebar" aria-label="工作区导航">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◉</span>
+        <span class="brand-name">PIXH</span>
+        <button id="close-nav" class="mobile icon-btn" type="button" aria-label="关闭导航">×</button>
+      </div>
+      <button id="new-chat" class="compose-btn" type="button">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 20h9"></path>
+          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
+        </svg>
+        <span>新对话</span>
+      </button>
+      <div class="search-wrap">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"></circle>
+          <path d="m20 20-3.5-3.5"></path>
+        </svg>
+        <label class="sr-only" for="history-search">搜索对话</label>
+        <input id="history-search" type="search" placeholder="搜索对话…" autocomplete="off">
+      </div>
+      <nav aria-label="工作区">
+        <button data-view="chat" type="button" aria-current="page">对话</button>
+        <button data-view="team" type="button">团队任务</button>
+        <button data-view="settings" type="button">设置</button>
+      </nav>
+      <h2 class="minor">对话历史</h2>
+      <ul id="history" class="history"></ul>
+      <p class="local-label">本地工作区 · 非联网模型</p>
+    </aside>
+    <main id="main" tabindex="-1">
+      <header>
+        <button class="mobile icon-btn" id="open-nav" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="打开导航">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"></path>
+          </svg>
+        </button>
+        <h1 id="heading">对话</h1>
+        <span id="connection">本地原型</span>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换浅色或深色外观" title="切换外观">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
+          </svg>
+        </button>
+      </header>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section id="chat" data-panel data-empty="true" aria-label="对话">
+        <div id="messages" class="messages" aria-live="polite"></div>
+        <form id="composer">
+          <label class="sr-only" for="prompt">消息</label>
+          <textarea id="prompt" rows="1" placeholder="记录想法、设计方案或任务…" maxlength="20000" required></textarea>
+          <div class="composer-row">
+            <p>本地保存，不会调用模型 · Enter 发送，Shift + Enter 换行</p>
+            <button class="send-btn" type="submit" aria-label="保存消息" title="保存消息">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 19V5"></path>
+                <path d="m6 11 6-6 6 6"></path>
+              </svg>
+            </button>
+          </div>
+        </form>
+      </section>
+      <section id="team" data-panel hidden aria-label="团队任务">
+        <h2>原生团队运行</h2>
+        <div id="native-teams" role="region" aria-label="原生团队运行">
+          <p>尚未连接 Rust 服务。</p>
+        </div>
+        <h2>本地手动任务看板</h2>
+        <p class="section-hint">在本地记录任务与状态；不会自动启动智能体。</p>
+        <form id="task-form">
+          <div>
+            <label for="task-title">任务名称</label>
+            <input id="task-title" required maxlength="160" placeholder="例如：核对 macOS 构建结果">
+          </div>
+          <div>
+            <label for="task-owner">负责人（可选）</label>
+            <input id="task-owner" maxlength="80" placeholder="成员名称">
+          </div>
+          <button class="primary" type="submit">创建任务</button>
+        </form>
+        <div id="task-list" class="task-list"></div>
+      </section>
+      <section id="settings" data-panel hidden aria-label="设置">
+        <div class="settings-card">
+          <h2>界面</h2>
+          <label for="theme">外观</label>
+          <select id="theme">
+            <option value="system">跟随系统</option>
+            <option value="light">浅色</option>
+            <option value="dark">深色</option>
+          </select>
+        </div>
+        <div class="settings-card">
+          <h2>模型连接</h2>
+          <p class="section-hint">尚未接入 Rust 服务。此版本仅保存本地记录，不会自动发送请求或生成虚构回复。</p>
+        </div>
+        <div class="settings-card">
+          <h2>数据</h2>
+          <p class="section-hint">对话和任务保存在当前浏览器本地存储。请勿将这里用作密钥存储。</p>
+          <button id="export" type="button">导出本地工作区 JSON</button>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>
