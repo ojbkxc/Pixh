@@ -14,3 +14,7 @@ One immutable source commit and tag v1.0.1 across Windows x64, Linux x64, macOS 
 Target suffixes belong in candidate asset names, not public tags. An unshipped architecture can be added to the same version only if the release commit and accepted bytes match. An independent platform version cadence would require an explicitly designed target-specific updater channel before activation. No tags, uploads, signed feeds or public releases are created by the preflight.
 
 Offline checks: node release/validate.mjs; node --test release/validate.test.mjs.
+
+## Unsigned release workflow (hint-style)
+`.github/workflows/release.yml` follows the same unsigned publication model as `hint` (no paid Windows Authenticode or Apple signing/notarization certificates, no automatic updater keys required): pushing a `v*` tag matching `release/identity.json` (or running `workflow_dispatch` with `tag`, optional single-target `targets`, and optional `draft`) verifies the exact tag commit, builds and smoke-tests each selected platform via `release/private_candidate.py --normal-launch`, stages canonical `Pixh-<version>-<target>.<ext>` installers via `release/export_unsigned_release.py`, and publishes the installers with LF-only `SHA256SUMS.txt` and honest unsigned release notes. Existing release installers are never overwritten (`--clobber` is used only for `SHA256SUMS.txt` when adding a previously missing target).
+

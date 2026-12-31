@@ -72,3 +72,4 @@ jobs:
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_rust_dependency_notices.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_verify_installer_notices.py
       - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s release -p 'test_staging*.py'
+      - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s release -p test_export_unsigned_release.py

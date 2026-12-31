@@ -1,0 +1,257 @@
+name: Pixh unsigned release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag matching release/identity.json (e.g. v1.0.1)'
+        required: true
+        type: string
+      targets:
+        description: 'Target platforms to build and attach'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - windows-x64
+          - linux-x64
+          - macos-x64
+          - macos-arm64
+      draft:
+        description: 'Create the release as a draft (ignored when adding to an existing release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixh-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release tag and source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout exact release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Validate tag, identity, and build matrix
+        id: meta
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          TARGET_SELECTION: ${{ github.event.inputs.targets || 'all' }}
+        run: |
+          set -euo pipefail
+          TAG_COMMIT="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          test "$TAG_COMMIT" = "$HEAD_COMMIT"
+          INFO_JSON="$(python3 release/export_unsigned_release.py check-tag --tag "$RELEASE_TAG")"
+          VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$INFO_JSON")"
+          MATRIX_JSON="$(python3 release/export_unsigned_release.py matrix --selection "$TARGET_SELECTION")"
+          printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$TAG_COMMIT" >> "$GITHUB_OUTPUT"
+          printf 'matrix=%s\n' "$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+      - name: Run release, frontend, and workspace verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          node release/validate.mjs
+          node --test apps/desktop/*.test.mjs release/*.test.mjs
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s release -p 'test_*.py'
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --exclude pixh-desktop --all-features --all-targets -- -D warnings
+          cargo test --locked --workspace --exclude pixh-desktop --all-features --all-targets
+          cargo build --locked --workspace --exclude pixh-desktop
+
+  build:
+    name: Build unsigned installer (${{ matrix.platform }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.verify.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact tag commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Verify native host architecture and source
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p pixh-desktop --all-targets
+      - run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile private native smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-smoke,tauri/custom-protocol
+      - name: Verify actual embedded WebView and durable catalog
+        run: python release/native_smoke_ci.py catalog
+      - name: Compile private native transcript smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.transcript-smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-transcript-smoke,tauri/custom-protocol
+      - name: Verify actual embedded transcript and durable scoped readback
+        run: python release/native_smoke_ci.py transcript
+      - name: Build, verify, and stage unsigned installer
+        shell: bash
+        env:
+          GITHUB_SHA: ${{ needs.verify.outputs.commit }}
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          RECEIPT_FILE="$RUNNER_TEMP/candidate-receipt.json"
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch | tee "$RECEIPT_FILE"
+          else
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch | tee "$RECEIPT_FILE"
+          fi
+          python release/export_unsigned_release.py stage-asset \
+            --platform "$PIXH_TARGET_PLATFORM" \
+            --receipt "$RECEIPT_FILE" \
+            --out-dir "$RUNNER_TEMP/staged-assets" \
+            --receipt-out "$RUNNER_TEMP/staged-receipts"
+      - name: Upload staged installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-release-${{ matrix.platform }}
+          path: ${{ runner.temp }}/staged-assets/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload staged receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-receipt-${{ matrix.platform }}
+          path: ${{ runner.temp }}/staged-receipts/*.receipt.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish unsigned GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout exact tag commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Download staged installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: pixh-release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/assets
+      - name: Download staged receipts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: pixh-receipt-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/receipts
+      - name: Verify assets, generate checksums, and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
+          RELEASE_DRAFT: ${{ github.event.inputs.draft || 'false' }}
+        run: |
+          set -euo pipefail
+          EXISTING_JSON="$RUNNER_TEMP/existing-assets.json"
+          EXISTING_SUMS="$RUNNER_TEMP/existing-SHA256SUMS.txt"
+          OUT_DIR="$RUNNER_TEMP/release-out"
+          RELEASE_EXISTS=0
+          if gh release view "$RELEASE_TAG" --json assets > "$RUNNER_TEMP/release-view.json" 2>/dev/null; then
+            RELEASE_EXISTS=1
+            python3 -c 'import json,sys; d=json.loads(open(sys.argv[1],encoding="utf-8").read()); print(json.dumps([a["name"] for a in d.get("assets",[])]))' "$RUNNER_TEMP/release-view.json" > "$EXISTING_JSON"
+            if python3 -c 'import json,sys; names=json.loads(open(sys.argv[1],encoding="utf-8").read()); sys.exit(0 if "SHA256SUMS.txt" in names else 1)' "$EXISTING_JSON"; then
+              gh release download "$RELEASE_TAG" --pattern SHA256SUMS.txt --output "$EXISTING_SUMS"
+            fi
+          fi
+          if [ "$RELEASE_EXISTS" -eq 1 ]; then
+            if [ -f "$EXISTING_SUMS" ]; then
+              python3 release/export_unsigned_release.py finalize \
+                --tag "$RELEASE_TAG" \
+                --commit "$RELEASE_COMMIT" \
+                --assets-dir "$RUNNER_TEMP/assets" \
+                --receipts-dir "$RUNNER_TEMP/receipts" \
+                --out-dir "$OUT_DIR" \
+                --existing-assets-json "$EXISTING_JSON" \
+                --existing-sums "$EXISTING_SUMS"
+            else
+              python3 release/export_unsigned_release.py finalize \
+                --tag "$RELEASE_TAG" \
+                --commit "$RELEASE_COMMIT" \
+                --assets-dir "$RUNNER_TEMP/assets" \
+                --receipts-dir "$RUNNER_TEMP/receipts" \
+                --out-dir "$OUT_DIR" \
+                --existing-assets-json "$EXISTING_JSON"
+            fi
+            gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/assets/"*
+            gh release upload "$RELEASE_TAG" "$OUT_DIR/SHA256SUMS.txt" --clobber
+            gh release edit "$RELEASE_TAG" --notes-file "$OUT_DIR/RELEASE_NOTES.md"
+          else
+            python3 release/export_unsigned_release.py finalize \
+              --tag "$RELEASE_TAG" \
+              --commit "$RELEASE_COMMIT" \
+              --assets-dir "$RUNNER_TEMP/assets" \
+              --receipts-dir "$RUNNER_TEMP/receipts" \
+              --out-dir "$OUT_DIR"
+            if [ "$RELEASE_DRAFT" = "true" ]; then
+              gh release create "$RELEASE_TAG" "$RUNNER_TEMP/assets/"* "$OUT_DIR/SHA256SUMS.txt" \
+                --title "Pixh $RELEASE_TAG" \
+                --notes-file "$OUT_DIR/RELEASE_NOTES.md" \
+                --target "$RELEASE_COMMIT" \
+                --draft
+            else
+              gh release create "$RELEASE_TAG" "$RUNNER_TEMP/assets/"* "$OUT_DIR/SHA256SUMS.txt" \
+                --title "Pixh $RELEASE_TAG" \
+                --notes-file "$OUT_DIR/RELEASE_NOTES.md" \
+                --target "$RELEASE_COMMIT"
+            fi
+          fi
