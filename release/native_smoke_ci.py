@@ -15,8 +15,9 @@ MODES = {
     "catalog": ("--pixh-native-smoke", b"PIXH_NATIVE_SMOKE_VERIFIED_V1"),
     "transcript": ("--pixh-native-transcript-smoke", b"PIXH_NATIVE_TRANSCRIPT_SMOKE_VERIFIED_V1"),
     "runtime": ("--pixh-native-runtime-smoke", b"PIXH_NATIVE_RUNTIME_SMOKE_VERIFIED_V1"),
+    "team-webview": ("--pixh-native-team-catalog-smoke", b"PIXH_NATIVE_TEAM_CATALOG_SMOKE_VERIFIED_V1"),
 }
-DIAGNOSTIC = re.compile(rb"PIXH_(?:RUNTIME_)?SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
+DIAGNOSTIC = re.compile(rb"PIXH_(?:RUNTIME_|TEAM_CATALOG_)?SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
 MAX_LOG = 65536
 # This is a distinct post-exit curtain, never an extension of the native
 # 40-second functional watchdog or the existing 75-second launch timeout.
@@ -82,6 +83,86 @@ def fixed_diagnostics(root):
                 print(line.decode("ascii"))
 
 
+def team_webview_receipt_failure(root, platform):
+    """Return a fixed numeric refusal code, never raw paths or log content.
+    The marker, exact stage sequences and ownership rules remain mandatory."""
+    stdout, stderr = root / "stdout.log", root / "stderr.log"
+    try:
+        if not stdout.is_file():
+            return 202
+        if stdout.stat().st_size > MAX_LOG:
+            return 203
+        if not stderr.is_file():
+            return 206
+        if stderr.stat().st_size > MAX_LOG:
+            return 207
+        lines = stderr.read_bytes().splitlines()
+        out_lines = stdout.read_bytes().splitlines()
+    except OSError:
+        return 214
+    if any(DIAGNOSTIC.fullmatch(line) and b"_FAILURE_" in line
+           for line in lines + out_lines):
+        return 208
+    prefix = b"PIXH_TEAM_CATALOG_SMOKE_STAGE_"
+    # A stage-looking but malformed line is not incidental output: reject
+    # it regardless of which stream contains the otherwise valid sequence.
+    def canonical_stage(line):
+        return (DIAGNOSTIC.fullmatch(line) is not None
+                and line == prefix + str(int(line[len(prefix):])).encode("ascii"))
+
+    if any(line.startswith(prefix) and not canonical_stage(line)
+           for line in lines + out_lines):
+        return 209
+
+    def stages_from(stream):
+        return [int(line[len(prefix):]) for line in stream
+                if line.startswith(prefix) and DIAGNOSTIC.fullmatch(line)]
+
+    stderr_stages, stdout_stages = stages_from(lines), stages_from(out_lines)
+    # Hosted Linux diagnostic 209 proved the private launcher can route the
+    # complete child's diagnostics through stdout. Use exactly one stream,
+    # never concatenate, deduplicate or infer order across two file handles.
+    # All other platforms continue to require stderr.
+    if stdout_stages:
+        if platform != "Linux" or stderr_stages:
+            return 209
+        stages = stdout_stages
+    else:
+        stages = stderr_stages
+    native = [stage for stage in stages if stage < 100 and stage != 83]
+    observer = [stage for stage in stages if stage >= 100]
+    if native != [1, 2, 8, 9, 10] or observer != list(range(100, 111)):
+        return 210 if native != [1, 2, 8, 9, 10] else 211
+    if stages.index(100) < stages.index(1) or stages.index(110) > stages.index(8):
+        return 212
+    if 83 in stages and (platform != "Windows" or stages.index(83) < stages.index(10)):
+        return 213
+    return None
+
+
+def team_webview_receipt(root, platform):
+    return team_webview_receipt_failure(root, platform) is None
+
+
+def team_webview_launch_failure(root, platform, timed_out, status, marker):
+    if timed_out:
+        return 200
+    if status != 0:
+        return 201
+    stdout = root / "stdout.log"
+    try:
+        if not stdout.is_file():
+            return 202
+        if stdout.stat().st_size > MAX_LOG:
+            return 203
+        count = stdout.read_bytes().splitlines().count(marker)
+    except OSError:
+        return 214
+    if count != 1:
+        return 204 if count == 0 else 205
+    return team_webview_receipt_failure(root, platform)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
@@ -92,7 +173,7 @@ def main():
     if platform not in ("Windows", "Linux", "macOS"):
         raise SystemExit("unexpected runner")
     flag, marker = MODES[args.mode]
-    executable = "pixh-runtime-smoke" if args.mode == "runtime" else "pixh"
+    executable = {"runtime": "pixh-runtime-smoke", "team-webview": "pixh-team-catalog-smoke"}.get(args.mode, "pixh")
     binary = Path("target/debug") / (executable + (".exe" if platform == "Windows" else ""))
     binary = binary.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="pixh-native-ci-", dir=os.environ["RUNNER_TEMP"]))
@@ -133,7 +214,14 @@ def main():
                 child.kill()
             status = child.wait(timeout=10)
     stdout = root / "stdout.log"
-    if timed_out or status != 0 or stdout.stat().st_size > MAX_LOG or stdout.read_bytes().splitlines().count(marker) != 1:
+    team_failure = (team_webview_launch_failure(root, platform, timed_out, status, marker)
+                    if args.mode == "team-webview" else None)
+    failed = (team_failure is not None if args.mode == "team-webview"
+              else timed_out or status != 0 or stdout.stat().st_size > MAX_LOG
+              or stdout.read_bytes().splitlines().count(marker) != 1)
+    if failed:
+        if team_failure is not None:
+            print(f"PIXH_TEAM_CATALOG_SMOKE_FAILURE_{team_failure}")
         fixed_diagnostics(root)
         raise SystemExit("PIXH native smoke timed out" if timed_out else f"PIXH native smoke failed (exit {status})")
     if platform == "Linux":

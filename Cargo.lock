@@ -2431,6 +2431,11 @@ version = "1.0.1"
 name = "pixh-desktop"
 version = "1.0.1"
 dependencies = [
+ "block2",
+ "gtk",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "pixh-core",
  "pixh-host",
  "pixh-provider",
@@ -2441,6 +2446,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows",
 ]
 
 [[package]]

@@ -3,12 +3,14 @@ on:
   push:
     branches: [main, 'engineering-check/**']
     paths:
-      - 'apps/desktop/src-tauri/**'
+      - 'apps/desktop/**'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.gitattributes'
       - 'release/native_smoke_ci.py'
       - 'release/test_private_native_smoke_ci.py'
+      - 'release/windows_consent_loader_evidence.ps1'
       - '.github/workflows/runtime-rehearsal.yml'
   workflow_dispatch:
 permissions:
@@ -63,6 +65,7 @@ jobs:
       - name: Verify ordinary host and shared custody
         run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
       - name: Verify private native team catalog
+        id: native_team_catalog
         run: cargo test --locked -p pixh-desktop --features native-team-catalog-smoke --test native_team_catalog
       - name: Compile distinct private runtime binary
         shell: bash
@@ -71,3 +74,26 @@ jobs:
           TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.runtime-smoke-overlay.json)" cargo build --locked -p pixh-desktop --bin pixh-runtime-smoke --features native-runtime-smoke,tauri/custom-protocol
       - name: Verify actual native runtime IPC and two fixed loopback requests
         run: python release/native_smoke_ci.py runtime
+      - name: Compile distinct private team WebView binary and test fixed sequence
+        id: team_webview_compile
+        if: ${{ !cancelled() && steps.native_team_catalog.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.team-catalog-smoke-overlay.json)"
+          cargo test --locked -p pixh-desktop --bin pixh-team-catalog-smoke --features native-team-webview-smoke
+          cargo build --locked -p pixh-desktop --bin pixh-team-catalog-smoke --features native-team-webview-smoke,tauri/custom-protocol
+      - name: Verify actual native team WebView UI IPC and cold reopen
+        if: ${{ !cancelled() && steps.team_webview_compile.outcome == 'success' }}
+        run: python release/native_smoke_ci.py team-webview
+      - name: Inspect private Windows consent test static loader evidence
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./release/windows_consent_loader_evidence.ps1
+      - name: Compile and test private OS consent policy (no dialog invocation)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p pixh-desktop --features native-os-consent --test native_consent_policy
+      - name: Lint private OS consent policy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p pixh-desktop --features native-os-consent --test native_consent_policy -- -D warnings

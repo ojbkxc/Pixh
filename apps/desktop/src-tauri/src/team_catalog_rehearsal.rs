@@ -93,6 +93,34 @@ impl TeamCatalogRehearsal {
             _ => Err(Error::Refused),
         }
     }
+    /// Private WebView projection; only exposed commands become capabilities.
+    /// Internal actor teams authority is required for catalog edits, but this
+    /// binary does NOT admit the ordinary bare queue commands.
+    #[cfg(feature = "native-team-webview-smoke")]
+    pub(crate) fn snapshot_wire(&self) -> Result<Value, Error> {
+        let actual = self.0.snapshot().map_err(|_| Error::Unavailable)?;
+        let caps = self.invoke("get_team_catalog_capabilities", json!({}))?;
+        if actual.revision != caps["revision"].as_u64().ok_or(Error::Refused)?
+            || actual.selected_workspace_id.as_deref() != caps["workspaceId"].as_str()
+            || actual.capabilities.runtime
+            || !actual.runs.is_empty()
+        {
+            return Err(Error::Refused);
+        }
+        let mut wire = serde_json::to_value(actual).map_err(|_| Error::Unavailable)?;
+        let capabilities = wire
+            .get_mut("capabilities")
+            .and_then(Value::as_object_mut)
+            .ok_or(Error::Refused)?;
+        capabilities.insert("teams".into(), Value::Bool(false));
+        if capabilities
+            .insert("teamCatalog".into(), Value::Bool(true))
+            .is_some()
+        {
+            return Err(Error::Refused);
+        }
+        Ok(wire)
+    }
     /// Consumes custody before the trusted caller reopens the persisted actor;
     /// no retained clone of this private boundary can use the old actor.
     pub fn shutdown(self) -> Result<(), Error> {

@@ -1,0 +1,465 @@
+//! Native-only consent dialog adapter. This module is compiled by a dedicated
+//! feature-gated test target, not linked into ordinary startup or renderer IPC.
+//! The caller must hold the real pending worker prompt and revalidate it after
+//! the decision. A decision is not a transferable authorization token.
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tauri::WebviewWindow;
+
+const TITLE: &str = "Pixh - Confirm provider request";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NativeDecision {
+    Approved,
+    Denied,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DestinationPolicy {
+    HttpsOnly,
+    SyntheticLoopback,
+}
+
+// Only native code builds this view from the actual pending worker prompt.
+// It is not a wire DTO and has no deserializer or renderer command.
+pub(crate) struct ConsentDisplay<'a> {
+    pub(crate) workspace_id: u64,
+    pub(crate) workspace_epoch: u64,
+    pub(crate) user_message_id: u64,
+    pub(crate) revision: u64,
+    pub(crate) profile_id: &'a str,
+    pub(crate) profile_revision: u64,
+    pub(crate) scheme: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) port: u16,
+    pub(crate) path: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) message_count: usize,
+    pub(crate) content_bytes: usize,
+}
+
+pub(crate) struct ConsentText(String);
+
+fn ascii_token(value: &str, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || allowed(byte))
+}
+
+fn canonical_host(host: &str) -> Option<(String, bool)> {
+    let literal = if host.starts_with('[') && host.ends_with(']') {
+        host.get(1..host.len() - 1)?
+    } else {
+        host
+    };
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return Some(match ip {
+            IpAddr::V4(v4) if host == v4.to_string() => {
+                (host.to_owned(), v4 == Ipv4Addr::LOCALHOST)
+            }
+            IpAddr::V6(v6) if literal == v6.to_string() => {
+                (format!("[{v6}]"), v6 == Ipv6Addr::LOCALHOST)
+            }
+            _ => return None,
+        });
+    }
+    if host.len() > 253
+        || host.is_empty()
+        || !host.split('.').all(|label| {
+            ascii_token(label, 63, |b| b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        || host.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some((host.to_owned(), false))
+}
+
+impl ConsentText {
+    // Refuse an unrepresentable destination rather than silently shorten it.
+    // Values must already have been canonicalized by the trusted registry.
+    pub(crate) fn from_display(
+        view: ConsentDisplay<'_>,
+        policy: DestinationPolicy,
+    ) -> Option<Self> {
+        let (host, literal_loopback) = canonical_host(view.host)?;
+        let scheme_allowed = view.scheme == "https"
+            || (view.scheme == "http"
+                && policy == DestinationPolicy::SyntheticLoopback
+                && literal_loopback);
+        if !scheme_allowed
+            || view.port == 0
+            || !view.path.starts_with('/')
+            || !ascii_token(view.path, 512, |b| {
+                matches!(
+                    b,
+                    b'/' | b'-'
+                        | b'_'
+                        | b'.'
+                        | b'~'
+                        | b'%'
+                        | b':'
+                        | b'@'
+                        | b'!'
+                        | b'$'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b'+'
+                        | b','
+                        | b';'
+                        | b'='
+                )
+            })
+            || !ascii_token(view.model, 128, |b| {
+                matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+')
+            })
+            || !ascii_token(view.profile_id, 128, |b| matches!(b, b'-' | b'_' | b'.'))
+            || view.workspace_id == 0
+            || view.workspace_epoch == 0
+            || view.user_message_id == 0
+            || view.profile_revision == 0
+            || !(1..=1024).contains(&view.message_count)
+            || !(1..=1024 * 1024).contains(&view.content_bytes)
+        {
+            return None;
+        }
+        Some(Self(format!(
+            "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\nThis may use provider quota. No automatic resend.",
+            view.scheme,
+            host,
+            view.port,
+            view.path,
+            view.model,
+            view.profile_id,
+            view.profile_revision,
+            view.workspace_id,
+            view.workspace_epoch,
+            view.user_message_id,
+            view.revision,
+            view.message_count,
+            view.content_bytes,
+        )))
+    }
+}
+
+type Completion = Box<dyn FnOnce(NativeDecision) + Send + 'static>;
+type ParentValidator = fn(&WebviewWindow) -> bool;
+
+static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone)]
+struct DecisionSink(Arc<Mutex<Option<Completion>>>);
+impl DecisionSink {
+    fn new(callback: Completion) -> Self {
+        Self(Arc::new(Mutex::new(Some(callback))))
+    }
+    fn resolve(&self, decision: NativeDecision) {
+        // No callback while holding the mutex. Poisoned state is never affirmative.
+        let callback = self.0.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(callback) = callback {
+            callback(decision);
+        }
+    }
+}
+
+fn parent_ready(window: &WebviewWindow, validate_parent: ParentValidator) -> bool {
+    window.label() == "main"
+        && validate_parent(window)
+        && window.is_visible().unwrap_or(false)
+        && window.is_focused().unwrap_or(false)
+}
+
+// Schedule on the native UI thread. The callback must only deliver a result
+// to the owning native task/channel, not block or invoke the model itself.
+// Revalidate window and pending prompt (scope, revision, profile, expiry,
+// context digest) on receipt; any failure or dropped receipt is denial.
+// This adapter is not called by ordinary startup or any IPC command.
+pub(crate) fn request_dialog(
+    window: &WebviewWindow,
+    text: ConsentText,
+    validate_parent: ParentValidator,
+    callback: Completion,
+) {
+    if DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        callback(NativeDecision::Unavailable);
+        return;
+    }
+    let sink = DecisionSink::new(Box::new(move |decision| {
+        DIALOG_OPEN.store(false, Ordering::Release);
+        callback(decision);
+    }));
+    let parent = window.clone();
+    let completion = sink.clone();
+    if window
+        .run_on_main_thread(move || {
+            if !parent_ready(&parent, validate_parent) {
+                completion.resolve(NativeDecision::Unavailable);
+                return;
+            }
+            show_platform(&parent, text, completion);
+        })
+        .is_err()
+    {
+        sink.resolve(NativeDecision::Unavailable);
+    }
+}
+
+// These pure functions classify the exact platform affirmative result only.
+#[cfg(any(windows, test))]
+fn windows_result(value: i32) -> NativeDecision {
+    match value {
+        6 => NativeDecision::Approved,
+        0 => NativeDecision::Unavailable,
+        _ => NativeDecision::Denied,
+    }
+}
+#[cfg(any(target_os = "macos", test))]
+fn mac_result(value: isize) -> NativeDecision {
+    if value == 1001 {
+        NativeDecision::Approved
+    } else {
+        NativeDecision::Denied
+    }
+}
+
+#[cfg(windows)]
+fn show_platform(parent: &WebviewWindow, text: ConsentText, sink: DecisionSink) {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNOCANCEL, MessageBoxW,
+        },
+        core::PCWSTR,
+    };
+    let Ok(hwnd) = parent.hwnd() else {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    };
+    if hwnd.0.is_null() {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    }
+    let body: Vec<u16> = text.0.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+    // SAFETY: the live Tauri parent yielded a HWND on this UI thread;
+    // both immutable UTF-16 strings are NUL-terminated and live for the call.
+    let reply = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    sink.resolve(windows_result(reply.0));
+}
+
+#[cfg(target_os = "macos")]
+fn show_platform(parent: &WebviewWindow, text: ConsentText, sink: DecisionSink) {
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSAlertStyle, NSModalResponse, NSWindow};
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    };
+    let Ok(raw) = parent.ns_window() else {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    };
+    if raw.is_null() {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    }
+    // SAFETY: Tauri returned its live NSWindow pointer; the parent is
+    // retained for the call, and mtm proves this is the AppKit main thread.
+    let native_parent = unsafe { &*raw.cast::<NSWindow>() };
+    if native_parent.attachedSheet().is_some() {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    }
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&NSString::from_str(TITLE));
+    alert.setInformativeText(&NSString::from_str(&text.0));
+    let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let send = alert.addButtonWithTitle(&NSString::from_str("Send once"));
+    cancel.setKeyEquivalent(&NSString::from_str("\r"));
+    send.setKeyEquivalent(&NSString::from_str(""));
+    // Keep the NSAlert alive through the asynchronous sheet completion.
+    let retained_alert = alert.clone();
+    let done = RcBlock::new(move |reply: NSModalResponse| {
+        let _keep_alive = &retained_alert;
+        sink.resolve(mac_result(reply));
+    });
+    alert.beginSheetModalForWindow_completionHandler(native_parent, Some(&done));
+}
+
+#[cfg(target_os = "linux")]
+fn show_platform(parent: &WebviewWindow, text: ConsentText, sink: DecisionSink) {
+    use gtk::{ButtonsType, DialogFlags, MessageDialog, MessageType, ResponseType, prelude::*};
+    let Ok(native_parent) = parent.gtk_window() else {
+        sink.resolve(NativeDecision::Unavailable);
+        return;
+    };
+    let dialog = MessageDialog::new(
+        Some(&native_parent),
+        DialogFlags::MODAL | DialogFlags::DESTROY_WITH_PARENT,
+        MessageType::Warning,
+        ButtonsType::None,
+        &text.0,
+    );
+    dialog.set_title(TITLE);
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Send once", ResponseType::Accept);
+    dialog.set_default_response(ResponseType::Cancel);
+    let resolution = sink.clone();
+    dialog.connect_response(move |dialog, response| {
+        dialog.hide();
+        resolution.resolve(if response == ResponseType::Accept {
+            NativeDecision::Approved
+        } else {
+            NativeDecision::Denied
+        });
+        dialog.close();
+    });
+    dialog.connect_destroy(move |_| sink.resolve(NativeDecision::Denied));
+    dialog.show_all();
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn show_platform(_parent: &WebviewWindow, _text: ConsentText, sink: DecisionSink) {
+    sink.resolve(NativeDecision::Unavailable);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn view() -> ConsentDisplay<'static> {
+        ConsentDisplay {
+            workspace_id: 1,
+            workspace_epoch: 2,
+            user_message_id: 3,
+            revision: 4,
+            profile_id: "profile-5",
+            profile_revision: 6,
+            scheme: "https",
+            host: "api.example.test",
+            port: 443,
+            path: "/v1/chat%20completions",
+            model: "some/model",
+            message_count: 7,
+            content_bytes: 8,
+        }
+    }
+    #[test]
+    fn exact_native_result_only() {
+        for value in [-1, 1, 2, 3, 4, 5, 7, 1001] {
+            assert_eq!(windows_result(value), NativeDecision::Denied);
+        }
+        assert_eq!(windows_result(0), NativeDecision::Unavailable);
+        assert_eq!(windows_result(6), NativeDecision::Approved);
+        for value in [-1, 0, 6, 1000, 1002] {
+            assert_eq!(mac_result(value), NativeDecision::Denied);
+        }
+        assert_eq!(mac_result(1001), NativeDecision::Approved);
+    }
+    #[test]
+    fn full_destination_and_scope_visible() {
+        let body = ConsentText::from_display(view(), DestinationPolicy::HttpsOnly)
+            .unwrap()
+            .0;
+        assert!(body.contains("https://api.example.test:443/v1/chat%20completions"));
+        assert!(body.contains("Model: some/model"));
+        assert!(body.contains("Workspace: 1 / epoch 2"));
+        assert!(body.contains("User message: 3 / catalog revision 4"));
+        assert!(body.contains("Context: 7 messages, 8 content bytes"));
+    }
+    #[test]
+    fn rejects_display_injection_and_ambiguity() {
+        for host in [
+            "user@host",
+            "evil.test\n",
+            "[api.test]",
+            "example..test",
+            "evil.test:443",
+            "foo\u{202e}bar.test",
+        ] {
+            let mut v = view();
+            v.host = host;
+            assert!(ConsentText::from_display(v, DestinationPolicy::HttpsOnly).is_none());
+        }
+        for path in [
+            "/v1?secret=x",
+            "/v1#secret",
+            "/v1\nSend",
+            "/v1\\evil",
+            "/v1\0",
+        ] {
+            let mut v = view();
+            v.path = path;
+            assert!(ConsentText::from_display(v, DestinationPolicy::HttpsOnly).is_none());
+        }
+        let mut v = view();
+        v.model = "safe\nCancel";
+        assert!(ConsentText::from_display(v, DestinationPolicy::HttpsOnly).is_none());
+        let mut v = view();
+        v.content_bytes = 1024 * 1024 + 1;
+        assert!(ConsentText::from_display(v, DestinationPolicy::HttpsOnly).is_none());
+    }
+    #[test]
+    fn loopback_is_explicit_and_literal() {
+        let mut v = view();
+        v.host = "127.0.0.1";
+        v.scheme = "http";
+        assert!(ConsentText::from_display(v, DestinationPolicy::HttpsOnly).is_none());
+        let mut v = view();
+        v.host = "127.0.0.1";
+        v.scheme = "http";
+        assert!(ConsentText::from_display(v, DestinationPolicy::SyntheticLoopback).is_some());
+        let mut v = view();
+        v.host = "[::1]";
+        v.scheme = "http";
+        assert!(
+            ConsentText::from_display(v, DestinationPolicy::SyntheticLoopback)
+                .unwrap()
+                .0
+                .contains("http://[::1]:443/")
+        );
+        let mut v = view();
+        v.host = "localhost";
+        v.scheme = "http";
+        assert!(ConsentText::from_display(v, DestinationPolicy::SyntheticLoopback).is_none());
+    }
+    #[test]
+    fn terminal_callback_cannot_be_overwritten() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let sink = DecisionSink::new(Box::new(move |value| send.send(value).unwrap()));
+        let copy = sink.clone();
+        sink.resolve(NativeDecision::Denied);
+        copy.resolve(NativeDecision::Approved);
+        assert_eq!(recv.recv().unwrap(), NativeDecision::Denied);
+        assert!(recv.try_recv().is_err());
+    }
+    #[test]
+    fn native_adapter_type_boundary_is_compiled_but_not_invoked() {
+        let _request: fn(&WebviewWindow, ConsentText, ParentValidator, Completion) = request_dialog;
+        assert!(!DIALOG_OPEN.load(Ordering::Acquire));
+    }
+}

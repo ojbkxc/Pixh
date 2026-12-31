@@ -2,8 +2,19 @@ fn main() {
     let smoke = std::env::var_os("CARGO_FEATURE_NATIVE_SMOKE").is_some();
     let transcript_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TRANSCRIPT_SMOKE").is_some();
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
+    let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
-    if runtime_smoke {
+    if team_webview_smoke {
+        assert!(
+            !smoke && !transcript_smoke && !runtime_smoke,
+            "team WebView smoke must be an exclusive feature"
+        );
+        assert_eq!(
+            overlay.trim(),
+            include_str!("tauri.team-catalog-smoke-overlay.json").trim(),
+            "native-team-webview-smoke requires the exact private configuration overlay"
+        );
+    } else if runtime_smoke {
         assert!(
             !smoke && !transcript_smoke,
             "runtime smoke must be an exclusive feature"
@@ -32,14 +43,26 @@ fn main() {
                 && !overlay.contains("com.ojbkxc.pixh.native-smoke")
                 && !overlay.contains("com.ojbkxc.pixh.transcript-smoke")
                 && !overlay.contains("com.ojbkxc.pixh.runtime-smoke")
-                && !overlay.contains("pixh-runtime-smoke"),
+                && !overlay.contains("pixh-runtime-smoke")
+                && !overlay.contains("com.ojbkxc.pixh.team-catalog-smoke")
+                && !overlay.contains("pixh-team-catalog-smoke"),
             "smoke overlay is invalid without the native-smoke feature"
         );
     }
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.transcript-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.runtime-smoke-overlay.json");
-    let commands: &'static [&'static str] = if runtime_smoke {
+    println!("cargo:rerun-if-changed=tauri.team-catalog-smoke-overlay.json");
+    let commands: &'static [&'static str] = if team_webview_smoke {
+        &[
+            "get_snapshot",
+            "get_team_catalog_capabilities",
+            "read_team_catalog",
+            "edit_team_catalog",
+            "team_catalog_smoke_diagnostic",
+            "team_catalog_smoke_finish",
+        ]
+    } else if runtime_smoke {
         &[
             "runtime_smoke_status",
             "runtime_smoke_send",
@@ -83,4 +106,24 @@ fn main() {
             .app_manifest(tauri_build::AppManifest::new().commands(commands)),
     )
     .expect("PIXH native configuration invalid");
+
+    // Tauri's pinned tauri-winres/embed-resource stack attaches its generated
+    // resource (including Common Controls v6 activation context) to bin
+    // targets only. The feature-only integration test links native GUI code
+    // too; reuse that exact resource instead of synthesizing a second manifest.
+    if cfg!(all(windows, target_env = "msvc"))
+        && std::env::var_os("CARGO_FEATURE_NATIVE_OS_CONSENT").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("msvc")
+    {
+        let resource = std::path::PathBuf::from(
+            std::env::var_os("OUT_DIR").expect("PIXH consent test build output unavailable"),
+        )
+        .join("resource.lib");
+        assert!(
+            resource.is_absolute() && resource.is_file(),
+            "PIXH consent test native resource unavailable"
+        );
+        println!("cargo:rustc-link-arg-tests={}", resource.display());
+    }
 }
