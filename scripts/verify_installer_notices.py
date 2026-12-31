@@ -52,27 +52,72 @@ def state(st):
             st.st_mtime_ns, st.st_ctime_ns)
 
 
-def opened_state_matches(by_path, by_fd, *, windows):
-    """Compare the same opened file across path/descriptor metadata APIs.
+# CPython Windows path stat synthesizes execute bits for these names only;
+# descriptor stat has no filename. See v3.12.10 Modules/posixmodule.c
+# update_st_mode_from_path and Python/fileutils.c _Py_fstat_noraise.
+WINDOWS_EXEC_SUFFIXES = {".exe", ".bat", ".cmd", ".com"}
+REPARSE_ATTRIBUTE = 0x400
 
-    CPython v3.12.10 Windows win32_xstat maps st_ctime to st_birthtime
-    for compatibility, whereas _Py_fstat_noraise uses FILE_BASIC_INFO
-    ChangeTime. Cross-API ctime equality is not a valid invariant there.
-    Preserve every other identity/metadata field, require matching available
-    birthtimes, and only recognize the proven compatibility substitution.
-    Same-API snapshots below still compare full change-time state.
+
+def opened_state_refusal(by_path, by_fd, *, windows, name=""):
+    """Return a fixed reason for any unproven path/descriptor identity.
+
+    On Windows CPython can synthesize path-only 0111 for four executable
+    suffixes, and translate path ctime to birth time while FD ctime retains
+    ChangeTime. Recognize only these precise differences on an ordinary
+    identified file. Never mask actual permissions, identity, or times in
+    the same-API snapshots before/after the read.
     """
-    path_state, fd_state = state(by_path), state(by_fd)
+    for field, code in (
+        ("st_dev", "candidate-file-opened-dev-mismatch"),
+        ("st_ino", "candidate-file-opened-ino-mismatch"),
+        ("st_nlink", "candidate-file-opened-nlink-mismatch"),
+        ("st_size", "candidate-file-opened-size-mismatch"),
+        ("st_mtime_ns", "candidate-file-opened-mtime-mismatch"),
+    ):
+        if getattr(by_path, field) != getattr(by_fd, field):
+            return code
     birth = getattr(by_path, "st_birthtime_ns", None)
     fd_birth = getattr(by_fd, "st_birthtime_ns", None)
-    if path_state == fd_state:
-        return not windows or birth == fd_birth
-    if not windows or path_state[:-1] != fd_state[:-1]:
-        return False
-    return (type(birth) is int and birth > 0 and type(fd_birth) is int
-            and birth == fd_birth and by_path.st_ctime_ns == birth
-            and by_fd.st_ctime_ns >= birth
-            and by_path.st_dev != 0 and by_path.st_ino != 0)
+    path_attrs = getattr(by_path, "st_file_attributes", None)
+    fd_attrs = getattr(by_fd, "st_file_attributes", None)
+    if windows and birth != fd_birth:
+        return "candidate-file-opened-birthtime-mismatch"
+    if windows and path_attrs is not None and fd_attrs is not None and path_attrs != fd_attrs:
+        return "candidate-file-opened-attributes-mismatch"
+    mode_diff = by_path.st_mode != by_fd.st_mode
+    ctime_diff = by_path.st_ctime_ns != by_fd.st_ctime_ns
+    if not mode_diff and not ctime_diff:
+        return None
+    if mode_diff:
+        # Compare complete type/read/write/special bits; the descriptor may
+        # lack only all three execute bits added by the recognized suffix.
+        if not (windows and PurePosixPath(name).suffix.casefold() in WINDOWS_EXEC_SUFFIXES
+                and stat.S_ISREG(by_path.st_mode) and stat.S_ISREG(by_fd.st_mode)
+                and by_path.st_nlink == by_fd.st_nlink == 1
+                and by_fd.st_mode & 0o111 == 0
+                and by_path.st_mode == (by_fd.st_mode | 0o111)):
+            return "candidate-file-opened-mode-mismatch"
+        if type(path_attrs) is not int or type(fd_attrs) is not int:
+            return "candidate-file-opened-attributes-unavailable"
+        if path_attrs != fd_attrs or path_attrs & REPARSE_ATTRIBUTE:
+            return "candidate-file-opened-attributes-mismatch"
+    if ctime_diff and not windows:
+        return "candidate-file-opened-ctime-mismatch"
+    # Any exception requires available nonzero file identity and creation time.
+    if by_path.st_dev == 0 or by_path.st_ino == 0:
+        return "candidate-file-opened-identity-unavailable"
+    if type(birth) is not int or birth <= 0 or type(fd_birth) is not int:
+        return "candidate-file-opened-birthtime-unavailable"
+    if birth != fd_birth:
+        return "candidate-file-opened-birthtime-mismatch"
+    if ctime_diff and not (by_path.st_ctime_ns == birth and by_fd.st_ctime_ns >= birth):
+        return "candidate-file-opened-ctime-semantics-mismatch"
+    return None
+
+
+def opened_state_matches(by_path, by_fd, *, windows, name=""):
+    return opened_state_refusal(by_path, by_fd, windows=windows, name=name) is None
 
 
 def ordinary(st, directory=False):
@@ -96,8 +141,9 @@ def read_file(path, root, before, *, capture=False, limit=MAX_FILE_BYTES):
     with os.fdopen(fd, "rb") as f:
         opened = os.fstat(f.fileno())
         ordinary(opened)
-        require(opened_state_matches(before, opened, windows=os.name == "nt"),
-                "candidate-file-opened-state-mismatch")
+        refusal = opened_state_refusal(before, opened, windows=os.name == "nt", name=path.name)
+        if refusal is not None:
+            raise AuditError(refusal)
         h = hashlib.sha256()
         gh = hashlib.sha1(f"blob {before.st_size}\0".encode())
         count = 0
@@ -115,12 +161,14 @@ def read_file(path, root, before, *, capture=False, limit=MAX_FILE_BYTES):
         ended = os.fstat(f.fileno())
         ordinary(ended)
         require(count == before.st_size and state(ended) == state(opened)
-                and getattr(ended, "st_birthtime_ns", None) == getattr(opened, "st_birthtime_ns", None),
+                and getattr(ended, "st_birthtime_ns", None) == getattr(opened, "st_birthtime_ns", None)
+                and getattr(ended, "st_file_attributes", None) == getattr(opened, "st_file_attributes", None),
                 "candidate-file-changed")
     named = path.lstat()
     ordinary(named)
     require(state(named) == state(before)
-            and getattr(named, "st_birthtime_ns", None) == getattr(before, "st_birthtime_ns", None),
+            and getattr(named, "st_birthtime_ns", None) == getattr(before, "st_birthtime_ns", None)
+            and getattr(named, "st_file_attributes", None) == getattr(before, "st_file_attributes", None),
             "candidate-file-changed")
     canonical_inside(path, root)
     row = {"bytes": count, "sha256": h.hexdigest(), "gitBlobSha1": gh.hexdigest(),

@@ -30,11 +30,23 @@ class NoticeExtractionTests(unittest.TestCase):
             self.assertEqual(result["files"],len(plan.files))
             self.assertTrue(result["projectLicenseVerified"])
             self.assertFalse(result["licenseComplianceVerified"])
+            # Actual installed NSIS resource root includes executables outside
+            # the notice tree. They are read as bytes, never launched here.
+            # Windows path lstat synthesizes execute bits for .exe names while
+            # fstat does not; the native filesystem must still pass exact readback.
+            (stage/"pixh.exe").write_bytes(b"MZ synthetic bytes, not an executable")
+            (stage/"uninstall.EXE").write_bytes(b"MZ synthetic uninstall bytes")
+            (stage/"test.dll").write_bytes(b"MZ synthetic library bytes")
+            installed_shape=verify_notice_readback(stage,plan,platform)
+            self.assertEqual(installed_shape,result)
 
     def test_verifier_refusal_reports_only_fixed_bounded_code(self):
         good={"status":"refused","code":"candidate-file-opened-state-mismatch",
               "licenseComplianceVerified":False}
         self.assertEqual(verifier_refusal(json.dumps(good).encode()),good["code"])
+        for field in ("dev","ino","mode","nlink","size","mtime","birthtime","attributes"):
+            code="candidate-file-opened-"+field+"-mismatch"
+            self.assertEqual(verifier_refusal(json.dumps(dict(good,code=code)).encode()),code)
         sentinel="SYNTHETIC-DO-NOT-LOG"
         for raw in (b"bad json "+sentinel.encode(), b"x"*4097,
                     json.dumps(dict(good,code=sentinel)).encode(),

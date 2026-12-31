@@ -172,6 +172,57 @@ class CandidateTests(unittest.TestCase):
         self.assertNotEqual(audit.state(by_fd),
                             audit.state(SimpleNamespace(**dict(vars(by_fd),st_ctime_ns=251))))
 
+    def test_windows_path_only_execute_bits_precise_suffix_and_identity(self):
+        fields = dict(st_dev=5,st_ino=19,st_mode=0o100666,st_nlink=1,st_size=12,
+                      st_mtime_ns=200,st_ctime_ns=250,st_birthtime_ns=100,
+                      st_file_attributes=0x20)
+        by_fd = SimpleNamespace(**fields)
+        by_path = SimpleNamespace(**dict(fields,st_mode=0o100777,st_ctime_ns=100))
+        for name in ("pixh.exe","UNINSTALL.EXE","test.bat","test.CMD","test.com"):
+            with self.subTest(name=name):
+                self.assertTrue(audit.opened_state_matches(by_path,by_fd,windows=True,name=name))
+        for name in ("test.dll","test.txt","test","test.exe.txt"):
+            with self.subTest(name=name):
+                self.assertEqual(audit.opened_state_refusal(by_path,by_fd,windows=True,name=name),
+                                 "candidate-file-opened-mode-mismatch")
+        self.assertFalse(audit.opened_state_matches(by_path,by_fd,windows=False,name="pixh.exe"))
+        wrong_mode=SimpleNamespace(**dict(vars(by_path),st_mode=0o100555))
+        self.assertEqual(audit.opened_state_refusal(wrong_mode,by_fd,windows=True,name="pixh.exe"),
+                         "candidate-file-opened-mode-mismatch")
+        partial_execute=SimpleNamespace(**dict(vars(by_path),st_mode=0o100766))
+        self.assertEqual(audit.opened_state_refusal(partial_execute,by_fd,windows=True,name="pixh.exe"),
+                         "candidate-file-opened-mode-mismatch")
+        cases = (
+            ("st_dev", 6, "dev-mismatch"), ("st_ino", 20, "ino-mismatch"),
+            ("st_nlink", 2, "nlink-mismatch"), ("st_size", 13, "size-mismatch"),
+            ("st_mtime_ns", 201, "mtime-mismatch"),
+            ("st_birthtime_ns", 101, "birthtime-mismatch"),
+            ("st_file_attributes", 0x21, "attributes-mismatch"),
+            ("st_ctime_ns", 99, "ctime-semantics-mismatch"),
+        )
+        for field,value,reason in cases:
+            with self.subTest(field=field):
+                wrong=SimpleNamespace(**dict(fields,**{field:value}))
+                self.assertEqual(audit.opened_state_refusal(by_path,wrong,windows=True,name="pixh.exe"),
+                                 "candidate-file-opened-"+reason)
+        missing_attrs=SimpleNamespace(**fields)
+        del missing_attrs.st_file_attributes
+        self.assertEqual(audit.opened_state_refusal(by_path,missing_attrs,windows=True,name="pixh.exe"),
+                         "candidate-file-opened-attributes-unavailable")
+        path_reparse=SimpleNamespace(**dict(vars(by_path),st_file_attributes=0x420))
+        fd_reparse=SimpleNamespace(**dict(fields,st_file_attributes=0x420))
+        self.assertEqual(audit.opened_state_refusal(path_reparse,fd_reparse,windows=True,name="pixh.exe"),
+                         "candidate-file-opened-attributes-mismatch")
+        path_no_birth=SimpleNamespace(**vars(by_path))
+        fd_no_birth=SimpleNamespace(**fields)
+        del path_no_birth.st_birthtime_ns
+        del fd_no_birth.st_birthtime_ns
+        self.assertEqual(audit.opened_state_refusal(path_no_birth,fd_no_birth,
+                         windows=True,name="pixh.exe"),"candidate-file-opened-birthtime-unavailable")
+        # This is only a cross-view compatibility rule. Same-view mode changes
+        # remain distinguishable and are not normalized out of state().
+        self.assertNotEqual(audit.state(by_path),audit.state(partial_execute))
+
     def test_real_file_read_after_metadata_change(self):
         # Exercises the native filesystem and native CPython stat semantics.
         # On Windows 3.12, path ctime may be creation while FD ctime is change.
