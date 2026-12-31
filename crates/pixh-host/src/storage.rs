@@ -614,6 +614,7 @@ pub(crate) struct JournalStore {
     revision: u64,
     chain_hash: String,
     raw_bytes: Vec<u8>,
+    poisoned: bool,
     workspaces: BTreeMap<WorkspaceId, WorkspaceRecord>,
     selected_workspace_id: Option<WorkspaceId>,
 }
@@ -638,6 +639,7 @@ impl JournalStore {
             revision: 0,
             chain_hash: GENESIS_HASH.to_owned(),
             raw_bytes: Vec::new(),
+            poisoned: false,
             workspaces: BTreeMap::new(),
             selected_workspace_id: None,
         };
@@ -694,6 +696,13 @@ impl JournalStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub(crate) fn ensure_available(&self) -> Result<(), HostError> {
+        if self.poisoned {
+            return Err(HostError::PendingRecovery);
+        }
+        Ok(())
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -790,6 +799,18 @@ impl JournalStore {
     }
 
     pub(crate) fn commit_entry(&mut self, record: JournalRecord) -> Result<u64, HostError> {
+        self.commit_entry_inner(record, || Ok(()))
+    }
+
+    // The production closure is a no-op. The private unit test injects an
+    // acknowledgement failure AFTER actual atomic replacement to prove the
+    // old in-memory revision cannot overwrite committed disk history.
+    fn commit_entry_inner(
+        &mut self,
+        record: JournalRecord,
+        after_replace: impl FnOnce() -> Result<(), HostError>,
+    ) -> Result<u64, HostError> {
+        self.ensure_available()?;
         let next_rev = self
             .revision
             .checked_add(1)
@@ -812,8 +833,13 @@ impl JournalStore {
 
         let next = journal_next_path(&self.root);
         let live = journal_path(&self.root);
+        // From the first create/write onward, any error may leave a pending
+        // staging file or a replaced durable live file. Never permit another
+        // mutation or stale snapshot until exact reopen/recovery.
+        self.poisoned = true;
         write_staging_file(&next, &candidate)?;
         atomic_replace(&next, &live, &self.root)?;
+        after_replace()?;
 
         let readback = read_verified_file(&live)?.ok_or(HostError::CorruptState)?;
         if sha256_hex(&readback) != candidate_digest {
@@ -824,6 +850,7 @@ impl JournalStore {
         self.revision = next_rev;
         self.chain_hash = next_hash;
         self.raw_bytes = candidate;
+        self.poisoned = false;
         Ok(next_rev)
     }
 }
@@ -831,6 +858,83 @@ impl JournalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replaced_live_journal_ack_failure_poison_prevents_stale_overwrite() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let p = temp.join(format!(
+                "pixh-journal-poison-fixture-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let builder = crate::private_dir_builder();
+            match builder.create(&p) {
+                Ok(()) => break p,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("private poison fixture unavailable: {e}"),
+            }
+        };
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Cleanup(root);
+        let profile = HostProfile::open(&scratch.0).unwrap();
+        let mut store = JournalStore::open(&profile).unwrap();
+        let first = JournalRecord::CreateWorkspace {
+            id: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+            capacity: 1,
+            title: "First".into(),
+        };
+        assert!(matches!(
+            store.commit_entry_inner(first, || Err(HostError::Io(std::io::Error::other(
+                "fixed postreplace acknowledgement failure"
+            )))),
+            Err(HostError::Io(_))
+        ));
+        assert_eq!(store.revision(), 0); // memory intentionally unchanged
+        assert!(matches!(
+            store.ensure_available(),
+            Err(HostError::PendingRecovery)
+        ));
+        let live = read_verified_file(&journal_path(profile.root()))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store.commit_entry(JournalRecord::CreateWorkspace {
+                id: WorkspaceId::new(2).unwrap(),
+                epoch: WorkspaceEpoch::new(1).unwrap(),
+                capacity: 1,
+                title: "Second".into()
+            }),
+            Err(HostError::PendingRecovery)
+        ));
+        assert_eq!(
+            read_verified_file(&journal_path(profile.root()))
+                .unwrap()
+                .unwrap(),
+            live
+        );
+        drop(store);
+        let reopened = JournalStore::open(&profile).unwrap();
+        assert_eq!(reopened.revision(), 1);
+        assert!(
+            reopened
+                .workspaces()
+                .contains_key(&WorkspaceId::new(1).unwrap())
+        );
+        assert!(
+            !reopened
+                .workspaces()
+                .contains_key(&WorkspaceId::new(2).unwrap())
+        );
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {

@@ -245,6 +245,7 @@ impl HostService {
     }
 
     fn check_revision(&self, expected_revision: u64) -> Result<(), HostError> {
+        self.store.ensure_available()?;
         if expected_revision != self.store.revision() {
             return Err(HostError::RevisionConflict);
         }
@@ -253,6 +254,7 @@ impl HostService {
 
     pub fn snapshot(&self, auth: &HostAuthority) -> Result<HostSnapshot, HostError> {
         self.verify_authority(auth)?;
+        self.store.ensure_available()?;
         let mut workspaces = Vec::with_capacity(self.store.workspaces().len());
         let mut runs = Vec::new();
         for rec in self.store.workspaces().values() {
