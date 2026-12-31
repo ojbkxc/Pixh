@@ -41,6 +41,44 @@ def require(ok, code):
 def command(*args, cwd=ROOT):
     return subprocess.run(args, cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
 
+def assert_bundle_source_clean(root=ROOT):
+    """Retain strict fail-closed git status, showing only safe path/hash metadata."""
+    if not command("git", "status", "--porcelain", "--untracked-files=no", cwd=root):
+        return
+    # Only tracked/index changes from git, no raw file contents or diffs.
+    # The prior checkout was clean; HEAD is the before Git blob.
+    diagnostic = {"status":"bundle-mutated-source","trackedChanges":[],"omittedChanges":0}
+    try:
+        names = command("git", "diff", "--name-only", "--no-renames", "-z", "HEAD", "--", cwd=root).split(b"\0")
+        for raw in (x for x in names if x):
+            if len(diagnostic["trackedChanges"]) >= 32 or not re.fullmatch(rb"[A-Za-z0-9._/-]{1,240}",raw):
+                diagnostic["omittedChanges"] += 1
+                continue
+            name=raw.decode("ascii")
+            if name.startswith("/") or any(p in ("",".","..") for p in name.split("/")):
+                diagnostic["omittedChanges"] += 1
+                continue
+            before=subprocess.run(["git","rev-parse","--verify","HEAD:"+name],cwd=root,
+                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            prior=before.stdout.decode().strip() if before.returncode==0 else None
+            # Never inspect symlinks, reparse points or redirected parents.
+            path=root/name
+            current=None
+            try:
+                meta=path.lstat()
+                if stat.S_ISREG(meta.st_mode) and not getattr(meta,"st_file_attributes",0)&0x400 and path.resolve(strict=True)==path.absolute():
+                    current=command("git","hash-object","--no-filters","--",name,cwd=root).decode().strip()
+            except (OSError,subprocess.CalledProcessError):
+                pass
+            # Working blob is raw bytes; no Git filters, no writes.
+            diagnostic["trackedChanges"].append({"path":name,
+                "headBlob":prior if prior and re.fullmatch("[0-9a-f]{40}",prior) else None,
+                "workingBlobRaw":current if current and re.fullmatch("[0-9a-f]{40}",current) else None})
+    except (OSError,subprocess.CalledProcessError,UnicodeError):
+        diagnostic["detailsUnavailable"]=True
+    print(json.dumps(diagnostic,separators=(",",":")),file=sys.stderr)
+    raise ValueError("bundle-mutated-source")
+
 def file_digest(path):
     meta = path.lstat()
     require(stat.S_ISREG(meta.st_mode) and not getattr(meta, "st_file_attributes", 0) & 0x400, "not-regular")
@@ -199,7 +237,7 @@ def main():
         config.write_text(json.dumps(overlay,separators=(",",":")),encoding="utf-8")
         subprocess.run([*cli, "bundle", "--bundles", bundle, "--no-binary-patching", "--no-sign", "--config", str(config)], cwd=app_dir, check=True)
     require(file_digest(native) == before, "native-binary-changed-by-bundler")
-    require(not command("git", "status", "--porcelain", "--untracked-files=no"), "bundle-mutated-source")
+    assert_bundle_source_clean()
     candidates = [p for p in bundle_dir.iterdir() if p.suffix.lower() == "." + extension]
     require(len(candidates) == 1, "expected-single-candidate")
     actual = candidates[0]

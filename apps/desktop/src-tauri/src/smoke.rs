@@ -221,6 +221,19 @@ fn report_native_smoke(
         return Err("native smoke receipt refused");
     }
     stage(11);
+    // The Windows Wry controller is actually closed when the window is
+    // destroyed. RequestExit alone can stop the event loop before that
+    // path; Tauri's exit cleanup merely hides Windows. The private
+    // WebView data directory must not be removed until real destruction.
+    #[cfg(windows)]
+    {
+        window.destroy().map_err(|_| {
+            failure(70);
+            "native smoke window destruction unavailable"
+        })?;
+        stage(70);
+    }
+    #[cfg(not(windows))]
     window.app_handle().exit(0);
     Ok(())
 }
@@ -282,20 +295,52 @@ impl Scratch {
         }
         Err(io::Error::other("private smoke root unavailable"))
     }
-    fn finish(self) -> io::Result<()> {
-        let current = fs::symlink_metadata(&self.root)?;
-        if !ordinary(&current) || self.root.canonicalize()? != self.root {
+    fn verify_identity(&self) -> io::Result<()> {
+        let current = fs::symlink_metadata(&self.root).map_err(|e| {
+            failure(72);
+            e
+        })?;
+        if !ordinary(&current) {
+            failure(73);
+            return Err(io::Error::other("private smoke root changed"));
+        }
+        let canonical = self.root.canonicalize().map_err(|e| {
+            failure(74);
+            e
+        })?;
+        if canonical != self.root {
+            failure(75);
             return Err(io::Error::other("private smoke root changed"));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if (current.dev(), current.ino()) != (self.identity.dev(), self.identity.ino()) {
+                failure(76);
                 return Err(io::Error::other("private smoke root changed"));
             }
         }
-        #[cfg(not(unix))]
-        let _ = self.identity;
+        #[cfg(windows)]
+        {
+            // Creation time detects accidental replacement using stable
+            // Windows metadata, without claiming hostile-user containment.
+            use std::os::windows::fs::MetadataExt;
+            if current.creation_time() != self.identity.creation_time() {
+                failure(76);
+                return Err(io::Error::other("private smoke root changed"));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = &self.identity;
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<()> {
+        self.verify_identity()?;
+        // Preserve the colleague's bounded, Windows-only post-exit retry:
+        // the WebView2 process may release its private file handles shortly
+        // after destruction. Revalidate the exact owned root (including
+        // creation time) on every retry. Never treat removal errors as proof.
         #[cfg(windows)]
         {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -306,22 +351,41 @@ impl Scratch {
                         if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 145))
                             && std::time::Instant::now() < deadline =>
                     {
-                        std::thread::sleep(Duration::from_millis(250));
-                        let current = fs::symlink_metadata(&self.root)?;
-                        if !ordinary(&current) || self.root.canonicalize()? != self.root {
-                            return Err(io::Error::other("private smoke root changed"));
-                        }
+                        stage(83); // still waiting for a known transient cleanup error
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        std::thread::sleep(Duration::from_millis(250).min(remaining));
+                        self.verify_identity()?;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        failure(77);
+                        match err.raw_os_error() {
+                            Some(32 | 33) => failure(78), // sharing/lock violation
+                            Some(5) => failure(79),       // access denied
+                            Some(145) => failure(82),     // directory not empty
+                            _ => {}
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
         #[cfg(not(windows))]
-        fs::remove_dir_all(&self.root)?;
-        if self.root.exists() {
-            return Err(io::Error::other("private smoke cleanup incomplete"));
+        fs::remove_dir_all(&self.root).map_err(|e| {
+            failure(77);
+            e
+        })?;
+        match fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => {
+                failure(80);
+                Err(io::Error::other("private smoke cleanup incomplete"))
+            }
+            Err(e) => {
+                failure(81);
+                Err(e)
+            }
         }
-        Ok(())
     }
 }
 
@@ -438,7 +502,20 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
         .build(context)?;
     let observed_exit = Arc::new(AtomicBool::new(false));
     let exit_flag = Arc::clone(&observed_exit);
+    #[cfg(windows)]
+    let observed_destroy = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let destroy_flag = Arc::clone(&observed_destroy);
     let status = app.run_return(move |_, event| {
+        #[cfg(windows)]
+        if matches!(
+            &event,
+            tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. }
+                if label == "main"
+        ) {
+            destroy_flag.store(true, Ordering::SeqCst);
+            stage(71);
+        }
         if matches!(event, tauri::RunEvent::Exit) {
             exit_flag.store(true, Ordering::SeqCst);
         }
@@ -466,6 +543,14 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
     stage(13);
     let verified =
         status == 0 && receipt.load(Ordering::SeqCst) && observed_exit.load(Ordering::SeqCst);
+    #[cfg(windows)]
+    let verified = {
+        let destroyed = observed_destroy.load(Ordering::SeqCst);
+        if !destroyed {
+            failure(71);
+        }
+        verified && destroyed
+    };
     // Verify the same closed durable row after stopping the sole live
     // catalog actor and opening the same private DB with a fresh lock.
     let released = owned_host.shutdown_smoke().is_ok();
