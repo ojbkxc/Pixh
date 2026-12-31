@@ -384,6 +384,7 @@ fn setup(conn: &mut Connection) -> Result<(), StoreError> {
 struct Desk {
     title: String,
     workspace: Workspace,
+    transcript: transcript::Transcript,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -404,6 +405,7 @@ enum Record {
         workspace_revision: u64,
         command: Command,
     },
+    Transcript(transcript::TranscriptWrite),
 }
 fn title_input(value: &str) -> Result<String, StoreError> {
     let trimmed = value.trim();
@@ -449,6 +451,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
             out.extend_from_slice(&workspace_revision.to_le_bytes());
             out.extend_from_slice(&encode_core(*command));
         }
+        Record::Transcript(write) => write.encode(&mut out),
     }
     out
 }
@@ -480,6 +483,7 @@ fn decode_record(raw: &[u8], catalog: &Catalog) -> Result<Record, StoreError> {
                 command: decode_core(payload, &desk.workspace)?,
             }
         }
+        4 => Record::Transcript(transcript::TranscriptWrite::decode(raw)?),
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -493,7 +497,7 @@ struct Proposal {
     intent: Option<Intent>,
 }
 impl Catalog {
-    fn propose(&self, record: &Record) -> Result<Proposal, StoreError> {
+    fn propose(&self, request: RequestId, record: &Record) -> Result<Proposal, StoreError> {
         let mut next = self.clone();
         let mut intent = None;
         let mut changed = true;
@@ -519,6 +523,7 @@ impl Catalog {
                     Desk {
                         title: title.clone(),
                         workspace: ws,
+                        transcript: Vec::new(),
                     },
                 );
             }
@@ -570,6 +575,7 @@ impl Catalog {
                 changed = p.changed();
                 desk.workspace = p.into_next();
             }
+            Record::Transcript(write) => transcript::append(&mut next, request, write)?,
         }
         if changed {
             next.revision = self
@@ -708,7 +714,7 @@ fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
         }
         let record = decode_record(&payload, &state)?;
         let p = state
-            .propose(&record)
+            .propose(request, &record)
             .map_err(|_| StoreError::CorruptState)?;
         if p.changed != changed || p.next.revision != after {
             return Err(StoreError::CorruptState);
@@ -827,7 +833,7 @@ fn plan_tx(
     if head.entries >= MAX_ENTRIES {
         return Err(StoreError::Bound);
     }
-    let p = state.propose(&record)?;
+    let p = state.propose(id, &record)?;
     if local_only && (p.intent.is_some() || !p.changed) {
         return Err(StoreError::CorruptState);
     }
@@ -982,6 +988,11 @@ impl CatalogStore {
     }
 }
 
+mod transcript;
+pub use transcript::{
+    MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_TEXT_BYTES, TranscriptEntry, TranscriptPage,
+    TranscriptRead, TranscriptScope,
+};
 mod service;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
@@ -1252,6 +1263,276 @@ mod tests {
             Err(StoreError::Core(CoreError::RunIdAlreadyUsed))
         ));
     }
+
+    fn transcript_scope(w: u64, e: u64) -> TranscriptScope {
+        TranscriptScope {
+            workspace: wid(w),
+            epoch: epoch(e),
+        }
+    }
+
+    fn transcript_read(
+        scope: TranscriptScope,
+        revision: u64,
+        after_revision: u64,
+        limit: usize,
+    ) -> TranscriptRead {
+        TranscriptRead {
+            scope,
+            expected_revision: revision,
+            after_revision,
+            limit,
+        }
+    }
+
+    #[test]
+    fn transcript_and_core_use_one_request_id_allocator_after_reopen() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let scope = transcript_scope(1, 1);
+        assert!(matches!(
+            actor.append_user_message(rid(1), 1, scope, "collides with create"),
+            Err(StoreError::RequestConflict)
+        ));
+        assert_eq!(
+            actor
+                .append_user_message(rid(100), 1, scope, "message")
+                .unwrap()
+                .revision,
+            2
+        );
+        actor.shutdown().unwrap();
+
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(actor.queue_local(wid(1), epoch(1), 2).unwrap().revision, 3);
+        assert!(matches!(
+            actor.append_user_message(rid(101), 3, scope, "collides with queue"),
+            Err(StoreError::RequestConflict)
+        ));
+        assert_eq!(
+            actor
+                .record_confirmed_reply(rid(102), 3, scope, rid(100), "confirmed")
+                .unwrap()
+                .revision,
+            4
+        );
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        let mut stmt = s
+            .conn
+            .prepare("SELECT request_id FROM request_journal ORDER BY seq")
+            .unwrap();
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ids, vec!["1", "100", "101", "102"]);
+        assert_eq!(s.head.revision, 4);
+        assert_eq!(s.head.entries, 4);
+    }
+
+    #[test]
+    fn transcript_durable_exact_request_scopes_and_read_only_pages() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "One", 1)
+            .unwrap();
+        actor
+            .create_workspace(1, wid(2), epoch(3), "Two", 1)
+            .unwrap();
+        let one = transcript_scope(1, 1);
+        let two = transcript_scope(2, 3);
+        let user = actor
+            .append_user_message(rid(100), 2, one, " 你好\nhello ")
+            .unwrap();
+        assert_eq!(user.revision, 3);
+        assert_eq!(user.intent, None);
+        assert_eq!(user.disposition, Disposition::Committed);
+        assert!(matches!(
+            actor.append_user_message(rid(101), 2, one, "stale"),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.append_user_message(rid(101), 3, transcript_scope(1, 2), "stale epoch"),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        assert!(matches!(
+            actor.record_confirmed_reply(rid(101), 3, two, rid(100), "cross-scope"),
+            Err(StoreError::InvalidInput)
+        ));
+        let answer = actor
+            .record_confirmed_reply(rid(102), 3, one, rid(100), "confirmed text only")
+            .unwrap();
+        assert_eq!(answer.revision, 4);
+        assert_eq!(answer.intent, None);
+        assert!(matches!(
+            actor.record_confirmed_reply(rid(103), 4, one, rid(100), "second reply"),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.record_confirmed_reply(rid(103), 4, one, rid(102), "not a user"),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            actor.append_user_message(rid(100), 2, one, "changed retry"),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.append_user_message(rid(100), 2, two, " 你好\nhello "),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.append_user_message(rid(103), 4, one, ""),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            actor.append_user_message(rid(103), 4, one, "a\0b"),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            actor.append_user_message(rid(103), 4, one, &"😀".repeat(501)),
+            Err(StoreError::Bound)
+        ));
+        assert_eq!(
+            actor
+                .append_user_message(rid(103), 4, two, &"😀".repeat(500))
+                .unwrap()
+                .revision,
+            5
+        );
+        assert!(matches!(
+            actor.read_transcript(transcript_read(one, 4, 0, 1)),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.read_transcript(transcript_read(one, 5, 5, 1)),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            actor.read_transcript(transcript_read(one, 5, 0, 0)),
+            Err(StoreError::InvalidInput)
+        ));
+        let first = actor
+            .read_transcript(transcript_read(one, 5, 0, 1))
+            .unwrap();
+        assert_eq!(first.entries[0].id, "100");
+        assert_eq!(first.entries[0].role, "user");
+        assert_eq!(first.entries[0].text, " 你好\nhello ");
+        assert_eq!(first.next_after_revision, Some(3));
+        let next = actor
+            .read_transcript(transcript_read(one, 5, 3, 1))
+            .unwrap();
+        assert_eq!(next.entries[0].id, "102");
+        assert_eq!(next.entries[0].role, "assistant");
+        assert_eq!(next.entries[0].reply_to.as_deref(), Some("100"));
+        assert_eq!(next.next_after_revision, None);
+        assert!(!format!("{first:?}").contains("hello"));
+        assert_eq!(actor.snapshot().unwrap().revision, 5);
+        actor.shutdown().unwrap();
+
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let again = actor
+            .append_user_message(rid(100), 2, one, " 你好\nhello ")
+            .unwrap();
+        assert_eq!(again.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(again.revision, 3);
+        assert_eq!(again.intent, None);
+        let again = actor
+            .record_confirmed_reply(rid(102), 3, one, rid(100), "confirmed text only")
+            .unwrap();
+        assert_eq!(again.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(again.intent, None);
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(one, 5, 0, 1))
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(one, 5, 3, 1))
+                .unwrap(),
+            next
+        );
+        assert_eq!(actor.snapshot().unwrap().revision, 5);
+        actor.shutdown().unwrap();
+        let store = scratch.store();
+        assert_eq!(store.head.entries, 5);
+        assert_eq!(store.head.revision, 5);
+    }
+
+    #[test]
+    fn transcript_payload_tampering_refuses_reopen() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "One");
+        let scope = transcript_scope(1, 1);
+        s.execute(
+            Some(rid(100)),
+            1,
+            |_| {
+                Ok(Record::Transcript(
+                    transcript::TranscriptWrite::new(scope, None, "original").unwrap(),
+                ))
+            },
+            true,
+        )
+        .unwrap();
+        let changed = encode_record(&Record::Transcript(
+            transcript::TranscriptWrite::new(scope, None, "changed").unwrap(),
+        ));
+        s.conn
+            .execute(
+                "UPDATE request_journal SET payload=?1 WHERE seq=2",
+                [changed],
+            )
+            .unwrap();
+        drop(s);
+        assert!(matches!(
+            CatalogStore::open(scratch.profile()),
+            Err(StoreError::CorruptState)
+        ));
+    }
+
+    #[test]
+    fn transcript_process_exit_before_and_after_commit_reconciles_without_effect() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "One");
+        drop(s);
+        crash(&scratch, "transcript-before", 74);
+        let s = scratch.store();
+        assert_eq!(s.head.revision, 1);
+        assert!(s.state.desks[&wid(1)].transcript.is_empty());
+        drop(s);
+        crash(&scratch, "transcript-after", 73);
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let scope = transcript_scope(1, 1);
+        let page = actor
+            .read_transcript(transcript_read(scope, 2, 0, 1))
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, "90");
+        assert_eq!(page.entries[0].text, "fixed synthetic crash text");
+        let receipt = actor
+            .append_user_message(rid(90), 1, scope, "fixed synthetic crash text")
+            .unwrap();
+        assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(receipt.intent, None);
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(scope, 2, 0, 1))
+                .unwrap(),
+            page
+        );
+        actor.shutdown().unwrap();
+    }
+
     #[test]
     #[ignore = "fixed child fixture only"]
     fn catalog_crash_child() {
@@ -1269,6 +1550,37 @@ mod tests {
         let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
         let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
         let k = key(1, 1, 1);
+        if mode == "transcript-after" || mode == "transcript-before" {
+            let record = Record::Transcript(
+                transcript::TranscriptWrite::new(
+                    transcript_scope(1, 1),
+                    None,
+                    "fixed synthetic crash text",
+                )
+                .unwrap(),
+            );
+            if mode == "transcript-after" {
+                let receipt = s.execute(Some(rid(90)), 1, |_| Ok(record), true).unwrap();
+                assert_eq!(receipt.intent, None);
+                std::process::exit(73);
+            }
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(rid(90)),
+                1,
+                |_| Ok(record),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(74);
+        }
         if mode == "after" {
             let r = s
                 .execute(

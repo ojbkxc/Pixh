@@ -317,6 +317,25 @@ impl HostService {
             .execute(None, expected, |catalog| catalog.local_cancel(key), true)?;
         self.snapshot(auth)
     }
+    fn commit_transcript(
+        &mut self,
+        auth: &HostAuthority,
+        id: RequestId,
+        expected: u64,
+        write: transcript::TranscriptWrite,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.verify_authority(auth)?;
+        self.store
+            .execute(Some(id), expected, |_| Ok(Record::Transcript(write)), true)
+    }
+    fn transcript(
+        &self,
+        auth: &HostAuthority,
+        read: TranscriptRead,
+    ) -> Result<TranscriptPage, StoreError> {
+        self.verify_authority(auth)?;
+        transcript::page(&self.store.state, read)
+    }
     pub fn into_profile(self) -> HostProfile {
         self.store.into_profile()
     }
@@ -348,6 +367,16 @@ enum Message {
         SyncSender<Result<HostSnapshot, StoreError>>,
     ),
     Cancel(RunKey, u64, SyncSender<Result<HostSnapshot, StoreError>>),
+    TranscriptCommit(
+        RequestId,
+        u64,
+        transcript::TranscriptWrite,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    TranscriptRead(
+        TranscriptRead,
+        SyncSender<Result<TranscriptPage, StoreError>>,
+    ),
 }
 /// The only production catalog owner. Its nonserializable authority never
 /// leaves this worker. No generic renderer core-command path.
@@ -393,6 +422,13 @@ impl CatalogActor {
                             }
                             Message::Cancel(key, rev, reply) => {
                                 let _ = reply.send(service.cancel_queued_local(&auth, key, rev));
+                            }
+                            Message::TranscriptCommit(id, rev, write, reply) => {
+                                let _ =
+                                    reply.send(service.commit_transcript(&auth, id, rev, write));
+                            }
+                            Message::TranscriptRead(read, reply) => {
+                                let _ = reply.send(service.transcript(&auth, read));
                             }
                         }
                     }
@@ -464,6 +500,57 @@ impl CatalogActor {
     ) -> Result<HostSnapshot, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::Cancel(key, expected, tx))?;
+        receive(rx)
+    }
+    /// Records user-authored text, never causes dispatch. Native caller must
+    /// retain the same globally unique request ID and prior revision if it
+    /// reconciles an uncertain acknowledgement; do not allocate and resend.
+    pub fn append_user_message(
+        &self,
+        request_id: RequestId,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.commit_message(
+            request_id,
+            expected_revision,
+            transcript::TranscriptWrite::new(scope, None, text)?,
+        )
+    }
+
+    /// Trusted native evidence boundary ONLY: call after a reply was actually
+    /// confirmed by its owner. Never expose to renderer/provider as authority.
+    /// The stored reply cannot dispatch, settle a run, or fabricate a result.
+    pub fn record_confirmed_reply(
+        &self,
+        request_id: RequestId,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        reply_to: RequestId,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.commit_message(
+            request_id,
+            expected_revision,
+            transcript::TranscriptWrite::new(scope, Some(reply_to), text)?,
+        )
+    }
+
+    fn commit_message(
+        &self,
+        id: RequestId,
+        expected: u64,
+        write: transcript::TranscriptWrite,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TranscriptCommit(id, expected, write, tx))?;
+        receive(rx)
+    }
+
+    pub fn read_transcript(&self, read: TranscriptRead) -> Result<TranscriptPage, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TranscriptRead(read, tx))?;
         receive(rx)
     }
     pub fn shutdown(mut self) -> Result<(), StoreError> {
