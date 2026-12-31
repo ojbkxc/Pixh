@@ -106,4 +106,24 @@ fn main() {
             .app_manifest(tauri_build::AppManifest::new().commands(commands)),
     )
     .expect("PIXH native configuration invalid");
+
+    // Tauri's pinned tauri-winres/embed-resource stack attaches its generated
+    // resource (including Common Controls v6 activation context) to bin
+    // targets only. The feature-only integration test links native GUI code
+    // too; reuse that exact resource instead of synthesizing a second manifest.
+    if cfg!(all(windows, target_env = "msvc"))
+        && std::env::var_os("CARGO_FEATURE_NATIVE_OS_CONSENT").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("msvc")
+    {
+        let resource = std::path::PathBuf::from(
+            std::env::var_os("OUT_DIR").expect("PIXH consent test build output unavailable"),
+        )
+        .join("resource.lib");
+        assert!(
+            resource.is_absolute() && resource.is_file(),
+            "PIXH consent test native resource unavailable"
+        );
+        println!("cargo:rustc-link-arg-tests={}", resource.display());
+    }
 }

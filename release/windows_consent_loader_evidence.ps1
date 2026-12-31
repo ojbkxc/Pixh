@@ -96,3 +96,8 @@ try {
     embeddedManifestResource1=$manifest
     manifestToolExit=$mtExit
 } | ConvertTo-Json -Compress
+# This gate checks the exact activation context on the current linked test
+# executable. Keep executing the independent real policy test even on failure.
+if ($mtExit -ne 0 -or $manifest -ne 'common-controls-v6') {
+    throw 'consent-loader-common-controls-v6-required'
+}
