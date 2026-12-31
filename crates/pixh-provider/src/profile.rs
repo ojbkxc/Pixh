@@ -1,0 +1,149 @@
+//! Bind an admitted endpoint and its in-memory credential together.
+//! No persistence/keychain integration, UI command or automatic source
+//! discovery. Changing an endpoint means constructing a new empty profile.
+pub use crate::custody::{AuthenticationMode, CredentialError, CredentialStatus};
+use crate::{
+    Event,
+    custody::Credentials,
+    transport::{Cancellation, Delivery, Endpoint, Failure, FailureKind, Transport},
+};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileError {
+    Credential(CredentialError),
+    Transport(Failure),
+}
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Credential(e) => write!(f, "Credential: {e}"),
+            Self::Transport(e) => write!(f, "Transport: {e}"),
+        }
+    }
+}
+impl std::error::Error for ProfileError {}
+
+/// Memory-only profile. Endpoint and authentication mode never change:
+/// rotating a key requires exclusive access, and no API copies a key to a
+/// different endpoint. There is no Clone, Debug, Display or serialization of
+/// this object. The caller may expose only CredentialStatus to user interfaces.
+pub struct ProviderProfile {
+    endpoint: Endpoint,
+    credentials: Credentials,
+}
+
+impl ProviderProfile {
+    pub fn new(endpoint: Endpoint, mode: AuthenticationMode) -> Self {
+        Self {
+            endpoint,
+            credentials: Credentials::new(mode),
+        }
+    }
+    pub fn https(url: &str, mode: AuthenticationMode) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            Endpoint::https(url).map_err(ProfileError::Transport)?,
+            mode,
+        ))
+    }
+    pub fn loopback_http(url: &str, mode: AuthenticationMode) -> Result<Self, ProfileError> {
+        Ok(Self::new(
+            Endpoint::loopback_http(url).map_err(ProfileError::Transport)?,
+            mode,
+        ))
+    }
+    pub fn credential_status(&self) -> CredentialStatus {
+        self.credentials.status()
+    }
+    pub fn set_bearer(&mut self, key: String) -> Result<(), CredentialError> {
+        self.credentials.set(key)
+    }
+    pub fn clear_bearer(&mut self) {
+        self.credentials.clear();
+    }
+
+    /// Does not expose an owned secret or send a request to another endpoint.
+    /// Cancel and await the current request before rotating/clearing a key:
+    /// this borrow remains active for the admitted stream's lifetime.
+    pub async fn stream(
+        &self,
+        transport: &Transport,
+        request: &Value,
+        cancellation: &Cancellation,
+        emit: impl FnMut(Event),
+    ) -> Result<(), ProfileError> {
+        if cancellation.is_cancelled() {
+            return Err(ProfileError::Transport(Failure {
+                kind: FailureKind::Cancelled,
+                delivery: Delivery::NotAttempted,
+            }));
+        }
+        let key = self
+            .credentials
+            .for_request()
+            .map_err(ProfileError::Credential)?;
+        transport
+            .stream(&self.endpoint, key, request, cancellation, emit)
+            .await
+            .map_err(ProfileError::Transport)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::Timeouts;
+    use std::{io, net::TcpListener};
+
+    #[tokio::test]
+    async fn missing_credential_and_pre_cancel_are_pre_dispatch_refusals() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut profile = ProviderProfile::loopback_http(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            AuthenticationMode::BearerRequired,
+        )
+        .unwrap();
+        let transport = Transport::new(Timeouts::default()).unwrap();
+        let request = serde_json::json!({"model":"fixture","messages":[],"stream":true});
+        let cancel = Cancellation::new();
+        assert_eq!(profile.credential_status(), CredentialStatus::Missing);
+        assert_eq!(
+            profile
+                .stream(&transport, &request, &cancel, |_| panic!("no request"))
+                .await,
+            Err(ProfileError::Credential(CredentialError::MissingBearer))
+        );
+        profile.set_bearer("fixed-synthetic".into()).unwrap();
+        cancel.cancel();
+        assert_eq!(
+            profile
+                .stream(&transport, &request, &cancel, |_| panic!("cancelled"))
+                .await,
+            Err(ProfileError::Transport(Failure {
+                kind: FailureKind::Cancelled,
+                delivery: Delivery::NotAttempted
+            }))
+        );
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        profile.clear_bearer();
+        assert_eq!(profile.credential_status(), CredentialStatus::Missing);
+    }
+
+    #[test]
+    fn replacement_endpoint_is_a_separate_empty_profile() {
+        let mut profile = ProviderProfile::https(
+            "https://fixture.invalid/v1",
+            AuthenticationMode::BearerRequired,
+        )
+        .unwrap();
+        profile.set_bearer("synthetic".into()).unwrap();
+        let replacement = ProviderProfile::https(
+            "https://another.invalid/v1",
+            AuthenticationMode::BearerRequired,
+        )
+        .unwrap();
+        assert_eq!(profile.credential_status(), CredentialStatus::Ready);
+        assert_eq!(replacement.credential_status(), CredentialStatus::Missing);
+    }
+}

@@ -1,48 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use pixh_host::HostProfile;
-use serde::Serialize;
-use std::{fs, io, path::Path};
+mod host;
+use host::NativeHost;
+use pixh_store::HostSnapshot;
 use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
-
-struct NativeHost {
-    _profile: HostProfile,
-}
-
-#[derive(Serialize)]
-struct Capabilities {
-    runtime: bool,
-    teams: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Snapshot {
-    schema: u32,
-    revision: u64,
-    workspaces: Vec<Workspace>,
-    selected_workspace_id: Option<String>,
-    runs: Vec<Run>,
-    capabilities: Capabilities,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Workspace {
-    id: String,
-    workspace_epoch: String,
-    title: String,
-}
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Run {
-    id: String,
-    workspace_id: String,
-    workspace_epoch: String,
-    phase: String,
-    cancel_requested: bool,
-    result_state: String,
-}
 
 fn local_asset_url(url: &tauri::Url) -> bool {
     local_asset_url_for(url, cfg!(windows))
@@ -68,58 +29,76 @@ fn local_asset_url_for(url: &tauri::Url, windows: bool) -> bool {
         && url.query().is_none()
 }
 
-impl NativeHost {
-    fn snapshot(&self) -> Snapshot {
-        // The Rust host acquired a real local profile lock. Durable native
-        // workspace store and runtime are not wired in this build; no records
-        // or capabilities may be fabricated from browser-local prototype data.
-        Snapshot {
-            schema: 1,
-            revision: 0,
-            workspaces: Vec::new(),
-            selected_workspace_id: None,
-            runs: Vec::new(),
-            capabilities: Capabilities {
-                runtime: false,
-                teams: false,
-            },
-        }
-    }
+fn allowed_main(window: &WebviewWindow) -> bool {
+    window.label() == "main" && window.url().is_ok_and(|url| local_asset_url(&url))
 }
 
 #[tauri::command]
-fn get_snapshot(
+async fn get_snapshot(
     window: WebviewWindow,
     host: State<'_, NativeHost>,
-) -> Result<Snapshot, &'static str> {
-    if window.label() != "main" || !window.url().is_ok_and(|url| local_asset_url(&url)) {
+) -> Result<HostSnapshot, &'static str> {
+    if !allowed_main(&window) {
         return Err("native request refused");
     }
-    Ok(host.snapshot())
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.snapshot())
+        .await
+        .map_err(|_| "native journal unavailable")?
 }
 
-fn open_host(app_root: &Path) -> Result<NativeHost, io::Error> {
-    // Only the OS application-local-data resolver supplies this directory.
-    // Ensure its ordinary parent exists; the owned leaf is created and
-    // checked by pixh-host itself, never by recursive public directory creation.
-    let parent = app_root
-        .parent()
-        .ok_or_else(|| io::Error::other("application data root unavailable"))?;
-    fs::create_dir_all(parent)
-        .map_err(|_| io::Error::other("application data parent unavailable"))?;
-    let profile = HostProfile::open(app_root).map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(NativeHost { _profile: profile })
+#[tauri::command]
+async fn queue_run(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+) -> Result<(), &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.queue(&workspace_id, &workspace_epoch, expected_revision)
+    })
+    .await
+    .map_err(|_| "native queue outcome unknown")?
+}
+
+#[tauri::command]
+async fn request_cancel(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    workspace_id: String,
+    workspace_epoch: String,
+    run_id: String,
+    expected_revision: u64,
+) -> Result<(), &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.cancel(&workspace_id, &workspace_epoch, &run_id, expected_revision)
+    })
+    .await
+    .map_err(|_| "native cancellation outcome unknown")?
 }
 
 const BRIDGE: &str = r#"(() => {
     if (window.top !== window) return;
     const bridge = Object.freeze({
         invoke(command, payload) {
-            if (command !== 'get_snapshot' || !payload || Object.keys(payload).length !== 0)
+            const keys = command === 'get_snapshot' ? [] :
+                command === 'queue_run' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'request_cancel' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] : null;
+            if (!keys || !payload || Object.keys(payload).length !== keys.length ||
+                !keys.every(key => Object.hasOwn(payload, key)))
                 return Promise.reject(new Error('native command unavailable'));
             const invoke = window.__TAURI__?.core?.invoke;
             if (typeof invoke !== 'function') return Promise.reject(new Error('native bridge unavailable'));
-            return invoke(command, {});
+            return invoke(command, payload);
         }
     });
     Object.defineProperty(window, 'pixhHost', {value: bridge, writable: false, configurable: false});
@@ -127,10 +106,14 @@ const BRIDGE: &str = r#"(() => {
 
 fn main() {
     let result = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_snapshot])
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            queue_run,
+            request_cancel
+        ])
         .setup(|app| {
             let app_root = app.path().app_local_data_dir()?;
-            let host = open_host(&app_root)?;
+            let host = NativeHost::open(&app_root)?;
             // The lock lives in managed state for the life of the application.
             // No default window exists before this point.
             app.manage(host);

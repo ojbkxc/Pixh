@@ -1,6 +1,6 @@
 {
   "identifier": "pixh-main",
-  "description": "Read native readiness snapshot from PIXH's local workbench only.",
+  "description": "Read native catalog and manage queued local runs from PIXH's local workbench only.",
   "windows": ["main"],
-  "permissions": ["allow-get-snapshot"]
+  "permissions": ["allow-get-snapshot", "allow-queue-run", "allow-request-cancel"]
 }

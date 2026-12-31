@@ -190,10 +190,13 @@ fn auth_header(key: Option<&str>) -> Result<Option<header::HeaderValue>, Failure
     let Some(key) = key else {
         return Ok(None);
     };
-    if key.is_empty() || key.len() > 8192 || key.bytes().any(|b| !matches!(b, 33..=126)) {
+    if !crate::custody::valid_bearer(key) {
         return Err(Failure::before(FailureKind::InvalidCredential));
     }
-    let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
+    // Scrub the temporary owned formatted header; the request's header copy
+    // is still controlled by the HTTP stack, not by credential custody.
+    let formatted = zeroize::Zeroizing::new(format!("Bearer {key}"));
+    let mut value = header::HeaderValue::from_str(&formatted)
         .map_err(|_| Failure::before(FailureKind::InvalidCredential))?;
     value.set_sensitive(true);
     Ok(Some(value))

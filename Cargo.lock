@@ -2431,8 +2431,9 @@ version = "1.0.1"
 name = "pixh-desktop"
 version = "1.0.1"
 dependencies = [
+ "pixh-core",
  "pixh-host",
- "serde",
+ "pixh-store",
  "tauri",
  "tauri-build",
 ]
@@ -2459,6 +2460,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
