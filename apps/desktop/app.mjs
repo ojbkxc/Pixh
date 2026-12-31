@@ -690,7 +690,7 @@ $("export").onclick = () => {
   a.download = "pixh-workspace.json";
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  notify("已生成本地导出文件。");
+  notify(readable ? "已生成浏览器本地记录导出文件（不含原生数据）。" : "已生成当前内存记录导出文件（不含无法读取的原始记录或原生数据）。");
 };
 
 transcriptView=createTranscriptView();

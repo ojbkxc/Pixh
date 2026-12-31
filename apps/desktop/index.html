@@ -136,9 +136,9 @@
           <p class="section-hint">尚未接入可用模型服务。对话仅保存本地记录，不会自动发送请求或生成虚构回复；原生团队队列是单独功能。</p>
         </div>
         <div class="settings-card">
-          <h2>数据</h2>
-          <p class="section-hint">对话和任务保存在当前浏览器本地存储。请勿将这里用作密钥存储。</p>
-          <button id="export" type="button">导出本地工作区 JSON</button>
+          <h2>本地数据</h2>
+          <p id="local-export-scope" class="section-hint">此 JSON 仅含当前浏览器中的对话笔记、手动任务和界面设置，不含原生工作区、原生对话记录、原生任务队列或团队目录。请勿在此保存密钥。</p>
+          <button id="export" type="button" aria-describedby="local-export-scope">导出浏览器本地记录 JSON</button>
         </div>
       </section>
     </main>
