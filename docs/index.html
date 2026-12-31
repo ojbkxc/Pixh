@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Pixh 是独立开源的 AI Agent 桌面工作台，采用 Rust 核心，将对话、工作区与团队协作融为一体。">
+  <title>Pixh · AI Agent 工作台</title>
+  <link rel="icon" type="image/svg+xml" href="assets/pixh-mark.svg">
+  <link rel="stylesheet" href="assets/pixh.css">
+</head>
+<body>
+  <a class="skip" href="#main">跳到主要内容 / Skip to content</a>
+  <header class="top">
+    <a class="brand" href="#main" aria-label="Pixh 首页 / Home"><img src="assets/pixh-wordmark.svg" alt="Pixh" width="112" height="40"></a>
+    <nav aria-label="页面导航 / Navigation">
+      <a href="#workbench">工作台 <span lang="en">Workbench</span></a>
+      <a href="#release">版本 <span lang="en">Releases</span></a>
+      <a class="nav-source" href="https://github.com/ojbkxc/PIXH">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero">
+      <div class="hero-inner">
+        <p class="kicker"><span class="ring" aria-hidden="true"></span> 独立开源 · 首版准备中 <span lang="en">Open source · First release in preparation</span></p>
+        <h1>让想法成为行动<span class="period">。</span></h1>
+        <p class="hero-en" lang="en">From thought to action.</p>
+        <p class="lede">一个属于你的 AI Agent 桌面工作台。将对话、工作区和团队协作放在一起，专注于正在解决的问题。</p>
+        <p class="lede en" lang="en">An independent AI agent workbench for conversations, workspaces and team collaboration, built around a Rust core.</p>
+        <div class="actions">
+          <a class="button primary" href="#release">查看版本计划 <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="https://github.com/ojbkxc/PIXH">查看源码 / Source <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="fine"><span lang="en">v1.0.1</span> · 目标平台 Windows、macOS、Linux · MIT 原创代码</p>
+      </div>
+      <div class="principles" aria-label="设计方向 / Design principles">
+        <div><span class="index">01</span><strong>专注<span lang="en">Focus</span></strong><p>简明的对话式工作空间</p></div>
+        <div><span class="index">02</span><strong>协作<span lang="en">Collaborate</span></strong><p>统筹任务与执行状态</p></div>
+        <div><span class="index">03</span><strong>自主<span lang="en">Own your workflow</span></strong><p>独立实现、开放源码</p></div>
+      </div>
+    </section>
+    <section id="workbench" class="section">
+      <div class="section-head">
+        <p class="eyebrow" lang="en">WORKBENCH / 01</p>
+        <h2>为日常思考，也为持续交付。</h2>
+        <p lang="en">Designed for the conversation, and the work beyond it.</p>
+      </div>
+      <div class="features">
+        <article class="feature">
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M4 5h16v11H9l-5 4zM8 9h8m-8 3h5"/></svg></span>
+          <h3>对话与工作区</h3><p class="feature-en" lang="en">Conversations &amp; workspaces</p>
+          <p>采用简洁的 GPT 风格工作台。原生工作区和本地会话记录以明确的边界管理，不将未执行的模型结果伪装为成功。</p>
+          <p lang="en">A calm, conversation-first workspace with local records and explicit execution state.</p>
+        </article>
+        <article class="feature">
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7.2 8.4l3.6 7.2m5.9-7.2-3.6 7.2M8.5 6h7"/></svg></span>
+          <h3>团队与任务</h3><p class="feature-en" lang="en">Teams &amp; tasks</p>
+          <p>围绕执行状态、分派、取消、审查与持久化设计团队协作核心。产品内完整协作流程仍在持续集成。</p>
+          <p lang="en">A team-oriented execution core with dispatch, cancellation and review. Full workflows are being integrated.</p>
+        </article>
+        <article class="feature">
+          <span class="feature-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 3l8 4v5c0 4-3 7-8 9-5-2-8-5-8-9V7zM9 12l2 2 4-4"/></svg></span>
+          <h3>独立 Rust 核心</h3><p class="feature-en" lang="en">Independent Rust core</p>
+          <p>持久化存储、原生桌面边界、模型传输和插件契约由独立代码实现。必要的第三方依赖采用固定版本并保留署名。</p>
+          <p lang="en">Original Rust components for storage, desktop boundaries, provider transport and plugin contracts, with attributed dependencies.</p>
+        </article>
+      </div>
+    </section>
+    <section id="release" class="section release">
+      <div class="section-head">
+        <p class="eyebrow" lang="en">RELEASES / 02</p>
+        <h2>四个桌面目标，一个独立项目。</h2>
+        <p lang="en">Four desktop targets. One independent project.</p>
+      </div>
+      <div class="release-card">
+        <div class="release-title"><div><span class="status">准备中 / In preparation</span><h3>v1.0.1</h3><p>首个独立版本 · <span lang="en">First independent release</span></p></div><a class="button secondary" href="https://github.com/ojbkxc/PIXH/releases">GitHub Releases <span aria-hidden="true">↗</span></a></div>
+        <ul class="platforms" aria-label="目标平台 / Target platforms">
+          <li><strong>Windows</strong><span>x64 · NSIS</span></li>
+          <li><strong>macOS</strong><span>Intel · DMG</span></li>
+          <li><strong>macOS</strong><span>Apple Silicon · DMG</span></li>
+          <li><strong>Linux</strong><span>x64 · DEB</span></li>
+        </ul>
+        <p class="release-note">以上是计划目标，不代表当前已有公开安装包。正式发布以实际平台验收、最终资产校验及 GitHub Releases 为准。原兼容版继续独立维护。</p>
+        <p class="release-note en" lang="en">These are planned targets, not available downloads. Public assets depend on platform acceptance and final artifact verification. The compatibility edition remains separate.</p>
+      </div>
+    </section>
+  </main>
+  <footer class="bottom">
+    <a class="brand" href="#main" aria-label="Pixh · 返回顶部 / Back to top"><img src="assets/pixh-wordmark.svg" alt="Pixh" width="90" height="32"></a>
+    <p>原创代码 MIT 许可；第三方材料保留各自许可证与署名。<br><span lang="en">Original code: MIT. Third-party material retains its respective licenses and notices.</span></p>
+    <div class="footer-links">
+      <a href="https://github.com/ojbkxc/PIXH">GitHub</a>
+      <a href="https://github.com/ojbkxc/PIXH/blob/main/LICENSE">MIT License</a>
+      <a href="https://github.com/ojbkxc/pi-agent-desktop">兼容版 / Compatibility</a>
+    </div>
+  </footer>
+</body>
+</html>
