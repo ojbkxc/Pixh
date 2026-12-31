@@ -2,7 +2,10 @@
 //! No retry/failover, redirect, automatic proxy or credential logging. Only
 //! admitted HTTPS endpoints (or explicit literal loopback HTTP) may receive
 //! a request. The caller owns endpoint authorization and credential custody.
-use crate::{DecodeError, Decoder, Event};
+use crate::{
+    DecodeError, Decoder, Event,
+    endpoint_admission::{PublicResolver, public_host},
+};
 use reqwest::{Client, Url, header};
 use serde_json::Value;
 use std::{future::Future, io, net::IpAddr, time::Duration};
@@ -54,6 +57,7 @@ pub enum Delivery {
 pub enum FailureKind {
     InvalidConfiguration,
     InvalidEndpoint,
+    DestinationDenied,
     InvalidRequest,
     InvalidCredential,
     ClientInitialization,
@@ -111,7 +115,10 @@ impl Endpoint {
 
     fn parse(input: &str, local: bool) -> Result<Self, Failure> {
         let invalid = || Failure::before(FailureKind::InvalidEndpoint);
-        if input.len() > 4096 {
+        if input.len() > 4096
+            || input.trim() != input
+            || input.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+        {
             return Err(invalid());
         }
         let url = Url::parse(input).map_err(|_| invalid())?;
@@ -121,6 +128,7 @@ impl Endpoint {
             || url.query().is_some()
             || url.fragment().is_some()
             || host.is_empty()
+            || url.port() == Some(0)
         {
             return Err(invalid());
         }
@@ -132,7 +140,7 @@ impl Endpoint {
                     .parse::<IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
         } else {
-            url.scheme() == "https"
+            url.scheme() == "https" && public_host(host)
         };
         if !accepted {
             return Err(invalid());
@@ -211,6 +219,10 @@ pub struct Transport {
 
 impl Transport {
     pub fn new(timeouts: Timeouts) -> Result<Self, Failure> {
+        Self::with_resolver(timeouts, PublicResolver::system())
+    }
+
+    fn with_resolver(timeouts: Timeouts, resolver: PublicResolver) -> Result<Self, Failure> {
         if !timeouts.valid() {
             return Err(Failure::before(FailureKind::InvalidConfiguration));
         }
@@ -239,6 +251,7 @@ impl Transport {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            .dns_resolver(resolver)
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -361,7 +374,7 @@ async fn wait<T>(
         _ = sleep_until(deadline) => Err(Failure::after(FailureKind::OverallTimeout)),
         _ = sleep_until(idle_deadline) => Err(Failure::after(FailureKind::IdleTimeout)),
         result = operation => result.map_err(|e| {
-            let kind = if e.is_connect() && e.is_timeout() {FailureKind::ConnectTimeout} else {FailureKind::Transport};
+            let kind = if e.is_connect() && e.is_timeout() {FailureKind::ConnectTimeout} else if e.is_dns() {FailureKind::DestinationDenied} else {FailureKind::Transport};
             Failure::after(kind)
         }),
     }
@@ -504,6 +517,82 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn public_endpoint_literal_and_raw_url_admission() {
+        for url in [
+            "https://127.0.0.1/v1",
+            "https://2130706433/v1",
+            "https://0x7f000001/v1",
+            "https://0177.0.0.1/v1",
+            "https://169.254.169.254/latest",
+            "https://10.0.0.1/v1",
+            "https://[::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://localhost/v1",
+            "https://name.local/v1",
+            "https://device.home.arpa/v1",
+            " https://fixture.invalid/v1",
+            "https://fixture.invalid/v1\n",
+            "https://fixture.invalid\\v1",
+            "https://fixture.invalid:0/v1",
+        ] {
+            assert!(Endpoint::https(url).is_err(), "unexpected admission");
+        }
+        assert!(Endpoint::https("https://8.8.8.8/v1").is_ok());
+        assert!(Endpoint::https("https://[2606:4700::1111]/v1").is_ok());
+        assert!(Endpoint::https("https://fixture.invalid/custom/v1").is_ok());
+        assert!(Endpoint::loopback_http("http://127.0.0.1:1/v1").is_ok());
+        assert!(Endpoint::loopback_http("http://[::1]:1/v1").is_ok());
+        assert!(Endpoint::loopback_http("http://8.8.8.8/v1").is_err());
+    }
+
+    #[tokio::test]
+    async fn actual_connector_refuses_rebound_loopback_before_tcp() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = Endpoint::https(&format!(
+            "https://fixture.invalid:{}/v1",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let resolver = PublicResolver::fixture(Arc::new(move |host| {
+            assert_eq!(host, "fixture.invalid");
+            seen.fetch_add(1, Ordering::SeqCst);
+            // Test resolver is injected at the connector boundary. Even a
+            // regression can only attempt the controlled loopback listener.
+            Box::pin(async { Ok(vec!["127.0.0.1:0".parse().unwrap()]) })
+        }));
+        let transport = Transport::with_resolver(
+            Timeouts {
+                connect: Duration::from_millis(100),
+                idle: Duration::from_millis(200),
+                overall: Duration::from_secs(1),
+            },
+            resolver,
+        )
+        .unwrap();
+        assert_eq!(
+            transport
+                .stream(
+                    &endpoint,
+                    None,
+                    &request(),
+                    &Cancellation::new(),
+                    |_| panic!("denied endpoint received data")
+                )
+                .await,
+            Err(Failure::after(FailureKind::DestinationDenied))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+    }
+
     #[tokio::test]
     async fn actual_loopback_post_stream_and_eof() {
         let (endpoint, task) = serve(|mut socket| {

@@ -132,6 +132,7 @@ impl LocalOwner {
         self.revoked
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn verify_review(&self, review: &ReviewView) -> Result<(), ManagerError> {
         if self.revoked || std::process::id() != self.pid || review.detail.scope != self.scope {
             return Err(ManagerError::Unauthorized);

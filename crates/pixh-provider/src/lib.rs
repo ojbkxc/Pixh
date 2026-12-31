@@ -553,5 +553,6 @@ mod tests {
 }
 
 mod custody;
+mod endpoint_admission;
 pub mod profile;
 pub mod transport;

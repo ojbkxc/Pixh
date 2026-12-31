@@ -1,0 +1,334 @@
+{
+  "scope": "six-remaining-source-attribution-evidence-strengths-not-legal-clearance",
+  "observedCurrentCommit": "373869ab24c14837f6dbb1872a2b57f480edd3db",
+  "currentLockSha256": "ada058b2fd63d9f3f0a6c61a51ce1e20148913e6945a2f13b8871b4fd71be539",
+  "registryEvidenceBaseLockSha256": "50b41fcec22db416befc62658520893f6a0d9f077328a5a9529a5496209ded31",
+  "registryIdentityCount": 468,
+  "licenseComplianceVerified": false,
+  "packages": [
+    {
+      "package": "field-offset",
+      "version": "0.3.1",
+      "archiveSha256": "d9a4b5f77aec1a80531047f3485d2ca88abd80288cc789e9fcfb2c9e455bda42",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false,
+      "status": "source-declaration-verified-canonical-standard-terms-only",
+      "repository": "https://github.com/Diggsey/rust-field-offset",
+      "commit": "3cecce3db9f99f7eebe742fd6a76f5f623ef5dac",
+      "sourceManifest": {
+        "path": "Cargo.toml.orig",
+        "sha256": "55581bd90ac4b7a458a4ddccf5bcc393606c859549ff2f7aa0c083fe1b33c605",
+        "gitBlobSha1": "6d6942d7d29205391084b43529b50d07768437cc",
+        "bytes": 350
+      },
+      "sourceManifestURL": "https://github.com/Diggsey/rust-field-offset/blob/3cecce3db9f99f7eebe742fd6a76f5f623ef5dac/Cargo.toml",
+      "canonicalTerms": {
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "bytes": 11358,
+        "storage": "archive-inventory-text",
+        "license": "Apache-2.0",
+        "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "scope": "official-standard-terms-not-original-package-notice"
+      },
+      "originalCopyrightNoticeObserved": false,
+      "finalBoundedAttributionCheck": {
+        "officialTag": "0.3.1",
+        "tagCommit": "3cecce3db9f99f7eebe742fd6a76f5f623ef5dac",
+        "tagTreeSha1": "07f03022e6431d480aef276da19f81f9c60a6a36",
+        "archiveNonGeneratedMembers": 7,
+        "matchingTagTreeMembers": 7,
+        "matchedInventorySha256": "9de811c10e58124555eea5b433d7f9652461ad6e2a18353ecb0a04ac8bebf4aa",
+        "completeArchiveRegularMembersExamined": 9,
+        "standaloneOriginalNoticeObserved": false,
+        "originalCopyrightStatementObserved": false,
+        "onlyLicenseDeclarationObserved": "MIT OR Apache-2.0 in Cargo.toml and Cargo.toml.orig",
+        "result": "evidence-absent-stop-no-substitute"
+      }
+    },
+    {
+      "package": "libappindicator-sys",
+      "version": "0.9.0",
+      "archiveSha256": "6e9ec52138abedcc58dc17a7c6c0c00a2bdb4f3427c7f63fa97fd0d859155caf",
+      "declaredLicense": "Apache-2.0 OR MIT",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false,
+      "status": "same-vcs-source-sibling-original-notice-observed",
+      "repository": null,
+      "commit": "eafd1e3682a1247f595410266091e9684021cb6f",
+      "targetPathInVcs": "sys",
+      "targetVcsMetadata": {
+        "path": ".cargo_vcs_info.json",
+        "sha256": "2eb6d78db3efbbb1c498618238bad1377e08f43f12e9ba7e1fb128a8aedfe2c5",
+        "gitBlobSha1": "eb4ead6f3d29e0a9a3b713b6ddd7e0f0510e6b41",
+        "bytes": 97
+      },
+      "targetManifest": {
+        "path": "Cargo.toml.orig",
+        "sha256": "ffa544131659aeeff24cdf56faf7f89e0dcd4e1eb0f6e03b1616436eab4bc815",
+        "gitBlobSha1": "8cc6e196b2eef71bedbc00bf5b51ac2770d21353",
+        "bytes": 356
+      },
+      "sibling": {
+        "package": "libappindicator",
+        "version": "0.9.0",
+        "archiveSha256": "03589b9607c868cc7ae54c0b2a22c8dc03dd41692d48f2d7df73615c6a95dc0a",
+        "pathInVcs": "",
+        "vcsMetadata": {
+          "path": ".cargo_vcs_info.json",
+          "sha256": "415a0343e684487048df8f40b710fd06e06860988d3b379821a574b19108b104",
+          "gitBlobSha1": "ebfb4b9389417438a6bc4e3bbe5e7ba871902c0d",
+          "bytes": 94
+        },
+        "manifest": {
+          "path": "Cargo.toml.orig",
+          "sha256": "0a952bcd72745e1ff4a7d265ffcdae8f688b6882c4fe3f99107f19f0ca0b549a",
+          "gitBlobSha1": "a0ee1ec96913477f51b6ceb12329864d2b7a1d82",
+          "bytes": 410
+        },
+        "directDependencyPath": "sys/",
+        "directDependencyVersionRequirement": "0.9",
+        "originalNotices": [
+          {
+            "originalPath": "LICENSE-APACHE",
+            "bytes": 10847,
+            "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+            "storage": "archive-inventory-text"
+          },
+          {
+            "originalPath": "LICENSE-MIT",
+            "bytes": 1109,
+            "sha256": "eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b",
+            "storage": "archive-inventory-text"
+          }
+        ]
+      },
+      "scope": "same-archive-vcs-commit-direct-path-sibling-license-evidence-not-upstream-tree-proof"
+    },
+    {
+      "package": "selectors",
+      "version": "0.38.0",
+      "archiveSha256": "8adfa1c298912827b8a28b223b3b874357397ae706e6190acd9bf28cee99114d",
+      "declaredLicense": "MPL-2.0",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false,
+      "status": "exact-original-source-license-header-and-linked-official-terms-observed",
+      "repository": "https://github.com/servo/stylo",
+      "commit": "572ecba2d1600e7c3d490586692a209faf703baa",
+      "sourceHeaderFile": {
+        "path": "lib.rs",
+        "sha256": "d54c6e13e9e952dac17d209171df8657e3cae93beaddace4906150cdec8d02e9",
+        "gitBlobSha1": "e60fe5be257f03091569b56a149e7c95ab186bfb",
+        "bytes": 643
+      },
+      "sourceHeaderURL": "https://github.com/servo/stylo/blob/572ecba2d1600e7c3d490586692a209faf703baa/selectors/lib.rs",
+      "sourceHeader": {
+        "sha256": "766674381e88a468d55e07de3596987391cf0e8beebe51baf4fddf11078785b3",
+        "bytes": 206,
+        "storage": "additional-evidence-text",
+        "offsetBytes": 0,
+        "lengthBytes": 206,
+        "scope": "original-archive-and-repository-source-header-only"
+      },
+      "canonicalTerms": {
+        "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+        "bytes": 16726,
+        "storage": "additional-evidence-text",
+        "license": "MPL-2.0",
+        "url": "https://www.mozilla.org/media/MPL/2.0/index.f75d2927d3c1.txt",
+        "scope": "official-standard-terms-referenced-by-original-header-not-complete-package-notice"
+      },
+      "sourceAvailabilityReviewRequired": true
+    },
+    {
+      "package": "selectors",
+      "version": "0.41.0",
+      "archiveSha256": "8322aebea94a6cc288ff884e8a49bdbceef60206c400c6c46d22e62fc4fd91a6",
+      "declaredLicense": "MPL-2.0",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false,
+      "status": "exact-original-source-license-header-and-linked-official-terms-observed",
+      "repository": "https://github.com/servo/stylo",
+      "commit": "34d25f741765a0bdb894f8271852e633299352d8",
+      "sourceHeaderFile": {
+        "path": "lib.rs",
+        "sha256": "d54c6e13e9e952dac17d209171df8657e3cae93beaddace4906150cdec8d02e9",
+        "gitBlobSha1": "e60fe5be257f03091569b56a149e7c95ab186bfb",
+        "bytes": 643
+      },
+      "sourceHeaderURL": "https://github.com/servo/stylo/blob/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs",
+      "sourceHeader": {
+        "sha256": "766674381e88a468d55e07de3596987391cf0e8beebe51baf4fddf11078785b3",
+        "bytes": 206,
+        "storage": "additional-evidence-text",
+        "offsetBytes": 0,
+        "lengthBytes": 206,
+        "scope": "original-archive-and-repository-source-header-only"
+      },
+      "canonicalTerms": {
+        "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+        "bytes": 16726,
+        "storage": "additional-evidence-text",
+        "license": "MPL-2.0",
+        "url": "https://www.mozilla.org/media/MPL/2.0/index.f75d2927d3c1.txt",
+        "scope": "official-standard-terms-referenced-by-original-header-not-complete-package-notice"
+      },
+      "sourceAvailabilityReviewRequired": true
+    },
+    {
+      "package": "winapi-i686-pc-windows-gnu",
+      "version": "0.4.0",
+      "archiveSha256": "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "declaredLicense": "MIT/Apache-2.0",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false,
+      "status": "official-release-tag-payload-exact-source-notices-observed",
+      "repository": "https://github.com/retep998/winapi-rs",
+      "verifiedCorrespondingTag": "0.3.6",
+      "tagCommit": "4ac6c90e4ab92850c78b6103137290fe4ab9d273",
+      "tagCratePath": "i686",
+      "tagTreeSha1": "e01c22513f035b740640fad4153d18357d2bbed8",
+      "matchedArchiveNonManifestMembers": 1389,
+      "matchedArchivePayloadInventorySha256": "37e41780aa751106450eeadbc7feaa0fc13bc764d2c951668156c3f1cba84375",
+      "unmatchedArchiveNonManifestMembers": 0,
+      "archiveOriginalManifest": {
+        "path": "Cargo.toml.orig",
+        "sha256": "5257d6f5283ab052b6af51f578a8c74e14c31deb53a7c6cd9e6fa16135d57eb3",
+        "gitBlobSha1": "24c4997d263e6d25ec4913b602769c0bc4be9b6a",
+        "bytes": 424
+      },
+      "tagManifest": {
+        "path": "i686/Cargo.toml",
+        "sha256": "2b366e86c69e5c0ca208cb244ad2aaf9c97a7f9310b711dd722f8db827b64c9f",
+        "gitBlobSha1": "3e2b1f83b9f93b22dd0cf69e1c7e08ce2ba5846d",
+        "bytes": 463
+      },
+      "manifestDifferenceOnly": "package.include",
+      "archiveInclude": [
+        "src/*",
+        "lib/*",
+        "Cargo.toml",
+        "build.rs"
+      ],
+      "tagInclude": [
+        "/src/*",
+        "/lib/*",
+        "/Cargo.toml",
+        "/LICENSE-MIT",
+        "/LICENSE-APACHE",
+        "/build.rs"
+      ],
+      "sourceHeader": {
+        "sha256": "4c99a9a326760771f64bd03f8b9736908ae9617ce463de5fb7aed69d3848bc84",
+        "bytes": 249,
+        "storage": "additional-evidence-text",
+        "fullSource": {
+          "path": "src/lib.rs",
+          "sha256": "79212a91f610f8a77aa6ed4cc77212c2531eeb35630388bf07323cc328fcca42",
+          "gitBlobSha1": "3b7f827d8f03ed1b991c9f149288bd73569a3177",
+          "bytes": 389
+        },
+        "offsetBytes": 0,
+        "lengthBytes": 249
+      },
+      "repositoryNotices": [
+        {
+          "sha256": "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b",
+          "bytes": 1073,
+          "storage": "archive-inventory-text",
+          "path": "LICENSE-MIT",
+          "gitBlobSha1": "6f1b4c850cd2bd0d165f122c0274afc95e10a851",
+          "url": "https://github.com/retep998/winapi-rs/blob/4ac6c90e4ab92850c78b6103137290fe4ab9d273/LICENSE-MIT"
+        },
+        {
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "bytes": 11357,
+          "storage": "archive-inventory-text",
+          "path": "LICENSE-APACHE",
+          "gitBlobSha1": "8dada3edaf50dbc082c9a125058f25def75e625a",
+          "url": "https://github.com/retep998/winapi-rs/blob/4ac6c90e4ab92850c78b6103137290fe4ab9d273/LICENSE-APACHE"
+        }
+      ],
+      "archiveExactReleaseCommitAsserted": false
+    },
+    {
+      "package": "winapi-x86_64-pc-windows-gnu",
+      "version": "0.4.0",
+      "archiveSha256": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f",
+      "declaredLicense": "MIT/Apache-2.0",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false,
+      "status": "official-release-tag-payload-exact-source-notices-observed",
+      "repository": "https://github.com/retep998/winapi-rs",
+      "verifiedCorrespondingTag": "0.3.6",
+      "tagCommit": "4ac6c90e4ab92850c78b6103137290fe4ab9d273",
+      "tagCratePath": "x86_64",
+      "tagTreeSha1": "2a2e7c417503bdc61a1faad0f1bfddfd05567e09",
+      "matchedArchiveNonManifestMembers": 1418,
+      "matchedArchivePayloadInventorySha256": "12cac9d6c630a70b9878e753f5dd09c80d66a362a89a25102b190db65e4e38ca",
+      "unmatchedArchiveNonManifestMembers": 0,
+      "archiveOriginalManifest": {
+        "path": "Cargo.toml.orig",
+        "sha256": "d158846cdb1259d606bfbeb050e386484cb18f14db41478568114eddb76ec43e",
+        "gitBlobSha1": "fe5a8d0a3eec54cab7b8afe7d81ef8d8c742fd49",
+        "bytes": 428
+      },
+      "tagManifest": {
+        "path": "x86_64/Cargo.toml",
+        "sha256": "bfae0ed252a110efdc81caa66355772db19cf2a3619d591118e7bc271a661d26",
+        "gitBlobSha1": "a5723cf5d9e8f9c59b469d748bf9753307f605ec",
+        "bytes": 467
+      },
+      "manifestDifferenceOnly": "package.include",
+      "archiveInclude": [
+        "src/*",
+        "lib/*",
+        "Cargo.toml",
+        "build.rs"
+      ],
+      "tagInclude": [
+        "/src/*",
+        "/lib/*",
+        "/Cargo.toml",
+        "/LICENSE-MIT",
+        "/LICENSE-APACHE",
+        "/build.rs"
+      ],
+      "sourceHeader": {
+        "sha256": "4c99a9a326760771f64bd03f8b9736908ae9617ce463de5fb7aed69d3848bc84",
+        "bytes": 249,
+        "storage": "additional-evidence-text",
+        "fullSource": {
+          "path": "src/lib.rs",
+          "sha256": "79212a91f610f8a77aa6ed4cc77212c2531eeb35630388bf07323cc328fcca42",
+          "gitBlobSha1": "3b7f827d8f03ed1b991c9f149288bd73569a3177",
+          "bytes": 389
+        },
+        "offsetBytes": 0,
+        "lengthBytes": 249
+      },
+      "repositoryNotices": [
+        {
+          "sha256": "ce7bc3499fee93d5022ef430d5e4201e79a6d9154f3974e42f41349f0569e09b",
+          "bytes": 1073,
+          "storage": "archive-inventory-text",
+          "path": "LICENSE-MIT",
+          "gitBlobSha1": "6f1b4c850cd2bd0d165f122c0274afc95e10a851",
+          "url": "https://github.com/retep998/winapi-rs/blob/4ac6c90e4ab92850c78b6103137290fe4ab9d273/LICENSE-MIT"
+        },
+        {
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "bytes": 11357,
+          "storage": "archive-inventory-text",
+          "path": "LICENSE-APACHE",
+          "gitBlobSha1": "8dada3edaf50dbc082c9a125058f25def75e625a",
+          "url": "https://github.com/retep998/winapi-rs/blob/4ac6c90e4ab92850c78b6103137290fe4ab9d273/LICENSE-APACHE"
+        }
+      ],
+      "archiveExactReleaseCommitAsserted": false
+    }
+  ],
+  "sourceArchiveInventorySha256": "fe272e9a81b07f5528a154e53e33833e1154a1ed5dbdd8682d5a782ce163088d",
+  "sourceRepositorySupplementSha256": "9118e09ae239661c5e9625e1251147e07ffab5633c8fcd1435e1b7b377d7975f",
+  "archiveAbsenceCount": 38
+}
