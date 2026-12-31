@@ -101,4 +101,52 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     await context.close();console.log("PIXH synthetic native workspace CAS PASS",width);
   }
+  // Explicit team catalog synthetic wire; no API, SQLite, or native execution claim.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800},colorScheme:width===390?"dark":"light"});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"1",title:"Team"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:false}},catalog={workspaceId:"1",workspaceEpoch:"1",revision:2,members:[],tasks:[]};
+      const mock={s,catalog,calls:[],fail:false};window.__teamMock=mock;
+      const derive=()=>{for(const t of catalog.tasks){t.blockedBy=t.dependencies.filter(id=>catalog.tasks.find(t=>t.id===id).manualCompletedRevision===null);t.status=t.blockedBy.length?"dependency-blocked":t.assignee===null?"unassigned":t.kind==="human-manual"?"ready-manual":"execution-prerequisites-met"}};
+      window.pixhHost={invoke:async(c,p)=>{
+        mock.calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_team_catalog_capabilities")return {schema:1,workspaceId:"1",workspaceEpoch:"1",revision:s.revision,capabilities:{teamCatalog:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"){if(p.expectedRevision!==s.revision||p.workspaceId!=="1"||p.workspaceEpoch!=="1")throw Error();return structuredClone(catalog)}
+        if(c!=="edit_team_catalog"||p.scope.expectedRevision!==s.revision||p.scope.workspaceEpoch!=="1"||p.scope.workspaceId!=="1")throw Error();
+        const e=p.edit,rev=++s.revision;catalog.revision=rev;
+        if(e.type==="create-member")catalog.members.push({id:String(rev),kind:e.kind,name:e.name,roleLabel:e.roleLabel,configRevision:rev});
+        else if(e.type==="create-task")catalog.tasks.push({id:String(rev),kind:e.kind,title:e.title,description:e.description,assignee:null,assignmentRevision:rev,dependencies:e.dependencies,dependencyRevision:rev,modifiedRevision:rev,manualCompletedRevision:null});
+        else if(e.type==="edit-member"){const m=catalog.members.find(m=>m.id===e.memberId);if(m.configRevision!==e.expectedConfigRevision)throw Error();Object.assign(m,{name:e.name,roleLabel:e.roleLabel,configRevision:rev})}
+        else {const t=catalog.tasks.find(t=>t.id===e.taskId);if(e.type==="assign"){if(e.expectedAssignmentRevision!==t.assignmentRevision)throw Error();Object.assign(t,{assignee:e.memberId,assignmentRevision:rev,modifiedRevision:rev})}
+          else if(e.type==="set-dependencies"){if(e.expectedDependencyRevision!==t.dependencyRevision)throw Error();Object.assign(t,{dependencies:e.dependencies,dependencyRevision:rev,modifiedRevision:rev})}
+          else if(e.type==="edit-task"){if(e.expectedTaskRevision!==t.modifiedRevision)throw Error();Object.assign(t,{title:e.title,description:e.description,modifiedRevision:rev})}else throw Error()}
+        derive();if(mock.fail)throw Error("committed but unconfirmed");
+        return {requestId:String(rev+100),disposition:"committed",snapshot:structuredClone(catalog)};
+      }};
+    });
+    const page=await context.newPage(),errs=[];page.on("pageerror",()=>errs.push("page-error"));await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    assert.equal(await page.locator("#team-catalog").isVisible(),false);assert.deepEqual(await page.evaluate(()=>window.__teamMock.calls.map(x=>x.c)),["get_snapshot"]);
+    await page.evaluate(()=>window.__teamMock.s.capabilities.teamCatalog=true);await page.getByRole("button",{name:"刷新原生状态"}).click();await page.locator("#catalog-refresh").click();
+    const waitRev=async rev=>page.waitForFunction(value=>document.getElementById("catalog-status").textContent===value,"原生目录已核验 · 版本 "+rev);
+    await waitRev(2);await page.locator("#catalog-create-member").focus();await page.keyboard.press("Enter");assert.equal(await page.getByLabel("成员类型").evaluate(e=>document.activeElement===e),true);await page.getByLabel("成员类型").selectOption("agent-seat");await page.getByLabel("成员名称").fill("Dev <img>");await page.getByLabel("角色说明").fill("计划研发");await page.locator("#catalog-save").focus();await page.keyboard.press("Enter");await waitRev(3);
+    assert.equal(await page.locator("#catalog-refresh").evaluate(e=>document.activeElement===e),true);assert.equal(await page.locator("#team-catalog img").count(),0);
+    await page.locator("#catalog-member-edit-3").click();await page.getByLabel("角色说明").fill("研发计划");await page.locator("#catalog-save").click();await waitRev(4);
+    await page.locator("#catalog-create-task").click();await page.getByLabel("任务类型").selectOption("planned-execution");await page.getByLabel("任务标题").fill("Build");await page.getByLabel("任务描述（最多 1000 UTF-8 字节）").fill("Actual catalog");await page.locator("#catalog-save").click();await waitRev(5);
+    await page.locator("#catalog-assign-5").click();await page.getByLabel("负责人",{exact:true}).selectOption("3");await page.locator("#catalog-save").click();await waitRev(6);
+    await page.getByText("计划执行任务 · 执行条件已满足（未启动）",{exact:true}).waitFor();
+    await page.locator("#catalog-create-task").click();await page.getByLabel("任务标题").fill("Review manually");await page.getByRole("checkbox",{name:"Build · #5",exact:true}).check();await page.locator("#catalog-save").click();await waitRev(7);
+    await page.getByText("人工任务 · 等待依赖",{exact:true}).waitFor();
+    await page.locator("#catalog-set-dependencies-5").click();await page.getByRole("checkbox",{name:"Review manually · #7",exact:true}).check();assert.equal(await page.locator("#catalog-save").isDisabled(),true);await page.locator("#catalog-cancel").click();
+    await page.locator("#catalog-set-dependencies-7").click();await page.getByRole("checkbox",{name:"Build · #5",exact:true}).uncheck();await page.locator("#catalog-save").click();await waitRev(8);
+    await page.locator("#catalog-edit-task-7").click();await page.getByLabel("任务标题").fill("Unknown outcome");await page.evaluate(()=>window.__teamMock.fail=true);await page.locator("#catalog-save").click();await page.getByText("保存团队目录结果未确认，不自动重试。",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("任务标题").inputValue(),"Unknown outcome");assert.equal(await page.locator("#catalog-save").isDisabled(),true);
+    await page.locator("#catalog-refresh").click();await page.locator("#catalog-reconcile").waitFor();await page.locator("#catalog-reconcile").click();await waitRev(9);
+    const writes=await page.evaluate(()=>window.__teamMock.calls.filter(x=>x.c==="edit_team_catalog"));
+    assert.deepEqual(writes.map(x=>[x.p.scope.expectedRevision,x.p.edit.type]),[[2,"create-member"],[3,"edit-member"],[4,"create-task"],[5,"assign"],[6,"create-task"],[7,"set-dependencies"],[8,"edit-task"]]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.equal(await page.evaluate(()=>window.__teamMock.s.runs.length),0);await context.close();
+    console.log("PIXH synthetic native team catalog PASS (not native execution)",width);
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

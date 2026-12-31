@@ -2,8 +2,8 @@
  * @typedef {"queued"|"dispatch-uncertain"|"running"|"stopping"|"closed"} Phase
  * @typedef {"none"|"unreviewed"|"accepted"|"rejected"} ResultState
  * @typedef {{id:string,workspaceId:string,workspaceEpoch:string,phase:Phase,cancelRequested:boolean,resultState:ResultState}} Run
- * @typedef {{schema:1,revision:number,workspaces:Array<{id:string,workspaceEpoch:string,title:string}>,selectedWorkspaceId:string|null,runs:Run[],capabilities:{runtime:boolean,teams:boolean,workspaces?:boolean,transcript?:boolean}}} HostSnapshot
- * @typedef {{invoke:(command:"get_snapshot"|"queue_run"|"request_cancel"|"create_workspace"|"select_workspace"|"read_transcript"|"append_user_message",payload:object)=>Promise<unknown>}} NativeBridge
+ * @typedef {{schema:1,revision:number,workspaces:Array<{id:string,workspaceEpoch:string,title:string}>,selectedWorkspaceId:string|null,runs:Run[],capabilities:{runtime:boolean,teams:boolean,workspaces?:boolean,transcript?:boolean,teamCatalog?:boolean}}} HostSnapshot
+ * @typedef {{invoke:(command:"get_snapshot"|"queue_run"|"request_cancel"|"create_workspace"|"select_workspace"|"read_transcript"|"append_user_message"|"get_team_catalog_capabilities"|"read_team_catalog"|"edit_team_catalog",payload:object)=>Promise<unknown>}} NativeBridge
  */
 const record=x=>x!==null&&typeof x==="object"&&!Array.isArray(x);
 const u64=x=>typeof x==="string"&&/^(0|[1-9][0-9]{0,19})$/.test(x)&&BigInt(x)<=18446744073709551615n;
@@ -12,13 +12,13 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean"))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean"))invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{})}};
 }
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
 export function workspaceTitle(value){
@@ -68,6 +68,94 @@ export function validateTranscriptReceipt(receipt,s){
     !validId(receipt.messageId)||!validRevision(receipt.revision)||receipt.revision!==s.revision+1)throw Error("invalid transcript receipt");
   return {workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,messageId:receipt.messageId,revision:receipt.revision};
 }
+// Stage A only: durable catalog, never an execution/review capability.
+export function teamCatalogScope(s){
+  if(s?.capabilities?.teamCatalog!==true)return null;
+  const w=s.workspaces.find(x=>x.id===s.selectedWorkspaceId);
+  return w?{workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,expectedRevision:s.revision}:null;
+}
+const teamError=()=>{throw Error("invalid native team catalog")};
+export function teamLabel(value,max){
+  if(typeof value!=="string")teamError();
+  const text=value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,"");
+  if(!text||text.length>max||/\p{Cc}/u.test(text)||/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text))teamError();
+  return text;
+}
+export function teamDescription(value){
+  if(typeof value!=="string"||value.includes("\0")||transcriptTextBytes(value)>1000||/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value))teamError();
+  return value;
+}
+function teamScopeMatch(value,scope,rev=scope.expectedRevision){
+  return record(value)&&value.workspaceId===scope.workspaceId&&value.workspaceEpoch===scope.workspaceEpoch&&value.revision===rev;
+}
+export function validateTeamCapabilities(value,scope){
+  if(!scope||!teamScopeMatch(value,scope)||value.schema!==1||!record(value.capabilities)||value.capabilities.teamCatalog!==true||value.capabilities.teamExecution!==false||value.capabilities.teamReview!==false)teamError();
+}
+export function validateTeamCatalog(value,scope,rev=scope.expectedRevision){
+  if(!teamScopeMatch(value,scope,rev)||!validRevision(rev)||!Array.isArray(value.members)||value.members.length>128||!Array.isArray(value.tasks)||value.tasks.length>1024)teamError();
+  const version=x=>validRevision(x)&&x>0&&x<=rev;
+  const ids=new Set(),members=new Map(),tasks=new Map();
+  function identity(x){if(!record(x)||!validId(x.id)||ids.has(x.id))teamError();ids.add(x.id)}
+  for(const m of value.members){
+    identity(m);if(!["human","agent-seat"].includes(m.kind)||teamLabel(m.name,80)!==m.name||teamLabel(m.roleLabel,80)!==m.roleLabel||!version(m.configRevision))teamError();
+    members.set(m.id,{id:m.id,kind:m.kind,name:m.name,roleLabel:m.roleLabel,configRevision:m.configRevision});
+  }
+  function dependencyIds(xs){if(!Array.isArray(xs)||xs.length>64||xs.some(x=>!validId(x))||new Set(xs).size!==xs.length)teamError();return [...xs]}
+  for(const t of value.tasks){
+    identity(t);if(!["human-manual","planned-execution"].includes(t.kind)||teamLabel(t.title,160)!==t.title||!version(t.assignmentRevision)||!version(t.dependencyRevision)||!version(t.modifiedRevision)||t.assignmentRevision>t.modifiedRevision||t.dependencyRevision>t.modifiedRevision||
+      (t.manualCompletedRevision!==null&&(!version(t.manualCompletedRevision)||t.manualCompletedRevision!==t.modifiedRevision||t.kind!=="human-manual")))teamError();
+    teamDescription(t.description);
+    if(t.assignee!==null&&(!members.has(t.assignee)||members.get(t.assignee).kind!==(t.kind==="human-manual"?"human":"agent-seat")))teamError();
+    const dependencies=dependencyIds(t.dependencies),blockedBy=dependencyIds(t.blockedBy);
+    tasks.set(t.id,{id:t.id,kind:t.kind,title:t.title,description:t.description,assignee:t.assignee,assignmentRevision:t.assignmentRevision,dependencies,dependencyRevision:t.dependencyRevision,modifiedRevision:t.modifiedRevision,manualCompletedRevision:t.manualCompletedRevision,status:t.status,blockedBy});
+  }
+  for(const t of tasks.values()){
+    if(t.dependencies.some(id=>id===t.id||!tasks.has(id)))teamError();
+    const blocked=t.dependencies.filter(id=>tasks.get(id).manualCompletedRevision===null);
+    const status=t.manualCompletedRevision!==null?"manual-completed":blocked.length?"dependency-blocked":t.assignee===null?"unassigned":t.kind==="human-manual"?"ready-manual":"execution-prerequisites-met";
+    if(t.status!==status||JSON.stringify(t.blockedBy)!==JSON.stringify(blocked)||(t.manualCompletedRevision!==null&&(t.assignee===null||blocked.length)))teamError();
+  }
+  // Bounded iterative graph validation, no recursive renderer stack growth.
+  const degrees=new Map(),dependents=new Map(),ready=[];
+  for(const t of tasks.values()){degrees.set(t.id,t.dependencies.length);if(!t.dependencies.length)ready.push(t.id);for(const d of t.dependencies){if(!dependents.has(d))dependents.set(d,[]);dependents.get(d).push(t.id)}}
+  for(let i=0;i<ready.length;i++)for(const d of dependents.get(ready[i])??[]){degrees.set(d,degrees.get(d)-1);if(degrees.get(d)===0)ready.push(d)}
+  if(ready.length!==tasks.size)teamError();
+  return {workspaceId:scope.workspaceId,workspaceEpoch:scope.workspaceEpoch,revision:rev,members:[...members.values()],tasks:[...tasks.values()]};
+}
+export function teamEditPayload(edit,catalog){
+  const {type}=edit;
+  const member=catalog.members.find(m=>m.id===edit.memberId),task=catalog.tasks.find(t=>t.id===edit.taskId);
+  const deps=()=>{if(!Array.isArray(edit.dependencies)||edit.dependencies.length>64||new Set(edit.dependencies).size!==edit.dependencies.length||edit.dependencies.some(d=>d===task?.id||!catalog.tasks.some(t=>t.id===d)))teamError();return [...edit.dependencies].sort((a,b)=>BigInt(a)<BigInt(b)?-1:BigInt(a)>BigInt(b)?1:0)};
+  if(type==="create-member"&&["human","agent-seat"].includes(edit.kind))return {type,kind:edit.kind,name:teamLabel(edit.name,80),roleLabel:teamLabel(edit.roleLabel,80)};
+  if(type==="edit-member"&&member)return {type,memberId:member.id,expectedConfigRevision:member.configRevision,name:teamLabel(edit.name,80),roleLabel:teamLabel(edit.roleLabel,80)};
+  if(type==="create-task"&&["human-manual","planned-execution"].includes(edit.kind))return {type,kind:edit.kind,title:teamLabel(edit.title,160),description:teamDescription(edit.description),dependencies:deps()};
+  if(!task||task.manualCompletedRevision!==null)teamError();
+  if(type==="edit-task")return {type,taskId:task.id,expectedTaskRevision:task.modifiedRevision,title:teamLabel(edit.title,160),description:teamDescription(edit.description)};
+  if(type==="assign"&&(edit.memberId===null||member?.kind===(task.kind==="human-manual"?"human":"agent-seat")))return {type,taskId:task.id,expectedAssignmentRevision:task.assignmentRevision,memberId:edit.memberId};
+  if(type==="set-dependencies"){
+    const dependencies=deps(),seen=new Set(),pending=[...dependencies];
+    while(pending.length){const id=pending.pop();if(id===task.id)teamError();if(seen.has(id))continue;seen.add(id);pending.push(...catalog.tasks.find(t=>t.id===id).dependencies)}
+    return {type,taskId:task.id,expectedDependencyRevision:task.dependencyRevision,dependencies};
+  }
+  teamError();
+}
+export function validateTeamReceipt(receipt,scope,previous,edit){
+  if(!record(receipt)||!validId(receipt.requestId)||!["committed","no-change"].includes(receipt.disposition))teamError();
+  const rev=scope.expectedRevision+(receipt.disposition==="committed"?1:0),next=validateTeamCatalog(receipt.snapshot,scope,rev);
+  if(receipt.disposition==="no-change"&&JSON.stringify(previous)!==JSON.stringify(next))teamError();
+  const member=next.members.find(m=>m.id===edit.memberId),task=next.tasks.find(t=>t.id===edit.taskId);
+  const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const matched={
+    "create-member":()=>receipt.disposition==="committed"&&next.members.length===previous.members.length+1&&next.members.some(m=>m.id===String(rev)&&m.kind===edit.kind&&m.name===edit.name&&m.roleLabel===edit.roleLabel&&m.configRevision===rev),
+    "edit-member":()=>member?.name===edit.name&&member.roleLabel===edit.roleLabel,
+    "create-task":()=>receipt.disposition==="committed"&&next.tasks.length===previous.tasks.length+1&&next.tasks.some(t=>t.id===String(rev)&&t.kind===edit.kind&&t.title===edit.title&&t.description===edit.description&&equal(t.dependencies,edit.dependencies)),
+    "edit-task":()=>task?.title===edit.title&&task.description===edit.description,
+    "assign":()=>task?.assignee===edit.memberId,
+    "set-dependencies":()=>!!task&&equal(task.dependencies,edit.dependencies)
+  }[edit.type];
+  if(!matched?.())teamError();
+  return {requestId:receipt.requestId,disposition:receipt.disposition,snapshot:next};
+}
 /** Construct adapter only for a genuine injected native bridge. Never substitute a local fake. */
 export function createBridge(host){
   if(!host||typeof host.invoke!=="function")return null;
@@ -83,6 +171,17 @@ export function createBridge(host){
   }
   return {
     snapshot,
+    async readTeamCatalog(s){
+      s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope)teamError();
+      validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope);
+      return validateTeamCatalog(await invoke("read_team_catalog",scope),scope);
+    },
+    async editTeamCatalog(s,view,edit){
+      s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope)teamError();
+      const known=validateTeamCatalog(view,scope),payload=teamEditPayload(edit,known);
+      validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope);
+      return validateTeamReceipt(await invoke("edit_team_catalog",{scope,edit:payload}),scope,known,payload);
+    },
     async readTranscript(s,after=0,limit=100,prior=[]){
       s=validateSnapshot(s);const scope=transcriptScope(s);
       if(!scope||!validRevision(after)||after>s.revision||!Number.isInteger(limit)||limit<1||limit>100||(prior.at(-1)?.revision??0)!==after)throw Error("transcript page unavailable");

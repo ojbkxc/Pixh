@@ -119,6 +119,15 @@ impl ApprovedRun {
     }
 }
 
+#[cfg(feature = "native-worker")]
+#[derive(Clone, Copy)]
+struct ConsentDraft {
+    scope: TranscriptScope,
+    user_message: RequestId,
+    revision: u64,
+    profile: ProfileVersion,
+}
+
 /// Borrow the *same* immutable registry, actor and transport for preparation,
 /// admission, execution and exact result commit. No cross-restart reconstruction.
 pub struct RuntimeOwner<'a> {
@@ -139,7 +148,12 @@ impl<'a> RuntimeOwner<'a> {
         }
     }
 
-    fn messages(&self, approved: &ApprovedRun) -> Result<Vec<Value>, RuntimeError> {
+    fn messages(
+        &self,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        expected_revision: u64,
+    ) -> Result<Vec<Value>, RuntimeError> {
         let mut cursor = 0u64;
         let mut count = 0usize;
         let mut bytes = 0usize;
@@ -147,14 +161,14 @@ impl<'a> RuntimeOwner<'a> {
         let mut tail = None;
         loop {
             let page = self.actor.read_transcript(TranscriptRead {
-                scope: approved.scope,
-                expected_revision: approved.expected_revision,
+                scope,
+                expected_revision,
                 after_revision: cursor,
                 limit: MAX_TRANSCRIPT_PAGE,
             })?;
-            if page.workspace_id != approved.scope.workspace.get().to_string()
-                || page.workspace_epoch != approved.scope.epoch.get().to_string()
-                || page.revision != approved.expected_revision
+            if page.workspace_id != scope.workspace.get().to_string()
+                || page.workspace_epoch != scope.epoch.get().to_string()
+                || page.revision != expected_revision
             {
                 return Err(RuntimeError::BindingMismatch);
             }
@@ -183,7 +197,7 @@ impl<'a> RuntimeOwner<'a> {
                 None => break,
             }
         }
-        if tail != Some((approved.user_message.get().to_string(), "user")) {
+        if tail != Some((user_message.get().to_string(), "user")) {
             return Err(RuntimeError::BindingMismatch);
         }
         Ok(messages)
@@ -211,7 +225,11 @@ impl<'a> RuntimeOwner<'a> {
         if profile.credential_status == CredentialStatus::Missing {
             return Err(RuntimeError::CredentialMissing);
         }
-        let messages = self.messages(&approved)?;
+        let messages = self.messages(
+            approved.scope,
+            approved.user_message,
+            approved.expected_revision,
+        )?;
         let request =
             json!({"model":profile.model.as_str(),"messages":messages,"stream":true,"n":1});
         let prepared = self.registry.prepare_execution(
@@ -226,33 +244,57 @@ impl<'a> RuntimeOwner<'a> {
         {
             return Err(RuntimeError::BindingMismatch);
         }
-        let request_sha256 = prepared.request_sha256();
-        let selection = ModelSelection {
-            profile_id: profile.version.id().get(),
-            profile_revision: profile.version.revision(),
-            model: profile.model.as_str().to_owned(),
-            context_sha256: context.sha256,
-        };
-        let receipt = self.actor.admit_model_run(
-            approved.expected_revision,
+        self.admit_prepared(
             approved.scope,
             approved.user_message,
+            approved.expected_revision,
+            context.sha256,
+            profile.version,
+            prepared,
+        )
+    }
+
+    fn admit_prepared(
+        &self,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        expected_revision: u64,
+        context_sha256: [u8; 32],
+        profile_version: ProfileVersion,
+        prepared: PreparedExecution,
+    ) -> Result<ActiveRun<'_>, RuntimeError> {
+        if prepared.profile_version() != profile_version
+            || prepared.context_sha256() != context_sha256
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let request_sha256 = prepared.request_sha256();
+        let selection = ModelSelection {
+            profile_id: profile_version.id().get(),
+            profile_revision: profile_version.revision(),
+            model: prepared.model().as_str().to_owned(),
+            context_sha256,
+        };
+        let receipt = self.actor.admit_model_run(
+            expected_revision,
+            scope,
+            user_message,
             selection.clone(),
         )?;
         let Some(Intent::Launch { key, fence }) = receipt.intent else {
             return Err(RuntimeError::BindingMismatch);
         };
         if receipt.disposition != Disposition::Committed
-            || key.workspace != approved.scope.workspace
-            || key.epoch != approved.scope.epoch
-            || receipt.revision != approved.expected_revision + 1
+            || key.workspace != scope.workspace
+            || key.epoch != scope.epoch
+            || receipt.revision != expected_revision + 1
         {
             return Err(RuntimeError::BindingMismatch);
         }
         let binding = ModelBinding {
             key,
-            user_message: approved.user_message,
-            authorized_revision: approved.expected_revision,
+            user_message,
+            authorized_revision: expected_revision,
             selection,
         };
         let status = self.binding_at(&binding, receipt.revision)?;
@@ -267,6 +309,112 @@ impl<'a> RuntimeOwner<'a> {
             gate: Arc::new(Mutex::new(Gate::Ready)),
             cancellation: Cancellation::new(),
         })
+    }
+
+    /// Only the worker calls this before showing an actual native consent
+    /// prompt. The selected durable workspace and exact pinned revision are
+    /// checked again on confirmation, independently of the renderer.
+    #[cfg(feature = "native-worker")]
+    fn selected_context(
+        &self,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        revision: u64,
+    ) -> Result<[u8; 32], RuntimeError> {
+        let snapshot = self.actor.snapshot()?;
+        let workspace = scope.workspace.get().to_string();
+        let epoch = scope.epoch.get().to_string();
+        if !snapshot.capabilities.runtime
+            || snapshot.revision != revision
+            || snapshot.selected_workspace_id.as_deref() != Some(&workspace)
+            || !snapshot
+                .workspaces
+                .iter()
+                .any(|row| row.id == workspace && row.workspace_epoch == epoch)
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let context = self
+            .actor
+            .read_model_context(scope, user_message, revision)?;
+        if context.scope != scope
+            || context.user_message != user_message
+            || context.revision != revision
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        Ok(context.sha256)
+    }
+
+    #[cfg(feature = "native-worker")]
+    fn prepare_consent(
+        &self,
+        draft: ConsentDraft,
+    ) -> Result<
+        (
+            [u8; 32],
+            pixh_provider::registry::execution::DispatchConsentChallenge,
+        ),
+        RuntimeError,
+    > {
+        let ConsentDraft {
+            scope,
+            user_message,
+            revision,
+            profile: version,
+        } = draft;
+        let context_sha256 = self.selected_context(scope, user_message, revision)?;
+        let profile = self.registry.summary(version.id())?;
+        if profile.version != version {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        if profile.credential_status == CredentialStatus::Missing {
+            return Err(RuntimeError::CredentialMissing);
+        }
+        let messages = self.messages(scope, user_message, revision)?;
+        let request =
+            json!({"model":profile.model.as_str(),"messages":messages,"stream":true,"n":1});
+        let challenge = self.registry.dispatch_consent_challenge(
+            version,
+            context_sha256,
+            profile.model,
+            request,
+        )?;
+        Ok((context_sha256, challenge))
+    }
+
+    #[cfg(feature = "native-worker")]
+    fn admit_consent(
+        &self,
+        draft: ConsentDraft,
+        context_sha256: [u8; 32],
+        request_sha256: [u8; 32],
+        challenge: pixh_provider::registry::execution::DispatchConsentChallenge,
+        deadline: tokio::time::Instant,
+    ) -> Result<ActiveRun<'_>, RuntimeError> {
+        let ConsentDraft {
+            scope,
+            user_message,
+            revision,
+            profile: version,
+        } = draft;
+        if self.selected_context(scope, user_message, revision)? != context_sha256 {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        // Same registry instance checks the exact challenge again. This
+        // private path never accepts independently constructed PreparedExecution.
+        let prepared = self.registry.confirm_dispatch_by_host(challenge)?;
+        if prepared.request_sha256() != request_sha256 || tokio::time::Instant::now() >= deadline {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        self.admit_prepared(
+            scope,
+            user_message,
+            revision,
+            context_sha256,
+            version,
+            prepared,
+        )
     }
 
     fn binding_at(

@@ -94,6 +94,14 @@
         <div id="native-teams" tabindex="-1" role="region" aria-label="原生团队运行">
           <p>尚未连接 Rust 服务。</p>
         </div>
+        <div id="team-catalog" hidden role="region" aria-labelledby="team-catalog-heading">
+          <div class="catalog-toolbar"><h2 id="team-catalog-heading">原生团队目录</h2><button id="catalog-refresh" type="button">读取团队目录</button></div>
+          <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；当前不提供执行、审核或手工完成提交。</p>
+          <p id="catalog-status" role="status" aria-live="polite"></p>
+          <div id="catalog-board"></div>
+          <div id="catalog-editor" tabindex="-1"></div>
+          <button id="catalog-reconcile" type="button" hidden>已人工核对，关闭待确认编辑（不重发）</button>
+        </div>
         <h2>本地手动任务看板</h2>
         <p class="section-hint">在本地记录任务与状态；不会自动启动智能体。</p>
         <form id="task-form">

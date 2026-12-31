@@ -2,10 +2,14 @@
 //! No Tauri/IPC registration, autostart, provider setup, credential import,
 //! profile migration, or reconstruction of an old execution. Native host must
 //! authorize each ConfirmedRun; this type is not renderer-deserializable.
-use super::{ApprovedRun, RunCompletion, RuntimeError, RuntimeOwner};
+use super::{ApprovedRun, ConsentDraft, RunCompletion, RuntimeError, RuntimeOwner};
 use pixh_core::RunKey;
 use pixh_provider::{
-    registry::{Operation, ProfileSummary, ProfileVersion, ProviderRegistry},
+    profile::CredentialStatus,
+    registry::{
+        Operation, ProfileSummary, ProfileVersion, ProviderRegistry,
+        execution::DispatchConsentChallenge,
+    },
     transport::{Timeouts, Transport},
 };
 use pixh_store::{CatalogActor, CommitReceipt, RequestId, StoreError, TranscriptScope};
@@ -22,6 +26,7 @@ use tokio::sync::{mpsc, watch};
 
 const MAILBOX: usize = 16;
 const ACK_WAIT: Duration = Duration::from_secs(30);
+const CONSENT_TTL: Duration = Duration::from_secs(90);
 // First isolated native worker contract. Later product activation must
 // explicitly review longer wall limits and shutdown policy.
 const MAX_WORKER_WALL: Duration = Duration::from_secs(30);
@@ -33,6 +38,7 @@ pub enum WorkerError {
     RuntimeDisabled,
     InvalidTimeout,
     WrongWorker,
+    ConsentInactive,
     Busy,
     Inactive,
     QueueFull,
@@ -49,6 +55,7 @@ impl std::fmt::Display for WorkerError {
             Self::RuntimeDisabled => "native model runtime disabled",
             Self::InvalidTimeout => "worker wall bound refused",
             Self::WrongWorker => "authorization belongs to another runtime worker",
+            Self::ConsentInactive => "native consent expired or is no longer pending",
             Self::Busy => "native model worker busy",
             Self::Inactive => "no matching owned active execution",
             Self::QueueFull => "worker mailbox full; not admitted",
@@ -71,6 +78,72 @@ pub struct ConfirmedRun {
     expected_revision: u64,
     context_sha256: [u8; 32],
     profile: ProfileVersion,
+}
+
+/// Private native decision authority. No public construction, cloning,
+/// serialization, Debug or renderer token. Pointer equality binds each exact
+/// pending prompt to its worker and slot without exposing numeric handles.
+struct ConsentIdentity {
+    worker: Arc<()>,
+    slot: Arc<()>,
+}
+
+/// Native-only plain display data. Never send this view to renderer IPC or
+/// logs; even a canonical URL path may contain private routing details.
+pub struct NativeConsentDisplay {
+    pub scope: TranscriptScope,
+    pub user_message: RequestId,
+    pub revision: u64,
+    pub profile: ProfileVersion,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub model: String,
+    pub context_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+    pub message_count: usize,
+    pub content_bytes: usize,
+    pub credential_status: CredentialStatus,
+}
+
+/// Native host retains this move-only object during an actual trusted OS
+/// prompt. Only affirmative human approval may consume it via approve.
+pub struct NativeConsentPrompt {
+    identity: ConsentIdentity,
+    display: NativeConsentDisplay,
+}
+impl NativeConsentPrompt {
+    pub fn display(&self) -> &NativeConsentDisplay {
+        &self.display
+    }
+}
+
+struct PendingConsent {
+    slot: Arc<()>,
+    deadline: tokio::time::Instant,
+    draft: ConsentDraft,
+    context_sha256: [u8; 32],
+    request_sha256: [u8; 32],
+    challenge: DispatchConsentChallenge,
+}
+fn take_pending(
+    pending: &mut Option<PendingConsent>,
+    worker: &Arc<()>,
+    identity: ConsentIdentity,
+) -> Result<PendingConsent, WorkerError> {
+    if !Arc::ptr_eq(worker, &identity.worker) {
+        return Err(WorkerError::WrongWorker);
+    }
+    let current = pending.as_ref().ok_or(WorkerError::ConsentInactive)?;
+    if !Arc::ptr_eq(&current.slot, &identity.slot) {
+        return Err(WorkerError::ConsentInactive);
+    }
+    let current = pending.take().ok_or(WorkerError::ConsentInactive)?;
+    if tokio::time::Instant::now() >= current.deadline {
+        return Err(WorkerError::ConsentInactive);
+    }
+    Ok(current)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,13 +173,22 @@ impl RunTicket {
 type Reply<T> = sync::SyncSender<Result<T, WorkerError>>;
 enum Message {
     Start(ConfirmedRun, Reply<RunTicket>),
+    Preview(ConsentDraft, Reply<NativeConsentPrompt>),
+    Approve(ConsentIdentity, Reply<RunTicket>),
+    Dismiss(ConsentIdentity, Reply<()>),
     Cancel(RunKey, u64, Reply<CommitReceipt>),
     Profiles(Reply<Vec<ProfileSummary>>),
 }
 impl Message {
     fn closed(self) {
         match self {
-            Self::Start(_, reply) => {
+            Self::Start(_, reply) | Self::Approve(_, reply) => {
+                let _ = reply.send(Err(WorkerError::Closed));
+            }
+            Self::Preview(_, reply) => {
+                let _ = reply.send(Err(WorkerError::Closed));
+            }
+            Self::Dismiss(_, reply) => {
                 let _ = reply.send(Err(WorkerError::Closed));
             }
             Self::Cancel(_, _, reply) => {
@@ -162,6 +244,42 @@ impl NativeRuntimeHandle {
         rx.recv_timeout(ACK_WAIT)
             .map_err(|_| WorkerError::OutcomeUnknown)?
     }
+    /// Prepare an actual native dialog from a selected, pinned durable
+    /// workspace and configured profile. No external request or admission.
+    /// The caller is trusted native code, not a renderer command.
+    pub fn preview_consent(
+        &self,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        expected_revision: u64,
+        profile: ProfileVersion,
+    ) -> Result<NativeConsentPrompt, WorkerError> {
+        self.call(|reply| {
+            Message::Preview(
+                ConsentDraft {
+                    scope,
+                    user_message,
+                    revision: expected_revision,
+                    profile,
+                },
+                reply,
+            )
+        })
+    }
+    /// Trusted native caller invokes ONLY following an affirmative actual OS
+    /// dialog. Never expose to renderer IPC. One pending slot is consumed
+    /// whether revalidation/admission succeeds or not.
+    pub fn approve_consent_by_host(
+        &self,
+        prompt: NativeConsentPrompt,
+    ) -> Result<RunTicket, WorkerError> {
+        self.call(|reply| Message::Approve(prompt.identity, reply))
+    }
+    /// Negative decision clears matching pending slot without admission.
+    /// If prompt is dropped or unreachable, the worker expires it.
+    pub fn dismiss_consent(&self, prompt: NativeConsentPrompt) -> Result<(), WorkerError> {
+        self.call(|reply| Message::Dismiss(prompt.identity, reply))
+    }
     pub fn start_run(&self, approved: ConfirmedRun) -> Result<RunTicket, WorkerError> {
         self.call(|reply| Message::Start(approved, reply))
     }
@@ -192,6 +310,15 @@ impl NativeRuntimeWorker {
         actor: Arc<CatalogActor>,
         registry: ProviderRegistry,
         timeouts: Timeouts,
+    ) -> Result<Self, WorkerError> {
+        Self::start_inner(actor, registry, timeouts, CONSENT_TTL)
+    }
+
+    fn start_inner(
+        actor: Arc<CatalogActor>,
+        registry: ProviderRegistry,
+        timeouts: Timeouts,
+        consent_ttl: Duration,
     ) -> Result<Self, WorkerError> {
         if !actor
             .snapshot()
@@ -236,6 +363,7 @@ impl NativeRuntimeWorker {
                         worker_identity,
                         receiver,
                         stop_rx,
+                        consent_ttl,
                     )
                     .await;
                 });
@@ -300,22 +428,127 @@ async fn run_worker(
     identity: Arc<()>,
     mut receiver: mpsc::Receiver<Message>,
     mut stop: watch::Receiver<bool>,
+    consent_ttl: Duration,
 ) {
+    let mut pending: Option<PendingConsent> = None;
     loop {
         if *stop.borrow() {
             break;
         }
+        let expires = pending.as_ref().map(|p| p.deadline);
         let message = tokio::select! {
             biased;
             _=stop.changed()=>break,
+            _=async { if let Some(expires)=expires {tokio::time::sleep_until(expires).await} }, if expires.is_some()=>{
+                pending=None;
+                continue;
+            },
             message=receiver.recv()=>match message{Some(message)=>message,None=>break},
         };
-        match message {
+        let owner = RuntimeOwner::new(&actor, &registry, &transport);
+        let (run, user, reply) = match message {
             Message::Profiles(reply) => {
                 let _ = reply.send(Ok(registry.list()));
+                continue;
             }
             Message::Cancel(_, _, reply) => {
                 let _ = reply.send(Err(WorkerError::Inactive));
+                continue;
+            }
+            Message::Preview(draft, reply) => {
+                if pending.is_some() {
+                    let _ = reply.send(Err(WorkerError::Busy));
+                    continue;
+                }
+                if *stop.borrow() {
+                    let _ = reply.send(Err(WorkerError::Closed));
+                    break;
+                }
+                let (context_sha256, challenge) = match owner.prepare_consent(draft) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkerError::Runtime(error)));
+                        continue;
+                    }
+                };
+                let view = match registry.dispatch_consent_view(&challenge) {
+                    Ok(view) => view,
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkerError::Runtime(error.into())));
+                        continue;
+                    }
+                };
+                let slot = Arc::new(());
+                let request_sha256 = view.request_sha256();
+                let display = NativeConsentDisplay {
+                    scope: draft.scope,
+                    user_message: draft.user_message,
+                    revision: draft.revision,
+                    profile: view.profile_version(),
+                    scheme: view.scheme().to_owned(),
+                    host: view.host().to_owned(),
+                    port: view.port(),
+                    path: view.path().to_owned(),
+                    model: view.model().as_str().to_owned(),
+                    context_sha256: view.context_sha256(),
+                    request_sha256,
+                    message_count: view.message_count(),
+                    content_bytes: view.content_bytes(),
+                    credential_status: view.credential_status(),
+                };
+                let prompt = NativeConsentPrompt {
+                    identity: ConsentIdentity {
+                        worker: identity.clone(),
+                        slot: slot.clone(),
+                    },
+                    display,
+                };
+                // A vanished preview receiver must not reserve the slot or
+                // leave reusable authority. Reply delivers no prepared body.
+                if reply.send(Ok(prompt)).is_ok() {
+                    pending = Some(PendingConsent {
+                        slot,
+                        deadline: tokio::time::Instant::now() + consent_ttl,
+                        draft,
+                        context_sha256,
+                        request_sha256,
+                        challenge,
+                    });
+                }
+                continue;
+            }
+            Message::Dismiss(decision, reply) => {
+                let result = take_pending(&mut pending, &identity, decision).map(|_| ());
+                let _ = reply.send(result);
+                continue;
+            }
+            Message::Approve(decision, reply) => {
+                if *stop.borrow() {
+                    let _ = reply.send(Err(WorkerError::Closed));
+                    break;
+                }
+                let approved = match take_pending(&mut pending, &identity, decision) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                let user = approved.draft.user_message;
+                let run = match owner.admit_consent(
+                    approved.draft,
+                    approved.context_sha256,
+                    approved.request_sha256,
+                    approved.challenge,
+                    approved.deadline,
+                ) {
+                    Ok(run) => run,
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkerError::Runtime(error)));
+                        continue;
+                    }
+                };
+                (run, user, reply)
             }
             Message::Start(approved, reply) => {
                 if *stop.borrow() {
@@ -326,7 +559,12 @@ async fn run_worker(
                     let _ = reply.send(Err(WorkerError::WrongWorker));
                     continue;
                 }
-                let owner = RuntimeOwner::new(&actor, &registry, &transport);
+                // Legacy trusted fixture API does not bypass a live native
+                // consent prompt. No renderer start command is registered.
+                if pending.is_some() {
+                    let _ = reply.send(Err(WorkerError::Busy));
+                    continue;
+                }
                 let consent = ApprovedRun::confirmed_by_host(
                     approved.scope,
                     approved.user,
@@ -342,73 +580,76 @@ async fn run_worker(
                         continue;
                     }
                 };
-                let key = run.key();
-                let (completion_tx, completion) = sync::sync_channel(1);
-                let ticket = RunTicket {
-                    admission: AdmissionReceipt {
-                        key,
-                        user_message: approved.user,
-                        revision: run.admission_revision(),
-                    },
-                    completion,
-                };
-                if reply.send(Ok(ticket)).is_err() {
-                    // Receipt receiver disappeared before first provider poll.
-                    // Unique owner can prove no attempt. No effect/retry.
-                    let _ = run.abandon_before_dispatch();
-                    continue;
+                (run, approved.user, reply)
+            }
+        };
+        let key = run.key();
+        let (completion_tx, completion) = sync::sync_channel(1);
+        let ticket = RunTicket {
+            admission: AdmissionReceipt {
+                key,
+                user_message: user,
+                revision: run.admission_revision(),
+            },
+            completion,
+        };
+        if reply.send(Ok(ticket)).is_err() {
+            // Receipt receiver disappeared before first provider poll.
+            // Unique owner can prove no attempt. No effect/retry.
+            let _ = run.abandon_before_dispatch();
+            continue;
+        }
+        if *stop.borrow() {
+            let _ = completion_tx.send(Err(run.abandon_before_dispatch()));
+            break;
+        }
+        let cancel = run.cancel_handle();
+        let execution = run.execute();
+        tokio::pin!(execution);
+        let mut closing = false;
+        // Existing transport bounded overall/idle timeout protects
+        // join even if a cancellation CAS is rejected/unknown.
+        let result = loop {
+            tokio::select! {
+                biased;
+                _=stop.changed(), if !closing=>{
+                    closing=true;
+                    close_queue(&mut receiver);
+                    if let Ok(snapshot)=actor.snapshot(){
+                        let _=cancel.cancel(snapshot.revision);
+                    }
+                    // Shutdown is a local safety stop even if its
+                    // durable cancel CAS was refused/unavailable.
+                    // Never claim that the latch or remote stop won.
+                    cancel.halt_local_for_shutdown();
                 }
-                if *stop.borrow() {
-                    let _ = completion_tx.send(Err(run.abandon_before_dispatch()));
-                    break;
-                }
-                let cancel = run.cancel_handle();
-                let execution = run.execute();
-                tokio::pin!(execution);
-                let mut closing = false;
-                // Existing transport bounded overall/idle timeout protects
-                // join even if a cancellation CAS is rejected/unknown.
-                let result = loop {
-                    tokio::select! {
-                        biased;
-                        _=stop.changed(), if !closing=>{
+                result=&mut execution=>break result,
+                message=receiver.recv(), if !closing=>{
+                    match message{
+                        Some(Message::Start(_,reply) | Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                        Some(Message::Profiles(reply))=>{let _=reply.send(Ok(registry.list()));}
+                        Some(Message::Cancel(target,revision,reply))=>{
+                            let result=if target==key{
+                                cancel.cancel(revision).map_err(WorkerError::Runtime)
+                            }else{Err(WorkerError::Inactive)};
+                            let _=reply.send(result);
+                        }
+                        None=>{
                             closing=true;
-                            close_queue(&mut receiver);
                             if let Ok(snapshot)=actor.snapshot(){
                                 let _=cancel.cancel(snapshot.revision);
                             }
-                            // Shutdown is a local safety stop even if its
-                            // durable cancel CAS was refused/unavailable.
-                            // Never claim that the latch or remote stop won.
                             cancel.halt_local_for_shutdown();
                         }
-                        result=&mut execution=>break result,
-                        message=receiver.recv(), if !closing=>{
-                            match message{
-                                Some(Message::Start(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
-                                Some(Message::Profiles(reply))=>{let _=reply.send(Ok(registry.list()));}
-                                Some(Message::Cancel(target,revision,reply))=>{
-                                    let result=if target==key{
-                                        cancel.cancel(revision).map_err(WorkerError::Runtime)
-                                    }else{Err(WorkerError::Inactive)};
-                                    let _=reply.send(result);
-                                }
-                                None=>{
-                                    closing=true;
-                                    if let Ok(snapshot)=actor.snapshot(){
-                                        let _=cancel.cancel(snapshot.revision);
-                                    }
-                                    cancel.halt_local_for_shutdown();
-                                }
-                            }
-                        }
                     }
-                };
-                let _ = completion_tx.send(result);
-                if closing {
-                    break;
                 }
             }
+        };
+        let _ = completion_tx.send(result);
+        if closing {
+            break;
         }
     }
     close_queue(&mut receiver);
@@ -520,6 +761,142 @@ mod tests {
         assert_eq!(status.run.phase, RunPhase::Closed);
         assert_eq!(status.termination, Some(ModelEndReason::NotAttempted));
         assert!(status.run.result_id.is_none());
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        worker.shutdown().unwrap();
+        Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+    }
+    #[test]
+    fn consent_expiry_and_lost_ack_never_dispatch() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "pixh-worker-consent-expired-{}",
+            std::process::id()
+        ));
+        let builder = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            }
+            #[cfg(not(unix))]
+            {
+                fs::DirBuilder::new()
+            }
+        };
+        builder.create(&path).unwrap();
+        let scratch = Scratch(path);
+        let actor = Arc::new(
+            CatalogActor::open_with_body_storage(
+                HostProfile::open(&scratch.0.join("profile")).unwrap(),
+                HostCapabilities {
+                    runtime: true,
+                    teams: true,
+                },
+            )
+            .unwrap(),
+        );
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        actor
+            .create_workspace(0, scope.workspace, scope.epoch, "Fixture", 1)
+            .unwrap();
+        let user = actor
+            .append_user_message_local(1, scope, "expiry fixture")
+            .unwrap()
+            .request_id;
+        let mut rev = 2;
+        if actor.snapshot().unwrap().selected_workspace_id.as_deref() != Some("1") {
+            rev = actor.select_workspace(rev, Some(scope.workspace)).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut registry = ProviderRegistry::new();
+        let profile = registry
+            .create(ApprovedProfile::confirmed_by_host(
+                Endpoint::loopback_http(&format!(
+                    "http://{}/v1/chat/completions",
+                    listener.local_addr().unwrap()
+                ))
+                .unwrap(),
+                ModelId::new("fixture").unwrap(),
+                AuthenticationMode::Anonymous,
+            ))
+            .unwrap();
+        // Private test-only short duration via start_inner; public startup
+        // always uses production fixed bound.
+        let worker = NativeRuntimeWorker::start_inner(
+            actor.clone(),
+            registry,
+            Timeouts {
+                connect: Duration::from_secs(3),
+                idle: Duration::from_secs(5),
+                overall: Duration::from_secs(10),
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let handle = worker.handle();
+        let draft = ConsentDraft {
+            scope,
+            user_message: user,
+            revision: rev,
+            profile: profile.version,
+        };
+        let (reply, receiver) = sync::sync_channel(1);
+        drop(receiver);
+        assert!(
+            handle
+                .sender
+                .try_send(Message::Preview(draft, reply))
+                .is_ok()
+        );
+        assert_eq!(handle.profiles().unwrap(), vec![profile.clone()]);
+        let prompt = handle
+            .preview_consent(scope, user, rev, profile.version)
+            .unwrap();
+        thread::sleep(Duration::from_millis(1200));
+        let fresh = handle
+            .preview_consent(scope, user, rev, profile.version)
+            .unwrap();
+        assert!(matches!(
+            handle.approve_consent_by_host(prompt),
+            Err(WorkerError::ConsentInactive)
+        ));
+        assert_eq!(actor.snapshot().unwrap().revision, rev);
+        assert!(
+            actor
+                .read_model_for_user(scope, user, rev)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        assert!(matches!(
+            handle.preview_consent(scope, user, rev, profile.version),
+            Err(WorkerError::Busy)
+        ));
+        handle.dismiss_consent(fresh).unwrap();
+        let prompt = handle
+            .preview_consent(scope, user, rev, profile.version)
+            .unwrap();
+        let (reply, receiver) = sync::sync_channel(1);
+        drop(receiver);
+        assert!(
+            handle
+                .sender
+                .try_send(Message::Approve(prompt.identity, reply))
+                .is_ok()
+        );
+        assert_eq!(handle.profiles().unwrap(), vec![profile]);
+        let result = actor
+            .read_model_for_user(scope, user, rev + 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.run.phase, RunPhase::Closed);
+        assert_eq!(result.termination, Some(ModelEndReason::NotAttempted));
+        assert!(result.run.result_id.is_none());
         assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
         worker.shutdown().unwrap();
         Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();

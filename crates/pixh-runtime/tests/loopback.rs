@@ -728,3 +728,171 @@ fn threaded_worker_default_runtime_refused_and_foreign_marker_never_admitted() {
     Arc::try_unwrap(actor_a).ok().unwrap().shutdown().unwrap();
     Arc::try_unwrap(actor_b).ok().unwrap().shutdown().unwrap();
 }
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn native_consent_preview_dismiss_stale_and_exact_single_post() {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let actor = Arc::new(actor);
+    let mut revision = 2;
+    if actor.snapshot().unwrap().selected_workspace_id.as_deref() != Some("1") {
+        revision = actor
+            .select_workspace(revision, Some(scope().workspace))
+            .unwrap();
+    }
+    let listen = listener();
+    let (registry, p) = profile(&listen);
+    let worker = NativeRuntimeWorker::start(actor.clone(), registry, worker_timeouts()).unwrap();
+    let handle = worker.handle();
+    let prompt = handle
+        .preview_consent(scope(), user, revision, p.version)
+        .unwrap();
+    let view = prompt.display();
+    assert_eq!(view.scope, scope());
+    assert_eq!(view.revision, revision);
+    assert_eq!(view.user_message, user);
+    assert_eq!(view.profile, p.version);
+    assert_eq!(view.scheme, "http");
+    assert_eq!(view.host, "127.0.0.1");
+    assert_eq!(view.port, listen.local_addr().unwrap().port());
+    assert_eq!(view.path, "/v1/chat/completions");
+    assert_eq!(view.model, "fixture-model");
+    assert_eq!(view.message_count, 1);
+    assert_eq!(view.content_bytes, "fixed user question".len());
+    assert_eq!(
+        view.context_sha256,
+        actor
+            .read_model_context(scope(), user, revision)
+            .unwrap()
+            .sha256
+    );
+    assert_eq!(
+        view.credential_status,
+        pixh_provider::profile::CredentialStatus::Anonymous
+    );
+    assert_ne!(view.request_sha256, [0; 32]);
+    assert!(matches!(
+        handle.preview_consent(scope(), user, revision, p.version),
+        Err(WorkerError::Busy)
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
+    no_request(&listen);
+    handle.dismiss_consent(prompt).unwrap();
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
+    no_request(&listen);
+
+    let stale = handle
+        .preview_consent(scope(), user, revision, p.version)
+        .unwrap();
+    let next = actor
+        .append_user_message_local(revision, scope(), "follow-up")
+        .unwrap();
+    revision = next.revision;
+    assert!(matches!(
+        handle.approve_consent_by_host(stale),
+        Err(WorkerError::Runtime(_))
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
+    assert!(
+        actor
+            .read_model_for_user(scope(), user, revision)
+            .unwrap()
+            .is_none()
+    );
+    no_request(&listen);
+    let prompt = handle
+        .preview_consent(scope(), next.request_id, revision, p.version)
+        .unwrap();
+    let expected = json!({"model":"fixture-model","messages":[{"role":"user","content":"fixed user question"},{"role":"user","content":"follow-up"}],"stream":true,"n":1});
+    assert_eq!(prompt.display().message_count, 2);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), expected);
+        respond(&mut socket, &full_response("approved exact reply"));
+    });
+    let ticket = handle.approve_consent_by_host(prompt).unwrap();
+    assert_eq!(ticket.admission.revision, revision + 1);
+    assert_eq!(
+        ticket
+            .wait(Duration::from_secs(20))
+            .unwrap()
+            .receipt
+            .revision,
+        revision + 2
+    );
+    task.join().unwrap();
+    no_request(&listen);
+    worker.shutdown().unwrap();
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+    let actor = CatalogActor::open(scratch.profile(), caps()).unwrap();
+    let page = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: revision + 2,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), 3);
+    assert_eq!(page.entries[2].text, "approved exact reply");
+    actor.shutdown().unwrap();
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn native_consent_foreign_prompt_cannot_consume_matching_numeric_scope() {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let a = Scratch::new();
+    let b = Scratch::new();
+    let (actor_a, user_a) = initialize(&a);
+    let (actor_b, user_b) = initialize(&b);
+    let actor_a = Arc::new(actor_a);
+    let actor_b = Arc::new(actor_b);
+    let mut revision = 2;
+    if actor_a.snapshot().unwrap().selected_workspace_id.as_deref() != Some("1") {
+        revision = actor_a
+            .select_workspace(2, Some(scope().workspace))
+            .unwrap();
+        assert_eq!(
+            actor_b
+                .select_workspace(2, Some(scope().workspace))
+                .unwrap(),
+            revision
+        );
+    }
+    let listen_a = listener();
+    let listen_b = listener();
+    let (reg_a, p_a) = profile(&listen_a);
+    let (reg_b, p_b) = profile(&listen_b);
+    assert_eq!(p_a.version, p_b.version);
+    let worker_a = NativeRuntimeWorker::start(actor_a.clone(), reg_a, worker_timeouts()).unwrap();
+    let worker_b = NativeRuntimeWorker::start(actor_b.clone(), reg_b, worker_timeouts()).unwrap();
+    let handle_a = worker_a.handle();
+    let handle_b = worker_b.handle();
+    let prompt_a = handle_a
+        .preview_consent(scope(), user_a, revision, p_a.version)
+        .unwrap();
+    let prompt_b = handle_b
+        .preview_consent(scope(), user_b, revision, p_b.version)
+        .unwrap();
+    assert!(matches!(
+        handle_a.approve_consent_by_host(prompt_b),
+        Err(WorkerError::WrongWorker)
+    ));
+    assert!(matches!(
+        handle_a.preview_consent(scope(), user_a, revision, p_a.version),
+        Err(WorkerError::Busy)
+    ));
+    handle_a.dismiss_consent(prompt_a).unwrap();
+    assert_eq!(actor_a.snapshot().unwrap().revision, revision);
+    assert_eq!(actor_b.snapshot().unwrap().revision, revision);
+    no_request(&listen_a);
+    no_request(&listen_b);
+    worker_a.shutdown().unwrap();
+    worker_b.shutdown().unwrap();
+    Arc::try_unwrap(actor_a).ok().unwrap().shutdown().unwrap();
+    Arc::try_unwrap(actor_b).ok().unwrap().shutdown().unwrap();
+}

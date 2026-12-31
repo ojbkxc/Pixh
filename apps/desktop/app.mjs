@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamEditPayload } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -29,7 +29,7 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
-let transcriptView;
+let transcriptView, teamCatalogView;
 
 const notify = (message) => {
   $("notice").textContent = message;
@@ -129,6 +129,7 @@ function show(next, focus = true) {
   $("heading").textContent = { chat: "对话", "native-chat": "工作区对话", team: "团队任务", settings: "设置" }[next];
   closeNav(false);
   transcriptView?.update();
+  teamCatalogView?.update();
   if (focus) $("main").focus();
 }
 
@@ -251,6 +252,7 @@ function render() {
 
 function renderNative(){
   transcriptView?.update();
+  teamCatalogView?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
@@ -412,6 +414,133 @@ function createTranscriptView(){
   return {update};
 }
 
+/** Separate durable catalog UI. Never creates browser-local task records or
+ * replays a possibly admitted edit. All permissions come from the native host. */
+function createTeamCatalogView(){
+  const panel=$("team-catalog"),board=$("catalog-board"),editor=$("catalog-editor"),refresh=$("catalog-refresh"),reconcile=$("catalog-reconcile");
+  const drafts=new Map();
+  let loaded=null,rendered=null,renderedDraft=null,renderedLocked=null,shownKey=null,focusId=null;
+  const keyOf=s=>s?s.workspaceId+":"+s.workspaceEpoch:null;
+  const scope=()=>teamCatalogScope(snapshot);
+  const fresh=()=>loaded&&keyOf(loaded)===shownKey&&loaded.revision===snapshot?.revision;
+  const draft=()=>drafts.get(shownKey);
+  const locked=()=>bridgeBusy||bridgeUncertain||!fresh()||!!draft()?.pending||!!(draft()&&draft().revision!==loaded?.revision);
+  const names={"human":"人工成员","agent-seat":"计划智能体席位","human-manual":"人工任务","planned-execution":"计划执行任务","unassigned":"待分配","dependency-blocked":"等待依赖","ready-manual":"人工任务就绪","execution-prerequisites-met":"执行条件已满足（未启动）","manual-completed":"人工已完成"};
+  function button(label,id,handler){const b=el("button",label);b.type="button";b.id=id;b.onclick=handler;return b}
+  function begin(type,item=null){
+    if(locked()||draft())return;
+    let value={type};
+    if(type==="create-member")Object.assign(value,{kind:"human",name:"",roleLabel:""});
+    if(type==="create-task")Object.assign(value,{kind:"human-manual",title:"",description:"",dependencies:[]});
+    if(type==="edit-member")Object.assign(value,{memberId:item.id,name:item.name,roleLabel:item.roleLabel});
+    if(type==="edit-task")Object.assign(value,{taskId:item.id,title:item.title,description:item.description});
+    if(type==="assign")Object.assign(value,{taskId:item.id,memberId:item.assignee});
+    if(type==="set-dependencies")Object.assign(value,{taskId:item.id,dependencies:[...item.dependencies]});
+    drafts.set(shownKey,{value,revision:loaded.revision,pending:false});update();
+    editor.querySelector("input,select,textarea")?.focus();
+  }
+  function renderBoard(){
+    board.replaceChildren();
+    if(!fresh())return;
+    const controls=el("div",undefined,"catalog-actions"),canEdit=!locked()&&!draft();
+    const memberCreate=button("添加原生成员","catalog-create-member",()=>begin("create-member")),taskCreate=button("创建原生任务","catalog-create-task",()=>begin("create-task"));
+    memberCreate.disabled=!canEdit||loaded.members.length>=128;taskCreate.disabled=!canEdit||loaded.tasks.length>=1024;
+    controls.append(memberCreate,taskCreate);board.append(controls);
+    const memberHeading=el("h3","成员（"+loaded.members.length+"）"),memberList=el("ul",undefined,"catalog-list");board.append(memberHeading,memberList);
+    if(!loaded.members.length)memberList.append(el("li","暂无原生成员。","section-hint"));
+    for(const m of loaded.members){
+      const row=el("li",undefined,"catalog-row"),content=el("div");
+      content.append(el("strong",m.name+" · #"+m.id),el("p",names[m.kind]+" · "+m.roleLabel));
+      const edit=button("编辑成员","catalog-member-edit-"+m.id,()=>begin("edit-member",m));edit.setAttribute("aria-label","编辑成员 "+m.name+" · #"+m.id);edit.disabled=!canEdit;row.append(content,edit);memberList.append(row);
+    }
+    const taskHeading=el("h3","任务（"+loaded.tasks.length+"）"),taskList=el("ul",undefined,"catalog-list");board.append(taskHeading,taskList);
+    if(!loaded.tasks.length)taskList.append(el("li","暂无原生任务。","section-hint"));
+    const memberName=id=>loaded.members.find(m=>m.id===id)?.name??"未分配",taskName=id=>loaded.tasks.find(t=>t.id===id)?.title??"#"+id;
+    for(const t of loaded.tasks){
+      const row=el("li",undefined,"catalog-row catalog-task"),content=el("div");
+      content.append(el("strong",t.title+" · #"+t.id),el("p",names[t.kind]+" · "+names[t.status]),el("p","负责人："+memberName(t.assignee)+(t.assignee?" · #"+t.assignee:"") ));
+      if(t.description)content.append(el("p",t.description,"catalog-description"));
+      if(t.dependencies.length)content.append(el("p","依赖："+t.dependencies.map(id=>taskName(id)+" · #"+id).join("、")));
+      if(t.blockedBy.length)content.append(el("p","等待："+t.blockedBy.map(id=>taskName(id)+" · #"+id).join("、")));
+      const actions=el("div",undefined,"catalog-actions");
+      for(const [type,label] of [["edit-task","编辑任务"],["assign","分配成员"],["set-dependencies","调整依赖"]]){
+        const b=button(label,"catalog-"+type+"-"+t.id,()=>begin(type,t));b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit||t.manualCompletedRevision!==null;actions.append(b);
+      }
+      row.append(content,actions);taskList.append(row);
+    }
+  }
+  function renderEditor(){
+    editor.replaceChildren();const d=draft();if(!d)return;
+    const v=d.value,form=el("form",undefined,"catalog-form"),fields=el("fieldset");
+    const action=v.type,heading={"create-member":"添加原生成员","edit-member":"编辑成员","create-task":"创建原生任务","edit-task":"编辑任务","assign":"分配成员","set-dependencies":"调整依赖"}[action];
+    fields.append(el("legend",heading));fields.disabled=locked();
+    function field(label,key,tag="input",opts={}){
+      const name=el("label",label),node=el(tag);node.id="catalog-field-"+key;name.htmlFor=node.id;
+      if(opts.options)for(const [val,text] of opts.options){const o=el("option",text);o.value=val;node.append(o)}
+      if(opts.max)node.maxLength=opts.max;if(tag==="textarea")node.rows=3;
+      node.value=v[key]??"";node.oninput=()=>{v[key]=node.value;valid()};fields.append(name,node);return node;
+    }
+    function dependencyField(){
+      const group=el("fieldset",undefined,"catalog-dependencies");group.append(el("legend","前置任务（最多 64 项）"));
+      for(const t of loaded?.tasks??[]){if(t.id===v.taskId)continue;const label=el("label"),c=el("input");c.type="checkbox";c.checked=v.dependencies.includes(t.id);c.onchange=()=>{v.dependencies=c.checked?[...v.dependencies,t.id]:v.dependencies.filter(x=>x!==t.id);valid()};label.append(c,el("span",t.title+" · #"+t.id));group.append(label)}
+      if(group.children.length===1)group.append(el("p","暂无可选前置任务。","section-hint"));fields.append(group);
+    }
+    if(action==="create-member")field("成员类型","kind","select",{options:[["human","人工成员"],["agent-seat","计划智能体席位（未配置运行时）"]]});
+    if(action==="create-member"||action==="edit-member"){field("成员名称","name","input",{max:80});field("角色说明","roleLabel","input",{max:80})}
+    if(action==="create-task")field("任务类型","kind","select",{options:[["human-manual","人工任务"],["planned-execution","计划执行任务（未启动）"]]});
+    if(action==="create-task"||action==="edit-task"){field("任务标题","title","input",{max:160});field("任务描述（最多 1000 UTF-8 字节）","description","textarea")}
+    if(action==="create-task"||action==="set-dependencies")dependencyField();
+    if(action==="assign"){
+      const t=loaded?.tasks.find(t=>t.id===v.taskId),kind=t?.kind==="human-manual"?"human":"agent-seat";
+      const input=field("负责人","memberId","select",{options:[["","不分配负责人"],...(loaded?.members??[]).filter(m=>m.kind===kind).map(m=>[m.id,m.name+" · #"+m.id])]});
+      input.oninput=()=>{v.memberId=input.value||null;valid()};
+    }
+    const message=el("p",undefined,"section-hint"),save=el("button","保存原生目录","primary");save.type="submit";save.id="catalog-save";
+    function valid(){try{if(locked())throw Error();teamEditPayload(v,loaded);save.disabled=false;message.textContent="仅保存目录，不执行或审核任务。"}catch{save.disabled=true;message.textContent=locked()?"目录已变更或结果待确认，请核对后再编辑。":"请检查必填字段、字节限制和依赖关系。"}}
+    const cancel=button("取消编辑","catalog-cancel",()=>{if(d.pending||bridgeBusy)return;drafts.delete(shownKey);update();refresh.focus()});
+    cancel.disabled=bridgeBusy||d.pending;
+    fields.append(message,save);form.append(fields,cancel);editor.append(form);valid();
+    form.onsubmit=e=>{
+      e.preventDefault();if(save.disabled||locked()||d!==draft())return;
+      const s=snapshot,old=loaded,key=shownKey;let operation;try{operation=teamEditPayload(v,old)}catch{return}
+      return nativeOperation(async()=>{
+        d.pending=true;
+        const receipt=await bridge.editTeamCatalog(s,old,operation);
+        const next=await bridge.snapshot(),nextScope=teamCatalogScope(next);
+        if(keyOf(nextScope)!==key||next.revision!==receipt.snapshot.revision)throw Error("team scope changed");
+        const actual=await bridge.readTeamCatalog(next);
+        if(JSON.stringify(actual)!==JSON.stringify(receipt.snapshot))throw Error("team receipt mismatch");
+        loaded=actual;drafts.delete(key);return next;
+      },{mutation:true,label:"保存团队目录"});
+    };
+  }
+  function update(){
+    const s=scope(),key=keyOf(s),active=view==="team",wasFocused=panel.contains(document.activeElement);
+    if(wasFocused&&document.activeElement.id)focusId=document.activeElement.id;
+    if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null}
+    panel.hidden=!s;
+    if(!s){board.replaceChildren();editor.replaceChildren();focusId=null;return}
+    panel.setAttribute("aria-busy",String(bridgeBusy));
+    const d=draft(),isFresh=fresh(),isLocked=locked();
+    $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
+    refresh.disabled=bridgeBusy;
+    reconcile.hidden=!(d?.pending&&isFresh&&!bridgeBusy);
+    if(rendered!==loaded||renderedDraft!==d||renderedLocked!==isLocked){
+      renderBoard();renderEditor();rendered=loaded;renderedDraft=d;renderedLocked=isLocked;
+    }
+    if(active&&!bridgeBusy&&focusId&&(!document.activeElement||document.activeElement===document.body||panel.contains(document.activeElement))){const target=$(focusId);(target&&!target.matches(":disabled")&&!target.hidden?target:refresh).focus();focusId=null}
+    else if(!active)focusId=null;
+  }
+  refresh.onclick=()=>nativeOperation(async()=>{
+    const next=await bridge.snapshot(),nextScope=teamCatalogScope(next);
+    if(nextScope){const actual=await bridge.readTeamCatalog(next);loaded=actual;shownKey=keyOf(nextScope)}
+    else loaded=null;
+    return next;
+  });
+  reconcile.onclick=()=>{if(!draft()?.pending||!fresh()||bridgeBusy)return;drafts.delete(shownKey);update();refresh.focus();notify("已人工关闭待确认编辑，未重发。");};
+  return {update};
+}
+
 $("open-nav").onclick = openNav;
 $("close-nav").onclick = () => closeNav();
 document.addEventListener("keydown", trapNav);
@@ -500,6 +629,7 @@ $("export").onclick = () => {
 };
 
 transcriptView=createTranscriptView();
+teamCatalogView=createTeamCatalogView();
 render();
 show(view, false);
 if (bridge) refreshNative();

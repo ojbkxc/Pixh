@@ -910,3 +910,44 @@ button:disabled {
     max-width: 100%;
   }
 }
+
+/* Native team catalog is separate from the browser-local manual task board. */
+#team-catalog:not([hidden]) {
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 16px;
+  margin-bottom: 22px;
+  min-width: 0;
+}
+.catalog-toolbar, .catalog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.catalog-toolbar {justify-content: space-between}
+#team-catalog .catalog-toolbar h2, #team-catalog p { margin: 0 }
+#catalog-status { color: var(--muted); font-size: 14px; overflow-wrap: anywhere }
+#catalog-board, #catalog-editor { min-width: 0 }
+#catalog-board h3 { font-size: 14px; margin: 18px 0 8px }
+.catalog-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px }
+.catalog-row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px; border: 1px solid var(--line); border-radius: 12px; padding: 12px; align-items: start; overflow-wrap: anywhere }
+.catalog-task { grid-template-columns: minmax(0,1fr) }
+.catalog-row p { font-size: 13px; color: var(--muted); line-height: 1.55 }
+.catalog-description { white-space: pre-wrap }
+.catalog-form { display: grid; gap: 12px; border: 1px solid var(--line); border-radius: 12px; padding: 12px; background: var(--bubble) }
+.catalog-form fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; display: grid; gap: 8px }
+.catalog-form legend { font-weight: 600; margin-bottom: 9px }
+.catalog-form textarea { width: 100%; min-width: 0; padding: 9px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); resize: vertical }
+.catalog-form input, .catalog-form select { min-width: 0 }
+.catalog-form .catalog-dependencies { overflow: auto; max-height: 260px; padding: 8px; border-radius: 10px; border: 1px solid var(--line) }
+.catalog-dependencies label { display: flex; gap: 8px; align-items: center; min-height: 44px; margin: 0; overflow-wrap: anywhere }
+.catalog-dependencies input { width: 18px; min-height: 18px; flex: none }
+#team-catalog button { min-height: 44px }
+@media (max-width:720px) {
+  #team-catalog:not([hidden]) { padding: 12px }
+  .catalog-row { grid-template-columns: minmax(0,1fr) }
+  .catalog-actions button { flex: 1 1 auto }
+}
