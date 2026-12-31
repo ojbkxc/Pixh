@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "product": "PIXH",
+  "repository": "ojbkxc/PIXH",
+  "version": "1.0.1",
+  "appIdentifier": "com.ojbkxc.pixh",
+  "executable": "pixh",
+  "dataNamespace": "PIXH",
+  "targets": [
+    "windows-x64",
+    "linux-x64",
+    "macos-x64",
+    "macos-arm64"
+  ],
+  "publication": {
+    "state": "disabled",
+    "updateEndpoint": null,
+    "updaterPublicKey": null,
+    "signingEnabled": false
+  }
+}

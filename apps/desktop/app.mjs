@@ -1,0 +1,37 @@
+import {createBridge,cancellationAllowed} from "./bridge.mjs";
+import {validateWorkspace,createWorkspace,readLocal,writeLocal,addConversation,selectConversation,appendLocalNote,addTask,setTaskStatus,changeTheme,TASK_STATES} from "./state.mjs";
+const $=id=>document.getElementById(id),key="pixh.local-workspace.v1";
+let state=createWorkspace(),view="chat",readable=true;
+const bridge=createBridge(window.pixhHost);let snapshot=null,bridgeBusy=false,bridgeUncertain=false;
+const notify=message=>$("notice").textContent=message;
+try{state=readLocal(localStorage,key)}catch{readable=false;notify("本地工作区无法读取。为保护原始记录，本次更改仅保留在内存，不会覆盖原始数据。")}
+function commit(next){try{validateWorkspace(next);if(readable)writeLocal(localStorage,key,next);state=next;render();notify(readable?"已保存到本地。":"仅在内存中修改，尚未持久化。");return true}catch{notify("保存失败，未改变原有记录。请释放浏览器空间或导出。");return false}}
+function el(tag,content,cls){const n=document.createElement(tag);if(content!==undefined)n.textContent=content;if(cls)n.className=cls;return n}
+function show(next,focus=true){view=next;for(const b of document.querySelectorAll("[data-view]"))b.getAttribute("data-view")===next?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current");for(const p of document.querySelectorAll("[data-panel]"))p.hidden=p.id!==next;$("heading").textContent={chat:"对话",team:"团队任务",settings:"设置"}[next];closeNav(false);if(focus)$("main").focus()}
+function closeNav(restore=true){$("sidebar").removeAttribute("data-open");$("open-nav").setAttribute("aria-expanded","false");if(restore)$("open-nav").focus()}
+function render(){
+  const history=$("history");history.replaceChildren();for(const c of state.conversations){const li=el("li"),b=el("button",c.title);b.type="button";b.setAttribute("aria-label","打开对话 "+c.title);if(c.id===state.active)b.setAttribute("aria-current","true");b.onclick=()=>{if(commit(selectConversation(state,c.id)))show("chat")};li.append(b);history.append(li)}
+  const conversation=state.conversations.find(c=>c.id===state.active),messages=$("messages");messages.replaceChildren();
+  if(!conversation?.messages.length){const empty=el("div",undefined,"empty");empty.append(el("h2","今天想从哪里开始？"),el("p","在一个独立工作区记录对话与任务。"));messages.append(empty)}else for(const m of conversation.messages){const item=el("article",m.text,"message");item.append(el("small","我的记录 · 未发送给模型"));messages.append(item)}
+  const list=$("task-list");list.replaceChildren();if(!state.tasks.length)list.append(el("p","暂无任务。创建第一项任务吧。"));
+  for(const t of state.tasks){const card=el("article",undefined,"task"),desc=el("div");desc.append(el("strong",t.title),el("p",t.owner||"未分配负责人"));const select=el("select");select.dataset.taskId=t.id;select.setAttribute("aria-label","任务状态："+t.title+" · "+(t.owner||"未分配"));for(const status of TASK_STATES){const o=el("option",{todo:"待办",doing:"进行中",done:"已完成"}[status]);o.value=status;select.append(o)}select.value=t.status;select.onchange=()=>{const old=t.status;if(!commit(setTaskStatus(state,t.id,select.value)))select.value=old;else [...list.querySelectorAll("select")].find(x=>x.dataset.taskId===t.id)?.focus()};card.append(desc,select);list.append(card)}
+  document.documentElement.dataset.theme=state.theme;$("theme").value=state.theme;renderNative();
+}
+function renderNative(){
+  const panel=$("native-teams");panel.replaceChildren();
+  panel.append(el("p",!bridge?"尚未连接 Rust 服务。":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?"原生状态已读取。":"服务未提供团队执行能力。"));
+  if(!bridge)return;
+  const refresh=el("button","刷新原生状态");refresh.disabled=bridgeBusy;refresh.onclick=()=>refreshNative();panel.append(refresh);
+  if(!snapshot)return;
+  const allowed=snapshot.capabilities.teams&&!bridgeUncertain;
+  for(const r of snapshot.runs){const card=el("article",undefined,"task");const info=el("div");info.append(el("strong",snapshot.workspaces.find(w=>w.id===r.workspaceId)?.title??""),el("p",r.id+" · "+r.phase+" · "+r.resultState));const button=el("button",r.cancelRequested?"已请求取消":"请求取消");button.disabled=!allowed||bridgeBusy||!cancellationAllowed(snapshot,r);button.onclick=async()=>{bridgeBusy=true;renderNative();try{snapshot=await bridge.cancel(snapshot,r.id);notify("原生状态已刷新，请以任务状态为准。")}catch{bridgeUncertain=true;notify("取消结果未确认，不自动重试。")}finally{bridgeBusy=false;renderNative()}};card.append(info,button);panel.append(card)}
+}
+async function refreshNative(){if(!bridge||bridgeBusy)return;bridgeBusy=true;renderNative();try{snapshot=await bridge.snapshot();bridgeUncertain=false;$("connection").textContent="原生状态已读取"}catch{snapshot=null;$("connection").textContent="原生状态未确认"}finally{bridgeBusy=false;renderNative()}}
+$("open-nav").onclick=()=>{$("sidebar").setAttribute("data-open","");$("open-nav").setAttribute("aria-expanded","true");$("new-chat").focus()};$("close-nav").onclick=()=>closeNav();document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("sidebar").hasAttribute("data-open"))closeNav()});
+for(const b of document.querySelectorAll("[data-view]"))b.onclick=()=>show(b.dataset.view);
+$("new-chat").onclick=()=>{if(commit(addConversation(state))){show("chat");$("prompt").focus()}};
+$("composer").onsubmit=e=>{e.preventDefault();const p=$("prompt");if(!p.value.trim()){notify("请输入消息。");return}if(commit(appendLocalNote(state,p.value))){p.value="";p.focus();$("messages").lastElementChild?.scrollIntoView({block:"nearest"})}};
+$("prompt").addEventListener("keydown",e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();$("composer").requestSubmit()}});
+$("task-form").onsubmit=e=>{e.preventDefault();const t=$("task-title"),o=$("task-owner");if(!t.value.trim()){notify("请输入任务名称。");return}if(commit(addTask(state,t.value,o.value))){t.value="";o.value="";t.focus()}};
+$("theme").onchange=e=>{if(!commit(changeTheme(state,e.target.value)))e.target.value=state.theme};
+$("export").onclick=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:"application/json"})),a=el("a");a.href=url;a.download="pixh-workspace.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);notify("已生成本地导出文件。")};render();show(view,false);if(bridge)refreshNative();

@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["crates/pixh-core", "crates/pixh-host"]
+
+[workspace.package]
+version = "1.0.1"
+edition = "2024"
+rust-version = "1.89"
+publish = false
