@@ -248,7 +248,7 @@ def main():
         require(f"_{ident['version']}_" in actual.name, "nsis-version-filename")
     size, digest = file_digest(actual)
     with tempfile.TemporaryDirectory(prefix="pixh-candidate-", dir=os.environ["RUNNER_TEMP"]) as directory:
-        work = Path(directory)
+        work = Path(directory).resolve(strict=True)
         asset_name = f"Pixh-{ident['version']}-{platform}.{extension}"
         candidate = work / asset_name
         shutil.copyfile(actual, candidate)
@@ -273,18 +273,27 @@ def main():
         if args.normal_launch:
             from private_normal_launch import verify_normal_launch
             normal = verify_normal_launch(payload, platform, work, ident, before)
-        print(json.dumps({"status":"verified-unsigned-candidate-byte-inspection","candidate":record,
-                          "nativeSha256":before[1],"sourceTree":tree,
-                          "runId":os.environ["GITHUB_RUN_ID"],"runAttempt":os.environ["GITHUB_RUN_ATTEMPT"],
-                          "noticeResources":notice_result,
-                          "signatureStatus":"not-verified","actualSystemInstallation":False,
-                          **normal,"functionalSmokeScope":"separate-feature-workflow-gate",
-                          "publication":"disabled"},separators=(",",":")))
+        candidate_receipt = {"status":"verified-unsigned-candidate-byte-inspection","candidate":record,
+                             "nativeSha256":before[1],"sourceTree":tree,
+                             "runId":os.environ["GITHUB_RUN_ID"],"runAttempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                             "noticeResources":notice_result,
+                             "signatureStatus":"not-verified","actualSystemInstallation":False,
+                             **normal,"functionalSmokeScope":"separate-feature-workflow-gate",
+                             "publication":"disabled"}
+        print(json.dumps(candidate_receipt, separators=(",", ":")))
         if args.system_install:
             from private_system_install import verify_system_install
             installed = verify_system_install(candidate, record, ident, platform, work, before,
                                               notice_plan, payload, normal)
             print(json.dumps(installed, separators=(",", ":")))
+            from private_job_context import CONTEXT_ENV, pair_after_system_install
+            pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,
+                source=source, tree=tree, run_id=os.environ["GITHUB_RUN_ID"],
+                attempt=os.environ["GITHUB_RUN_ATTEMPT"], target=platform,
+                notice_inventory=notice_plan.inventory_sha256,
+                context_raw=os.environ.get(CONTEXT_ENV, ""))
+            print(json.dumps(pair, separators=(",", ":")))
+
 
 if __name__ == "__main__":
     main()

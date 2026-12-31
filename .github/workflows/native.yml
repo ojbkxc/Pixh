@@ -16,6 +16,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   native:
     name: Desktop compilation (${{ matrix.platform }})
@@ -86,10 +87,18 @@ jobs:
         run: |
           python -c 'import sys,hashlib,sqlite3; assert sys.version_info >= (3,11) and hasattr(hashlib, "file_digest")'
           python -m unittest discover -s release -p 'test_private*.py'
+      - name: Resolve authoritative current private matrix job identity
+        if: startsWith(github.ref, 'refs/heads/release-candidate/')
+        id: private_job_context
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_JOB_LOOKUP_TOKEN: ${{ github.token }}
+        run: python release/private_job_context.py
       - name: Build and inspect unsigned candidate and launch normal executable
         shell: bash
         env:
           PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_PRIVATE_JOB_CONTEXT: ${{ steps.private_job_context.outputs.context }}
         run: |
           set -euo pipefail
           install_args=()
