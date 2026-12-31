@@ -21,7 +21,7 @@ pub use package::{
 };
 pub use store::{
     ApprovedInstallIntent, ApprovedRollbackIntent, ApprovedStateChangeIntent, PendingRecovery,
-    PluginStore, StoreReceipt, VerifiedInstalledPackage,
+    PluginStore, StoreReceipt, VerifiedInstalledPackage, VerifiedMetadata,
 };
 
 use plugin_contract::ContractError;

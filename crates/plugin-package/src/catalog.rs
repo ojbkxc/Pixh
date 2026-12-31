@@ -7,9 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use plugin_contract::{PluginAbi, PluginId, PluginKind, PluginVersion, Sha256Hex, SignerId};
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "linux", test))]
-use crate::package::VerifiedPackage;
-use crate::package::{sha256_hex, SourceId};
+use crate::package::{sha256_hex, SourceId, VerifiedPackage};
 use crate::PackageError;
 
 pub const CATALOG_SCHEMA_VERSION: u16 = 1;
@@ -254,11 +252,7 @@ impl CatalogSnapshot {
     }
 
     /// Compute the next catalog after installing or upgrading `pkg`.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn plan_install_or_update(
-        &self,
-        pkg: &VerifiedPackage,
-    ) -> Result<Self, PackageError> {
+    pub fn plan_install_or_update(&self, pkg: &VerifiedPackage) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let manifest = pkg.manifest();
         let id = manifest.id();
@@ -372,8 +366,7 @@ impl CatalogSnapshot {
         Self::from_parts(next_rev, next)
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn plan_disable(&self, id: &PluginId) -> Result<Self, PackageError> {
+    pub fn plan_disable(&self, id: &PluginId) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
         match entry.state {
@@ -390,8 +383,7 @@ impl CatalogSnapshot {
         Self::from_parts(next_rev, next)
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn plan_reopen_inactive(&self, id: &PluginId) -> Result<Self, PackageError> {
+    pub fn plan_reopen_inactive(&self, id: &PluginId) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
         match entry.state {
@@ -408,8 +400,7 @@ impl CatalogSnapshot {
         Self::from_parts(next_rev, next)
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn plan_remove(&self, id: &PluginId) -> Result<Self, PackageError> {
+    pub fn plan_remove(&self, id: &PluginId) -> Result<Self, PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
         if entry.state == InstallState::RemovedTombstone {
@@ -433,8 +424,7 @@ impl CatalogSnapshot {
 
     /// Consume the retained single-step rollback record, preserving `Disabled`
     /// state and leaving `highest_version` + `highest_pack_sha256` intact.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn plan_rollback(&self, id: &PluginId) -> Result<(Self, Sha256Hex), PackageError> {
+    pub fn plan_rollback(&self, id: &PluginId) -> Result<(Self, Sha256Hex), PackageError> {
         let mut next = self.entries.clone();
         let entry = next.get_mut(id).ok_or(PackageError::NotInstalled)?;
         if entry.state == InstallState::RemovedTombstone {

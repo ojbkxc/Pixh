@@ -2504,6 +2504,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-manager"
+version = "1.0.1"
+dependencies = [
+ "libc",
+ "plugin-contract",
+ "plugin-package",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "plugin-package"
 version = "1.0.1"
 dependencies = [

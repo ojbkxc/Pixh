@@ -1,10 +1,10 @@
 //! Single-authority private package store (Linux 64-bit private directory
 //! implementation; explicit `UnsupportedPlatform` on non-Linux targets).
 
-use plugin_contract::{PluginId, Sha256Hex};
+use plugin_contract::{PluginId, PluginManifestV1, Sha256Hex};
 
 use crate::catalog::{CatalogStamp, InstallState};
-use crate::package::{TrustStore, VerifiedPackage};
+use crate::package::{SourceId, TrustStore, VerifiedPackage};
 use crate::PackageError;
 
 /// Host-constructed explicit install/update approval. Never `Deserialize`.
@@ -80,6 +80,55 @@ impl VerifiedInstalledPackage {
     }
 }
 
+/// Cryptographically re-verified metadata for an installed or disabled plugin
+/// (or its retained rollback package). Intentionally omits payload bytes so
+/// metadata inspection can never expose disabled or unapproved payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedMetadata {
+    stamp: CatalogStamp,
+    state: InstallState,
+    source_id: SourceId,
+    signer_key_sha256: Sha256Hex,
+    pack_sha256: Sha256Hex,
+    manifest_sha256: Sha256Hex,
+    pack_bytes: u64,
+    manifest: PluginManifestV1,
+}
+
+impl VerifiedMetadata {
+    pub fn catalog_stamp(&self) -> &CatalogStamp {
+        &self.stamp
+    }
+
+    pub fn state(&self) -> InstallState {
+        self.state
+    }
+
+    pub fn source_id(&self) -> &SourceId {
+        &self.source_id
+    }
+
+    pub fn signer_key_sha256(&self) -> &Sha256Hex {
+        &self.signer_key_sha256
+    }
+
+    pub fn pack_sha256(&self) -> &Sha256Hex {
+        &self.pack_sha256
+    }
+
+    pub fn manifest_sha256(&self) -> &Sha256Hex {
+        &self.manifest_sha256
+    }
+
+    pub fn pack_bytes(&self) -> u64 {
+        self.pack_bytes
+    }
+
+    pub fn manifest(&self) -> &PluginManifestV1 {
+        &self.manifest
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::{CStr, CString};
@@ -93,7 +142,7 @@ mod linux {
 
     use super::{
         ApprovedInstallIntent, ApprovedRollbackIntent, ApprovedStateChangeIntent, PendingRecovery,
-        StoreReceipt, VerifiedInstalledPackage,
+        StoreReceipt, VerifiedInstalledPackage, VerifiedMetadata,
     };
     use crate::catalog::{
         CatalogSnapshot, CatalogStamp, InstallState, MAX_CATALOG_BYTES, MAX_RETAINED_OBJECTS,
@@ -863,6 +912,114 @@ mod linux {
             })
         }
 
+        /// Cryptographically verify on-disk metadata for either an
+        /// `InstalledInactive` or `Disabled` entry under current `trust`,
+        /// dropping payload bytes before returning. Refuses `RemovedTombstone`.
+        pub fn inspect_verified_metadata(
+            &self,
+            plugin_id: &PluginId,
+            trust: &TrustStore,
+        ) -> Result<VerifiedMetadata, PackageError> {
+            self.ensure_usable()?;
+            let entry = self
+                .catalog
+                .entry(plugin_id)
+                .ok_or(PackageError::NotInstalled)?;
+            if entry.state == InstallState::RemovedTombstone {
+                return Err(PackageError::NotInstalled);
+            }
+            let pack_sha = entry
+                .current_pack_sha256
+                .as_ref()
+                .ok_or(PackageError::CorruptCatalog)?;
+            let max_frame = crate::package::PACKAGE_HEADER_BYTES
+                + plugin_contract::MAX_MANIFEST_BYTES
+                + plugin_contract::MAX_DATA_PACK_PAYLOAD_BYTES as usize;
+            let bytes = read_private_file_bounded(
+                self.dir_fd.as_raw_fd(),
+                &pack_filename(pack_sha),
+                self.uid,
+                max_frame,
+            )?
+            .ok_or(PackageError::ObjectMissingOrTampered)?;
+            if &sha256_hex(&bytes) != pack_sha {
+                return Err(PackageError::ObjectMissingOrTampered);
+            }
+            let verified = verify_package(&entry.source_id, &bytes, trust)?;
+            if verified.manifest().id() != &entry.id
+                || Some(verified.manifest().version()) != entry.current_version.as_ref()
+                || verified.signer_key_sha256() != &entry.signer_key_sha256
+                || Some(verified.manifest_sha256()) != entry.current_manifest_sha256.as_ref()
+                || Some(verified.manifest().payload_sha256())
+                    != entry.current_payload_sha256.as_ref()
+            {
+                return Err(PackageError::ObjectMissingOrTampered);
+            }
+            Ok(VerifiedMetadata {
+                stamp: self.catalog.stamp(),
+                state: entry.state,
+                source_id: entry.source_id.clone(),
+                signer_key_sha256: verified.signer_key_sha256().clone(),
+                pack_sha256: verified.pack_sha256().clone(),
+                manifest_sha256: verified.manifest_sha256().clone(),
+                pack_bytes: verified.frame_bytes().len() as u64,
+                manifest: verified.manifest().clone(),
+            })
+        }
+
+        /// Cryptographically verify the retained rollback `.piwp` metadata
+        /// under current `trust`, dropping payload bytes before returning.
+        pub fn inspect_verified_rollback_metadata(
+            &self,
+            plugin_id: &PluginId,
+            trust: &TrustStore,
+        ) -> Result<VerifiedMetadata, PackageError> {
+            self.ensure_usable()?;
+            let entry = self
+                .catalog
+                .entry(plugin_id)
+                .ok_or(PackageError::NotInstalled)?;
+            if entry.state == InstallState::RemovedTombstone {
+                return Err(PackageError::NotInstalled);
+            }
+            let rb = entry
+                .rollback
+                .as_ref()
+                .ok_or(PackageError::NoRollbackAvailable)?;
+            let max_frame = crate::package::PACKAGE_HEADER_BYTES
+                + plugin_contract::MAX_MANIFEST_BYTES
+                + plugin_contract::MAX_DATA_PACK_PAYLOAD_BYTES as usize;
+            let bytes = read_private_file_bounded(
+                self.dir_fd.as_raw_fd(),
+                &pack_filename(&rb.pack_sha256),
+                self.uid,
+                max_frame,
+            )?
+            .ok_or(PackageError::ObjectMissingOrTampered)?;
+            if sha256_hex(&bytes) != rb.pack_sha256 {
+                return Err(PackageError::ObjectMissingOrTampered);
+            }
+            let verified = verify_package(&entry.source_id, &bytes, trust)?;
+            if verified.manifest().id() != &entry.id
+                || verified.manifest().version() != &rb.version
+                || verified.signer_key_sha256() != &entry.signer_key_sha256
+                || verified.manifest_sha256() != &rb.manifest_sha256
+                || verified.manifest().payload_sha256() != &rb.payload_sha256
+            {
+                return Err(PackageError::ObjectMissingOrTampered);
+            }
+            Ok(VerifiedMetadata {
+                stamp: self.catalog.stamp(),
+                state: entry.state,
+                source_id: entry.source_id.clone(),
+                signer_key_sha256: verified.signer_key_sha256().clone(),
+                pack_sha256: verified.pack_sha256().clone(),
+                manifest_sha256: verified.manifest_sha256().clone(),
+                pack_bytes: verified.frame_bytes().len() as u64,
+                manifest: verified.manifest().clone(),
+            })
+        }
+
         /// Explicitly remove content-addressed `pack-<sha256>.piwp` files no
         /// longer referenced by any current or rollback entry.
         pub fn purge_unreferenced(&mut self) -> Result<usize, PackageError> {
@@ -911,7 +1068,7 @@ mod unsupported {
 
     use super::{
         ApprovedInstallIntent, ApprovedRollbackIntent, ApprovedStateChangeIntent, PendingRecovery,
-        StoreReceipt, VerifiedInstalledPackage,
+        StoreReceipt, VerifiedInstalledPackage, VerifiedMetadata,
     };
     use crate::catalog::{CatalogSnapshot, CatalogStamp};
     use crate::package::{TrustStore, VerifiedPackage};
@@ -985,6 +1142,22 @@ mod unsupported {
             _plugin_id: &PluginId,
             _trust: &TrustStore,
         ) -> Result<VerifiedInstalledPackage, PackageError> {
+            Err(PackageError::UnsupportedPlatform)
+        }
+
+        pub fn inspect_verified_metadata(
+            &self,
+            _plugin_id: &PluginId,
+            _trust: &TrustStore,
+        ) -> Result<VerifiedMetadata, PackageError> {
+            Err(PackageError::UnsupportedPlatform)
+        }
+
+        pub fn inspect_verified_rollback_metadata(
+            &self,
+            _plugin_id: &PluginId,
+            _trust: &TrustStore,
+        ) -> Result<VerifiedMetadata, PackageError> {
             Err(PackageError::UnsupportedPlatform)
         }
 

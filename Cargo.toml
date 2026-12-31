@@ -8,6 +8,7 @@ members = [
   "crates/pixh-store",
   "crates/plugin-contract",
   "crates/plugin-package",
+  "crates/plugin-manager",
   "crates/language-service",
   "apps/desktop/src-tauri",
 ]

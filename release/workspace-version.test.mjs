@@ -9,7 +9,7 @@ test("workspace version matches canonical release identity", () => {
   assert.ok(pkg, "workspace package table is required");
   const match = pkg.match(/^version = "([^"]+)"$/m);
   assert.equal(match?.[1], identity.version);
-  for (const name of ["pixh-core", "pixh-host", "pixh-package", "pixh-provider", "pixh-store", "plugin-contract", "plugin-package", "language-service"]) {
+  for (const name of ["pixh-core", "pixh-host", "pixh-package", "pixh-provider", "pixh-store", "plugin-contract", "plugin-package", "plugin-manager", "language-service"]) {
     const contents = readFileSync(new URL(`../crates/${name}/Cargo.toml`, import.meta.url), "utf8");
     assert.match(contents, /^version\.workspace = true$/m);
   }

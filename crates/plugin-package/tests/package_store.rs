@@ -710,6 +710,105 @@ mod linux_store_tests {
             PackageError::ObjectMissingOrTampered
         );
     }
+
+    #[test]
+    fn inspect_verified_metadata_covers_disabled_rollback_tombstone_and_tamper() {
+        let dir = TempPrivateDir::new("meta");
+        let (kp, pk) = keypair(&SEED_PRIMARY);
+        let source = SourceId::parse("local_pixh").unwrap();
+        let plugin_id = PluginId::parse("pixh.meta.sample").unwrap();
+        let signer = SignerId::parse("signer_meta").unwrap();
+        let trust =
+            TrustStore::new([
+                TrustedSource::new(source.clone(), signer, pk, [plugin_id.clone()]).unwrap(),
+            ])
+            .unwrap();
+
+        let m1_json = data_pack_manifest("pixh.meta.sample", "1.0.0", "signer_meta", b"v1");
+        let m2_json = data_pack_manifest("pixh.meta.sample", "2.0.0", "signer_meta", b"v2");
+        let v1 = build_verified(&source, &kp, &m1_json, b"v1", &trust);
+        let v2 = build_verified(&source, &kp, &m2_json, b"v2", &trust);
+
+        let mut store = PluginStore::open(&dir.0).unwrap();
+        let s0 = store.stamp().unwrap();
+        let r1 = store
+            .install_or_update(
+                &v1,
+                &ApprovedInstallIntent {
+                    before_stamp: s0,
+                    expected_current_pack_sha256: None,
+                    approved_new_pack_sha256: v1.pack_sha256().clone(),
+                },
+            )
+            .unwrap();
+        let m1 = store.inspect_verified_metadata(&plugin_id, &trust).unwrap();
+        assert_eq!(m1.state(), InstallState::InstalledInactive);
+        assert_eq!(m1.pack_sha256(), v1.pack_sha256());
+        assert_eq!(m1.manifest().version().as_str(), "1.0.0");
+        assert!(matches!(
+            store.inspect_verified_rollback_metadata(&plugin_id, &trust),
+            Err(PackageError::NoRollbackAvailable)
+        ));
+
+        let r2 = store
+            .install_or_update(
+                &v2,
+                &ApprovedInstallIntent {
+                    before_stamp: r1.after_stamp,
+                    expected_current_pack_sha256: Some(v1.pack_sha256().clone()),
+                    approved_new_pack_sha256: v2.pack_sha256().clone(),
+                },
+            )
+            .unwrap();
+        let r3 = store
+            .disable(&ApprovedStateChangeIntent {
+                before_stamp: r2.after_stamp,
+                plugin_id: plugin_id.clone(),
+            })
+            .unwrap();
+
+        // read_verified refuses Disabled, while inspect_verified_metadata succeeds without payload.
+        assert_eq!(
+            store.read_verified(&plugin_id, &trust).unwrap_err(),
+            PackageError::NotInstalled
+        );
+        let m2 = store.inspect_verified_metadata(&plugin_id, &trust).unwrap();
+        assert_eq!(m2.state(), InstallState::Disabled);
+        assert_eq!(m2.pack_sha256(), v2.pack_sha256());
+        let rb = store
+            .inspect_verified_rollback_metadata(&plugin_id, &trust)
+            .unwrap();
+        assert_eq!(rb.state(), InstallState::Disabled);
+        assert_eq!(rb.pack_sha256(), v1.pack_sha256());
+
+        // Wrong trust store fails verification.
+        let (_, wrong_pk) = keypair(&SEED_ROTATED);
+        let wrong_trust = TrustStore::new([TrustedSource::new(
+            source,
+            SignerId::parse("signer_meta").unwrap(),
+            wrong_pk,
+            [plugin_id.clone()],
+        )
+        .unwrap()])
+        .unwrap();
+        assert!(store
+            .inspect_verified_metadata(&plugin_id, &wrong_trust)
+            .is_err());
+
+        // Removed tombstone refuses metadata inspection.
+        store
+            .remove(&ApprovedStateChangeIntent {
+                before_stamp: r3.after_stamp,
+                plugin_id: plugin_id.clone(),
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .inspect_verified_metadata(&plugin_id, &trust)
+                .unwrap_err(),
+            PackageError::NotInstalled
+        );
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
