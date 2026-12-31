@@ -238,16 +238,125 @@ def _missing_owned_leaf(root, child, observed, expected_parents=None):
     return parents
 
 
-def _windows_cleanup_error(root, observed, func, path, exc_info):
+def _observed_no_vary_search(root, observed):
+    # Capture this one directory before rmtree begins. A directory created
+    # or replaced during traversal is not owned by this retry authority.
+    child=root/"EBWebView"/"Default"/"Cache"/"No_Vary_Search"
+    try:
+        parents=_existing_cleanup_parents(root,child,observed)
+        identity=cleanup_identity(child,"windows-x64")
+        if (parents is not None and identity[0] and identity[1]
+                and _existing_cleanup_parents(root,child,observed)==parents
+                and cleanup_identity(child,"windows-x64")==identity):
+            return child,identity,parents
+    except (OSError,ValueError):
+        pass
+    return None
+
+
+def _same_no_vary_search(root, observed, owned):
+    child,identity,parents=owned
+    try:
+        return (_existing_cleanup_parents(root,child,observed)==parents
+                and cleanup_identity(child,"windows-x64")==identity
+                and _existing_cleanup_parents(root,child,observed)==parents)
+    except (OSError,ValueError):
+        return False
+
+
+def _no_vary_search_transients(root, child):
+    # Inspect only immediate names/metadata, never file contents. Wait for
+    # already recognized transient files to vanish naturally; no recursive
+    # retry or unlink of newly appeared content is admitted here.
+    entries={}
+    with os.scandir(child) as scan:
+        for index,entry in enumerate(scan):
+            require(index<64,"profile-cleanup-cache-content")
+            path=Path(entry.path)
+            require(path.parent==child and _canonical_descendant(root,path,path)==path,
+                    "profile-cleanup-cache-content")
+            try:
+                # Windows DirEntry.stat can omit stable file identity fields;
+                # use the actual path's no-follow stat instead.
+                meta=path.lstat()
+            except FileNotFoundError as probe:
+                if (probe.errno!=errno.ENOENT
+                        or (os.name=="nt" and getattr(probe,"winerror",None)!=2)
+                        or getattr(probe,"winerror",2)!=2
+                        or probe.filename is None or Path(probe.filename)!=path):
+                    raise
+                # A known file disappeared between enumeration and stat.
+                # A later atomic rmdir still proves the directory is empty.
+                continue
+            require(stat.S_ISREG(meta.st_mode) and not getattr(meta,"st_file_attributes",0)&0x400
+                    and meta.st_dev and meta.st_ino and meta.st_nlink==1,
+                    "profile-cleanup-cache-content")
+            name=entry.name.casefold()
+            require(name not in entries,"profile-cleanup-cache-content")
+            entries[name]=(meta.st_dev,meta.st_ino,getattr(meta,"st_birthtime_ns",meta.st_ctime_ns))
+    return entries
+
+
+def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
+    child,_,parents=owned
+    prior=None
+    while True:
+        if time.monotonic()>=deadline:
+            raise error
+        require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
+        current=_no_vary_search_transients(root,child)
+        require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
+        # The observed transient inventory may only shrink. A new name,
+        # replaced file at the same name or reappearing file is not ignored.
+        require(prior is None or all(prior.get(name)==identity for name,identity in current.items()),
+                "profile-cleanup-cache-content-changed")
+        prior=current
+        if time.monotonic()>=deadline:
+            raise error
+        if not current:
+            # rmdir is the atomic emptiness check. If another file appeared,
+            # it cannot be accidentally deleted by a recursive retry.
+            try:
+                os.rmdir(child)
+            except OSError as retry:
+                if (getattr(retry,"winerror",None)!=145
+                        or retry.filename is None or Path(retry.filename)!=child):
+                    raise ValueError("profile-cleanup-cache-rmdir-refused") from retry
+            else:
+                require(_missing_owned_leaf(root,child,observed,parents) is not None,
+                        "profile-cleanup-cache-directory-reappeared")
+                if time.monotonic()>=deadline:
+                    raise error
+                return
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            raise error
+        time.sleep(min(0.2,remaining))
+
+
+def _windows_cleanup_error(root, observed, func, path, exc_info, owned_cache=None, deadline=None):
     error=exc_info[1]
-    # Python 3.12 rmtree reports enumeration/unlink/rmdir separately. Accept
-    # only a real vanished leaf at unlink, never a missing root/parent/scan.
+    # Python 3.12 rmtree reports enumeration/unlink/rmdir separately.
+    # Accept only a real vanished leaf at unlink, never a missing root/parent/scan.
+    # The one observed nonempty cache directory may receive its own atomic
+    # rmdir retry, never recursive removal of newly appeared contents.
     if func is os.unlink and isinstance(error,FileNotFoundError) and getattr(error,"winerror",None)==2:
         child=_canonical_descendant(root,path,error.filename)
         if child is not None:
             parents=_missing_owned_leaf(root,child,observed)
             if parents is not None:
                 raise _RetryMissingOwnedDescendant(child,error,parents) from error
+    if (func is os.rmdir and isinstance(error,OSError) and getattr(error,"winerror",None)==145
+            and owned_cache is not None and deadline is not None
+            and isinstance(path,(str,Path)) and isinstance(error.filename,(str,Path))
+            and Path(path)==owned_cache[0] and Path(error.filename)==owned_cache[0]):
+        # A sharing violation inside this narrow directory retry must not
+        # escape into the outer whole-tree sharing-violation retry.
+        try:
+            _retry_no_vary_search_rmdir(root,observed,owned_cache,deadline,error)
+        except PermissionError as retry:
+            raise ValueError("profile-cleanup-cache-rmdir-refused") from retry
+        return True
     if error is None:
         raise ValueError("profile-cleanup-unavailable-error")
     raise error
@@ -257,6 +366,14 @@ def remove_owned_profile(root, platform, observed):
     root=Path(root)
     deadline=time.monotonic()+5 if platform=="windows-x64" else None
     missing=None
+    owned_cache=_observed_no_vary_search(root,observed) if platform=="windows-x64" else None
+    narrow_removed=False
+
+    def windows_onerror(func,path,info):
+        nonlocal narrow_removed
+        if _windows_cleanup_error(root,observed,func,path,info,owned_cache,deadline):
+            narrow_removed=True
+
     while True:
         require(cleanup_identity(root,platform)==observed,"profile-cleanup-identity")
         if missing is not None:
@@ -268,8 +385,7 @@ def remove_owned_profile(root, platform, observed):
             missing=None
         try:
             if platform=="windows-x64":
-                shutil.rmtree(root,onerror=lambda func,path,info:
-                    _windows_cleanup_error(root,observed,func,path,info))
+                shutil.rmtree(root,onerror=windows_onerror)
             else:
                 shutil.rmtree(root)
             break
@@ -288,6 +404,11 @@ def remove_owned_profile(root, platform, observed):
                 if platform!="windows-x64" or getattr(caught,"winerror",None)!=32:
                     raise
                 error=caught
+            # Once the narrow atomic rmdir has removed an observed directory,
+            # no later whole-tree retry has authority to remove a replacement.
+            # An absence/identity check cannot bind a subsequent recursive walk.
+            if narrow_removed:
+                raise ValueError("profile-cleanup-cache-rewalk-refused") from error
             remaining=deadline-time.monotonic()
             if remaining<=0:
                 raise error

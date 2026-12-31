@@ -341,6 +341,280 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 self.assertEqual(remove.call_count,1)
             self.assertEqual(leaf.read_bytes(),b"replacement")
 
+    def no_vary_rmdir_error(self,path,code=145):
+        error=OSError(errno.ENOTEMPTY,"synthetic nonempty directory",str(path))
+        error.winerror=code
+        return error
+
+    def windows_creation_identity_fixture(self):
+        # Linux ctime changes as children are removed. Simulate Windows
+        # immutable creation time without hiding real dev/inode replacements.
+        original=normal.cleanup_identity
+        births={}
+        def identity(path,platform):
+            result=original(path,platform)
+            if os.name!="nt" and platform=="windows-x64":
+                return result[:2]+(births.setdefault(result[:2],result[2]),)
+            return result
+        return patch.object(normal,"cleanup_identity",side_effect=identity)
+
+    def test_windows_cleanup_no_vary_rmdir_waits_only_for_known_leaf_to_vanish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            child=leaf.parent
+            leaf.write_bytes(b"temporary")
+            error=self.no_vary_rmdir_error(child)
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                # Actual rmtree's rmdir callback, still in the one traversal.
+                onerror(os.rmdir,str(child),(type(error),error,None))
+                self.assertFalse(child.exists())
+                original(path)
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.unlink()) as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_no_vary_rmdir_success_late_retry_refused(self):
+        # A later sharing violation or vanished sibling must not rewalk the
+        # tree after the narrow rmdir succeeded, even if it is still absent
+        # when the first traversal fails. Absence cannot bind a later walk.
+        for late in ("sharing","missing"):
+            for replacement in ("none","directory","ancestor"):
+                with self.subTest(late=late,replacement=replacement), tempfile.TemporaryDirectory() as tmp:
+                    root=Path(tmp).resolve()/"owned"
+                    child=self.cache_snapshot(root).parent
+                    sibling=child.parent/"12345678-1234-1234-1234-123456789abc.tmp"
+                    error=self.no_vary_rmdir_error(child)
+                    if late=="sharing":
+                        later=PermissionError(errno.EACCES,"synthetic sharing violation",str(root))
+                        later.winerror=32
+                        func,path=os.rmdir,root
+                    else:
+                        later=self.vanished(sibling)
+                        func,path=os.unlink,sibling
+                    original=normal.shutil.rmtree
+                    def raced(path_root,*,onerror):
+                        if remove.call_count>1:
+                            original(path_root)
+                            return
+                        onerror(os.rmdir,str(child),(type(error),error,None))
+                        self.assertFalse(child.exists())
+                        if replacement=="directory":
+                            child.mkdir()
+                            (child/"foreign.db").write_bytes(b"keep")
+                        elif replacement=="ancestor":
+                            cache=child.parent
+                            cache.rename(cache.with_name("displaced-cache"))
+                            cache.mkdir()
+                            child.mkdir()
+                            (child/"foreign.db").write_bytes(b"keep")
+                        onerror(func,str(path),(type(later),later,None))
+                    with self.windows_creation_identity_fixture(), \
+                         patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                         patch.object(normal.time,"sleep") as sleep:
+                        observed=normal.cleanup_identity(root,"windows-x64")
+                        with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-rewalk-refused") as refused:
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        self.assertIs(refused.exception.__cause__,later)
+                        self.assertEqual(remove.call_count,1)
+                        sleep.assert_not_called()
+                    self.assertTrue(root.exists())
+                    if replacement!="none":
+                        self.assertEqual((child/"foreign.db").read_bytes(),b"keep")
+
+    def test_windows_cleanup_no_vary_rmdir_unknown_content_never_removed(self):
+        for name,directory in (("unexpected.db",False),("unknown-subdir",True)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()/"owned"
+                child=self.cache_snapshot(root).parent
+                unexpected=child/name
+                if directory:
+                    unexpected.mkdir()
+                else:
+                    unexpected.write_bytes(b"keep")
+                error=self.no_vary_rmdir_error(child)
+                def raced(_,*,onerror):
+                    onerror(os.rmdir,str(child),(type(error),error,None))
+                with self.windows_creation_identity_fixture(), \
+                     patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                     patch.object(normal.time,"sleep") as sleep:
+                    observed=normal.cleanup_identity(root,"windows-x64")
+                    with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-content"):
+                        normal.remove_owned_profile(root,"windows-x64",observed)
+                    self.assertEqual(remove.call_count,1)
+                    sleep.assert_not_called()
+                self.assertTrue(unexpected.exists())
+
+    def test_windows_cleanup_no_vary_rmdir_persistent_known_leaf_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            leaf.write_bytes(b"keep until producer exits")
+            child=leaf.parent
+            error=self.no_vary_rmdir_error(child)
+            def raced(_,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"monotonic",side_effect=[0,0,0.1,0.2,5.1]), \
+                 patch.object(normal.time,"sleep") as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                with self.assertRaises(OSError) as raised:
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertIs(raised.exception,error)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_called_once_with(0.2)
+            self.assertEqual(leaf.read_bytes(),b"keep until producer exits")
+
+    def test_windows_cleanup_no_vary_rmdir_reappearing_known_leaf_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            child=leaf.parent
+            leaf.write_bytes(b"temporary")
+            error=self.no_vary_rmdir_error(child)
+            def raced(_,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+            def rmdir(path):
+                self.assertEqual(path,child)
+                # Atomic empty check lost a race: the known entry reappeared.
+                leaf.write_bytes(b"replacement")
+                raise self.no_vary_rmdir_error(path)
+            def wait(_):
+                if sleep.call_count==1:
+                    leaf.unlink()
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.os,"rmdir",side_effect=rmdir) as retry, \
+                 patch.object(normal.time,"sleep",side_effect=wait) as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-content-changed"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                retry.assert_called_once_with(child)
+            self.assertEqual(leaf.read_bytes(),b"replacement")
+
+    def test_windows_cleanup_no_vary_rmdir_directory_and_parent_identity_changed(self):
+        for parent_only in (False,True):
+            with self.subTest(parent_only=parent_only), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()/"owned"
+                leaf=self.cache_snapshot(root)
+                child=leaf.parent
+                leaf.write_bytes(b"temporary")
+                error=self.no_vary_rmdir_error(child)
+                def raced(_,*,onerror):
+                    onerror(os.rmdir,str(child),(type(error),error,None))
+                def replace(_):
+                    if parent_only:
+                        cache=child.parent
+                        displaced=cache.with_name("displaced-cache")
+                        cache.rename(displaced)
+                        cache.mkdir()
+                        # Same target inode, but parent identity changed.
+                        (displaced/child.name).rename(child)
+                    else:
+                        child.rename(child.with_name("displaced"))
+                        child.mkdir()
+                        leaf.write_bytes(b"replacement")
+                with self.windows_creation_identity_fixture(), \
+                     patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                     patch.object(normal.os,"rmdir") as retry, \
+                     patch.object(normal.time,"sleep",side_effect=replace):
+                    observed=normal.cleanup_identity(root,"windows-x64")
+                    with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-directory-changed"):
+                        normal.remove_owned_profile(root,"windows-x64",observed)
+                    self.assertEqual(remove.call_count,1)
+                    retry.assert_not_called()
+                self.assertEqual(leaf.read_bytes(),b"temporary" if parent_only else b"replacement")
+
+    def test_windows_cleanup_no_vary_rmdir_wrong_callback_unobserved_or_path_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=self.cache_snapshot(root).parent
+            wrong=child.parent/"other"
+            wrong.mkdir()
+            cases=((os.unlink,child,child,145),
+                   (os.rmdir,wrong,wrong,145),
+                   (os.rmdir,child,wrong,145),
+                   (os.rmdir,child,child,3))
+            with self.windows_creation_identity_fixture():
+                observed=normal.cleanup_identity(root,"windows-x64")
+                for func,path,filename,code in cases:
+                    with self.subTest(func=func.__name__,path=str(path),code=code):
+                        error=self.no_vary_rmdir_error(filename,code)
+                        def raced(_,*,onerror):
+                            onerror(func,str(path),(type(error),error,None))
+                        with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                             patch.object(normal.time,"sleep") as sleep:
+                            with self.assertRaises(OSError) as raised:
+                                normal.remove_owned_profile(root,"windows-x64",observed)
+                            self.assertIs(raised.exception,error)
+                            self.assertEqual(remove.call_count,1)
+                            sleep.assert_not_called()
+                # Directory absent at pre-traversal observation, then created.
+                child.rmdir()
+                error=self.no_vary_rmdir_error(child)
+                def appeared(_,*,onerror):
+                    child.mkdir()
+                    onerror(os.rmdir,str(child),(type(error),error,None))
+                with patch.object(normal.shutil,"rmtree",side_effect=appeared) as remove, \
+                     patch.object(normal.time,"sleep") as sleep:
+                    with self.assertRaises(OSError):
+                        normal.remove_owned_profile(root,"windows-x64",observed)
+                    self.assertEqual(remove.call_count,1)
+                    sleep.assert_not_called()
+                self.assertTrue(child.exists())
+
+    def test_windows_cleanup_no_vary_rmdir_other_retry_error_does_not_rewalk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=self.cache_snapshot(root).parent
+            error=self.no_vary_rmdir_error(child)
+            sharing=PermissionError(errno.EACCES,"synthetic sharing violation",str(child))
+            sharing.winerror=32
+            def raced(_,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.os,"rmdir",side_effect=sharing) as retry, \
+                 patch.object(normal.time,"sleep") as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-rmdir-refused"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                retry.assert_called_once_with(child)
+                sleep.assert_not_called()
+            self.assertTrue(child.is_dir())
+
+    @unittest.skipUnless(os.name != "nt", "unprivileged symlink fixture")
+    def test_windows_cleanup_no_vary_rmdir_known_name_symlink_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            child=leaf.parent
+            foreign=Path(tmp).resolve()/"unrelated"
+            foreign.write_bytes(b"keep")
+            leaf.symlink_to(foreign)
+            error=self.no_vary_rmdir_error(child)
+            def raced(_,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep") as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-content"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_not_called()
+            self.assertTrue(leaf.is_symlink())
+            self.assertEqual(foreign.read_bytes(),b"keep")
+
     def test_windows_cleanup_other_snapshot_cache_paths_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"
