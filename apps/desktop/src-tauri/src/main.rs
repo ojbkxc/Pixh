@@ -26,7 +26,10 @@ fn local_asset_url_for(url: &tauri::Url, windows: bool) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.port().is_none()
-        && matches!(url.path(), "/" | "/index.html")
+        // Tauri ignores index.html when building its initial app URL.
+        // url::Url preserves the empty path for the non-special tauri
+        // scheme, whereas Windows' HTTP root parses as "/".
+        && (matches!(url.path(), "/" | "/index.html") || (!windows && url.path().is_empty()))
         && url.query().is_none()
 }
 
@@ -257,7 +260,9 @@ mod tests {
     #[test]
     fn only_embedded_main_asset_navigation_permitted() {
         for (url, windows) in [
+            ("tauri://localhost", false),
             ("tauri://localhost/", false),
+            ("http://tauri.localhost", true),
             ("tauri://localhost/index.html", false),
             ("http://tauri.localhost/index.html#team", true),
         ] {
@@ -274,6 +279,12 @@ mod tests {
             "http://tauri.localhost/?remote=1",
             "http://tauri.localhost.example.com/",
             "http://other@tauri.localhost/",
+            "tauri://localhost?remote=1",
+            "tauri://localhost:1234",
+            "tauri://other@localhost",
+            "tauri://localhost.example.com",
+            "tauri://localhost/other",
+            "tauri://otherhost",
         ] {
             let url = tauri::Url::parse(url).unwrap();
             assert!(!local_asset_url_for(&url, true));

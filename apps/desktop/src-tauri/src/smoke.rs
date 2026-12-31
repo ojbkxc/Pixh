@@ -59,7 +59,40 @@ fn failure(code: u8) {
     eprintln!("PIXH_SMOKE_FAILURE_{code}");
 }
 
-// Stages 1–19 are native lifecycle; 100–119 workspace observer;
+// No raw URL or variable strings are printed. The following codes are
+// fixed classes emitted only on rejected navigation/load, so CI can
+// distinguish policy mismatch from a missing WebView callback.
+fn classify_url(url: &tauri::Url) {
+    stage(match url.scheme() {
+        "tauri" => 42,
+        "http" => 43,
+        "https" => 44,
+        _ => 45,
+    });
+    stage(match url.host_str() {
+        Some("localhost") => 46,
+        Some("tauri.localhost") => 47,
+        _ => 48,
+    });
+    stage(match url.path() {
+        "" => 49,
+        "/" => 50,
+        "/index.html" => 51,
+        _ => 52,
+    });
+    if url.port().is_some() {
+        stage(53);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        stage(54);
+    }
+    if url.query().is_some() {
+        stage(55);
+    }
+}
+
+// Stages 1–19 are native lifecycle; 40–57 navigation classes;
+// 100–119 workspace observer;
 // 120–139 transcript observer. Observer failure codes mirror the last
 // reached observer stage. Diagnostic calls cannot settle the receipt.
 #[cfg(not(feature = "native-transcript-smoke"))]
@@ -327,13 +360,34 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
                     .title("PIXH Native Smoke")
                     .inner_size(1200.0, 800.0)
                     .use_https_scheme(false)
-                    .on_navigation(local_asset_url)
+                    .on_navigation(|url| {
+                        let allowed = local_asset_url(url);
+                        if allowed {
+                            stage(40);
+                        } else {
+                            stage(41);
+                            classify_url(url);
+                        }
+                        allowed
+                    })
                     .on_page_load(|_, event| {
-                        if local_asset_url(event.url()) {
-                            match event.event() {
-                                tauri::webview::PageLoadEvent::Started => stage(6),
-                                tauri::webview::PageLoadEvent::Finished => stage(7),
+                        let allowed = local_asset_url(event.url());
+                        match event.event() {
+                            tauri::webview::PageLoadEvent::Started => {
+                                stage(56);
+                                if allowed {
+                                    stage(6);
+                                }
                             }
+                            tauri::webview::PageLoadEvent::Finished => {
+                                stage(57);
+                                if allowed {
+                                    stage(7);
+                                }
+                            }
+                        }
+                        if !allowed {
+                            classify_url(event.url());
                         }
                     })
                     .incognito(true)

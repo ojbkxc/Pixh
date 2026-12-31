@@ -27,7 +27,10 @@ pub(crate) struct AppendMessageReceipt {
 
 #[derive(Clone)]
 pub(crate) struct NativeHost {
+    #[cfg(not(feature = "native-smoke"))]
     catalog: Arc<CatalogActor>,
+    #[cfg(feature = "native-smoke")]
+    catalog: Arc<std::sync::Mutex<Option<CatalogActor>>>,
 }
 
 fn id(text: &str) -> Option<u64> {
@@ -94,14 +97,39 @@ impl NativeHost {
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(Self {
+            #[cfg(not(feature = "native-smoke"))]
             catalog: Arc::new(catalog),
+            #[cfg(feature = "native-smoke")]
+            catalog: Arc::new(std::sync::Mutex::new(Some(catalog))),
         })
     }
 
+    // The ordinary desktop path retains its direct Arc and no extra lock.
+    // Private smoke custody can be explicitly revoked once the native loop
+    // exits, even if Tauri still retains a clone of managed state. A held
+    // operation finishes while holding the same mutex before shutdown; a
+    // later operation sees None and cannot touch a reopened profile.
+    fn with_catalog<T>(
+        &self,
+        action: impl FnOnce(&CatalogActor) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        #[cfg(not(feature = "native-smoke"))]
+        {
+            action(&self.catalog)
+        }
+        #[cfg(feature = "native-smoke")]
+        {
+            let owned = self
+                .catalog
+                .lock()
+                .map_err(|_| "native catalog unavailable")?;
+            let catalog = owned.as_ref().ok_or("native catalog unavailable")?;
+            action(catalog)
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> Result<HostSnapshot, &'static str> {
-        self.catalog
-            .snapshot()
-            .map_err(|_| "native catalog unavailable")
+        self.with_catalog(|catalog| catalog.snapshot().map_err(|_| "native catalog unavailable"))
     }
 
     /// Extend the canonical serialized store view with one native-only
@@ -167,14 +195,16 @@ impl NativeHost {
             return Err("native transcript cursor refused");
         }
         let scope = self.selected_transcript_scope(workspace, epoch, revision)?;
-        self.catalog
-            .read_transcript(TranscriptRead {
-                scope,
-                expected_revision: revision,
-                after_revision,
-                limit,
-            })
-            .map_err(|_| "native transcript unavailable; refresh state")
+        self.with_catalog(|catalog| {
+            catalog
+                .read_transcript(TranscriptRead {
+                    scope,
+                    expected_revision: revision,
+                    after_revision,
+                    limit,
+                })
+                .map_err(|_| "native transcript unavailable; refresh state")
+        })
     }
 
     #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
@@ -189,10 +219,11 @@ impl NativeHost {
             return Err("native message text refused");
         }
         let scope = self.selected_transcript_scope(workspace, epoch, revision)?;
-        let receipt = self
-            .catalog
-            .append_user_message_local(revision, scope, text)
-            .map_err(|_| "native message not confirmed; refresh state")?;
+        let receipt = self.with_catalog(|catalog| {
+            catalog
+                .append_user_message_local(revision, scope, text)
+                .map_err(|_| "native message not confirmed; refresh state")
+        })?;
         if receipt.disposition != Disposition::Committed
             || receipt.intent.is_some()
             || revision.checked_add(1) != Some(receipt.revision)
@@ -236,10 +267,12 @@ impl NativeHost {
         // No workspace is deleted by this catalog, so maxima are durable.
         // A concurrent mutation changes the global revision: exactly one
         // attempt commits, the stale caller must refresh (never retry).
-        self.catalog
-            .create_workspace(revision, next_id, next_epoch, title, 6)
-            .map(|_| ())
-            .map_err(|_| "native workspace creation not confirmed; refresh state")
+        self.with_catalog(|catalog| {
+            catalog
+                .create_workspace(revision, next_id, next_epoch, title, 6)
+                .map(|_| ())
+                .map_err(|_| "native workspace creation not confirmed; refresh state")
+        })
     }
 
     pub(crate) fn select_workspace(
@@ -259,10 +292,12 @@ impl NativeHost {
         {
             return Err("native workspace selection refused");
         }
-        self.catalog
-            .select_workspace(revision, Some(target))
-            .map(|_| ())
-            .map_err(|_| "native workspace selection not confirmed; refresh state")
+        self.with_catalog(|catalog| {
+            catalog
+                .select_workspace(revision, Some(target))
+                .map(|_| ())
+                .map_err(|_| "native workspace selection not confirmed; refresh state")
+        })
     }
 
     pub(crate) fn queue(
@@ -274,10 +309,12 @@ impl NativeHost {
         let (workspace, epoch) = scope(workspace, epoch, revision)?;
         // The catalog owns global IDs, workspace epochs, exact CAS and
         // commits. No renderer command construction or external launch.
-        self.catalog
-            .queue_local(workspace, epoch, revision)
-            .map(|_| ())
-            .map_err(|_| "native queue not confirmed; refresh state")
+        self.with_catalog(|catalog| {
+            catalog
+                .queue_local(workspace, epoch, revision)
+                .map(|_| ())
+                .map_err(|_| "native queue not confirmed; refresh state")
+        })
     }
 
     pub(crate) fn cancel(
@@ -296,16 +333,22 @@ impl NativeHost {
             epoch,
             run,
         };
-        self.catalog
-            .cancel_queued_local(key, revision)
-            .map(|_| ())
-            .map_err(|_| "native cancellation not confirmed; refresh state")
+        self.with_catalog(|catalog| {
+            catalog
+                .cancel_queued_local(key, revision)
+                .map(|_| ())
+                .map_err(|_| "native cancellation not confirmed; refresh state")
+        })
     }
 
     #[cfg(feature = "native-smoke")]
     pub(crate) fn shutdown_smoke(self) -> Result<(), &'static str> {
-        let catalog =
-            Arc::try_unwrap(self.catalog).map_err(|_| "native catalog still referenced")?;
+        let catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| "native catalog unavailable")?
+            .take()
+            .ok_or("native catalog already closed")?;
         catalog
             .shutdown()
             .map_err(|_| "native catalog shutdown unavailable")
@@ -313,11 +356,16 @@ impl NativeHost {
 
     #[cfg(test)]
     fn shutdown(self) {
-        let catalog = match Arc::try_unwrap(self.catalog) {
-            Ok(catalog) => catalog,
-            Err(_) => panic!("test catalog still referenced"),
-        };
-        catalog.shutdown().unwrap();
+        #[cfg(feature = "native-smoke")]
+        self.shutdown_smoke().unwrap();
+        #[cfg(not(feature = "native-smoke"))]
+        {
+            let catalog = match Arc::try_unwrap(self.catalog) {
+                Ok(catalog) => catalog,
+                Err(_) => panic!("test catalog still referenced"),
+            };
+            catalog.shutdown().unwrap();
+        }
     }
 }
 
@@ -342,6 +390,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(feature = "native-smoke")]
+    #[test]
+    fn smoke_revokes_retained_host_clone_and_reopens_same_profile() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("app");
+        let host = NativeHost::open(&path).unwrap();
+        let old_state = host.clone();
+        host.queue("1", "1", 2).unwrap();
+        host.shutdown_smoke().unwrap();
+        assert!(old_state.snapshot().is_err());
+        assert!(old_state.queue("1", "1", 3).is_err());
+        let reopened = NativeHost::open(&path).unwrap();
+        assert_eq!(reopened.snapshot().unwrap().revision, 3);
+        assert_eq!(reopened.snapshot().unwrap().runs.len(), 1);
+        assert!(old_state.cancel("1", "1", "1", 3).is_err());
+        reopened.shutdown_smoke().unwrap();
+        assert!(old_state.shutdown_smoke().is_err());
     }
 
     #[test]
