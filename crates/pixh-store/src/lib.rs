@@ -455,6 +455,7 @@ struct Desk {
     title: String,
     workspace: Workspace,
     transcript: transcript::Transcript,
+    models: BTreeMap<RunId, ModelBinding>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -476,6 +477,20 @@ enum Record {
         command: Command,
     },
     Transcript(transcript::TranscriptWrite),
+    ModelAdmit(model::Admission),
+    ModelComplete(model::Completion),
+}
+impl Record {
+    fn body_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Transcript(write) => write.body_bytes(),
+            Self::ModelComplete(done) => done.write.body_bytes(),
+            _ => None,
+        }
+    }
+    fn requires_body_schema(&self) -> bool {
+        self.body_bytes().is_some() || matches!(self, Self::ModelAdmit(_) | Self::ModelComplete(_))
+    }
 }
 fn title_input(value: &str) -> Result<String, StoreError> {
     let trimmed = value.trim();
@@ -522,6 +537,8 @@ fn encode_record(record: &Record) -> Vec<u8> {
             out.extend_from_slice(&encode_core(*command));
         }
         Record::Transcript(write) => write.encode(&mut out),
+        Record::ModelAdmit(admission) => admission.encode(&mut out),
+        Record::ModelComplete(completion) => completion.encode(&mut out),
     }
     out
 }
@@ -563,6 +580,10 @@ fn decode_record(
         5 if version == BODY_VERSION => Record::Transcript(
             transcript::TranscriptWrite::decode_body(raw, conn, request)?,
         ),
+        6 if version == BODY_VERSION => Record::ModelAdmit(model::Admission::decode(raw)?),
+        7 if version == BODY_VERSION => {
+            Record::ModelComplete(model::Completion::decode(raw, conn, request)?)
+        }
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -603,6 +624,7 @@ impl Catalog {
                         title: title.clone(),
                         workspace: ws,
                         transcript: Vec::new(),
+                        models: BTreeMap::new(),
                     },
                 );
             }
@@ -617,44 +639,15 @@ impl Catalog {
                 workspace_revision,
                 command,
             } => {
-                let key = command.key();
-                let current = self
-                    .desks
-                    .get(&key.workspace)
-                    .ok_or(StoreError::WorkspaceNotFound)?;
-                if current.workspace.epoch() != key.epoch {
-                    return Err(StoreError::Core(CoreError::ScopeMismatch));
-                }
-                // Global run IDs keep the existing renderer's ID lookup sound.
-                // A RunKey remains workspace/epoch scoped for every command.
-                if matches!(command, Command::Queue(_)) {
-                    if self
-                        .desks
-                        .values()
-                        .any(|d| d.workspace.list().any(|r| r.key.run == key.run))
-                    {
-                        return Err(StoreError::Core(CoreError::RunIdAlreadyUsed));
-                    }
-                    if self
-                        .desks
-                        .values()
-                        .map(|d| d.workspace.list().count())
-                        .sum::<usize>()
-                        >= MAX_RUNS
-                    {
-                        return Err(StoreError::Bound);
-                    }
-                }
-                let desk = next
-                    .desks
-                    .get_mut(&key.workspace)
-                    .ok_or(StoreError::WorkspaceNotFound)?;
-                let p = desk.workspace.propose(*workspace_revision, *command)?;
-                intent = p.intent();
-                changed = p.changed();
-                desk.workspace = p.into_next();
+                model::reject_generic_core(&next, *command)?;
+                (changed, intent) = next.apply_core(*workspace_revision, *command)?;
             }
-            Record::Transcript(write) => transcript::append(&mut next, request, write)?,
+            Record::Transcript(write) => {
+                model::reject_generic_reply(&next, write)?;
+                transcript::append(&mut next, request, write)?;
+            }
+            Record::ModelAdmit(admission) => intent = Some(model::admit(&mut next, admission)?),
+            Record::ModelComplete(done) => model::complete(&mut next, request, done)?,
         }
         if changed {
             next.revision = self
@@ -668,6 +661,48 @@ impl Catalog {
             changed,
             intent,
         })
+    }
+    // One shared core transition path, including global run-ID rules.
+    fn apply_core(
+        &mut self,
+        workspace_revision: u64,
+        command: Command,
+    ) -> Result<(bool, Option<Intent>), StoreError> {
+        let key = command.key();
+        let current = self
+            .desks
+            .get(&key.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if current.workspace.epoch() != key.epoch {
+            return Err(StoreError::Core(CoreError::ScopeMismatch));
+        }
+        if matches!(command, Command::Queue(_)) {
+            if self
+                .desks
+                .values()
+                .any(|d| d.workspace.list().any(|r| r.key.run == key.run))
+            {
+                return Err(StoreError::Core(CoreError::RunIdAlreadyUsed));
+            }
+            if self
+                .desks
+                .values()
+                .map(|d| d.workspace.list().count())
+                .sum::<usize>()
+                >= MAX_RUNS
+            {
+                return Err(StoreError::Bound);
+            }
+        }
+        let desk = self
+            .desks
+            .get_mut(&key.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        let p = desk.workspace.propose(workspace_revision, command)?;
+        let changed = p.changed();
+        let intent = p.intent();
+        desk.workspace = p.into_next();
+        Ok((changed, intent))
     }
     fn core_record(&self, command: Command) -> Result<Record, StoreError> {
         let desk = self
@@ -794,7 +829,7 @@ fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
             return Err(StoreError::CorruptState);
         }
         let record = decode_record(&payload, &state, conn, request, version)?;
-        if matches!(&record, Record::Transcript(write) if write.body_bytes().is_some()) {
+        if record.body_bytes().is_some() {
             referenced_bodies += 1;
         }
         let p = state
@@ -894,11 +929,8 @@ fn plan_tx(
         return Err(StoreError::RevisionConflict);
     }
     let record = build(state)?;
-    let body = match &record {
-        Record::Transcript(write) => write.body_bytes(),
-        _ => None,
-    };
-    if body.is_some() && schema_version(tx)? != BODY_VERSION {
+    let body = record.body_bytes();
+    if record.requires_body_schema() && schema_version(tx)? != BODY_VERSION {
         return Err(StoreError::MigrationRequired);
     }
     let payload = encode_record(&record);
@@ -1101,6 +1133,8 @@ impl CatalogStore {
     }
 }
 
+mod model;
+pub use model::{ModelBinding, ModelContext, ModelReadback, ModelSelection};
 mod transcript;
 pub use transcript::{
     MAX_REPLY_BODY_BYTES, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_PAGE_TEXT_BYTES,
@@ -2167,6 +2201,332 @@ mod tests {
         assert_eq!(s.head.entries, 2);
     }
 
+    fn runtime_caps() -> HostCapabilities {
+        HostCapabilities {
+            runtime: true,
+            teams: true,
+        }
+    }
+    fn model_selection(context: ModelContext) -> ModelSelection {
+        ModelSelection {
+            profile_id: 17,
+            profile_revision: 3,
+            model: "fixture-model".into(),
+            context_sha256: context.sha256,
+        }
+    }
+
+    #[test]
+    fn model_admission_exact_context_and_atomic_long_confirmed_reply() {
+        let scratch = Scratch::new();
+        let scope = transcript_scope(1, 1);
+        let actor =
+            CatalogActor::open_with_body_storage(scratch.profile(), HostCapabilities::default())
+                .unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        let user = actor
+            .append_user_message_local(1, scope, "user confirmed text")
+            .unwrap()
+            .request_id;
+        let choice = model_selection(actor.read_model_context(scope, user, 2).unwrap());
+        assert!(matches!(
+            actor.admit_model_run(2, scope, user, choice.clone()),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(scratch.profile(), runtime_caps()).unwrap();
+        let mut wrong = choice.clone();
+        wrong.context_sha256[0] ^= 1;
+        assert!(matches!(
+            actor.admit_model_run(2, scope, user, wrong),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.admit_model_run(1, scope, user, choice.clone()),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.admit_model_run(2, transcript_scope(1, 2), user, choice.clone()),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        assert_eq!(actor.read_model_for_user(scope, user, 2).unwrap(), None);
+        let admission = actor
+            .admit_model_run(2, scope, user, choice.clone())
+            .unwrap();
+        let Some(Intent::Launch { key, fence }) = admission.intent else {
+            panic!("missing fresh data intent")
+        };
+        assert_eq!(admission.revision, 3);
+        assert_eq!(actor.snapshot().unwrap().runs.len(), 1);
+        let status = actor.read_model_for_user(scope, user, 3).unwrap().unwrap();
+        assert_eq!(status.binding.selection, choice);
+        assert_eq!(status.binding.authorized_revision, 2);
+        assert_eq!(status.run.phase, RunPhase::DispatchUncertain);
+        assert!(matches!(
+            actor.admit_model_run(3, scope, user, choice.clone()),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.record_confirmed_reply_body_local(3, scope, user, "generic bypass"),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        let mut wrong = choice.clone();
+        wrong.profile_revision += 1;
+        assert!(matches!(
+            actor.record_confirmed_model_reply(3, key, fence, user, &wrong, "wrong profile"),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.record_confirmed_model_reply(
+                3,
+                key,
+                pixh_core::DispatchFence::from_persisted(fence.get() + 1).unwrap(),
+                user,
+                &choice,
+                "wrong fence"
+            ),
+            Err(StoreError::Core(CoreError::WrongFence))
+        ));
+        assert!(matches!(
+            actor.record_confirmed_model_reply(3, key, fence, rid(999), &choice, "wrong user"),
+            Err(StoreError::InvalidInput)
+        ));
+        let full = "确认🙂".repeat(5000);
+        let result = actor
+            .record_confirmed_model_reply(3, key, fence, user, &choice, &full)
+            .unwrap();
+        assert_eq!(result.revision, 4);
+        assert_eq!(result.intent, None);
+        let status = actor.read_model_for_user(scope, user, 4).unwrap().unwrap();
+        assert_eq!(status.run.phase, RunPhase::Closed);
+        assert_eq!(status.run.result_id.unwrap().get(), result.request_id.get());
+        let page = actor
+            .read_transcript(transcript_read(scope, 4, 0, 10))
+            .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[1].text, full);
+        assert_eq!(page.entries[1].id, result.request_id.get().to_string());
+        actor.shutdown().unwrap();
+
+        let actor = CatalogActor::open(scratch.profile(), runtime_caps()).unwrap();
+        assert_eq!(
+            actor.read_model_for_user(scope, user, 4).unwrap().unwrap(),
+            status
+        );
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(scope, 4, 0, 10))
+                .unwrap(),
+            page
+        );
+        assert!(matches!(
+            actor.record_confirmed_model_reply(3, key, fence, user, &choice, &full),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.record_confirmed_model_reply(4, key, fence, user, &choice, &full),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(s.head.entries, 4);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn model_admission_requires_explicit_body_schema_and_preserves_old_v2() {
+        let scratch = Scratch::new();
+        let scope = transcript_scope(1, 1);
+        let actor = CatalogActor::open(scratch.profile(), runtime_caps()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let user = actor
+            .append_user_message_local(1, scope, "legacy input")
+            .unwrap()
+            .request_id;
+        let choice = model_selection(actor.read_model_context(scope, user, 2).unwrap());
+        assert!(matches!(
+            actor.admit_model_run(2, scope, user, choice),
+            Err(StoreError::MigrationRequired)
+        ));
+        assert_eq!(actor.snapshot().unwrap().revision, 2);
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), VERSION);
+    }
+
+    #[test]
+    fn model_cancel_latches_and_generic_fact_cannot_bypass_fence() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        let scope = transcript_scope(1, 1);
+        let user = s
+            .execute(
+                None,
+                1,
+                |_| {
+                    Ok(Record::Transcript(
+                        transcript::TranscriptWrite::new(scope, None, "hello").unwrap(),
+                    ))
+                },
+                true,
+            )
+            .unwrap()
+            .request_id;
+        let choice = model_selection(model::context(&s.state, scope, user, 2).unwrap());
+        let admitted = s
+            .execute(
+                None,
+                2,
+                |c| model::local_admission(c, scope, user, choice.clone()),
+                false,
+            )
+            .unwrap();
+        let Some(Intent::Launch { key, fence }) = admitted.intent else {
+            panic!("missing launch")
+        };
+        assert!(matches!(
+            s.execute(
+                None,
+                3,
+                |c| c.core_record(Command::ConfirmExit { key, fence }),
+                false
+            ),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        assert!(matches!(
+            s.execute(None, 3, |c| c.core_record(Command::ArmDispatch(key)), false),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        let cancel = s
+            .execute(None, 3, |c| model::cancel(c, key), false)
+            .unwrap();
+        assert_eq!(cancel.intent, None);
+        let read = model::readback_for_user(&s.state, scope, user, 4)
+            .unwrap()
+            .unwrap();
+        assert!(read.run.cancel_requested);
+        assert_eq!(read.run.phase, RunPhase::DispatchUncertain);
+        let write = transcript::TranscriptWrite::new_body(scope, Some(user), "late text").unwrap();
+        let completion = model::Completion {
+            key,
+            fence,
+            selection_sha256: choice.digest(),
+            write,
+        };
+        assert!(matches!(
+            s.execute(None, 4, |_| Ok(Record::ModelComplete(completion)), true),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        assert_eq!(s.head.entries, 4);
+        drop(s);
+        let s = scratch.store();
+        assert_eq!(
+            model::readback_for_user(&s.state, scope, user, 4)
+                .unwrap()
+                .unwrap(),
+            read
+        );
+        assert_eq!(s.state.desks[&wid(1)].transcript.len(), 1);
+    }
+
+    #[test]
+    fn model_process_exit_admission_and_settlement_replay_no_new_intent() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        let scope = transcript_scope(1, 1);
+        let user = s
+            .execute(
+                None,
+                1,
+                |_| {
+                    Ok(Record::Transcript(
+                        transcript::TranscriptWrite::new(scope, None, "fixed model question")
+                            .unwrap(),
+                    ))
+                },
+                true,
+            )
+            .unwrap()
+            .request_id;
+        drop(s);
+
+        crash(&scratch, "model-admit-before", 80);
+        let s = scratch.store();
+        assert_eq!(s.head.revision, 2);
+        assert!(
+            model::readback_for_user(&s.state, scope, user, 2)
+                .unwrap()
+                .is_none()
+        );
+        assert!(s.state.desks[&wid(1)].workspace.list().next().is_none());
+        drop(s);
+        crash(&scratch, "model-admit-after", 79);
+        let mut s = scratch.store();
+        let status = model::readback_for_user(&s.state, scope, user, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.run.phase, RunPhase::DispatchUncertain);
+        assert!(matches!(
+            s.execute(
+                None,
+                3,
+                |c| model::local_admission(c, scope, user, status.binding.selection.clone()),
+                false
+            ),
+            Err(StoreError::RequestConflict)
+        ));
+        drop(s);
+        crash(&scratch, "model-result-before", 82);
+        let s = scratch.store();
+        assert_eq!(s.head.revision, 3);
+        assert_eq!(
+            model::readback_for_user(&s.state, scope, user, 3)
+                .unwrap()
+                .unwrap(),
+            status
+        );
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(s);
+        crash(&scratch, "model-result-after", 81);
+        let s = scratch.store();
+        let read = model::readback_for_user(&s.state, scope, user, 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.run.phase, RunPhase::Closed);
+        assert_eq!(read.run.result_id.unwrap().get(), 91);
+        let page = transcript::page(&s.state, transcript_read(scope, 4, 0, 10)).unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[1].id, "91");
+        assert_eq!(page.entries[1].text, "固定回答🙂".repeat(500));
+        assert_eq!(s.head.entries, 4);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
     #[test]
     #[ignore = "fixed child fixture only"]
     fn catalog_crash_child() {
@@ -2183,6 +2543,72 @@ mod tests {
         assert_eq!(root.canonicalize().unwrap(), root);
         let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
         let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
+        if matches!(
+            mode.as_str(),
+            "model-admit-before"
+                | "model-admit-after"
+                | "model-result-before"
+                | "model-result-after"
+        ) {
+            let scope = transcript_scope(1, 1);
+            let user = rid(2);
+            let (record, id, expected, local_only, code) = if mode.starts_with("model-admit-") {
+                let choice = model_selection(model::context(&s.state, scope, user, 2).unwrap());
+                (
+                    model::local_admission(&s.state, scope, user, choice).unwrap(),
+                    rid(90),
+                    2,
+                    false,
+                    if mode.ends_with("-after") { 79 } else { 80 },
+                )
+            } else {
+                let status = model::readback_for_user(&s.state, scope, user, 3)
+                    .unwrap()
+                    .unwrap();
+                let record = Record::ModelComplete(model::Completion {
+                    key: status.binding.key,
+                    fence: status.run.fence.unwrap(),
+                    selection_sha256: status.binding.selection.digest(),
+                    write: transcript::TranscriptWrite::new_body(
+                        scope,
+                        Some(user),
+                        &"固定回答🙂".repeat(500),
+                    )
+                    .unwrap(),
+                });
+                (
+                    record,
+                    rid(91),
+                    3,
+                    true,
+                    if mode.ends_with("-after") { 81 } else { 82 },
+                )
+            };
+            if mode.ends_with("-after") {
+                let receipt = s
+                    .execute(Some(id), expected, |_| Ok(record), local_only)
+                    .unwrap();
+                assert_eq!(receipt.intent.is_some(), !local_only);
+                std::process::exit(code);
+            }
+            s.conn.pragma_update(None, "cache_size", 1).unwrap();
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(id),
+                expected,
+                |_| Ok(record),
+                local_only,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(code);
+        }
         if mode == "migration-before" || mode == "migration-after" {
             s.conn.pragma_update(None, "cache_size", 1).unwrap();
             let tx = s

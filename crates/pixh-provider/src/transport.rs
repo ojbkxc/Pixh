@@ -168,6 +168,10 @@ impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }
+    pub(crate) async fn cancelled(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|flag| *flag).await;
+    }
 }
 
 struct Limited(Vec<u8>);
@@ -184,7 +188,7 @@ impl io::Write for Limited {
     }
 }
 
-fn request_bytes(request: &Value) -> Result<Vec<u8>, Failure> {
+pub(crate) fn request_bytes(request: &Value) -> Result<Vec<u8>, Failure> {
     if !request.is_object() || request.get("stream").and_then(Value::as_bool) != Some(true) {
         return Err(Failure::before(FailureKind::InvalidRequest));
     }
@@ -381,7 +385,7 @@ async fn wait<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Usage;
     use std::{
@@ -399,7 +403,7 @@ mod tests {
     fn request() -> Value {
         serde_json::json!({"model":"fixture", "messages":[{"role":"user","content":"fixed"}], "stream":true})
     }
-    fn read_request(socket: &mut TcpStream) -> (String, Value) {
+    pub(crate) fn read_request(socket: &mut TcpStream) -> (String, Value) {
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -430,7 +434,7 @@ mod tests {
             }
         }
     }
-    fn serve(
+    pub(crate) fn serve(
         handler: impl FnOnce(TcpStream) + Send + 'static,
     ) -> (Endpoint, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -465,10 +469,10 @@ mod tests {
         });
         (endpoint, task)
     }
-    fn headers(socket: &mut TcpStream, content_type: &str, len: usize) {
+    pub(crate) fn headers(socket: &mut TcpStream, content_type: &str, len: usize) {
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();
     }
-    fn normal_transport() -> Transport {
+    pub(crate) fn normal_transport() -> Transport {
         Transport::new(Timeouts {
             connect: Duration::from_secs(1),
             idle: Duration::from_secs(2),

@@ -339,6 +339,73 @@ impl HostService {
         self.store
             .execute(id, expected, |_| Ok(Record::Transcript(write)), true)
     }
+    fn model_context(
+        &self,
+        auth: &HostAuthority,
+        scope: TranscriptScope,
+        user: RequestId,
+        expected: u64,
+    ) -> Result<ModelContext, StoreError> {
+        self.verify_authority(auth)?;
+        model::context(&self.store.state, scope, user, expected)
+    }
+    fn model_readback(
+        &self,
+        auth: &HostAuthority,
+        scope: TranscriptScope,
+        user: RequestId,
+        expected: u64,
+    ) -> Result<Option<ModelReadback>, StoreError> {
+        self.verify_authority(auth)?;
+        model::readback_for_user(&self.store.state, scope, user, expected)
+    }
+    fn model_runtime_authority(&self, auth: &HostAuthority) -> Result<(), StoreError> {
+        self.verify_authority(auth)?;
+        if !self.capabilities.runtime {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+    fn admit_model(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        scope: TranscriptScope,
+        user: RequestId,
+        selection: ModelSelection,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.model_runtime_authority(auth)?;
+        self.store.execute(
+            None,
+            expected,
+            |state| model::local_admission(state, scope, user, selection),
+            false,
+        )
+    }
+    fn complete_model(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        completion: model::Completion,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.model_runtime_authority(auth)?;
+        self.store.execute(
+            None,
+            expected,
+            |_| Ok(Record::ModelComplete(completion)),
+            true,
+        )
+    }
+    fn cancel_model(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.model_runtime_authority(auth)?;
+        self.store
+            .execute(None, expected, |state| model::cancel(state, key), false)
+    }
     fn transcript(
         &self,
         auth: &HostAuthority,
@@ -388,6 +455,31 @@ enum Message {
         TranscriptRead,
         SyncSender<Result<TranscriptPage, StoreError>>,
     ),
+    ModelContext(
+        TranscriptScope,
+        RequestId,
+        u64,
+        SyncSender<Result<ModelContext, StoreError>>,
+    ),
+    ModelReadback(
+        TranscriptScope,
+        RequestId,
+        u64,
+        SyncSender<Result<Option<ModelReadback>, StoreError>>,
+    ),
+    ModelAdmit(
+        u64,
+        TranscriptScope,
+        RequestId,
+        ModelSelection,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    ModelComplete(
+        u64,
+        model::Completion,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    ModelCancel(u64, RunKey, SyncSender<Result<CommitReceipt, StoreError>>),
 }
 /// The only production catalog owner. Its nonserializable authority never
 /// leaves this worker. No generic renderer core-command path.
@@ -461,6 +553,26 @@ impl CatalogActor {
                                 }
                                 Message::TranscriptRead(read, reply) => {
                                     let _ = reply.send(service.transcript(&auth, read));
+                                }
+                                Message::ModelContext(scope, user, rev, reply) => {
+                                    let _ =
+                                        reply.send(service.model_context(&auth, scope, user, rev));
+                                }
+                                Message::ModelReadback(scope, user, rev, reply) => {
+                                    let _ =
+                                        reply.send(service.model_readback(&auth, scope, user, rev));
+                                }
+                                Message::ModelAdmit(rev, scope, user, selection, reply) => {
+                                    let _ = reply.send(
+                                        service.admit_model(&auth, rev, scope, user, selection),
+                                    );
+                                }
+                                Message::ModelComplete(rev, completion, reply) => {
+                                    let _ =
+                                        reply.send(service.complete_model(&auth, rev, completion));
+                                }
+                                Message::ModelCancel(rev, key, reply) => {
+                                    let _ = reply.send(service.cancel_model(&auth, rev, key));
                                 }
                             }
                         }
@@ -669,6 +781,106 @@ impl CatalogActor {
         self.send(Message::TranscriptRead(read, tx))?;
         receive(rx)
     }
+    /// Trusted native read-only context preparation. No endpoint/key access.
+    pub fn read_model_context(
+        &self,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        expected_revision: u64,
+    ) -> Result<ModelContext, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ModelContext(
+            scope,
+            user_message,
+            expected_revision,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
+    /// Reconcile a missing admission/settlement receipt without allocating
+    /// another request or restarting a model. Exact original user scope.
+    pub fn read_model_for_user(
+        &self,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        expected_revision: u64,
+    ) -> Result<Option<ModelReadback>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ModelReadback(
+            scope,
+            user_message,
+            expected_revision,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
+    /// TRUSTED native runtime admission only. Caller must authenticate actual
+    /// selected profile ID/version and explicit user authorization. Store
+    /// validates the durable context and commits Queue+Arm atomically. Fresh
+    /// Launch intent is data, not an execution handle: future private owner
+    /// must consume it once; no executor is wired here. OutcomeUnknown means
+    /// read_model_for_user and reconcile, never automatically resubmit.
+    pub fn admit_model_run(
+        &self,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        selection: ModelSelection,
+    ) -> Result<CommitReceipt, StoreError> {
+        selection.validate()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ModelAdmit(
+            expected_revision,
+            scope,
+            user_message,
+            selection,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
+    /// TRUSTED native confirmed terminal evidence only. Never expose this
+    /// method to renderer or invoke on deltas/timeout/unchecked provider text.
+    /// One atomic commit of full body, exact user reply and fenced run result.
+    pub fn record_confirmed_model_reply(
+        &self,
+        expected_revision: u64,
+        key: RunKey,
+        fence: pixh_core::DispatchFence,
+        user_message: RequestId,
+        selection: &ModelSelection,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        selection.validate()?;
+        let scope = TranscriptScope {
+            workspace: key.workspace,
+            epoch: key.epoch,
+        };
+        let completion = model::Completion {
+            key,
+            fence,
+            selection_sha256: selection.digest(),
+            write: transcript::TranscriptWrite::new_body(scope, Some(user_message), text)?,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ModelComplete(expected_revision, completion, tx))?;
+        receive(rx)
+    }
+
+    /// Durable cancellation latch only. Without a real owned executor no
+    /// remote no-effect/exit is fabricated and no new dispatch is possible.
+    pub fn cancel_model_admission(
+        &self,
+        expected_revision: u64,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ModelCancel(expected_revision, key, tx))?;
+        receive(rx)
+    }
+
     pub fn shutdown(mut self) -> Result<(), StoreError> {
         self.sender.take();
         if let Some(w) = self.worker.take() {
