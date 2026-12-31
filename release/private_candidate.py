@@ -7,6 +7,7 @@ The workflow must first pass the dedicated native feature smoke; that smoke
 binary is not the candidate executable.
 """
 from repo_identity import same_repository
+from target_policy import POLICY, ARTIFACT_EXTENSIONS
 import argparse
 import hashlib
 import json
@@ -28,12 +29,7 @@ from private_notice_resources import (prepare_notice_resources, extract_deb_noti
 ROOT = Path(__file__).resolve().parent.parent
 CLI = "@tauri-apps/cli@2.12.1"
 LIMIT = 2 * 1024 * 1024 * 1024
-POLICY = {
-    "windows-x64": ("Windows", "X64", "x86_64-pc-windows-msvc", "nsis"),
-    "linux-x64": ("Linux", "X64", "x86_64-unknown-linux-gnu", "deb"),
-    "macos-x64": ("macOS", "X64", "x86_64-apple-darwin", "dmg"),
-    "macos-arm64": ("macOS", "ARM64", "aarch64-apple-darwin", "dmg"),
-}
+
 
 def require(ok, code):
     if not ok:
@@ -220,7 +216,7 @@ def main():
     require(conf["productName"] == ident["product"] == "Pixh", "base-product")
     require(conf["bundle"]["active"] is False and conf["bundle"]["createUpdaterArtifacts"] is False and conf["version"] == ident["version"] and conf["identifier"] == ident["appIdentifier"], "base-config")
     extension = ident["artifactExtensions"][platform]
-    require({"nsis":"exe","deb":"deb","dmg":"dmg"}[bundle] == extension, "bundle-format-policy")
+    require(ARTIFACT_EXTENSIONS[platform] == extension, "bundle-format-policy")
     target = Path(json.loads(command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))["target_directory"])
     native = target / "release" / ("pixh.exe" if host_os == "Windows" else "pixh")
     before = file_digest(native)

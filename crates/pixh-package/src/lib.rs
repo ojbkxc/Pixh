@@ -37,7 +37,7 @@ struct Identity {
     artifact_extensions: BTreeMap<String, String>,
 }
 
-fn identity() -> Result<Identity, Error> {
+fn identity(expected_target: &str) -> Result<Identity, Error> {
     let id: Identity = serde_json::from_str(IDENTITY).map_err(|_| Error::InvalidIdentity)?;
     if id.product != "Pixh"
         || id.repository != "ojbkxc/Pixh"
@@ -59,6 +59,9 @@ fn identity() -> Result<Identity, Error> {
         })
     {
         return Err(Error::InvalidIdentity);
+    }
+    if !id.targets.iter().any(|t| t == expected_target) {
+        return Err(Error::WrongTarget);
     }
     Ok(id)
 }
@@ -83,6 +86,16 @@ fn hex(s: &str, n: usize) -> bool {
     s.len() == n
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// Both wire formats preserve schema, release, then target error priority.
+fn check_header(schema: bool, release: bool, target: bool) -> Result<(), Error> {
+    match (schema, release, target) {
+        (false, _, _) => Err(Error::InvalidManifest),
+        (_, false, _) => Err(Error::WrongRelease),
+        (_, _, false) => Err(Error::WrongTarget),
+        _ => Ok(()),
+    }
 }
 
 // A deliberately conservative common filename alphabet. No platform adapter
@@ -165,23 +178,16 @@ pub fn check_manifest(
     expected_target: &str,
     expected_source: &str,
 ) -> Result<CheckedManifest, Error> {
-    let id = identity()?;
-    if !id.targets.iter().any(|t| t == expected_target) {
-        return Err(Error::WrongTarget);
-    }
+    let id = identity(expected_target)?;
     if json.len() > MAX_MANIFEST_BYTES {
         return Err(Error::Limit);
     }
     let m: Manifest = serde_json::from_slice(json).map_err(|_| Error::InvalidManifest)?;
-    if m.schema_version != 1 || !hex(expected_source, 40) {
-        return Err(Error::InvalidManifest);
-    }
-    if m.version != id.version || m.source_commit != expected_source {
-        return Err(Error::WrongRelease);
-    }
-    if m.target != expected_target {
-        return Err(Error::WrongTarget);
-    }
+    check_header(
+        m.schema_version == 1 && hex(expected_source, 40),
+        m.version == id.version && m.source_commit == expected_source,
+        m.target == expected_target,
+    )?;
     if m.files.is_empty() || m.files.len() > MAX_FILES {
         return Err(Error::Limit);
     }
@@ -385,27 +391,19 @@ pub fn verify_candidate_artifact(
     expected_source: &str,
     stream: impl Read,
 ) -> Result<ByteVerifiedCandidate, Error> {
-    let id = identity()?;
-    if !id.targets.iter().any(|t| t == expected_target) {
-        return Err(Error::WrongTarget);
-    }
+    let id = identity(expected_target)?;
     if record_json.len() > 4096 {
         return Err(Error::Limit);
     }
     let record: CandidateRecord =
         serde_json::from_slice(record_json).map_err(|_| Error::InvalidManifest)?;
-    if record.schema_version != 1 || !hex(expected_source, 40) {
-        return Err(Error::InvalidManifest);
-    }
-    if record.version != id.version
-        || record.tag != format!("v{}", id.version)
-        || record.source_commit != expected_source
-    {
-        return Err(Error::WrongRelease);
-    }
-    if record.target != expected_target {
-        return Err(Error::WrongTarget);
-    }
+    check_header(
+        record.schema_version == 1 && hex(expected_source, 40),
+        record.version == id.version
+            && record.tag.strip_prefix('v') == Some(id.version.as_str())
+            && record.source_commit == expected_source,
+        record.target == expected_target,
+    )?;
     let extension = id
         .artifact_extensions
         .get(expected_target)
@@ -491,6 +489,147 @@ mod tests {
         assert_eq!(
             verify(&record, b"abc", "windows-x64", &source).unwrap_err(),
             Error::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn release_header_priority_is_identical_for_all_targets() {
+        let source = "a".repeat(40);
+        let id = identity("windows-x64").unwrap();
+        for target in &id.targets {
+            let mut payload = manifest(vec![file("native")]);
+            payload["target"] = json!(target);
+            let record = json!({
+                "schemaVersion": 1, "version": id.version, "tag": format!("v{}", id.version),
+                "sourceCommit": source, "target": target,
+                "asset": format!("Pixh-{}-{}.{}", id.version, target, id.artifact_extensions[target]),
+                "bytes": 3, "sha256": file("native")["sha256"]
+            });
+            assert!(
+                check_manifest(&serde_json::to_vec(&payload).unwrap(), target, &source).is_ok()
+            );
+            assert!(
+                verify_candidate_artifact(
+                    &serde_json::to_vec(&record).unwrap(),
+                    target,
+                    &source,
+                    &b"abc"[..]
+                )
+                .is_ok()
+            );
+            // Combined failures prove the original error precedence:
+            // malformed schema/expected source > wrong release > wrong target.
+            let other = if target == "windows-x64" {
+                "linux-x64"
+            } else {
+                "windows-x64"
+            };
+            let cases = [
+                (
+                    json!({"schemaVersion":2,"version":"bad","target":other}),
+                    source.as_str(),
+                    Error::InvalidManifest,
+                ),
+                (
+                    json!({"version":"bad","target":other}),
+                    "bad-source",
+                    Error::InvalidManifest,
+                ),
+                (
+                    json!({"version":"bad","target":other}),
+                    source.as_str(),
+                    Error::WrongRelease,
+                ),
+                (
+                    json!({"sourceCommit":"bad","target":other}),
+                    source.as_str(),
+                    Error::WrongRelease,
+                ),
+                (json!({"target":other}), source.as_str(), Error::WrongTarget),
+                (
+                    json!({"extra":true,"version":"bad","target":other}),
+                    source.as_str(),
+                    Error::InvalidManifest,
+                ),
+            ];
+            for (changes, expected_source, error) in cases {
+                let mut m = payload.clone();
+                let mut r = record.clone();
+                for (key, value) in changes.as_object().unwrap() {
+                    m[key] = value.clone();
+                    r[key] = value.clone();
+                }
+                assert_eq!(
+                    check_manifest(&serde_json::to_vec(&m).unwrap(), target, expected_source)
+                        .unwrap_err(),
+                    error
+                );
+                assert_eq!(
+                    verify_candidate_artifact(
+                        &serde_json::to_vec(&r).unwrap(),
+                        target,
+                        expected_source,
+                        &b"abc"[..]
+                    )
+                    .unwrap_err(),
+                    error
+                );
+            }
+            // Artifact-specific tag remains an exact release check before
+            // target and asset checks; neither a prefix nor suffix is accepted.
+            for tag in [
+                id.version.clone(),
+                format!("vv{}", id.version),
+                format!("v{}0", id.version),
+                format!("v{} ", id.version),
+            ] {
+                let mut wrong = record.clone();
+                wrong["tag"] = json!(tag);
+                wrong["target"] = json!(other);
+                wrong["asset"] = json!("bad");
+                assert_eq!(
+                    verify_candidate_artifact(
+                        &serde_json::to_vec(&wrong).unwrap(),
+                        target,
+                        &source,
+                        &b"abc"[..]
+                    )
+                    .unwrap_err(),
+                    Error::WrongRelease
+                );
+                wrong["schemaVersion"] = json!(2);
+                assert_eq!(
+                    verify_candidate_artifact(
+                        &serde_json::to_vec(&wrong).unwrap(),
+                        target,
+                        &source,
+                        &b"abc"[..]
+                    )
+                    .unwrap_err(),
+                    Error::InvalidManifest
+                );
+            }
+        }
+        // Unsupported requested target precedes size, parsing and source
+        // validity; supported targets still reject oversize before parsing.
+        let oversized = vec![0; MAX_MANIFEST_BYTES + 1];
+        assert_eq!(
+            check_manifest(&oversized, "invalid-target", "").unwrap_err(),
+            Error::WrongTarget
+        );
+        assert_eq!(
+            check_manifest(&oversized, "windows-x64", "").unwrap_err(),
+            Error::Limit
+        );
+        let oversized_record = &oversized[..4097];
+        assert_eq!(
+            verify_candidate_artifact(oversized_record, "invalid-target", "", &b""[..])
+                .unwrap_err(),
+            Error::WrongTarget
+        );
+        assert_eq!(
+            verify_candidate_artifact(oversized_record, "windows-x64", "", &b""[..]).unwrap_err(),
+            Error::Limit
         );
     }
 

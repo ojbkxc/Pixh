@@ -9,6 +9,7 @@ import os
 import re
 from private_job_context import read_json, exact_job_url
 from repo_identity import REPOSITORY, REPOSITORY_ID, same_repository
+from target_policy import HOSTS
 
 WORKFLOW = "Pixh public v1.0.1 install audit"
 WORKFLOW_PATH = ".github/workflows/public-release-audit.yml"
@@ -17,12 +18,7 @@ CONTEXT_ENV = "PIXH_PUBLIC_AUDIT_JOB_CONTEXT"
 TOKEN_ENV = "PIXH_PUBLIC_AUDIT_LOOKUP_TOKEN"
 HEX40 = re.compile(r"[0-9a-f]{40}")
 POSITIVE = re.compile(r"[1-9][0-9]*")
-HOSTS = {
-    "linux-x64": ("Linux", "X64"),
-    "windows-x64": ("Windows", "X64"),
-    "macos-x64": ("macOS", "X64"),
-    "macos-arm64": ("macOS", "ARM64"),
-}
+
 
 
 class PublicAuditContextError(ValueError):

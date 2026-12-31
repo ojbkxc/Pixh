@@ -33,9 +33,9 @@
       await click("catalog-member-edit-3");await fill("catalog-field-roleLabel","Plan revised");await click("catalog-save");await revision(4);await stage(103);
       await click("catalog-create-task");await fill("catalog-field-kind","planned-execution");await fill("catalog-field-title","Fixture build");await fill("catalog-field-description","Fixed catalog task");await click("catalog-save");await revision(5);await stage(104);
       await click("catalog-assign-5");await fill("catalog-field-memberId","3");await click("catalog-save");await revision(6);
-      await until(()=>by("catalog-board").textContent.includes("执行条件已满足（未启动）"));await stage(105);
+      await until(()=>{const text=by("catalog-board").textContent;return text.includes("执行条件已满足（未启动）")&&text.includes("负责人：Fixture dev · #3")});await stage(105);
       await click("catalog-create-task");await fill("catalog-field-title","Fixture review");await checkbox("Fixture build · #5",true);await click("catalog-save");await revision(7);
-      await until(()=>by("catalog-board").textContent.includes("等待依赖"));await stage(106);
+      await until(()=>{const text=by("catalog-board").textContent;return text.includes("等待依赖")&&text.includes("依赖：Fixture build · #5")&&text.includes("等待：Fixture build · #5")});await stage(106);
       // UI refuses a cycle before any IPC; native fixed sequence separately
       // refuses unexpected or replayed edit payloads.
       await click("catalog-set-dependencies-5");await checkbox("Fixture review · #7",true);await until(()=>by("catalog-save").matches(":disabled"));await click("catalog-cancel");await stage(107);

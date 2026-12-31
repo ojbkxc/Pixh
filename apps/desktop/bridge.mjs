@@ -122,10 +122,24 @@ export function validateTeamCatalog(value,scope,rev=scope.expectedRevision){
   if(ready.length!==tasks.size)teamError();
   return {workspaceId:scope.workspaceId,workspaceEpoch:scope.workspaceEpoch,revision:rev,members:[...members.values()],tasks:[...tasks.values()]};
 }
+// Lookup only; host validation above still rejects duplicate and malformed IDs.
+// Preserve Array.find's first-match behavior even if a direct caller supplies
+// duplicate rows. Maps are derived afresh from the current catalog, not authority.
+export function teamCatalogIndex(catalog){
+  function firstById(rows){
+    const result=new Map();
+    for(const row of rows){
+      const id=row.id;
+      if(!result.has(id))result.set(id,row);
+    }
+    return result;
+  }
+  return {members:firstById(catalog.members),tasks:firstById(catalog.tasks)};
+}
 export function teamEditPayload(edit,catalog){
-  const {type}=edit;
-  const member=catalog.members.find(m=>m.id===edit.memberId),task=catalog.tasks.find(t=>t.id===edit.taskId);
-  const deps=()=>{if(!Array.isArray(edit.dependencies)||edit.dependencies.length>64||new Set(edit.dependencies).size!==edit.dependencies.length||edit.dependencies.some(d=>d===task?.id||!catalog.tasks.some(t=>t.id===d)))teamError();return [...edit.dependencies].sort((a,b)=>BigInt(a)<BigInt(b)?-1:BigInt(a)>BigInt(b)?1:0)};
+  const {type}=edit,{members,tasks}=teamCatalogIndex(catalog);
+  const member=members.get(edit.memberId),task=tasks.get(edit.taskId),taskId=task?.id;
+  const deps=()=>{if(!Array.isArray(edit.dependencies)||edit.dependencies.length>64||new Set(edit.dependencies).size!==edit.dependencies.length||edit.dependencies.some(d=>d===taskId||!tasks.has(d)))teamError();return [...edit.dependencies].sort((a,b)=>BigInt(a)<BigInt(b)?-1:BigInt(a)>BigInt(b)?1:0)};
   if(type==="create-member"&&["human","agent-seat"].includes(edit.kind))return {type,kind:edit.kind,name:teamLabel(edit.name,80),roleLabel:teamLabel(edit.roleLabel,80)};
   if(type==="edit-member"&&member)return {type,memberId:member.id,expectedConfigRevision:member.configRevision,name:teamLabel(edit.name,80),roleLabel:teamLabel(edit.roleLabel,80)};
   if(type==="create-task"&&["human-manual","planned-execution"].includes(edit.kind))return {type,kind:edit.kind,title:teamLabel(edit.title,160),description:teamDescription(edit.description),dependencies:deps()};
@@ -134,7 +148,7 @@ export function teamEditPayload(edit,catalog){
   if(type==="assign"&&(edit.memberId===null||member?.kind===(task.kind==="human-manual"?"human":"agent-seat")))return {type,taskId:task.id,expectedAssignmentRevision:task.assignmentRevision,memberId:edit.memberId};
   if(type==="set-dependencies"){
     const dependencies=deps(),seen=new Set(),pending=[...dependencies];
-    while(pending.length){const id=pending.pop();if(id===task.id)teamError();if(seen.has(id))continue;seen.add(id);pending.push(...catalog.tasks.find(t=>t.id===id).dependencies)}
+    while(pending.length){const id=pending.pop();if(id===taskId)teamError();if(seen.has(id))continue;seen.add(id);const dependency=tasks.get(id);if(!dependency)teamError();pending.push(...dependency.dependencies)}
     return {type,taskId:task.id,expectedDependencyRevision:task.dependencyRevision,dependencies};
   }
   teamError();

@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamEditPayload } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -509,7 +509,8 @@ function createTeamCatalogView(){
     }
     const taskHeading=el("h3","任务（"+loaded.tasks.length+"）"),taskList=el("ul",undefined,"catalog-list");board.append(taskHeading,taskList);
     if(!loaded.tasks.length)taskList.append(el("li","暂无原生任务。","section-hint"));
-    const memberName=id=>loaded.members.find(m=>m.id===id)?.name??"未分配",taskName=id=>loaded.tasks.find(t=>t.id===id)?.title??"#"+id;
+    const {members,tasks}=teamCatalogIndex(loaded);
+    const memberName=id=>members.get(id)?.name??"未分配",taskName=id=>tasks.get(id)?.title??"#"+id;
     for(const t of loaded.tasks){
       const row=el("li",undefined,"catalog-row catalog-task"),content=el("div");
       content.append(el("strong",t.title+" · #"+t.id),el("p",names[t.kind]+" · "+names[t.status]),el("p","负责人："+memberName(t.assignee)+(t.assignee?" · #"+t.assignee:"") ));

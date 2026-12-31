@@ -58,6 +58,16 @@ fn scope(
     Ok((workspace, epoch))
 }
 
+// Both callers validate canonical positive decimal IDs with scope() first.
+// Exact string equality is then equivalent to validating and parsing every
+// snapshot row, including rejection of any noncanonical row.
+fn snapshot_has_scope(snapshot: &HostSnapshot, workspace: &str, epoch: &str) -> bool {
+    snapshot
+        .workspaces
+        .iter()
+        .any(|w| w.id == workspace && w.workspace_epoch == epoch)
+}
+
 impl NativeHost {
     pub(crate) fn open(app_root: &Path) -> Result<Self, io::Error> {
         // The only caller-supplied directory is the trusted OS resolver
@@ -169,10 +179,7 @@ impl NativeHost {
         let snapshot = self.snapshot()?;
         if snapshot.revision != revision
             || snapshot.selected_workspace_id.as_deref() != Some(workspace)
-            || !snapshot
-                .workspaces
-                .iter()
-                .any(|w| w.id == workspace && w.workspace_epoch == epoch)
+            || !snapshot_has_scope(&snapshot, workspace, epoch)
         {
             return Err("native transcript scope or revision refused");
         }
@@ -281,14 +288,11 @@ impl NativeHost {
         epoch: &str,
         revision: u64,
     ) -> Result<(), &'static str> {
-        let (target, target_epoch) = scope(workspace, epoch, revision)?;
+        let (target, _) = scope(workspace, epoch, revision)?;
         let snapshot = self.snapshot()?;
         if snapshot.revision != revision
             || snapshot.selected_workspace_id.as_deref() == Some(workspace)
-            || !snapshot.workspaces.iter().any(|w| {
-                id(&w.id) == Some(target.get())
-                    && id(&w.workspace_epoch) == Some(target_epoch.get())
-            })
+            || !snapshot_has_scope(&snapshot, workspace, epoch)
         {
             return Err("native workspace selection refused");
         }
@@ -427,6 +431,62 @@ mod tests {
         }
         assert_eq!(id("18446744073709551615"), Some(u64::MAX));
         assert!(scope("1", "1", MAX_REVISION + 1).is_err());
+    }
+
+    #[test]
+    fn snapshot_scope_matches_only_exact_canonical_pairs() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let mut snapshot = host.snapshot().unwrap();
+        host.shutdown();
+        let mut row = snapshot.workspaces.pop().unwrap();
+        let candidates = [
+            "",
+            "0",
+            "01",
+            "+1",
+            " 1",
+            "1 ",
+            "-1",
+            "1.0",
+            "１",
+            "1",
+            "2",
+            "18446744073709551615",
+            "18446744073709551616",
+        ];
+        for workspace in ["1", "2", "18446744073709551615"] {
+            for epoch in ["1", "2", "18446744073709551615"] {
+                let (target, target_epoch) = scope(workspace, epoch, 2).unwrap();
+                assert!(!snapshot_has_scope(&snapshot, workspace, epoch));
+                for row_id in candidates {
+                    for row_epoch in candidates {
+                        row.id = row_id.to_owned();
+                        row.workspace_epoch = row_epoch.to_owned();
+                        snapshot.workspaces.push(row.clone());
+                        let old_predicate = id(row_id) == Some(target.get())
+                            && id(row_epoch) == Some(target_epoch.get());
+                        assert_eq!(
+                            snapshot_has_scope(&snapshot, workspace, epoch),
+                            old_predicate,
+                            "requested ({workspace}, {epoch}), row ({row_id}, {row_epoch})"
+                        );
+                        snapshot.workspaces.pop();
+                    }
+                }
+            }
+        }
+        // Matching workspace and epoch on different rows is insufficient.
+        row.id = "1".to_owned();
+        row.workspace_epoch = "2".to_owned();
+        snapshot.workspaces.push(row.clone());
+        row.id = "2".to_owned();
+        row.workspace_epoch = "1".to_owned();
+        snapshot.workspaces.push(row.clone());
+        assert!(!snapshot_has_scope(&snapshot, "1", "1"));
+        row.id = "1".to_owned();
+        snapshot.workspaces.push(row);
+        assert!(snapshot_has_scope(&snapshot, "1", "1"));
     }
 
     #[test]

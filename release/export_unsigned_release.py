@@ -19,7 +19,8 @@ RELEASE_DIR = Path(__file__).resolve().parent
 if str(RELEASE_DIR) not in sys.path:
     sys.path.insert(0, str(RELEASE_DIR))
 
-from private_candidate import POLICY, ROOT, file_digest, require  # noqa: E402
+from private_candidate import ROOT, file_digest, require  # noqa: E402
+from target_policy import POLICY, RUNNERS, ARTIFACT_EXTENSIONS  # noqa: E402
 
 SEMVER_PATTERN = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 TAG_PATTERN = re.compile(r"^v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
@@ -32,12 +33,7 @@ NORMAL_FLAGS = (
     "profileReopenVerified",
     "profileRemoved",
 )
-RUNNERS = {
-    "linux-x64": ("ubuntu-24.04", "X64", "x86_64-unknown-linux-gnu"),
-    "windows-x64": ("windows-2025", "X64", "x86_64-pc-windows-msvc"),
-    "macos-x64": ("macos-26-intel", "X64", "x86_64-apple-darwin"),
-    "macos-arm64": ("macos-26", "ARM64", "aarch64-apple-darwin"),
-}
+
 TARGET_LABELS = {
     "windows-x64": "Windows x64 (NSIS, unsigned)",
     "linux-x64": "Linux x64 (DEB, unsigned)",
@@ -65,7 +61,7 @@ def load_identity(root=ROOT):
     targets = identity.get("targets")
     require(isinstance(targets, list) and targets == list(POLICY.keys()), "release-targets")
     extensions = identity.get("artifactExtensions")
-    require(isinstance(extensions, dict) and set(extensions) == set(targets), "release-extensions")
+    require(isinstance(extensions, dict) and extensions == ARTIFACT_EXTENSIONS, "release-extensions")
     publication = identity.get("publication")
     require(
         isinstance(publication, dict)
