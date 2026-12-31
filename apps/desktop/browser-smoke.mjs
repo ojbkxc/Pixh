@@ -30,6 +30,7 @@ try{
     await page.locator("#prompt").fill("Actual local note <img src=x onerror=alert(1)>");
     await page.locator("#prompt").press("Control+Enter");
     await page.getByText("我的记录 · 未发送给模型").waitFor();assert.equal(await page.locator("#messages img").count(),0);
+    await page.getByRole("button",{name:"复制消息",exact:true}).click();await fits();
     await page.reload();await page.getByText("我的记录 · 未发送给模型").waitFor();assert.equal(await page.title(),"Pixh");assert.equal(await page.locator("#messages article").count(),1);
     await nav("团队任务");await page.locator("#task-title").fill("Review prototype");await page.locator("#task-owner").fill("Local owner");await page.getByRole("button",{name:"创建任务"}).click();
     const status=page.getByRole("combobox",{name:"任务状态：Review prototype · Local owner"});await status.selectOption("doing");assert.equal(await status.inputValue(),"doing");assert.equal(await status.evaluate(e=>document.activeElement===e),true);await fits();
@@ -41,7 +42,7 @@ try{
     await nav("设置");await page.locator("#theme").selectOption("dark");assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");await nav("对话");assert.equal(await page.locator("#messages article").count(),1);
     // Colleague's history search/delete must remain intact; retain original note.
     if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Temporary second note");await page.locator("#prompt").press("Enter");
-    if(mobile)await page.locator("#open-nav").click();const search=page.locator("#history-search");await search.fill("not found");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();await search.fill("Temporary second");await page.getByRole("button",{name:/打开对话 Temporary second/}).waitFor();assert.equal(await page.locator(".history-row").count(),1);
+    if(mobile)await page.locator("#open-nav").click();const search=page.locator("#history-search");await search.fill("not found");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();await search.press("Escape");assert.equal(await search.inputValue(),"");assert.equal(await page.locator(".history-row").count(),2);await search.fill("Temporary second");await page.getByRole("button",{name:/打开对话 Temporary second/}).waitFor();assert.equal(await page.locator(".history-row").count(),1);
     await page.getByRole("button",{name:/删除对话 Temporary second/}).focus();await page.keyboard.press("Enter");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();assert.equal(await search.evaluate(e=>document.activeElement===e),true,"keyboard delete returns to search when filtered rows empty");await search.fill("Actual local");await page.getByRole("button",{name:/打开对话 Actual local/}).click();assert.equal(await page.locator("#messages article").count(),1);await page.getByText("我的记录 · 未发送给模型").waitFor();await fits();
     // Same-titled records have distinct accessible names, then delete one
     // with keyboard and retain focus on the surviving history row.

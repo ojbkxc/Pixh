@@ -64,6 +64,38 @@ function el(tag, content, cls) {
   return n;
 }
 
+function copyMessageText(text, button) {
+  const write = navigator.clipboard?.writeText;
+  if (typeof write !== "function") {
+    notify("当前环境无法访问剪贴板。");
+    return;
+  }
+  Promise.resolve()
+    .then(() => write.call(navigator.clipboard, text))
+    .then(() => {
+      button.textContent = "已复制";
+      notify("已复制消息内容。");
+      setTimeout(() => {
+        if (button.isConnected) button.textContent = "复制";
+      }, 1500);
+    })
+    .catch(() => {
+      notify("当前环境无法访问剪贴板。");
+    });
+}
+
+function appendMessageMeta(article, label, text) {
+  // Keep article.firstChild as the raw message text node and keep <small> text
+  // exact so native transcript observers match without DOM drift.
+  const meta = el("div", undefined, "message-meta");
+  const copy = el("button", "复制", "copy-btn");
+  copy.type = "button";
+  copy.setAttribute("aria-label", "复制消息");
+  copy.onclick = () => copyMessageText(text, copy);
+  meta.append(el("small", label), copy);
+  article.append(meta);
+}
+
 const narrow = matchMedia("(max-width:720px)");
 function navOpen() {
   return narrow.matches && $("sidebar").hasAttribute("data-open");
@@ -208,7 +240,7 @@ function render() {
   } else {
     for (const m of conversation.messages) {
       const item = el("article", m.text, "message");
-      item.append(el("small", "我的记录 · 未发送给模型"));
+      appendMessageMeta(item, "我的记录 · 未发送给模型", m.text);
       messages.append(item);
     }
   }
@@ -397,7 +429,7 @@ function createTranscriptView(){
       const entries=$("transcript-entries");entries.replaceChildren();
       for(const e of loaded?.entries??[]){
         const item=el("article",e.text,"message"+(e.role==="assistant"?" assistant-entry":""));
-        item.append(el("small",e.role==="user"?"我的原生记录 · 未调用模型":"原生已确认回复"));
+        appendMessageMeta(item,e.role==="user"?"我的原生记录 · 未调用模型":"原生已确认回复",e.text);
         entries.append(item);
       }
       rendered=loaded;
@@ -583,6 +615,16 @@ $("new-chat").onclick = () => {
 $("history-search").addEventListener("input", (e) => {
   searchQuery = e.target.value;
   render();
+});
+
+$("history-search").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && e.target.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    searchQuery = "";
+    e.target.value = "";
+    render();
+  }
 });
 
 $("composer").onsubmit = (e) => {

@@ -21,6 +21,7 @@ export function validateWorkspace(s){
 }
 export function addConversation(s,makeId=id){const c={id:makeId(),title:"新对话",messages:[]};return {...s,active:c.id,conversations:[c,...s.conversations]};}
 export function selectConversation(s,key){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");return {...s,active:key};}
+export function renameConversation(s,key,title){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");const nextTitle=text(title,80);return {...s,conversations:s.conversations.map(c=>c.id===key?{...c,title:nextTitle}:c)};}
 export function deleteConversation(s,key){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");const next=s.conversations.filter(c=>c.id!==key);const active=s.active===key?(next[0]?.id??null):s.active;return {...s,active,conversations:next};}
 export function filterConversations(conversations,query){const needle=typeof query==="string"?query.trim().toLowerCase():"";if(!needle)return conversations;return conversations.filter(c=>c.title.toLowerCase().includes(needle)||c.messages.some(m=>m.text.toLowerCase().includes(needle)));}
 export function appendLocalNote(s,value,makeId=id,clock=now){
