@@ -1,5 +1,13 @@
 //! Platform-neutral host custody, deliberately no provider, WebView or network.
 //! The trusted native shell supplies its OS-resolved application-local root.
+pub mod boundary;
+pub mod storage;
+
+pub use boundary::{
+    CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot, SnapshotRun,
+    SnapshotWorkspace,
+};
+
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +20,15 @@ const LOCK: &str = "host.lock";
 pub enum HostError {
     UnsafeProfile,
     Occupied,
+    Unauthorized,
+    PendingRecovery,
+    CorruptState,
+    InvalidInput,
+    RevisionConflict,
+    WorkspaceNotFound,
+    WorkspaceExists,
+    CapabilitiesDisabled,
+    Core(pixh_core::Error),
     Io(io::Error),
 }
 impl From<io::Error> for HostError {
@@ -19,12 +36,26 @@ impl From<io::Error> for HostError {
         Self::Io(e)
     }
 }
+impl From<pixh_core::Error> for HostError {
+    fn from(e: pixh_core::Error) -> Self {
+        Self::Core(e)
+    }
+}
 impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // No OS path included in frontend/error output.
+        // No OS path or token included in frontend/error output.
         f.write_str(match self {
             Self::UnsafeProfile => "unsafe application profile",
             Self::Occupied => "application profile already in use",
+            Self::Unauthorized => "unauthorized host request",
+            Self::PendingRecovery => "pending uncommitted host state requires recovery",
+            Self::CorruptState => "corrupt host journal state",
+            Self::InvalidInput => "invalid host request input",
+            Self::RevisionConflict => "stale host revision",
+            Self::WorkspaceNotFound => "workspace not found",
+            Self::WorkspaceExists => "workspace already exists",
+            Self::CapabilitiesDisabled => "requested host capability is disabled",
+            Self::Core(_) => "workspace state transition rejected",
             Self::Io(_) => "application profile unavailable",
         })
     }
@@ -78,7 +109,7 @@ fn prepare_directory(path: &Path) -> Result<(), HostError> {
     check_dir(&fs::symlink_metadata(path)?)
 }
 
-fn check_lock(meta: &Metadata) -> Result<(), HostError> {
+pub(crate) fn check_regular_file(meta: &Metadata) -> Result<(), HostError> {
     if linked(meta) || !meta.is_file() {
         return Err(HostError::UnsafeProfile);
     }
@@ -90,6 +121,10 @@ fn check_lock(meta: &Metadata) -> Result<(), HostError> {
         }
     }
     Ok(())
+}
+
+fn check_lock(meta: &Metadata) -> Result<(), HostError> {
+    check_regular_file(meta)
 }
 
 /// Holds the real OS exclusive lock for its entire lifetime. Never removes

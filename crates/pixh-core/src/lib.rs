@@ -40,6 +40,12 @@ pub struct RunKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DispatchFence(NonZeroU64);
 impl DispatchFence {
+    /// Reconstructs a previously committed fence from durable host storage or
+    /// host runtime confirmation; never mint from untrusted renderer input.
+    pub fn from_persisted(value: u64) -> Option<Self> {
+        NonZeroU64::new(value).map(Self)
+    }
+
     pub fn get(self) -> u64 {
         self.0.get()
     }
@@ -187,6 +193,12 @@ impl Workspace {
             revision: 0,
             runs: BTreeMap::new(),
         })
+    }
+    pub fn id(&self) -> WorkspaceId {
+        self.id
+    }
+    pub fn epoch(&self) -> WorkspaceEpoch {
+        self.epoch
     }
     pub fn key(&self, run: RunId) -> RunKey {
         RunKey {

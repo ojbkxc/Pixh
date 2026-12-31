@@ -116,6 +116,9 @@ version = "1.0.1"
 [[package]]
 name = "pixh-host"
 version = "1.0.1"
+dependencies = [
+ "pixh-core",
+]
 
 [[package]]
 name = "pixh-package"
