@@ -8,9 +8,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
-from private_job_context import main, lookup_context, pair_after_system_install, REPOSITORY, API, WORKFLOW
+from private_job_context import (main, lookup_context, pair_after_system_install,
+                                 JobContextRefusal, REPOSITORY, API, WORKFLOW)
 from staging_preflight import NORMAL
 
 SOURCE = "a" * 40
@@ -48,6 +50,48 @@ class JobContextTests(unittest.TestCase):
         self.assertEqual(observed, {"sourceCommit":SOURCE,"sourceTree":TREE,
                          "runId":RUN,"runAttempt":ATTEMPT,"jobId":JOB,"target":TARGET})
         self.assertNotEqual(observed["jobId"], ENV["GITHUB_JOB"])
+
+    def test_queued_matrix_aggregate_accepts_only_exact_running_leaf(self):
+        # Actual GitHub run 52953752511 remained queued while two native
+        # matrix jobs were in_progress. Never accept a queued target leaf.
+        data = self.responses()
+        data[ROOT]["status"] = "queued"
+        jobs = data[ROOT+"/jobs?per_page=100"]
+        sibling = dict(jobs["jobs"][0], id=999, name="Desktop compilation (macos-x64)",
+                       status="queued",runner_name=None)
+        jobs["jobs"].append(sibling)
+        jobs["total_count"] = 2
+        self.assertEqual(lookup_context(ENV, data.__getitem__)["jobId"], JOB)
+        jobs["jobs"][0]["status"] = "queued"
+        with self.assertRaisesRegex(ValueError,"job-context-job-status"):
+            lookup_context(ENV, data.__getitem__)
+        jobs["jobs"][0]["status"] = "in_progress"
+        jobs["jobs"][0]["runner_name"] = "other runner"
+        with self.assertRaisesRegex(ValueError,"job-context-job-runner"):
+            lookup_context(ENV, data.__getitem__)
+
+    def test_unavailable_diagnostics_never_echo_arbitrary_errors(self):
+        sentinel = "SYNTHETIC-DO-NOT-LOG"
+        errors = [
+            (JobContextRefusal("job-context-run-status"), "job-context-run-status"),
+            (JobContextRefusal(sentinel), "job-context-validation"),
+            (ValueError(sentinel), "job-context-invalid-response"),
+            (json.JSONDecodeError(sentinel,sentinel,0), "job-context-invalid-json"),
+            (urllib.error.HTTPError("https://example.invalid/"+sentinel,403,sentinel,{},None),
+             "job-context-http-403"),
+            (http.client.IncompleteRead(sentinel.encode()), "job-context-transport"),
+            (RuntimeError(sentinel), "job-context-unexpected"),
+        ]
+        for error, reason in errors:
+            with self.subTest(reason=reason), \
+                 patch.dict(os.environ, {"PIXH_JOB_LOOKUP_TOKEN":sentinel},clear=True), \
+                 patch("private_job_context.lookup_context",side_effect=error), \
+                 patch("builtins.open") as output, contextlib.redirect_stdout(io.StringIO()) as log:
+                main()
+            output.assert_not_called()
+            self.assertIn("reason="+reason+";",log.getvalue())
+            self.assertNotIn(sentinel,log.getvalue())
+            self.assertNotIn("https://",log.getvalue())
 
     def test_wrong_run_or_workflow_or_tree_rejected(self):
         for key, bad in (("id",124), ("run_attempt",1), ("head_sha","c"*40),

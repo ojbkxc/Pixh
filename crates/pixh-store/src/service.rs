@@ -157,6 +157,17 @@ impl HostService {
         }
         self.store.available()
     }
+    /// Trusted native caller only, after explicit opt-in. The returned
+    /// adapter exclusively borrows this existing leased service. Ordinary
+    /// startup and actor commands never open provider metadata.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn open_provider_profiles(
+        &mut self,
+        auth: &HostAuthority,
+    ) -> Result<crate::ProviderCatalog<'_>, StoreError> {
+        self.verify_authority(auth)?;
+        crate::provider_profiles::ProviderCatalog::open(&mut self.store)
+    }
     fn teams(&self) -> Result<(), StoreError> {
         if !self.capabilities.teams {
             return Err(StoreError::CapabilitiesDisabled);

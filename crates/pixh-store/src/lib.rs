@@ -1205,6 +1205,13 @@ impl CatalogStore {
     }
 }
 
+#[cfg(feature = "provider-profile-metadata")]
+mod provider_profiles;
+#[cfg(feature = "provider-profile-metadata")]
+pub use provider_profiles::{
+    ApprovedProviderMetadata, ProfileMode, ProfileState, ProviderCatalog, ProviderCommit,
+    ProviderSnapshot, ProviderSummary, ProviderVersion,
+};
 mod model;
 pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, ModelSelection};
 mod transcript;

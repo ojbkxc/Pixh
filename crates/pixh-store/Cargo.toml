@@ -6,10 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
+
 [dependencies]
 pixh-core = { path = "../pixh-core" }
 pixh-team = { path = "../pixh-team" }
 pixh-host = { path = "../pixh-host" }
+pixh-provider = { path = "../pixh-provider", optional = true }
+url = { version = "=2.5.9", optional = true }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 sha2.workspace = true
 serde = { workspace = true, features = ["derive"] }

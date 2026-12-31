@@ -23,9 +23,42 @@ MAX_RESPONSE = 2 * 1024 * 1024
 CONTEXT_ENV = "PIXH_PRIVATE_JOB_CONTEXT"
 
 
+# Only these code-generated labels may appear in an unavailable diagnostic.
+# Never forward API bodies, exception messages, URLs, headers, or environment values.
+REFUSAL_CODES = {
+    "job-context-path", "job-context-response", "job-context-response-limit",
+    "job-context-runner", "job-context-identifiers", "job-context-run-id",
+    "job-context-run-source", "job-context-run-workflow", "job-context-run-status",
+    "job-context-tree", "job-context-job-list", "job-context-job-ambiguous",
+    "job-context-job-binding", "job-context-job-status", "job-context-job-runner",
+    "job-context-output-limit", "job-context-output", "job-context-token-unavailable",
+}
+
+
+class JobContextRefusal(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
 def require(ok, code):
     if not ok:
-        raise ValueError(code)
+        raise JobContextRefusal(code)
+
+
+def reason_only(error):
+    if isinstance(error, JobContextRefusal):
+        return error.code if type(error.code) is str and error.code in REFUSAL_CODES else "job-context-validation"
+    if isinstance(error, urllib.error.HTTPError):
+        code = error.code
+        return f"job-context-http-{code}" if type(code) is int and 100 <= code <= 599 else "job-context-http"
+    if isinstance(error, json.JSONDecodeError):
+        return "job-context-invalid-json"
+    if isinstance(error, (OSError, urllib.error.URLError, http.client.HTTPException)):
+        return "job-context-transport"
+    if isinstance(error, (ValueError, TypeError, KeyError, AttributeError)):
+        return "job-context-invalid-response"
+    return "job-context-unexpected"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -73,13 +106,20 @@ def lookup_context(env, get_json):
     root = f"/repos/{REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}"
     run = get_json(root)
     require(type(run) is dict and type(run.get("id")) is int and str(run["id"]) == run_id
-            and type(run.get("run_attempt")) is int and str(run["run_attempt"]) == attempt
-            and run.get("head_sha") == source and run.get("head_branch") == branch
-            and run.get("name") == WORKFLOW and run.get("status") == "in_progress"
-            and run.get("path", "").split("@", 1)[0] == WORKFLOW_PATH
+            and type(run.get("run_attempt")) is int and str(run["run_attempt"]) == attempt,
+            "job-context-run-id")
+    require(run.get("head_sha") == source and run.get("head_branch") == branch
             and isinstance(run.get("repository"), dict)
             and run["repository"].get("full_name") == REPOSITORY,
-            "job-context-run-mismatch")
+            "job-context-run-source")
+    require(run.get("name") == WORKFLOW
+            and isinstance(run.get("path"), str)
+            and run["path"].split("@", 1)[0] == WORKFLOW_PATH,
+            "job-context-run-workflow")
+    # A matrix aggregate may be queued while a leaf job is already in_progress.
+    # Observed on public run 52953752511 attempt 1. Only the unique exact running
+    # leaf below establishes same-job identity; a queued leaf is never accepted.
+    require(run.get("status") in ("queued", "in_progress"), "job-context-run-status")
     head = run.get("head_commit")
     require(type(head) is dict and head.get("id") == source
             and isinstance(head.get("tree_id"), str) and HEX40.fullmatch(head["tree_id"]),
@@ -96,12 +136,14 @@ def lookup_context(env, get_json):
     job = matches[0]
     require(type(job.get("id")) is int and job["id"] > 0
             and type(job.get("run_id")) is int and str(job["run_id"]) == run_id
-            and job.get("head_sha") == source and job.get("status") == "in_progress"
-            and job.get("conclusion") is None and job.get("runner_name") == runner
+            and job.get("head_sha") == source
             and ("run_attempt" not in job or
                  (type(job["run_attempt"]) is int and str(job["run_attempt"]) == attempt))
             and job.get("url") == f"{API}/repos/{REPOSITORY}/actions/jobs/{job['id']}",
-            "job-context-job-mismatch")
+            "job-context-job-binding")
+    require(job.get("status") == "in_progress" and job.get("conclusion") is None,
+            "job-context-job-status")
+    require(job.get("runner_name") == runner, "job-context-job-runner")
     return {"sourceCommit": source, "sourceTree": head["tree_id"],
             "runId": run_id, "runAttempt": attempt, "jobId": str(job["id"]),
             "target": target}
@@ -137,8 +179,12 @@ def main():
         require(0 < len(token) < 4096 and "\n" not in token and "\r" not in token,
                 "job-context-token-unavailable")
         context = lookup_context(os.environ, lambda p: read_json(p, token))
-    except (ValueError, TypeError, KeyError, AttributeError, OSError, urllib.error.URLError, http.client.HTTPException):
-        print("Private same-job identity unavailable; package evidence may still run.")
+    except Exception as error:
+        # Lookup is optional evidence; any failure remains unavailable. Expose
+        # only a fixed safe reason (or a bounded numerical HTTP status), never
+        # the exception's message/trace, response body, or credential.
+        print("Private same-job identity unavailable; reason=" + reason_only(error)
+              + "; package evidence may still run.")
         return
     raw = json.dumps(context, separators=(",", ":"))
     require(len(raw) <= 4096, "job-context-output-limit")

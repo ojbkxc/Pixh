@@ -2484,11 +2484,13 @@ version = "1.0.1"
 dependencies = [
  "pixh-core",
  "pixh-host",
+ "pixh-provider",
  "pixh-team",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]
