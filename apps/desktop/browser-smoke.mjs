@@ -33,6 +33,11 @@ try{
     await page.reload();await page.getByText("我的记录 · 未发送给模型").waitFor();assert.equal(await page.title(),"Pixh");assert.equal(await page.locator("#messages article").count(),1);
     await nav("团队任务");await page.locator("#task-title").fill("Review prototype");await page.locator("#task-owner").fill("Local owner");await page.getByRole("button",{name:"创建任务"}).click();
     const status=page.getByRole("combobox",{name:"任务状态：Review prototype · Local owner"});await status.selectOption("doing");assert.equal(await status.inputValue(),"doing");assert.equal(await status.evaluate(e=>document.activeElement===e),true);await fits();
+    await page.locator("#task-title").fill("Temporary task");await page.getByRole("button",{name:"创建任务"}).click();
+    const delTemp=page.getByRole("button",{name:"删除任务：Temporary task · 未分配",exact:true});await delTemp.focus();await page.keyboard.press("Enter");
+    assert.equal(await delTemp.count(),0);
+    assert.equal(await page.getByRole("button",{name:"删除任务：Review prototype · Local owner",exact:true}).evaluate(e=>document.activeElement===e),true,"keyboard task delete restores focus to surviving task");
+    await fits();
     await nav("设置");await page.locator("#theme").selectOption("dark");assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");await nav("对话");assert.equal(await page.locator("#messages article").count(),1);
     // Colleague's history search/delete must remain intact; retain original note.
     if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Temporary second note");await page.locator("#prompt").press("Enter");

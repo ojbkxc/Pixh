@@ -30,6 +30,7 @@ export function appendLocalNote(s,value,makeId=id,clock=now){
 }
 export function addTask(s,title,owner="",makeId=id){return {...s,tasks:[...s.tasks,{id:makeId(),title:text(title,160),owner:typeof owner==="string"&&owner.length<=80?owner.trim():"",status:"todo"}]};}
 export function setTaskStatus(s,key,status){if(!TASK_STATES.includes(status)||!s.tasks.some(t=>t.id===key))throw Error("invalid task change");return {...s,tasks:s.tasks.map(t=>t.id===key?{...t,status}:t)};}
+export function deleteTask(s,key){if(!s.tasks.some(t=>t.id===key))throw Error("unknown task");return {...s,tasks:s.tasks.filter(t=>t.id!==key)};}
 export function changeTheme(s,theme){if(!["system","light","dark"].includes(theme))throw Error("invalid theme");return {...s,theme};}
 export function readLocal(storage,key){const raw=storage.getItem(key);return raw===null?createWorkspace():validateWorkspace(JSON.parse(raw))}
 export function writeLocal(storage,key,state){validateWorkspace(state);storage.setItem(key,JSON.stringify(state));return state;}

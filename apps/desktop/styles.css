@@ -624,9 +624,30 @@ select {
   border: 1px solid var(--line);
   border-radius: 14px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(110px, 140px);
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
   align-items: center;
+}
+
+.task-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-controls select {
+  width: auto;
+  min-width: 112px;
+}
+
+.task-delete {
+  flex: none;
+  border-radius: 999px;
+  color: var(--muted);
+}
+
+.task-delete:hover:not(:disabled) {
+  color: var(--text);
 }
 
 .task p {
@@ -727,6 +748,15 @@ select {
 
   .task {
     grid-template-columns: 1fr;
+  }
+
+  .task-controls {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .task-controls select {
+    flex: 1 1 120px;
   }
 
   .history-delete {

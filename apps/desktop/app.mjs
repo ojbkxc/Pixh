@@ -11,6 +11,7 @@ import {
   appendLocalNote,
   addTask,
   setTaskStatus,
+  deleteTask,
   changeTheme,
   TASK_STATES,
 } from "./state.mjs";
@@ -217,13 +218,23 @@ function render() {
   if (!state.tasks.length) {
     list.append(el("p", "暂无任务。创建第一项任务吧。", "section-hint"));
   }
-  for (const t of state.tasks) {
+  const taskLabels = state.tasks.map((t) => t.title + " · " + (t.owner || "未分配"));
+  const taskCounts = new Map();
+  for (const label of taskLabels) taskCounts.set(label, (taskCounts.get(label) ?? 0) + 1);
+  const taskSeen = new Map();
+  for (const [index, t] of state.tasks.entries()) {
+    const baseLabel = taskLabels[index];
+    const ordinal = (taskSeen.get(baseLabel) ?? 0) + 1;
+    taskSeen.set(baseLabel, ordinal);
+    const accessibleLabel = taskCounts.get(baseLabel) > 1
+      ? baseLabel + "（同名任务 " + ordinal + "/" + taskCounts.get(baseLabel) + "）"
+      : baseLabel;
     const card = el("article", undefined, "task");
     const desc = el("div");
     desc.append(el("strong", t.title), el("p", t.owner || "未分配负责人"));
     const select = el("select");
     select.dataset.taskId = t.id;
-    select.setAttribute("aria-label", "任务状态：" + t.title + " · " + (t.owner || "未分配"));
+    select.setAttribute("aria-label", "任务状态：" + accessibleLabel);
     for (const status of TASK_STATES) {
       const o = el("option", { todo: "待办", doing: "进行中", done: "已完成" }[status]);
       o.value = status;
@@ -235,7 +246,18 @@ function render() {
       if (!commit(setTaskStatus(state, t.id, select.value))) select.value = old;
       else [...list.querySelectorAll("select")].find((x) => x.dataset.taskId === t.id)?.focus();
     };
-    card.append(desc, select);
+    const delBtn = el("button", "删除", "task-delete");
+    delBtn.type = "button";
+    delBtn.setAttribute("aria-label", "删除任务：" + accessibleLabel);
+    delBtn.onclick = () => {
+      if (!commit(deleteTask(state, t.id))) return;
+      const remaining = list.querySelectorAll(".task-delete");
+      const next = remaining[Math.min(index, remaining.length - 1)];
+      (next ?? $("task-title")).focus();
+    };
+    const controls = el("div", undefined, "task-controls");
+    controls.append(select, delBtn);
+    card.append(desc, controls);
     list.append(card);
   }
 
