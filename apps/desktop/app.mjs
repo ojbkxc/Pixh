@@ -2,13 +2,32 @@ import {createBridge,cancellationAllowed} from "./bridge.mjs";
 import {validateWorkspace,createWorkspace,readLocal,writeLocal,addConversation,selectConversation,appendLocalNote,addTask,setTaskStatus,changeTheme,TASK_STATES} from "./state.mjs";
 const $=id=>document.getElementById(id),key="pixh.local-workspace.v1";
 let state=createWorkspace(),view="chat",readable=true;
-const bridge=createBridge(window.pixhHost);let snapshot=null,bridgeBusy=false,bridgeUncertain=false;
+const bridge=createBridge(window.pixhHost??window.__TAURI__?.core);let snapshot=null,bridgeBusy=false,bridgeUncertain=false;
 const notify=message=>$("notice").textContent=message;
 try{state=readLocal(localStorage,key)}catch{readable=false;notify("本地工作区无法读取。为保护原始记录，本次更改仅保留在内存，不会覆盖原始数据。")}
 function commit(next){try{validateWorkspace(next);if(readable)writeLocal(localStorage,key,next);state=next;render();notify(readable?"已保存到本地。":"仅在内存中修改，尚未持久化。");return true}catch{notify("保存失败，未改变原有记录。请释放浏览器空间或导出。");return false}}
 function el(tag,content,cls){const n=document.createElement(tag);if(content!==undefined)n.textContent=content;if(cls)n.className=cls;return n}
 function show(next,focus=true){view=next;for(const b of document.querySelectorAll("[data-view]"))b.getAttribute("data-view")===next?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current");for(const p of document.querySelectorAll("[data-panel]"))p.hidden=p.id!==next;$("heading").textContent={chat:"对话",team:"团队任务",settings:"设置"}[next];closeNav(false);if(focus)$("main").focus()}
-function closeNav(restore=true){$("sidebar").removeAttribute("data-open");$("open-nav").setAttribute("aria-expanded","false");if(restore)$("open-nav").focus()}
+const narrow=matchMedia("(max-width:720px)");
+function navOpen(){return narrow.matches&&$("sidebar").hasAttribute("data-open")}
+function closeNav(restore=true){
+  const wasOpen=navOpen();$("sidebar").removeAttribute("data-open");$("sidebar").removeAttribute("role");$("sidebar").removeAttribute("aria-modal");$("main").inert=false;$("open-nav").setAttribute("aria-expanded","false");
+  if(restore&&wasOpen)$("open-nav").focus();
+}
+function openNav(){
+  if(!narrow.matches)return;
+  $("sidebar").setAttribute("data-open","");$("sidebar").setAttribute("role","dialog");$("sidebar").setAttribute("aria-modal","true");$("main").inert=true;$("open-nav").setAttribute("aria-expanded","true");$("new-chat").focus()
+}
+narrow.addEventListener("change",()=>{const wasOpen=$("sidebar").hasAttribute("data-open");closeNav(false);if(wasOpen)$("main").focus()});
+function trapNav(e){
+  if(!navOpen())return;
+  if(e.key==="Escape"){e.preventDefault();closeNav();return}
+  if(e.key!=="Tab")return;
+  const focusable=[...$("sidebar").querySelectorAll("button:not(:disabled)")].filter(b=>b.getClientRects().length>0);
+  const first=focusable[0],last=focusable.at(-1);if(!first)return;
+  if(e.shiftKey&&(document.activeElement===first||!$("sidebar").contains(document.activeElement))){e.preventDefault();last.focus()}
+  else if(!e.shiftKey&&(document.activeElement===last||!$("sidebar").contains(document.activeElement))){e.preventDefault();first.focus()}
+}
 function render(){
   const history=$("history");history.replaceChildren();for(const c of state.conversations){const li=el("li"),b=el("button",c.title);b.type="button";b.setAttribute("aria-label","打开对话 "+c.title);if(c.id===state.active)b.setAttribute("aria-current","true");b.onclick=()=>{if(commit(selectConversation(state,c.id)))show("chat")};li.append(b);history.append(li)}
   const conversation=state.conversations.find(c=>c.id===state.active),messages=$("messages");messages.replaceChildren();
@@ -27,7 +46,7 @@ function renderNative(){
   for(const r of snapshot.runs){const card=el("article",undefined,"task");const info=el("div");info.append(el("strong",snapshot.workspaces.find(w=>w.id===r.workspaceId)?.title??""),el("p",r.id+" · "+r.phase+" · "+r.resultState));const button=el("button",r.cancelRequested?"已请求取消":"请求取消");button.disabled=!allowed||bridgeBusy||!cancellationAllowed(snapshot,r);button.onclick=async()=>{bridgeBusy=true;renderNative();try{snapshot=await bridge.cancel(snapshot,r.id);notify("原生状态已刷新，请以任务状态为准。")}catch{bridgeUncertain=true;notify("取消结果未确认，不自动重试。")}finally{bridgeBusy=false;renderNative()}};card.append(info,button);panel.append(card)}
 }
 async function refreshNative(){if(!bridge||bridgeBusy)return;bridgeBusy=true;renderNative();try{snapshot=await bridge.snapshot();bridgeUncertain=false;$("connection").textContent="原生状态已读取"}catch{snapshot=null;$("connection").textContent="原生状态未确认"}finally{bridgeBusy=false;renderNative()}}
-$("open-nav").onclick=()=>{$("sidebar").setAttribute("data-open","");$("open-nav").setAttribute("aria-expanded","true");$("new-chat").focus()};$("close-nav").onclick=()=>closeNav();document.addEventListener("keydown",e=>{if(e.key==="Escape"&&$("sidebar").hasAttribute("data-open"))closeNav()});
+$("open-nav").onclick=openNav;$("close-nav").onclick=()=>closeNav();document.addEventListener("keydown",trapNav);
 for(const b of document.querySelectorAll("[data-view]"))b.onclick=()=>show(b.dataset.view);
 $("new-chat").onclick=()=>{if(commit(addConversation(state))){show("chat");$("prompt").focus()}};
 $("composer").onsubmit=e=>{e.preventDefault();const p=$("prompt");if(!p.value.trim()){notify("请输入消息。");return}if(commit(appendLocalNote(state,p.value))){p.value="";p.focus();$("messages").lastElementChild?.scrollIntoView({block:"nearest"})}};

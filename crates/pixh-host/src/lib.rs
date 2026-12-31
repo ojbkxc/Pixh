@@ -101,6 +101,15 @@ pub struct HostProfile {
     root: PathBuf,
     _lock: File,
 }
+impl Drop for HostProfile {
+    fn drop(&mut self) {
+        // On Unix, a forked child or duplicated descriptor may temporarily
+        // keep the open file description alive even when this handle closes.
+        // End the successful lease explicitly before closing our handle.
+        // A failed unlock still closes the owned handle; never remove the lock.
+        let _ = self._lock.unlock();
+    }
+}
 impl HostProfile {
     /// 'app_root' is from the native shell's OS app-local-data resolver,
     /// with an existing trusted parent; never an IPC or project-directory input.
@@ -196,6 +205,22 @@ mod tests {
         drop(a);
         let a = HostProfile::open(&path).unwrap();
         assert_eq!(fs::read(a.root().join("sentinel")).unwrap(), b"owned");
+    }
+
+    #[test]
+    fn owner_drop_releases_even_if_description_is_duplicated() {
+        let s = Scratch::new();
+        let root = s.0.join("app");
+        let owner = HostProfile::open(&root).unwrap();
+        // A duplicate models the shared file description that can briefly
+        // exist across fork/exec. Drop the owner while the duplicate remains.
+        let duplicate = owner._lock.try_clone().unwrap();
+        assert!(matches!(HostProfile::open(&root), Err(HostError::Occupied)));
+        drop(owner);
+        let next = HostProfile::open(&root).unwrap();
+        drop(duplicate);
+        assert!(matches!(HostProfile::open(&root), Err(HostError::Occupied)));
+        drop(next);
     }
 
     #[test]
