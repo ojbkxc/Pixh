@@ -92,8 +92,13 @@ jobs:
           PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
+          install_args=()
+          if [[ "$GITHUB_REF" == refs/heads/release-candidate/* ]]; then
+            export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1
+            install_args=(--system-install)
+          fi
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "${install_args[@]}"
           else
-            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "${install_args[@]}"
           fi

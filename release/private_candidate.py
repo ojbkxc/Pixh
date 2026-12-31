@@ -184,7 +184,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", required=True, choices=POLICY)
     parser.add_argument("--normal-launch", action="store_true")
+    parser.add_argument("--system-install", action="store_true", help="explicit isolated hosted-runner install gate")
     args = parser.parse_args()
+    require(not args.system_install or args.normal_launch, "system-install-requires-normal-launch")
     platform = args.platform
     host_os, arch, triple, bundle = POLICY[platform]
     source = os.environ["GITHUB_SHA"]
@@ -277,6 +279,11 @@ def main():
                           "signatureStatus":"not-verified","actualSystemInstallation":False,
                           **normal,"functionalSmokeScope":"separate-feature-workflow-gate",
                           "publication":"disabled"},separators=(",",":")))
+        if args.system_install:
+            from private_system_install import verify_system_install
+            installed = verify_system_install(candidate, record, ident, platform, work, before,
+                                              notice_plan, payload, normal)
+            print(json.dumps(installed, separators=(",", ":")))
 
 if __name__ == "__main__":
     main()
