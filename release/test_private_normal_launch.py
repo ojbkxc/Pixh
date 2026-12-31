@@ -288,6 +288,85 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                         sleep.assert_not_called()
                     self.assertTrue(root.exists())
 
+    def test_windows_cleanup_default_and_nested_cache_uuid_unlink_races(self):
+        bases=(("EBWebView","Default"),
+               ("EBWebView","Default","Network","owned-cache-subdir"),
+               ("EBWebView","Default","Cache","nested","subdirectory"))
+        for parts in bases:
+            with self.subTest(parts=parts), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()/"owned"
+                parent=root.joinpath(*parts)
+                parent.mkdir(parents=True)
+                leaf=parent/"654C64E0-B770-4A56-A2DA-3BCF75EF1C04.TMP"
+                leaf.write_bytes(b"temporary")
+                observed=normal.cleanup_identity(root,"windows-x64")
+                original=normal.shutil.rmtree
+                def raced(path,*,onerror):
+                    if attempt.call_count==1:
+                        leaf.unlink()
+                        err=self.vanished(leaf)
+                        onerror(os.unlink,str(leaf),(type(err),err,None))
+                        self.fail("callback must trigger bounded retry")
+                    original(path)
+                with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                     patch.object(normal.time,"sleep") as sleep:
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                    self.assertEqual(attempt.call_count,2)
+                    sleep.assert_called_once_with(0.2)
+                self.assertFalse(root.exists())
+
+    def test_windows_cleanup_uuid_temp_forbidden_siblings_and_non_temp_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            root.mkdir()
+            uuid="654c64e0-b770-4a56-a2da-3bcf75ef1c04"
+            forbidden=(
+                root/"EBWebView"/"Default"/"IndexedDB"/(uuid+".tmp"),
+                root/"EBWebView"/"Default"/"Local Storage"/(uuid+".tmp"),
+                root/"EBWebView"/"Profile 1"/"Network"/(uuid+".tmp"),
+                root/"foreign"/"Default"/"Cache"/(uuid+".tmp"),
+                root/"EBWebView"/(uuid+".tmp"),
+                root/"EBWebView"/"Default"/"arbitrary.tmp",
+                root/"EBWebView"/"Default"/"Cache"/"arbitrary.tmp",
+                root/"EBWebView"/"Default"/"Cache"/(uuid+".sqlite"),
+                root/"EBWebView"/"Default"/"Network"/(uuid+".tmp-wal"),
+                root/"EBWebView"/"Default"/"Cache"/"not-a-uuid.tmp",
+                root/"EBWebView"/"Default"/"Cache"/"No_Vary_Search"/"snapshot-old.baf",
+            )
+            for leaf in forbidden:
+                leaf.parent.mkdir(parents=True,exist_ok=True)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            for leaf in forbidden:
+                with self.subTest(path=str(leaf.relative_to(root))):
+                    err=self.vanished(leaf)
+                    def raced(_,*,onerror):
+                        onerror(os.unlink,str(leaf),(type(err),err,None))
+                    with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                         patch.object(normal.time,"sleep") as sleep:
+                        with self.assertRaises(FileNotFoundError):
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        self.assertEqual(remove.call_count,1)
+                        sleep.assert_not_called()
+
+    def test_windows_cleanup_different_uuid_cache_churn_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            network=self.network_temp(root)
+            direct=root/"EBWebView"/"Default"/"654c64e0-b770-4a56-a2da-3bcf75ef1c04.tmp"
+            observed=normal.cleanup_identity(root,"windows-x64")
+            errors=[self.vanished(direct),self.vanished(network)]
+            def raced(_,*,onerror):
+                err=errors[remove.call_count-1]
+                onerror(os.unlink,err.filename,(type(err),err,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"monotonic",side_effect=[0,0,0.2,5.1]), \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertTrue(root.exists())
+
     def test_windows_cleanup_persistent_network_unlink_race_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"

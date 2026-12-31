@@ -180,13 +180,18 @@ def _canonical_descendant(root, path, filename):
     if any(p in (".","..") or ":" in p for p in parts):
         return None
     folded=tuple(p.casefold() for p in parts)
-    # Two independently observed WebView2 transient unlink shapes only.
-    # Do not allow arbitrary cache files, SQLite databases or other temps.
-    network=(len(folded)==4 and folded[:3]==("ebwebview","default","network")
-             and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
-                             folded[3]) is not None)
+    # WebView2 publishes transient UUID-named files in the Default profile
+    # itself and its Network/Cache directories. Treat that naming+containment
+    # class coherently instead of chasing individual subdirectory paths.
+    # Never include other profile/data-store descendants or arbitrary .tmp
+    # basenames. The exact observed replacement snapshot is the only exception.
+    cache_scope=(len(folded)>=3 and folded[:2]==("ebwebview","default")
+                 and (len(folded)==3 or folded[2] in ("network","cache")))
+    uuid_temp=(cache_scope and re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+        folded[-1]) is not None)
     snapshot=(folded==("ebwebview","default","cache","no_vary_search","snapshot-new.baf"))
-    return child if network or snapshot else None
+    return child if uuid_temp or snapshot else None
 
 
 def _existing_cleanup_parents(root, child, observed):
