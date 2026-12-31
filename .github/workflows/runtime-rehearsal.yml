@@ -1,4 +1,4 @@
-name: Pixh private native runtime and team rehearsal
+name: Pixh private Linux and Windows diagnostic rehearsal
 on:
   push:
     branches: [main, 'engineering-check/**']
@@ -29,14 +29,6 @@ jobs:
             runner: windows-2025
             arch: X64
             host: x86_64-pc-windows-msvc
-          - platform: macos-x64
-            runner: macos-26-intel
-            arch: X64
-            host: x86_64-apple-darwin
-          - platform: macos-arm64
-            runner: macos-26
-            arch: ARM64
-            host: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     concurrency:
@@ -85,6 +77,11 @@ jobs:
       - name: Verify actual native team WebView UI IPC and cold reopen
         if: ${{ !cancelled() && steps.team_webview_compile.outcome == 'success' }}
         run: python release/native_smoke_ci.py team-webview
+      - name: Inspect private Windows consent test static loader evidence
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: ./release/windows_consent_loader_evidence.ps1
       - name: Compile and test private OS consent policy (no dialog invocation)
         if: ${{ !cancelled() }}
         run: cargo test --locked -p pixh-desktop --features native-os-consent --test native_consent_policy

@@ -83,28 +83,66 @@ def fixed_diagnostics(root):
                 print(line.decode("ascii"))
 
 
-def team_webview_receipt(root, platform):
-    """Exact private team marker is necessary but not sufficient: the fixed
-    native + DOM diagnostics must prove every phase without a failure."""
+def team_webview_receipt_failure(root, platform):
+    """Return a fixed numeric refusal code, never raw paths or log content.
+    The marker, exact stage sequences and ownership rules remain mandatory."""
     stdout, stderr = root / "stdout.log", root / "stderr.log"
-    if any(not path.is_file() or path.stat().st_size > MAX_LOG for path in (stdout, stderr)):
-        return False
-    lines = stderr.read_bytes().splitlines()
+    try:
+        if not stdout.is_file():
+            return 202
+        if stdout.stat().st_size > MAX_LOG:
+            return 203
+        if not stderr.is_file():
+            return 206
+        if stderr.stat().st_size > MAX_LOG:
+            return 207
+        lines = stderr.read_bytes().splitlines()
+        out_lines = stdout.read_bytes().splitlines()
+    except OSError:
+        return 214
     if any(DIAGNOSTIC.fullmatch(line) and b"_FAILURE_" in line
-           for line in lines + stdout.read_bytes().splitlines()):
-        return False
+           for line in lines + out_lines):
+        return 208
     prefix = b"PIXH_TEAM_CATALOG_SMOKE_STAGE_"
     stages = [int(line[len(prefix):]) for line in lines
               if line.startswith(prefix) and DIAGNOSTIC.fullmatch(line)]
     native = [stage for stage in stages if stage < 100 and stage != 83]
     observer = [stage for stage in stages if stage >= 100]
     if native != [1, 2, 8, 9, 10] or observer != list(range(100, 111)):
-        return False
+        # Distinguish misplaced stages from a missing, duplicate or reordered
+        # stage. Still refuse; never merge stdout stages into the stderr proof.
+        if any(line.startswith(prefix) and DIAGNOSTIC.fullmatch(line)
+               for line in out_lines):
+            return 209
+        return 210 if native != [1, 2, 8, 9, 10] else 211
     if stages.index(100) < stages.index(1) or stages.index(110) > stages.index(8):
-        return False
-    # Shared cleanup may emit bounded Windows-only transient retries after
-    # actual native exit and cold reopen; they cannot settle an earlier phase.
-    return 83 not in stages or (platform == "Windows" and stages.index(83) > stages.index(10))
+        return 212
+    if 83 in stages and (platform != "Windows" or stages.index(83) < stages.index(10)):
+        return 213
+    return None
+
+
+def team_webview_receipt(root, platform):
+    return team_webview_receipt_failure(root, platform) is None
+
+
+def team_webview_launch_failure(root, platform, timed_out, status, marker):
+    if timed_out:
+        return 200
+    if status != 0:
+        return 201
+    stdout = root / "stdout.log"
+    try:
+        if not stdout.is_file():
+            return 202
+        if stdout.stat().st_size > MAX_LOG:
+            return 203
+        count = stdout.read_bytes().splitlines().count(marker)
+    except OSError:
+        return 214
+    if count != 1:
+        return 204 if count == 0 else 205
+    return team_webview_receipt_failure(root, platform)
 
 
 def main():
@@ -158,9 +196,14 @@ def main():
                 child.kill()
             status = child.wait(timeout=10)
     stdout = root / "stdout.log"
-    if (timed_out or status != 0 or stdout.stat().st_size > MAX_LOG
-            or stdout.read_bytes().splitlines().count(marker) != 1
-            or (args.mode == "team-webview" and not team_webview_receipt(root, platform))):
+    team_failure = (team_webview_launch_failure(root, platform, timed_out, status, marker)
+                    if args.mode == "team-webview" else None)
+    failed = (team_failure is not None if args.mode == "team-webview"
+              else timed_out or status != 0 or stdout.stat().st_size > MAX_LOG
+              or stdout.read_bytes().splitlines().count(marker) != 1)
+    if failed:
+        if team_failure is not None:
+            print(f"PIXH_TEAM_CATALOG_SMOKE_FAILURE_{team_failure}")
         fixed_diagnostics(root)
         raise SystemExit("PIXH native smoke timed out" if timed_out else f"PIXH native smoke failed (exit {status})")
     if platform == "Linux":
