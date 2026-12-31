@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 pixh-core = { path = "../pixh-core" }
+pixh-team = { path = "../pixh-team" }
 pixh-host = { path = "../pixh-host" }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 sha2.workspace = true

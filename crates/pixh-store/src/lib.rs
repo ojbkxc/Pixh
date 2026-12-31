@@ -23,6 +23,16 @@ const DB: &str = "catalog-v2.sqlite3";
 const APP_ID: i64 = 0x50495848;
 const VERSION: i64 = 2;
 const BODY_VERSION: i64 = 3;
+const TEAM_VERSION: i64 = 4;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Ordinary,
+    Body,
+    Team,
+}
+fn has_body_schema(version: i64) -> bool {
+    matches!(version, BODY_VERSION | TEAM_VERSION)
+}
 const MAX_ENTRIES: u64 = 16_384;
 const MAX_DB_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WORKSPACES: usize = 1000;
@@ -327,7 +337,7 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
     ];
     match version {
         VERSION => {}
-        BODY_VERSION => expected.push((
+        BODY_VERSION | TEAM_VERSION => expected.push((
             "table".to_owned(),
             "transcript_body".to_owned(),
             BODY_TABLE.to_owned(),
@@ -342,7 +352,7 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
 
 fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
     let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if ![VERSION, BODY_VERSION].contains(&version) {
+    if ![VERSION, BODY_VERSION, TEAM_VERSION].contains(&version) {
         return Err(StoreError::UnsupportedSchema);
     }
     Ok(version)
@@ -379,18 +389,39 @@ fn stage_body_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn setup(conn: &mut Connection, admit_body_migration: bool) -> Result<(), StoreError> {
+/// Explicit v3 -> v4 admission only. The SQL tables and all journal/body
+/// records are unchanged; only the admitted record-codec version advances.
+fn stage_team_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    if schema_version(tx)? != BODY_VERSION {
+        return Err(StoreError::MigrationRequired);
+    }
+    verify_schema(tx, BODY_VERSION)?;
+    check_health(tx)?;
+    let (before, head) = reconstruct(tx)?;
+    tx.pragma_update(None, "user_version", TEAM_VERSION)?;
+    verify_schema(tx, TEAM_VERSION)?;
+    let (after, after_head) = reconstruct(tx)?;
+    if before != after || head != after_head {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
+fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let initialize = app == 0 && version == 0 && schema_objects(conn)?.is_empty();
     if !initialize {
-        if app != APP_ID || ![VERSION, BODY_VERSION].contains(&version) {
+        if app != APP_ID || ![VERSION, BODY_VERSION, TEAM_VERSION].contains(&version) {
             return Err(StoreError::UnsupportedSchema);
         }
         verify_schema(conn, version)?;
+        // Do not compose an implicit v2 -> body -> team migration.
+        if mode == OpenMode::Team && version == VERSION {
+            return Err(StoreError::MigrationRequired);
+        }
     }
-    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if !mode.eq_ignore_ascii_case("delete") {
+    let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !journal_mode.eq_ignore_ascii_case("delete") {
         return Err(StoreError::UnsupportedSchema);
     }
     conn.pragma_update(None, "trusted_schema", "OFF")?;
@@ -422,22 +453,31 @@ fn setup(conn: &mut Connection, admit_body_migration: bool) -> Result<(), StoreE
             [&[0u8; 32][..]],
         )?;
         tx.pragma_update(None, "application_id", APP_ID)?;
-        if admit_body_migration {
+        if mode != OpenMode::Ordinary {
             tx.execute(BODY_TABLE, [])?;
         }
         tx.pragma_update(
             None,
             "user_version",
-            if admit_body_migration {
-                BODY_VERSION
-            } else {
-                VERSION
+            match mode {
+                OpenMode::Ordinary => VERSION,
+                OpenMode::Body => BODY_VERSION,
+                OpenMode::Team => TEAM_VERSION,
             },
         )?;
         tx.commit()?;
-    } else if version == VERSION && admit_body_migration {
+    } else if version == VERSION && mode == OpenMode::Body {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match stage_body_migration(&tx) {
+            Ok(()) => tx.commit()?,
+            Err(error) => {
+                tx.rollback()?;
+                return Err(error);
+            }
+        }
+    } else if version == BODY_VERSION && mode == OpenMode::Team {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match stage_team_migration(&tx) {
             Ok(()) => tx.commit()?,
             Err(error) => {
                 tx.rollback()?;
@@ -457,6 +497,7 @@ struct Desk {
     transcript: transcript::Transcript,
     models: BTreeMap<RunId, ModelBinding>,
     model_ends: BTreeMap<RunId, ModelEndReason>,
+    team: pixh_team::TeamCatalog,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -481,6 +522,7 @@ enum Record {
     ModelAdmit(model::Admission),
     ModelComplete(model::Completion),
     ModelEnd(model::End),
+    Team(team::TeamWrite),
 }
 impl Record {
     fn body_bytes(&self) -> Option<&[u8]> {
@@ -546,6 +588,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::ModelAdmit(admission) => admission.encode(&mut out),
         Record::ModelComplete(completion) => completion.encode(&mut out),
         Record::ModelEnd(end) => end.encode(&mut out),
+        Record::Team(write) => write.encode(&mut out),
     }
     out
 }
@@ -584,14 +627,15 @@ fn decode_record(
             }
         }
         4 => Record::Transcript(transcript::TranscriptWrite::decode(raw)?),
-        5 if version == BODY_VERSION => Record::Transcript(
+        5 if has_body_schema(version) => Record::Transcript(
             transcript::TranscriptWrite::decode_body(raw, conn, request)?,
         ),
-        6 if version == BODY_VERSION => Record::ModelAdmit(model::Admission::decode(raw)?),
-        7 if version == BODY_VERSION => {
+        6 if has_body_schema(version) => Record::ModelAdmit(model::Admission::decode(raw)?),
+        7 if has_body_schema(version) => {
             Record::ModelComplete(model::Completion::decode(raw, conn, request)?)
         }
-        8 if version == BODY_VERSION => Record::ModelEnd(model::End::decode(raw)?),
+        8 if has_body_schema(version) => Record::ModelEnd(model::End::decode(raw)?),
+        9 if version == TEAM_VERSION => Record::Team(team::TeamWrite::decode(raw)?),
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -634,6 +678,10 @@ impl Catalog {
                         transcript: Vec::new(),
                         models: BTreeMap::new(),
                         model_ends: BTreeMap::new(),
+                        team: pixh_team::TeamCatalog::new(pixh_team::Scope {
+                            workspace: *workspace,
+                            epoch: *epoch,
+                        }),
                     },
                 );
             }
@@ -658,6 +706,7 @@ impl Catalog {
             Record::ModelAdmit(admission) => intent = Some(model::admit(&mut next, admission)?),
             Record::ModelComplete(done) => model::complete(&mut next, request, done)?,
             Record::ModelEnd(end) => model::end(&mut next, end)?,
+            Record::Team(write) => changed = team::apply(&mut next, write)?,
         }
         if changed {
             next.revision = self
@@ -859,7 +908,7 @@ fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
     if head != expected {
         return Err(StoreError::CorruptState);
     }
-    if version == BODY_VERSION {
+    if has_body_schema(version) {
         let actual: i64 =
             conn.query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))?;
         if unsigned(actual)? != referenced_bodies {
@@ -940,7 +989,10 @@ fn plan_tx(
     }
     let record = build(state)?;
     let body = record.body_bytes();
-    if record.requires_body_schema() && schema_version(tx)? != BODY_VERSION {
+    let version = schema_version(tx)?;
+    if (record.requires_body_schema() && !has_body_schema(version))
+        || (matches!(record, Record::Team(_)) && version != TEAM_VERSION)
+    {
         return Err(StoreError::MigrationRequired);
     }
     let payload = encode_record(&record);
@@ -983,7 +1035,7 @@ fn plan_tx(
         return Err(StoreError::Bound);
     }
     let p = state.propose(id, &record)?;
-    if local_only && (p.intent.is_some() || !p.changed) {
+    if local_only && (p.intent.is_some() || (!p.changed && !matches!(record, Record::Team(_)))) {
         return Err(StoreError::CorruptState);
     }
     let revision = p.next.revision;
@@ -1075,13 +1127,23 @@ impl CatalogStore {
         Self::open_mode(profile, false)
     }
     fn open_mode(profile: HostProfile, admit_body_migration: bool) -> Result<Self, StoreError> {
+        Self::open_version(
+            profile,
+            if admit_body_migration {
+                OpenMode::Body
+            } else {
+                OpenMode::Ordinary
+            },
+        )
+    }
+    fn open_version(profile: HostProfile, mode: OpenMode) -> Result<Self, StoreError> {
         ensure_db(profile.root())?;
         let mut conn = Connection::open_with_flags(
             profile.root().join(DB),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(500))?;
-        setup(&mut conn, admit_body_migration)?;
+        setup(&mut conn, mode)?;
         let (state, head) = reconstruct(&conn)?;
         check_file(&profile.root().join(DB), false)?;
         check_sidecars(profile.root())?;
@@ -1151,6 +1213,9 @@ pub use transcript::{
     MAX_TRANSCRIPT_TEXT_BYTES, MAX_USER_BODY_BYTES, TranscriptEntry, TranscriptPage,
     TranscriptRead, TranscriptScope,
 };
+mod team;
+pub use pixh_team as team_domain;
+pub use team::{TeamAction, TeamCommit};
 mod service;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
@@ -2679,6 +2744,55 @@ mod tests {
         assert_eq!(root.canonicalize().unwrap(), root);
         let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
         let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
+        if mode == "team-migration-before" || mode == "team-migration-after" {
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            stage_team_migration(&tx).unwrap();
+            if mode.ends_with("-after") {
+                tx.commit().unwrap();
+                std::process::exit(84)
+            }
+            std::process::exit(83);
+        }
+        if mode == "team-before" || mode == "team-after" {
+            let scope = pixh_team::Scope {
+                workspace: wid(1),
+                epoch: epoch(1),
+            };
+            let record = team::local_record(
+                &s.state,
+                scope,
+                TeamAction::CreateMember {
+                    kind: pixh_team::MemberKind::Human,
+                    name: "Synthetic".into(),
+                    role_label: "Review".into(),
+                },
+            )
+            .unwrap();
+            if mode.ends_with("-after") {
+                let r = s.execute(Some(rid(90)), 2, |_| Ok(record), true).unwrap();
+                assert_eq!(r.intent, None);
+                std::process::exit(86)
+            }
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(rid(90)),
+                2,
+                |_| Ok(record),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(85)
+        }
         if matches!(
             mode.as_str(),
             "model-admit-before"
@@ -2923,5 +3037,478 @@ mod tests {
             s.state.desks[&wid(1)].workspace.get(k).unwrap().phase,
             RunPhase::DispatchUncertain
         );
+    }
+    #[test]
+    fn team_explicit_version_cas_and_durable_readback() {
+        use pixh_team::{Command as T, MemberKind, Scope, Status, TaskKind};
+        let scratch = Scratch::new();
+        let caps = HostCapabilities::default();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 6)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor
+            .append_user_message_local(2, transcript_scope(1, 1), "old inline")
+            .unwrap();
+        assert!(matches!(
+            actor.read_team(scope, 3),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        actor.shutdown().unwrap();
+        assert!(matches!(
+            CatalogActor::open_with_team_catalog(scratch.profile(), caps),
+            Err(StoreError::MigrationRequired)
+        ));
+        {
+            let s = scratch.store();
+            assert_eq!(schema_version(&s.conn).unwrap(), VERSION);
+            assert_eq!(s.head.revision, 3)
+        }
+        let actor = CatalogActor::open_with_body_storage(scratch.profile(), caps).unwrap();
+        let body = "界".repeat(1000);
+        actor
+            .append_user_message_body_local(3, transcript_scope(1, 1), &body)
+            .unwrap();
+        actor.shutdown().unwrap();
+        let (old_head, old_rows, old_bodies) = {
+            let s = scratch.store();
+            assert_eq!(schema_version(&s.conn).unwrap(), BODY_VERSION);
+            let rows = s
+                .conn
+                .query_row("SELECT count(*) FROM request_journal", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+            let bodies = s
+                .conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+            (s.head, rows, bodies)
+        };
+        let actor = CatalogActor::open_with_team_catalog(scratch.profile(), caps).unwrap();
+        assert!(HostProfile::open(&scratch.0).is_err());
+        let empty = actor.read_team(scope, 4).unwrap();
+        assert!(empty.members.is_empty() && empty.tasks.is_empty());
+        let page = actor
+            .read_transcript(transcript_read(transcript_scope(1, 1), 4, 0, 10))
+            .unwrap();
+        assert_eq!(page.entries[0].text, "old inline");
+        assert_eq!(page.entries[1].text, body);
+        let first = actor
+            .mutate_team(
+                scope,
+                4,
+                TeamAction::CreateMember {
+                    kind: MemberKind::Human,
+                    name: " Human ".into(),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(first.receipt.revision, 5);
+        assert_eq!(first.receipt.intent, None);
+        let human = first.snapshot.members[0].id;
+        assert_eq!(human.get(), 5);
+        let next = actor
+            .mutate_team(
+                scope,
+                5,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: "Planned".into(),
+                    role_label: "Builder".into(),
+                },
+            )
+            .unwrap();
+        let agent = next.snapshot.members[1].id;
+        let first_task = actor
+            .mutate_team(
+                scope,
+                6,
+                TeamAction::CreateTask {
+                    kind: TaskKind::HumanManual,
+                    title: "Review".into(),
+                    description: "actual instructions".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let review = first_task.snapshot.tasks[0].task.clone();
+        let second = actor
+            .mutate_team(
+                scope,
+                7,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: "Build".into(),
+                    description: "future runtime".into(),
+                    dependencies: vec![review.id],
+                },
+            )
+            .unwrap();
+        let build = second.snapshot.tasks[1].task.clone();
+        assert_eq!(second.snapshot.tasks[1].status, Status::DependencyBlocked);
+        let a = actor
+            .mutate_team(
+                scope,
+                8,
+                TeamAction::Change(T::Assign {
+                    task: review.id,
+                    expected_assignment_revision: review.assignment_revision,
+                    member: Some(human),
+                }),
+            )
+            .unwrap();
+        let b = actor
+            .mutate_team(
+                scope,
+                9,
+                TeamAction::Change(T::Assign {
+                    task: build.id,
+                    expected_assignment_revision: build.assignment_revision,
+                    member: Some(agent),
+                }),
+            )
+            .unwrap();
+        assert_eq!(a.snapshot.tasks[0].status, Status::ReadyManual);
+        assert_eq!(b.snapshot.tasks[1].status, Status::DependencyBlocked);
+        let changed = actor
+            .mutate_team(
+                scope,
+                10,
+                TeamAction::Change(T::CompleteHumanTask {
+                    task: review.id,
+                    expected_task_revision: a.snapshot.tasks[0].task.modified_revision,
+                }),
+            )
+            .unwrap();
+        assert_eq!(changed.snapshot.tasks[0].status, Status::ManualCompleted);
+        assert_eq!(
+            changed.snapshot.tasks[1].status,
+            Status::ExecutionPrerequisitesMet
+        );
+        assert_eq!(changed.receipt.intent, None);
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        assert!(matches!(
+            actor.mutate_team(
+                scope,
+                11,
+                TeamAction::Change(T::CompleteHumanTask {
+                    task: build.id,
+                    expected_task_revision: b.snapshot.tasks[1].task.modified_revision
+                })
+            ),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            actor.read_team(
+                Scope {
+                    workspace: wid(1),
+                    epoch: epoch(2)
+                },
+                11
+            ),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        assert!(matches!(
+            actor.read_team(scope, 10),
+            Err(StoreError::RevisionConflict)
+        ));
+        actor.shutdown().unwrap();
+        let expected = changed.snapshot;
+        let normal = CatalogActor::open(scratch.profile(), caps).unwrap();
+        assert!(matches!(
+            normal.read_team(scope, 11),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        normal.shutdown().unwrap();
+        let actor = CatalogActor::open_with_team_catalog(scratch.profile(), caps).unwrap();
+        assert_eq!(actor.read_team(scope, 11).unwrap(), expected);
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), TEAM_VERSION);
+        assert_eq!(s.head.revision, 11);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            old_bodies
+        );
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM request_journal", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            old_rows + 7
+        );
+        let original_digest: Vec<u8> = s
+            .conn
+            .query_row(
+                "SELECT digest FROM request_journal WHERE seq=?1",
+                [old_head.entries as i64],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(original_digest, old_head.digest);
+    }
+
+    #[test]
+    fn team_concurrent_cas_noop_canonical_and_tamper() {
+        use pixh_team::{Command as T, MemberKind, Scope};
+        let scratch = Scratch::new();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor =
+            CatalogActor::open_with_team_catalog(scratch.profile(), HostCapabilities::default())
+                .unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        let results = std::thread::scope(|s| {
+            let one = s.spawn(|| {
+                actor.mutate_team(
+                    scope,
+                    2,
+                    TeamAction::CreateMember {
+                        kind: MemberKind::Human,
+                        name: "One".into(),
+                        role_label: "Human".into(),
+                    },
+                )
+            });
+            let two = s.spawn(|| {
+                actor.mutate_team(
+                    scope,
+                    2,
+                    TeamAction::CreateMember {
+                        kind: MemberKind::Human,
+                        name: "Two".into(),
+                        role_label: "Human".into(),
+                    },
+                )
+            });
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(StoreError::RevisionConflict)))
+                .count(),
+            1
+        );
+        let member = actor.read_team(scope, 3).unwrap().members[0].clone();
+        assert_eq!(member.id.get(), 3);
+        let no = actor
+            .mutate_team(
+                scope,
+                3,
+                TeamAction::Change(T::EditMember {
+                    id: member.id,
+                    expected_config_revision: member.config_revision,
+                    name: member.name.clone(),
+                    role_label: member.role_label.clone(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(no.receipt.disposition, Disposition::NoChange);
+        assert_eq!(no.receipt.revision, 3);
+        assert_eq!(no.snapshot.members.len(), 1);
+        assert!(matches!(
+            actor.mutate_team(
+                scope,
+                3,
+                TeamAction::Change(T::CreateMember {
+                    id: pixh_team::MemberId::new(99).unwrap(),
+                    kind: MemberKind::Human,
+                    name: "Fake".into(),
+                    role_label: "No".into()
+                })
+            ),
+            Err(StoreError::InvalidInput)
+        ));
+        actor.shutdown().unwrap();
+        let mut s = scratch.store();
+        let record = team::TeamWrite::new(
+            scope,
+            T::EditMember {
+                id: member.id,
+                expected_config_revision: member.config_revision,
+                name: "Edited".into(),
+                role_label: member.role_label,
+            },
+        )
+        .unwrap();
+        let changed = s
+            .execute(
+                Some(rid(100)),
+                3,
+                |_| Ok(Record::Team(record.clone())),
+                true,
+            )
+            .unwrap();
+        assert_eq!(changed.revision, 4);
+        let duplicate = s
+            .execute(Some(rid(100)), 3, |_| Ok(Record::Team(record)), true)
+            .unwrap();
+        assert_eq!(duplicate.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(duplicate.intent, None);
+        let payload: Vec<u8> = s
+            .conn
+            .query_row("SELECT payload FROM request_journal WHERE seq=3", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut corrupt = payload;
+        corrupt[0] = 99;
+        s.conn
+            .execute(
+                "UPDATE request_journal SET payload=?1 WHERE seq=3",
+                [corrupt],
+            )
+            .unwrap();
+        drop(s);
+        assert!(matches!(
+            CatalogStore::open(scratch.profile()),
+            Err(StoreError::CorruptState)
+        ));
+    }
+
+    #[test]
+    fn team_migration_corrupt_v3_refuses_and_keeps_version() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        s.conn
+            .execute(
+                "UPDATE request_journal SET digest=zeroblob(32) WHERE seq=1",
+                [],
+            )
+            .unwrap();
+        drop(s);
+        assert!(matches!(
+            CatalogActor::open_with_team_catalog(scratch.profile(), HostCapabilities::default()),
+            Err(StoreError::CorruptState)
+        ));
+        let profile = scratch.profile();
+        let conn = Connection::open(profile.root().join(DB)).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), BODY_VERSION);
+    }
+    #[test]
+    fn team_migration_and_write_process_exit_reconcile_without_execution() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        s.execute(None, 1, |_| Ok(Record::Select(Some(wid(1)))), false)
+            .unwrap();
+        let head = s.head;
+        drop(s);
+        crash(&scratch, "team-migration-before", 83);
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), BODY_VERSION);
+        assert_eq!(s.head, head);
+        drop(s);
+        crash(&scratch, "team-migration-after", 84);
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), TEAM_VERSION);
+        assert_eq!(s.head, head);
+        drop(s);
+        let scope = pixh_team::Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        crash(&scratch, "team-before", 85);
+        let s = scratch.store();
+        assert_eq!(s.head, head);
+        assert!(team::read(&s.state, scope, 2).unwrap().members.is_empty());
+        drop(s);
+        crash(&scratch, "team-after", 86);
+        let mut s = scratch.store();
+        let snap = team::read(&s.state, scope, 3).unwrap();
+        assert_eq!(snap.members.len(), 1);
+        assert_eq!(snap.members[0].id.get(), 3);
+        let command = pixh_team::Command::CreateMember {
+            id: pixh_team::MemberId::new(3).unwrap(),
+            kind: pixh_team::MemberKind::Human,
+            name: "Synthetic".into(),
+            role_label: "Review".into(),
+        };
+        let record = Record::Team(team::TeamWrite::new(scope, command).unwrap());
+        let receipt = s.execute(Some(rid(90)), 2, |_| Ok(record), true).unwrap();
+        assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(receipt.intent, None);
+        assert_eq!(team::read(&s.state, scope, 3).unwrap(), snap);
+        assert!(s.state.desks[&wid(1)].workspace.list().next().is_none());
+    }
+    #[test]
+    fn team_v4_preserves_existing_v3_model_bindings_results_and_body_rows() {
+        let scratch = Scratch::new();
+        let scope = transcript_scope(1, 1);
+        let actor =
+            CatalogActor::open_with_body_storage(scratch.profile(), runtime_caps()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        let user = actor
+            .append_user_message_body_local(2, scope, "fixed synthetic body user")
+            .unwrap()
+            .request_id;
+        let choice = model_selection(actor.read_model_context(scope, user, 3).unwrap());
+        let admission = actor
+            .admit_model_run(3, scope, user, choice.clone())
+            .unwrap();
+        let Some(Intent::Launch { key, fence }) = admission.intent else {
+            panic!("fixture missing trusted data intent")
+        };
+        let reply = "固定回答🙂".repeat(500);
+        let settled = actor
+            .record_confirmed_model_reply(4, key, fence, user, &choice, &reply)
+            .unwrap();
+        assert_eq!(settled.revision, 5);
+        assert!(settled.intent.is_none());
+        actor.shutdown().unwrap();
+        let (before, head) = {
+            let s = scratch.store();
+            assert_eq!(schema_version(&s.conn).unwrap(), BODY_VERSION);
+            (s.state.clone(), s.head)
+        };
+        let actor =
+            CatalogActor::open_with_team_catalog(scratch.profile(), HostCapabilities::default())
+                .unwrap();
+        assert!(
+            actor
+                .read_team(
+                    pixh_team::Scope {
+                        workspace: wid(1),
+                        epoch: epoch(1)
+                    },
+                    5
+                )
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
+        let page = actor
+            .read_transcript(transcript_read(scope, 5, 0, 10))
+            .unwrap();
+        assert_eq!(page.entries[1].text, reply);
+        assert_eq!(page.entries[1].reply_to, Some(user.get().to_string()));
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), TEAM_VERSION);
+        assert_eq!(s.state, before);
+        assert_eq!(s.head, head);
     }
 }

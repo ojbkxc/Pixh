@@ -110,6 +110,7 @@ pub struct HostService {
     identity: Arc<()>,
     capabilities: HostCapabilities,
     store: CatalogStore,
+    team_enabled: bool,
 }
 impl fmt::Debug for HostService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -123,17 +124,17 @@ impl HostService {
         profile: HostProfile,
         capabilities: HostCapabilities,
     ) -> Result<(Self, HostAuthority), StoreError> {
-        Self::open_mode(profile, capabilities, false)
+        Self::open_mode(profile, capabilities, OpenMode::Ordinary)
     }
     fn open_mode(
         profile: HostProfile,
         capabilities: HostCapabilities,
-        admit_body_migration: bool,
+        mode: OpenMode,
     ) -> Result<(Self, HostAuthority), StoreError> {
-        let store = if admit_body_migration {
-            CatalogStore::open_mode(profile, true)?
-        } else {
-            CatalogStore::open(profile)?
+        let store = match mode {
+            OpenMode::Ordinary => CatalogStore::open(profile)?,
+            OpenMode::Body => CatalogStore::open_mode(profile, true)?,
+            OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
         };
         let identity = Arc::new(());
         let auth = HostAuthority {
@@ -145,6 +146,7 @@ impl HostService {
                 identity,
                 capabilities,
                 store,
+                team_enabled: mode == OpenMode::Team && capabilities.teams,
             },
             auth,
         ))
@@ -160,6 +162,39 @@ impl HostService {
             return Err(StoreError::CapabilitiesDisabled);
         }
         Ok(())
+    }
+    fn team_authority(&self, auth: &HostAuthority) -> Result<(), StoreError> {
+        self.verify_authority(auth)?;
+        if !self.team_enabled {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+    fn team_read(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<pixh_team::Snapshot, StoreError> {
+        self.team_authority(auth)?;
+        team::read(&self.store.state, scope, expected)
+    }
+    fn team_mutate(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        action: TeamAction,
+    ) -> Result<TeamCommit, StoreError> {
+        self.team_authority(auth)?;
+        let receipt = self.store.execute(
+            None,
+            expected,
+            |catalog| team::local_record(catalog, scope, action),
+            true,
+        )?;
+        let snapshot = self.team_read(auth, scope, receipt.revision)?;
+        Ok(TeamCommit { receipt, snapshot })
     }
     pub fn snapshot(&self, auth: &HostAuthority) -> Result<HostSnapshot, StoreError> {
         self.verify_authority(auth)?;
@@ -495,6 +530,17 @@ enum Message {
         model::End,
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
+    TeamRead(
+        pixh_team::Scope,
+        u64,
+        SyncSender<Result<pixh_team::Snapshot, StoreError>>,
+    ),
+    TeamMutate(
+        pixh_team::Scope,
+        u64,
+        TeamAction,
+        SyncSender<Result<TeamCommit, StoreError>>,
+    ),
 }
 /// The only production catalog owner. Its nonserializable authority never
 /// leaves this worker. No generic renderer core-command path.
@@ -512,7 +558,7 @@ fn receive<T>(rx: Receiver<Result<T, StoreError>>) -> Result<T, StoreError> {
 }
 impl CatalogActor {
     pub fn open(profile: HostProfile, capabilities: HostCapabilities) -> Result<Self, StoreError> {
-        Self::open_mode(profile, capabilities, false)
+        Self::open_mode(profile, capabilities, OpenMode::Ordinary)
     }
 
     /// Explicit trusted native opt-in to body storage. An existing validated
@@ -523,20 +569,33 @@ impl CatalogActor {
         profile: HostProfile,
         capabilities: HostCapabilities,
     ) -> Result<Self, StoreError> {
-        Self::open_mode(profile, capabilities, true)
+        Self::open_mode(profile, capabilities, OpenMode::Body)
+    }
+    /// Explicit trusted opt-in to the original team catalog. Existing v2
+    /// must first be explicitly admitted to body storage; v3 -> v4 changes
+    /// journal codec version only, with the same sole writer/tables. No
+    /// runtime execution, browser data import or automatic migration.
+    pub fn open_with_team_catalog(
+        profile: HostProfile,
+        capabilities: HostCapabilities,
+    ) -> Result<Self, StoreError> {
+        if !capabilities.teams {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Self::open_mode(profile, capabilities, OpenMode::Team)
     }
 
     fn open_mode(
         profile: HostProfile,
         capabilities: HostCapabilities,
-        admit_body_migration: bool,
+        mode: OpenMode,
     ) -> Result<Self, StoreError> {
         let (sender, receiver) = mpsc::sync_channel(MAILBOX);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("pixh-native-catalog".into())
-            .spawn(move || {
-                match HostService::open_mode(profile, capabilities, admit_body_migration) {
+            .spawn(
+                move || match HostService::open_mode(profile, capabilities, mode) {
                     Ok((mut service, auth)) => {
                         if ready_tx.send(Ok(())).is_err() {
                             return;
@@ -592,14 +651,21 @@ impl CatalogActor {
                                 Message::ModelEnd(rev, end, reply) => {
                                     let _ = reply.send(service.end_model(&auth, rev, end));
                                 }
+                                Message::TeamRead(scope, rev, reply) => {
+                                    let _ = reply.send(service.team_read(&auth, scope, rev));
+                                }
+                                Message::TeamMutate(scope, rev, action, reply) => {
+                                    let _ =
+                                        reply.send(service.team_mutate(&auth, scope, rev, action));
+                                }
                             }
                         }
                     }
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
                     }
-                }
-            })?;
+                },
+            )?;
         receive(ready_rx)?;
         Ok(Self {
             sender: Some(sender),
@@ -619,6 +685,35 @@ impl CatalogActor {
     pub fn snapshot(&self) -> Result<HostSnapshot, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::Snapshot(tx))?;
+        receive(rx)
+    }
+    /// Read authoritative team catalog only for selected scope, exact
+    /// global revision, and explicitly admitted team mode.
+    pub fn read_team(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<pixh_team::Snapshot, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamRead(scope, expected, tx))?;
+        receive(rx)
+    }
+    /// Trusted native action only. Caller authenticates human completion;
+    /// no dispatch/review/provider authority is granted. Unknown receipt:
+    /// reconcile by reading, never automatically retry.
+    pub fn mutate_team(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        action: TeamAction,
+    ) -> Result<TeamCommit, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamMutate(
+            scope,
+            expected,
+            action.canonicalized()?,
+            tx,
+        ))?;
         receive(rx)
     }
     /// Trusted native bootstrap only. Renderer cannot allocate its own ID.

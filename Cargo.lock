@@ -2484,6 +2484,7 @@ version = "1.0.1"
 dependencies = [
  "pixh-core",
  "pixh-host",
+ "pixh-team",
  "rusqlite",
  "serde",
  "serde_json",
