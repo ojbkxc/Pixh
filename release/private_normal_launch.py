@@ -138,14 +138,15 @@ def launch_once(native, platform, work, env):
             proc.kill()
             proc.wait(timeout=10)
 
-def verify_normal_launch(native, platform, work, identity, expected_digest):
+def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False):
     require(os.environ.get("GITHUB_REPOSITORY")=="ojbkxc/PIXH" and os.environ.get("CI")=="true","not-pixh-ci")
     require(file_digest(native)==expected_digest,"normal-binary-digest")
     env=os.environ.copy()
     # No development or smoke permissions are passed to this binary.
     require(not any(k.startswith("PIXH_NATIVE_SMOKE") for k in env),"unexpected-smoke-environment")
     root=fresh_profile(platform,work,identity["appIdentifier"],env)
-    if platform=="linux-x64": native.chmod(0o700)
+    if platform=="linux-x64" and not installed: native.chmod(0o700)
+    if installed: require(os.access(native,os.X_OK),"installed-native-not-executable")
     wm=None
     observed_root=None
     clean=False
@@ -178,4 +179,4 @@ def verify_normal_launch(native, platform, work, identity, expected_digest):
     require(clean,"normal-launch-failed")
     return {"normalBinaryExecution":True,"normalWindowObserved":True,"normalExitVerified":True,
             "profileReopenVerified":True,"profileRemoved":True,"systemInstallationPerformed":False,
-            "scope":"private-extracted-normal-executable"}
+            "scope":"system-installed-normal-executable" if installed else "private-extracted-normal-executable"}

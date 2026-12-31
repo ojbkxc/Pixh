@@ -94,6 +94,121 @@ impl PreparedExecution {
     }
 }
 
+/// Native consent prompt, holding exact validated request privately. No
+/// Clone, Debug, Display, Serialize, public constructor or IPC token. Drop
+/// on denial/cancellation. It cannot dispatch until consumed by the trusted
+/// native owner after real human confirmation.
+pub struct DispatchConsentChallenge {
+    prepared: PreparedExecution,
+    message_count: usize,
+    content_bytes: usize,
+}
+
+/// Borrowed destination and scope exclusively for a trusted native consent
+/// dialog. The URL path itself may be private; never log or marshal this view
+/// to a renderer. No credential/header/body or mutable endpoint is exposed.
+/// Host names and paths use the exact HTTP client's canonical representation;
+/// no DNS lookup occurs here.
+pub struct DispatchConsentView<'a> {
+    destination: &'a reqwest::Url,
+    prepared: &'a PreparedExecution,
+    credential_status: super::CredentialStatus,
+    message_count: usize,
+    content_bytes: usize,
+}
+impl DispatchConsentView<'_> {
+    pub fn scheme(&self) -> &str {
+        self.destination.scheme()
+    }
+    pub fn host(&self) -> &str {
+        self.destination.host_str().expect("validated endpoint")
+    }
+    pub fn port(&self) -> u16 {
+        self.destination
+            .port_or_known_default()
+            .expect("validated scheme")
+    }
+    pub fn path(&self) -> &str {
+        self.destination.path()
+    }
+    pub fn profile_version(&self) -> ProfileVersion {
+        self.prepared.profile_version()
+    }
+    pub fn model(&self) -> &ModelId {
+        self.prepared.model()
+    }
+    pub fn context_sha256(&self) -> [u8; 32] {
+        self.prepared.context_sha256()
+    }
+    pub fn request_sha256(&self) -> [u8; 32] {
+        self.prepared.request_sha256()
+    }
+    pub fn credential_status(&self) -> super::CredentialStatus {
+        self.credential_status
+    }
+    pub fn message_count(&self) -> usize {
+        self.message_count
+    }
+    pub fn content_bytes(&self) -> usize {
+        self.content_bytes
+    }
+}
+
+/// Initially support only the native durable transcript's exact text shape.
+/// Unknown fields (even null) must not silently add outbound instructions
+/// outside the content scope reviewed by the native consent dialog.
+fn consent_content_scope(request: &Value) -> Result<(usize, usize), ExecutionFailure> {
+    let invalid = || ExecutionFailure::before(ExecutionErrorKind::InvalidRequest);
+    let object = request.as_object().ok_or_else(invalid)?;
+    if object
+        .keys()
+        .any(|k| !matches!(k.as_str(), "model" | "stream" | "n" | "messages"))
+    {
+        return Err(invalid());
+    }
+    let messages = object
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if messages.is_empty() || messages.len() > 1024 {
+        return Err(invalid());
+    }
+    let mut content_bytes = 0usize;
+    for message in messages {
+        let item = message.as_object().ok_or_else(invalid)?;
+        if item.len() != 2
+            || !matches!(
+                item.get("role").and_then(Value::as_str),
+                Some("user" | "assistant")
+            )
+        {
+            return Err(invalid());
+        }
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        if content.trim().is_empty() || content.contains('\0') {
+            return Err(invalid());
+        }
+        content_bytes = content_bytes
+            .checked_add(content.len())
+            .ok_or_else(invalid)?;
+        if content_bytes > 1024 * 1024 {
+            return Err(invalid());
+        }
+    }
+    if messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        != Some("user")
+    {
+        return Err(invalid());
+    }
+    Ok((messages.len(), content_bytes))
+}
+
 /// Created only by execute after valid assistant text, one choice index zero,
 /// stop finish, explicit Done marker, and successful clean HTTP EOF.
 /// No Clone, Debug, Serialize or public constructor; never a network replay
@@ -220,12 +335,24 @@ impl ProviderRegistry {
         request: Value,
     ) -> Result<PreparedExecution, ExecutionFailure> {
         let scope = approval.scope;
-        let id = self
-            .checked(approval, Operation::Dispatch)
+        self.checked(approval, Operation::Dispatch)
             .map_err(ExecutionFailure::registry)?;
-        let entry = self.entries.get(&id).ok_or_else(|| {
+        self.prepare_for_scope(scope, context_sha256, model, request)
+    }
+
+    fn prepare_for_scope(
+        &self,
+        scope: ProfileVersion,
+        context_sha256: [u8; 32],
+        model: ModelId,
+        request: Value,
+    ) -> Result<PreparedExecution, ExecutionFailure> {
+        let entry = self.entries.get(&scope.id()).ok_or_else(|| {
             ExecutionFailure::before(ExecutionErrorKind::Registry(RegistryError::MissingProfile))
         })?;
+        if entry.version != scope {
+            return Err(ExecutionFailure::registry(RegistryError::StaleRevision));
+        }
         if entry.model != model
             || request.get("model").and_then(Value::as_str) != Some(model.as_str())
         {
@@ -264,6 +391,76 @@ impl ProviderRegistry {
             request_sha256,
             request,
         })
+    }
+
+    /// Create a private single-use challenge for actual native confirmation.
+    /// The owner must obtain authorized durable context and construct the
+    /// request itself, not accept arbitrary destination or request from IPC.
+    /// This validates scope without minting approval or attempting transport.
+    pub fn dispatch_consent_challenge(
+        &self,
+        scope: ProfileVersion,
+        context_sha256: [u8; 32],
+        model: ModelId,
+        request: Value,
+    ) -> Result<DispatchConsentChallenge, ExecutionFailure> {
+        let (message_count, content_bytes) = consent_content_scope(&request)?;
+        let prepared = self.prepare_for_scope(scope, context_sha256, model, request)?;
+        let challenge = DispatchConsentChallenge {
+            prepared,
+            message_count,
+            content_bytes,
+        };
+        self.dispatch_consent_view(&challenge)?;
+        Ok(challenge)
+    }
+
+    /// This view is intentionally not IPC-safe. The native owner shows the
+    /// canonical host/path/port and exact content scope to the user and keeps
+    /// the opaque challenge itself in native memory until a decision.
+    pub fn dispatch_consent_view<'a>(
+        &'a self,
+        challenge: &'a DispatchConsentChallenge,
+    ) -> Result<DispatchConsentView<'a>, ExecutionFailure> {
+        let prepared = &challenge.prepared;
+        if !Arc::ptr_eq(&self.incarnation, &prepared.incarnation) {
+            return Err(ExecutionFailure::registry(RegistryError::WrongRegistry));
+        }
+        let entry = self
+            .entries
+            .get(&prepared.scope.id())
+            .ok_or_else(|| ExecutionFailure::registry(RegistryError::MissingProfile))?;
+        if entry.version != prepared.scope {
+            return Err(ExecutionFailure::registry(RegistryError::StaleRevision));
+        }
+        if entry.model != prepared.model {
+            return Err(ExecutionFailure::registry(RegistryError::ModelMismatch));
+        }
+        let credential_status = entry.profile.credential_status();
+        if credential_status == super::CredentialStatus::Missing {
+            return Err(ExecutionFailure::registry(RegistryError::Credential(
+                crate::profile::CredentialError::MissingBearer,
+            )));
+        }
+        Ok(DispatchConsentView {
+            destination: entry.profile.endpoint().canonical_url(),
+            prepared,
+            credential_status,
+            message_count: challenge.message_count,
+            content_bytes: challenge.content_bytes,
+        })
+    }
+
+    /// Trusted native attestation only: call *after* the actual user approved
+    /// the exact view and durable context, never from an unconditional IPC
+    /// command. A stale/replaced profile requires a new challenge. No network
+    /// is attempted and the host must still atomically admit the durable run.
+    pub fn confirm_dispatch_by_host(
+        &self,
+        challenge: DispatchConsentChallenge,
+    ) -> Result<PreparedExecution, ExecutionFailure> {
+        self.dispatch_consent_view(&challenge)?;
+        Ok(challenge.prepared)
     }
 
     /// The prepared execution is moved in, consumed once and never returned.
@@ -350,6 +547,189 @@ mod tests {
         },
     };
     use std::io::Write;
+
+    fn consent_request() -> Value {
+        serde_json::json!({"model":"fixture","stream":true,"n":1,"messages":[
+            {"role":"assistant","content":"old reply"},
+            {"role":"user","content":"你好"}
+        ]})
+    }
+
+    #[test]
+    fn native_consent_view_uses_same_canonical_destination_and_exact_content_scope() {
+        let mut registry = ProviderRegistry::new();
+        let first = registry
+            .create(ApprovedProfile::confirmed_by_host(
+                Endpoint::https("HTTPS://ExAmPlE.org:443/a/../v1/%E4%BD%A0").unwrap(),
+                ModelId::new("fixture").unwrap(),
+                AuthenticationMode::BearerRequired,
+            ))
+            .unwrap();
+        let request = consent_request();
+        let context = [17; 32];
+        assert!(matches!(
+            registry.dispatch_consent_challenge(
+                first.version,
+                context,
+                first.model.clone(),
+                request.clone()
+            ),
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::Credential(
+                    crate::profile::CredentialError::MissingBearer
+                )),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        let ready = registry
+            .set_bearer(
+                registry.confirmed_approval(first.version, Operation::SetBearer),
+                "synthetic-private-key".into(),
+            )
+            .unwrap();
+        let challenge = registry
+            .dispatch_consent_challenge(
+                ready.version,
+                context,
+                ready.model.clone(),
+                request.clone(),
+            )
+            .unwrap();
+        let expected_hash: [u8; 32] = Sha256::digest(request_bytes(&request).unwrap()).into();
+        {
+            let view = registry.dispatch_consent_view(&challenge).unwrap();
+            assert_eq!(view.scheme(), "https");
+            assert_eq!(view.host(), "example.org");
+            assert_eq!(view.port(), 443);
+            assert_eq!(view.path(), "/v1/%E4%BD%A0");
+            assert_eq!(view.profile_version(), ready.version);
+            assert_eq!(view.model(), &ready.model);
+            assert_eq!(view.context_sha256(), context);
+            assert_eq!(view.request_sha256(), expected_hash);
+            assert_eq!(view.message_count(), 2);
+            assert_eq!(view.content_bytes(), 15);
+            assert_eq!(
+                view.credential_status(),
+                super::super::CredentialStatus::Ready
+            );
+        }
+        let public_readback = format!("{:?}", registry.list());
+        for forbidden in [
+            "synthetic-private-key",
+            "example.org",
+            "/v1/",
+            "old reply",
+            "你好",
+        ] {
+            assert!(!public_readback.contains(forbidden));
+        }
+        let prepared = registry.confirm_dispatch_by_host(challenge).unwrap();
+        assert_eq!(prepared.profile_version(), ready.version);
+        assert_eq!(prepared.model(), &ready.model);
+        assert_eq!(prepared.context_sha256(), context);
+        assert_eq!(prepared.request_sha256(), expected_hash);
+    }
+
+    #[test]
+    fn native_consent_refuses_stale_wrong_registry_and_hidden_content() {
+        let mut a = ProviderRegistry::new();
+        let mut b = ProviderRegistry::new();
+        let other = b
+            .create(ApprovedProfile::confirmed_by_host(
+                Endpoint::loopback_http("http://[::1]:19081/v1").unwrap(),
+                ModelId::new("fixture").unwrap(),
+                AuthenticationMode::BearerRequired,
+            ))
+            .unwrap();
+        let other = b
+            .set_bearer(
+                b.confirmed_approval(other.version, Operation::SetBearer),
+                "different-key".into(),
+            )
+            .unwrap();
+        let first = a
+            .create(ApprovedProfile::confirmed_by_host(
+                Endpoint::loopback_http("http://[::1]:19080/v1").unwrap(),
+                ModelId::new("fixture").unwrap(),
+                AuthenticationMode::BearerRequired,
+            ))
+            .unwrap();
+        let first = a
+            .set_bearer(
+                a.confirmed_approval(first.version, Operation::SetBearer),
+                "fixture-key".into(),
+            )
+            .unwrap();
+        let request = consent_request();
+        let make = |registry: &ProviderRegistry| {
+            registry
+                .dispatch_consent_challenge(
+                    first.version,
+                    [2; 32],
+                    first.model.clone(),
+                    request.clone(),
+                )
+                .unwrap()
+        };
+        let challenge = make(&a);
+        let view = a.dispatch_consent_view(&challenge).unwrap();
+        assert_eq!(view.host(), "[::1]");
+        assert_eq!(view.port(), 19080);
+        assert_eq!(view.scheme(), "http");
+        assert_eq!(other.version, first.version);
+        assert!(matches!(
+            b.dispatch_consent_view(&challenge),
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::WrongRegistry),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        assert!(matches!(
+            b.confirm_dispatch_by_host(challenge),
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::WrongRegistry),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        let stale = make(&a);
+        let rotated = a
+            .set_bearer(
+                a.confirmed_approval(first.version, Operation::SetBearer),
+                "rotated-key".into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            a.dispatch_consent_view(&stale),
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::StaleRevision),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        assert!(matches!(
+            a.confirm_dispatch_by_host(stale),
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::StaleRevision),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        for bad in [
+            serde_json::json!({"model":"fixture","stream":true,"messages":[]}),
+            serde_json::json!({"model":"fixture","stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"not counted"}]}]}),
+            serde_json::json!({"model":"fixture","stream":true,"messages":[{"role":"system","content":"hidden"}]}),
+            serde_json::json!({"model":"fixture","stream":true,"messages":[{"role":"user","content":"text","extra":"hidden"}]}),
+            serde_json::json!({"model":"fixture","stream":true,"messages":[{"role":"user","content":"text"}],"metadata":"hidden"}),
+            serde_json::json!({"model":"fixture","stream":true,"messages":[{"role":"user","content":"text"},{"role":"assistant","content":"wrong ending"}]}),
+            serde_json::json!({"model":"fixture","stream":true,"messages":[{"role":"user","content":"a".repeat(1024*1024+1)}]}),
+        ] {
+            assert!(matches!(
+                a.dispatch_consent_challenge(rotated.version, [2; 32], rotated.model.clone(), bad),
+                Err(ExecutionFailure {
+                    kind: ExecutionErrorKind::InvalidRequest,
+                    delivery: Delivery::NotAttempted
+                })
+            ));
+        }
+    }
 
     fn delta(index: u32, text: &str) -> Event {
         Event::Delta(Delta {

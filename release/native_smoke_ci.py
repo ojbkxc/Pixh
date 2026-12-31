@@ -7,6 +7,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
+import sys
 
 MODES = {
     "catalog": ("--pixh-native-smoke", b"PIXH_NATIVE_SMOKE_VERIFIED_V1"),
@@ -14,6 +16,58 @@ MODES = {
 }
 DIAGNOSTIC = re.compile(rb"PIXH_SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
 MAX_LOG = 65536
+# This is a distinct post-exit curtain, never an extension of the native
+# 40-second functional watchdog or the existing 75-second launch timeout.
+GROUP_CLEANUP_SECONDS = 5.0
+
+
+def enable_linux_subreaper():
+    """Own orphan descendants of this private launcher before it creates any."""
+    if sys.platform != "linux":
+        raise OSError("Linux subreaper unavailable")
+    import ctypes
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+    prctl.restype = ctypes.c_int
+    # PR_SET_CHILD_SUBREAPER: orphaned descendants of the private test
+    # launcher become our waitable children instead of lingering zombies
+    # adopted by PID 1. No system or unrelated process is adopted.
+    if prctl(36, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "Linux child subreaper refused")
+
+
+def wait_linux_group_quiescent(pgid, timeout=GROUP_CLEANUP_SECONDS):
+    """Reap only already exited children in the owned group; never signal them."""
+    if sys.platform != "linux" or type(pgid) is not int or pgid <= 0:
+        raise ValueError("invalid isolated process group")
+    deadline = time.monotonic() + timeout
+    reaped = False
+    while True:
+        # The Popen leader has already been waited. Only waitable descendants
+        # adopted by this process and belonging to that exact PGID qualify.
+        for _ in range(128):
+            try:
+                pid, _ = os.waitpid(-pgid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            except InterruptedError:
+                continue
+            if pid == 0:
+                break
+            reaped = True
+        # A zombie is not an active process, but still retains its group
+        # identity until reaped. Never declare success until even killpg(0)
+        # reports the entire group absent.
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True, reaped
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, reaped
+        time.sleep(min(0.05, remaining))
+
 
 
 def fixed_diagnostics(root):
@@ -54,6 +108,11 @@ def main():
             env[key] = str(path)
         command = ["xvfb-run", "--auto-servernum", "--server-args=-screen 0 1600x1000x24",
                    "dbus-run-session", "--", *command]
+        try:
+            enable_linux_subreaper()
+        except OSError:
+            print("PIXH_SMOKE_FAILURE_60")
+            raise SystemExit("PIXH native smoke private descendant custody unavailable")
     timed_out = False
     with (root / "stdout.log").open("wb") as out, (root / "stderr.log").open("wb") as err:
         child = subprocess.Popen(command, env=env, stdout=out, stderr=err, start_new_session=os.name != "nt")
@@ -73,12 +132,28 @@ def main():
     if timed_out or status != 0 or stdout.stat().st_size > MAX_LOG or stdout.read_bytes().splitlines().count(marker) != 1:
         fixed_diagnostics(root)
         raise SystemExit("PIXH native smoke timed out" if timed_out else f"PIXH native smoke failed (exit {status})")
-    if os.name != "nt":
+    if platform == "Linux":
+        print("PIXH_SMOKE_STAGE_60")
+        try:
+            quiescent, reaped = wait_linux_group_quiescent(child.pid)
+        except OSError:
+            fixed_diagnostics(root)
+            print("PIXH_SMOKE_FAILURE_64")
+            raise SystemExit("PIXH native smoke descendant accounting failed")
+        if reaped:
+            print("PIXH_SMOKE_STAGE_61")
+        if not quiescent:
+            fixed_diagnostics(root)
+            print("PIXH_SMOKE_FAILURE_63")
+            raise SystemExit("PIXH native smoke process group not quiescent")
+        print("PIXH_SMOKE_STAGE_62")
+    elif os.name != "nt":
         try:
             os.killpg(child.pid, 0)
         except ProcessLookupError:
             pass
         else:
+            fixed_diagnostics(root)
             raise SystemExit("PIXH native smoke process group not quiescent")
     shutil.rmtree(root)
     print(marker.decode("ascii"))

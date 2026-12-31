@@ -1,0 +1,322 @@
+"""Explicit opt-in system install rehearsal ONLY on disposable GitHub-hosted runners.
+
+No command-line entrypoint, upload, signature bypass, package manager dependency
+installation or production profile use. Call from trusted candidate process
+after exact byte, notice, feature-smoke and normal-launch checks.
+"""
+import os
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import time
+
+from private_candidate import POLICY, assert_arch, command, file_digest, require
+from private_normal_launch import verify_normal_launch
+from private_notice_resources import verify_notice_readback
+
+def fresh(path):
+    require(not path.exists() and not path.is_symlink(), "install-path-already-present")
+
+def ordinary(path, kind):
+    meta=path.lstat()
+    require(kind(meta.st_mode) and not getattr(meta,"st_file_attributes",0)&0x400 and
+            not path.is_symlink() and path.resolve(strict=True)==path.absolute(),
+            "install-path-not-ordinary")
+    return meta
+
+def guard(candidate, record, identity, platform, work, env):
+    host, arch, _, _ = POLICY[platform]
+    require(env.get("GITHUB_ACTIONS")=="true" and env.get("CI")=="true" and
+            env.get("RUNNER_ENVIRONMENT")=="github-hosted" and
+            env.get("GITHUB_REPOSITORY")=="ojbkxc/PIXH" and
+            env.get("PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL")=="1" and
+            env.get("RUNNER_OS")==host and env.get("RUNNER_ARCH")==arch,
+            "system-install-hosted-opt-in-required")
+    require(identity["repository"]=="ojbkxc/PIXH" and identity["product"]=="PIXH" and
+            identity["appIdentifier"]=="com.ojbkxc.pixh" and
+            identity["publication"]=={"state":"disabled","updateEndpoint":None,
+                                      "updaterPublicKey":None,"signingEnabled":False},
+            "system-install-private-identity")
+    temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
+    ordinary(work,stat.S_ISDIR)
+    require(work!=temp and work.is_relative_to(temp) and candidate.parent==work,
+            "system-install-private-candidate-path")
+    ordinary(candidate,stat.S_ISREG)
+    source=env.get("GITHUB_SHA","")
+    version=identity["version"]
+    name=f"PIXH-{version}-{platform}.{identity['artifactExtensions'][platform]}"
+    require(re.fullmatch("[0-9a-f]{40}",source) and
+            command("git","rev-parse","HEAD").decode().strip()==source and
+            not command("git","status","--porcelain","--untracked-files=no") and
+            record["sourceCommit"]==source and record["version"]==version and
+            record["tag"]=="v"+version and record["target"]==platform and
+            record["asset"]==name and candidate.name==name and
+            file_digest(candidate)==(record["bytes"],record["sha256"]),
+            "system-install-candidate-binding")
+
+def stream_members(candidate, flag, limit=8192):
+    proc=subprocess.Popen(["dpkg-deb",flag,str(candidate)],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    try:
+        with tarfile.open(fileobj=proc.stdout,mode="r|*") as archive:
+            for n,item in enumerate(archive):
+                require(n<limit,"deb-install-entry-limit")
+                yield item
+        proc.stdout.close()
+        require(proc.wait()==0,"deb-install-tar-read")
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+def member_path(item):
+    raw=item.name
+    if raw in (".","./"):
+        require(item.isdir(),"deb-install-root-not-directory")
+        return None
+    name=raw.removeprefix("./").rstrip("/")
+    require(name and not raw.startswith("/") and "\\" not in raw and
+            all(part not in ("",".","..") for part in name.split("/")) and
+            (item.isfile() or item.isdir()) and not item.mode & 0o7000 and
+            (item.isdir() or not raw.endswith("/")),
+            "deb-install-unsafe-member")
+    return name
+
+def deb_paths(items, plan):
+    """Allow source-generated application resources only; no arbitrary /usr payload."""
+    notice_files={"usr/lib/PIXH/"+p for p in plan.files}
+    exact={"usr/bin/pixh","usr/share/applications/PIXH.desktop"}|notice_files
+    required=exact.copy()
+    files=set()
+    dirs=set()
+    for item in items:
+        name=member_path(item)
+        if name is None:
+            continue
+        require(name not in files and name not in dirs,"deb-install-duplicate-member")
+        if item.isdir():
+            dirs.add(name)
+        else:
+            require((name in exact or
+                     re.fullmatch(r"usr/share/icons/hicolor/[0-9]{1,4}x[0-9]{1,4}(?:@2x)?/apps/pixh\.png",name))
+                    and item.size>0, "deb-install-unexpected-payload")
+            files.add(name)
+    ancestors={str(p) for name in files for p in PurePosixPath(name).parents if str(p)!="."}
+    require(required<=files and dirs<=ancestors and not files&ancestors,"deb-install-payload-incomplete")
+    return files,ancestors
+
+def deb_controls(items):
+    seen=set()
+    for item in items:
+        name=member_path(item)
+        if name is None:
+            continue
+        require(name in {"control","md5sums"} and item.isfile() and name not in seen and
+                0<item.size<=2*1024*1024,"deb-install-unexpected-control")
+        seen.add(name)
+    require(seen=={"control","md5sums"},"deb-install-control-incomplete")
+
+def dpkg_status():
+    result=subprocess.run(["dpkg-query","-W","-f=${Status}\t${Version}\t${Architecture}", "pixh"],
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if result.returncode==1 and not result.stdout:
+        return None
+    require(result.returncode==0,"deb-install-query")
+    values=result.stdout.decode().split("\t")
+    require(len(values)==3,"deb-install-status")
+    return tuple(values)
+
+def installed_proof(native, resource_root, platform, work, identity, expected, plan):
+    ordinary(native,stat.S_ISREG)
+    require(file_digest(native)==expected,"installed-native-byte-mismatch")
+    assert_arch(native,platform)
+    notices=verify_notice_readback(resource_root,plan,POLICY[platform][0].lower())
+    proof=verify_normal_launch(native,platform,work,identity,expected,installed=True)
+    require(proof.get("normalExitVerified") is True and proof.get("profileRemoved") is True,
+            "installed-normal-launch-incomplete")
+    return notices,proof
+
+def install_deb(candidate, platform, work, identity, expected, plan):
+    for field,value in (("Package","pixh"),("Architecture","amd64"),("Version",identity["version"])):
+        require(command("dpkg-deb","-f",str(candidate),field).decode().strip()==value,
+                "deb-install-metadata")
+    require(dpkg_status() is None,"deb-install-existing-package")
+    files,dirs=deb_paths(stream_members(candidate,"--fsys-tarfile"),plan)
+    deb_controls(stream_members(candidate,"--ctrl-tarfile"))
+    fresh(Path("/usr/lib/PIXH"))
+    for name in files:
+        fresh(Path("/")/name)
+    for name in dirs:
+        path=Path("/")/name
+        if path.exists() or path.is_symlink():
+            ordinary(path,stat.S_ISDIR)
+    require(subprocess.run(["sudo","-n","true"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0,
+            "deb-install-runner-no-sudo")
+    version=identity["version"]
+    try:
+        # No apt-get/fix-broken or installing dependencies; refuse a non-ready image.
+        subprocess.run(["sudo","-n","dpkg","--install",str(candidate)],check=True,timeout=180)
+        require(dpkg_status()==("install ok installed",version,"amd64"),"deb-install-dpkg-state")
+        result=installed_proof(Path("/usr/bin/pixh"),Path("/usr/lib/PIXH"),platform,work,identity,expected,plan)
+    finally:
+        status=dpkg_status()
+        if status is not None:
+            # Never purge another version or a preexisting package.
+            require(status[1:]==(version,"amd64"),"deb-install-unowned-cleanup-refused")
+            subprocess.run(["sudo","-n","dpkg","--purge","pixh"],check=True,timeout=180)
+        require(dpkg_status() is None,"deb-uninstall-dpkg-state")
+        for name in files:
+            fresh(Path("/")/name)
+    return result
+
+def win_read(root,key,view,name=None):
+    import winreg
+    try:
+        with winreg.OpenKey(root,key,0,winreg.KEY_READ|view) as k:
+            if name is None:
+                return True
+            return winreg.QueryValueEx(k,name)[0]
+    except FileNotFoundError:
+        return None
+
+def windows_prep():
+    import winreg
+    local=Path(command("pwsh","-NoProfile","-NonInteractive","-Command",
+        "[Environment]::GetFolderPath('LocalApplicationData')").decode().strip())
+    ordinary(local,stat.S_ISDIR)
+    destination=local/"PIXH"
+    fresh(destination)
+    fresh(local/"com.ojbkxc.pixh")
+    key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PIXH"
+    manufacturer=r"Software\ojbkxc\PIXH"
+    views=(winreg.KEY_WOW64_32KEY,winreg.KEY_WOW64_64KEY)
+    for root in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+        for view in views:
+            for k in (key,manufacturer):
+                require(win_read(root,k,view) is None,"windows-install-existing-registry")
+    # Refuse to trigger Tauri's network runtime-bootstrapper fallback.
+    runtime=r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    versions=[win_read(root,runtime,view,"pv") for root,view in
+              ((winreg.HKEY_LOCAL_MACHINE,winreg.KEY_WOW64_32KEY),(winreg.HKEY_CURRENT_USER,winreg.KEY_WOW64_32KEY),
+               (winreg.HKEY_CURRENT_USER,winreg.KEY_WOW64_64KEY))]
+    require(any(isinstance(v,str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}",v) and
+                any(int(x)>0 for x in v.split(".")) for v in versions),"windows-install-webview-runtime")
+    return destination,key,manufacturer,views
+
+def windows_installed_view(destination,key,views,version):
+    import winreg
+    present=[]
+    for view in views:
+        require(win_read(winreg.HKEY_LOCAL_MACHINE,key,view) is None,"windows-install-not-per-user")
+        if win_read(winreg.HKEY_CURRENT_USER,key,view):
+            def value(name): return win_read(winreg.HKEY_CURRENT_USER,key,view,name)
+            require(value("InstallLocation")==f'"{destination}"' and
+                    value("UninstallString")==f'"{destination/"uninstall.exe"}"' and
+                    value("DisplayVersion")==version and value("DisplayName")=="PIXH" and
+                    value("MainBinaryName")=="pixh.exe","windows-install-registry-binding")
+            present.append(view)
+    require(present,"windows-install-registry-missing")
+    return present
+
+def install_windows(candidate, platform, work, identity, expected, plan):
+    import winreg
+    destination,key,manufacturer,views=windows_prep()
+    # Pinned Tauri NSIS default currentUser; do not override location, use
+    # installers' normal silent/no-shortcuts flags; no /R or signature bypass.
+    subprocess.run([str(candidate),"/S","/NS"],check=True,timeout=180)
+    ordinary(destination,stat.S_ISDIR)
+    native=destination/"pixh.exe"
+    uninstaller=destination/"uninstall.exe"
+    ordinary(uninstaller,stat.S_ISREG)
+    # NSIS bootstrap/uninstaller can be x86 even for an x64 application.
+    uninstaller_digest=file_digest(uninstaller)
+    windows_installed_view(destination,key,views,identity["version"])
+    # Only uninstall the exact fresh installation we have positively identified.
+    try:
+        result=installed_proof(native,destination,platform,work,identity,expected,plan)
+    finally:
+        windows_installed_view(destination,key,views,identity["version"])
+        ordinary(uninstaller,stat.S_ISREG)
+        require(file_digest(uninstaller)==uninstaller_digest,"windows-uninstaller-changed")
+        # NSIS may relaunch a temporary child and return early. Wait for
+        # actual uninstall state; never kill an arbitrary global process.
+        subprocess.run([str(uninstaller),"/S"],check=True,timeout=180)
+        deadline=time.monotonic()+90
+        while time.monotonic()<deadline:
+            if not destination.exists() and all(win_read(winreg.HKEY_CURRENT_USER,key,v) is None for v in views):
+                break
+            time.sleep(0.25)
+        fresh(destination)
+        require(all(win_read(winreg.HKEY_CURRENT_USER,key,v) is None and
+                    win_read(winreg.HKEY_LOCAL_MACHINE,key,v) is None for v in views),
+                "windows-uninstall-registry-remains")
+        # Default uninstaller may retain the exact previous install path.
+        # Do not delete registry/user data as a substitute for uninstall.
+        for v in views:
+            previous=win_read(winreg.HKEY_CURRENT_USER,manufacturer,v,"")
+            require(previous is None or previous==str(destination),"windows-uninstall-unexpected-registry")
+    return result
+
+def install_mac(extracted_native,platform,work,identity,expected,plan):
+    source=extracted_native.parent.parent.parent
+    require(source.name=="PIXH.app" and source.parent==work and
+            extracted_native==source/"Contents/MacOS/pixh","mac-install-extracted-app")
+    ordinary(source,stat.S_ISDIR)
+    applications=Path.home()/"Applications"
+    made=not applications.exists()
+    if made:
+        fresh(applications)
+        applications.mkdir(mode=0o700)
+    ordinary(applications,stat.S_ISDIR)
+    destination=applications/"PIXH.app"
+    fresh(destination)
+    command("ditto",str(source),str(destination))
+    meta=ordinary(destination,stat.S_ISDIR)
+    try:
+        with (destination/"Contents/Info.plist").open("rb") as f: info=plistlib.load(f)
+        require(info.get("CFBundleIdentifier")==identity["appIdentifier"] and
+                info.get("CFBundleShortVersionString")==identity["version"] and
+                info.get("CFBundleExecutable")=="pixh","mac-install-metadata")
+        result=installed_proof(destination/"Contents/MacOS/pixh",destination/"Contents/Resources",
+                               platform,work/"system-install-launch",identity,expected,plan)
+    finally:
+        current=ordinary(destination,stat.S_ISDIR)
+        require((meta.st_dev,meta.st_ino)==(current.st_dev,current.st_ino),"mac-install-unowned-cleanup")
+        shutil.rmtree(destination)
+        fresh(destination)
+        if made: applications.rmdir()
+    return result
+
+def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof):
+    candidate,work=Path(candidate),Path(work)
+    guard(candidate,record,identity,platform,work,os.environ)
+    require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
+            all(private_normal_proof.get(key) is True for key in
+                ("normalBinaryExecution","normalWindowObserved","normalExitVerified","profileReopenVerified","profileRemoved")),
+            "system-install-private-launch-required")
+    # Distinct normal-launch scratch; the prior extracted proof already used
+    # work/home and other private XDG folders.
+    launch_work=work/"system-install-launch"
+    launch_work.mkdir(mode=0o700)
+    if platform=="linux-x64":
+        result=install_deb(candidate,platform,launch_work,identity,expected,plan)
+    elif platform=="windows-x64":
+        result=install_windows(candidate,platform,launch_work,identity,expected,plan)
+    else:
+        # mac copy source must be the exact inspected private DMG app.
+        require(extracted_native.parent.parent.parent.parent==work,"mac-install-source-root")
+        result=install_mac(extracted_native,platform,work,identity,expected,plan)
+    require(file_digest(candidate)==(record["bytes"],record["sha256"]),"install-candidate-changed")
+    notices,launch=result
+    return {"status":"disposable-runner-system-install-and-remove-verified",
+            "scope":"user-app-copy" if platform.startswith("macos-") else "native-package-install",
+            "sourceCommit":record["sourceCommit"],"target":platform,"assetSha256":record["sha256"],
+            "noticeInventorySha256":notices["inventorySha256"],"normalLaunch":launch,
+            "systemInstallationPerformed":True,"signatureStatus":"not-verified",
+            "uninstallScope":"native-package-removed-installer-may-retain-preference" if platform=="windows-x64" else "owned-package-or-app-removed",
+            "licenseComplianceVerified":False,"gatekeeperOrSmartScreenVerified":False,
+            "publication":"disabled"}

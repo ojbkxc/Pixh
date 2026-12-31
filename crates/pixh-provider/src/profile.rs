@@ -52,6 +52,10 @@ impl ProviderProfile {
             mode,
         ))
     }
+    // Internal native consent review uses the same immutable admitted endpoint.
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
     pub fn credential_status(&self) -> CredentialStatus {
         self.credentials.status()
     }

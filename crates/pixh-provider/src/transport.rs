@@ -103,6 +103,11 @@ impl Failure {
 /// No Debug implementation: a supplied endpoint can contain private data.
 pub struct Endpoint(Url);
 impl Endpoint {
+    // No public raw URL getter. Only the native registry consent view may
+    // disclose its canonical scheme/host/port/path to the trusted owner.
+    pub(crate) fn canonical_url(&self) -> &Url {
+        &self.0
+    }
     pub fn https(url: &str) -> Result<Self, Failure> {
         Self::parse(url, false)
     }

@@ -71,8 +71,9 @@ impl ModelId {
     }
 }
 
-/// The only public readback from the registry. No URL, secret, header or
-/// underlying ProviderProfile/Transport access is returned.
+/// Ordinary public summary from the registry. No URL, secret, header or
+/// underlying ProviderProfile/Transport access is returned. A separate native-only
+/// dispatch consent view is not safe for renderer readback.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileSummary {
     pub version: ProfileVersion,
