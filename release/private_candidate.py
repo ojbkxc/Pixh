@@ -152,7 +152,17 @@ def inspect_nsis(artifact, work, notice_plan=None):
         return out, extract_nsis_notices(seven,artifact,members,work,notice_plan,command,nsis_member_types(listing))
     return out
 
-def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=False, notice_plan=None):
+def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=False, notice_plan=None,
+                *, published_native_sha=None):
+    # Existing candidate build callers still require the exact size+SHA
+    # tuple from their compiled normal binary. Only the independently
+    # validated public audit supplies the original release receipt SHA
+    # without size; derive the actual tuple after matching that hash.
+    if published_native_sha is not None:
+        require(expected_digest is None and isinstance(published_native_sha,str) and
+                re.fullmatch("[0-9a-f]{64}",published_native_sha), "public-dmg-native-hash")
+    else:
+        require(isinstance(expected_digest,tuple) and len(expected_digest)==2, "dmg-native-digest")
     mount = work / "mount"
     mount.mkdir()
     command("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(artifact))
@@ -165,7 +175,12 @@ def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=Fa
                 info.get("CFBundleShortVersionString") == identity["version"] and
                 info.get("CFBundleExecutable") == "pixh", "dmg-app-metadata")
         native = contents / "MacOS" / "pixh"
-        require(file_digest(native) == expected_digest, "dmg-native-byte-mismatch")
+        actual_digest = file_digest(native)
+        if published_native_sha is not None:
+            require(actual_digest[1] == published_native_sha, "public-dmg-native-byte-mismatch")
+            expected_digest = actual_digest
+        else:
+            require(actual_digest == expected_digest, "dmg-native-byte-mismatch")
         assert_arch(native, platform)
         notice_result = verify_notice_readback(contents/"Resources",notice_plan,"macos") if notice_plan is not None else None
         copied = None

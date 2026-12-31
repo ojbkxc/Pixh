@@ -295,6 +295,13 @@ def install_mac(extracted_native,platform,work,identity,expected,plan):
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof):
     candidate,work=Path(candidate),Path(work)
     guard(candidate,record,identity,platform,work,os.environ)
+    return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
+                                         extracted_native,private_normal_proof)
+
+
+def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
+                                  extracted_native,private_normal_proof):
+    """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
                 ("normalBinaryExecution","normalWindowObserved","normalExitVerified","profileReopenVerified","profileRemoved")),

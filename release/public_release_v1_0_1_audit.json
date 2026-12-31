@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "scope": "pinned-public-release-post-publication-audit-input-not-authorization",
+  "repository": "ojbkxc/Pixh",
+  "repositoryId": 1519224815,
+  "releaseId": 505612377,
+  "tag": "v1.0.1",
+  "tagObjectSha": "f87f41083518fee60e7f47874d902b170fd69d9b",
+  "sourceCommit": "3f89d5fad4ee2b003a7e363e16b02aaf2c4e933d",
+  "sourceTree": "c6ca21a4cd49339c05f0c94565619aff1876ea83",
+  "version": "1.0.1",
+  "publishedAt": "2026-12-31T16:50:08Z",
+  "originalRunId": "52998920799",
+  "originalRunAttempt": "1",
+  "originalEvidenceScope": "unsigned-candidate-extraction-and-normal-launch-not-system-install",
+  "notices": {
+    "inventorySha256": "939d61e4cd2121c20dfad5fbab0bb2eeeab8ae23b64d1d8947752070f8734260",
+    "files": 274,
+    "bytes": 1298431,
+    "distinctOriginalNoticeTexts": 270,
+    "archiveOriginalNoticeAbsences": 38,
+    "remainingSourceEvidenceRows": 6,
+    "projectLicenseVerified": true,
+    "licenseComplianceVerified": false
+  },
+  "checksum": {
+    "id": 979150359,
+    "name": "SHA256SUMS.txt",
+    "bytes": 368,
+    "sha256": "7747abbc196e2f291a8b321eb55b9e80bb263866ffe4467086fc657abba45d39"
+  },
+  "assets": {
+    "linux-x64": {
+      "id": 979150373,
+      "name": "Pixh-1.0.1-linux-x64.deb",
+      "bytes": 4744318,
+      "sha256": "a69bfc42558b451b57f25ec8939821c910d6bf55b5f51b1e1ba53886f2f1e034",
+      "nativeSha256": "5e468311365b573a7d38c0e082e6cbea5532904123f2bbcb8a3de54e42a517aa",
+      "originalJobId": "164100669038",
+      "originalCandidateReceiptSha256": "d4f4d381b26d786270a9c21ec88ef4c4bd2e87babdab576f458f91b84a30268b"
+    },
+    "windows-x64": {
+      "id": 979150369,
+      "name": "Pixh-1.0.1-windows-x64.exe",
+      "bytes": 2978339,
+      "sha256": "4130dfefea098457571b8c5925086a35418e6994667d4db34ecae4fb31836f0d",
+      "nativeSha256": "7d522056974befd3fdd7daa6ddbe4e2f6ba1b4867f0e8607d0b1713c78e12b3b",
+      "originalJobId": "164100669063",
+      "originalCandidateReceiptSha256": "1e0868802f036868ad17af752e83f711125ba15e5112677d353aaee81e3f7ec0"
+    },
+    "macos-arm64": {
+      "id": 979150352,
+      "name": "Pixh-1.0.1-macos-arm64.dmg",
+      "bytes": 4510700,
+      "sha256": "e73cddb802374e49545e00b1641d85f42419aafac4a7292fd3fba11ee17b7611",
+      "nativeSha256": "4bbc50f86ac9479da32525a55e6fb9c7916365790a3026d7cada2e44c1fdfd96",
+      "originalJobId": "164100668986",
+      "originalCandidateReceiptSha256": "64e99e432c86a9c507edcb4d1bf806472e0c3880014ab3fcdba5510b38adfb29"
+    },
+    "macos-x64": {
+      "id": 979150358,
+      "name": "Pixh-1.0.1-macos-x64.dmg",
+      "bytes": 4714963,
+      "sha256": "f6f8f2c635d91710b2c2fcb0c5470fb6400805619ec5cd08656d16c0f5a3ca0b",
+      "nativeSha256": "1bab16757a6745a96d1fc5854fd936b1b5d71c911c20a1af52bc2c7205558815",
+      "originalJobId": "164100668990",
+      "originalCandidateReceiptSha256": "1b441eee2411334a2bf224384eb820d484244d2761e6205b40fa0770393c2d61"
+    }
+  }
+}

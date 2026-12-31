@@ -1,0 +1,110 @@
+name: Pixh public v1.0.1 install audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      audit_commit:
+        description: 'Exact reviewed audit workflow commit SHA'
+        required: true
+        type: string
+      intent:
+        description: 'Independent install/remove audit of the fixed public v1.0.1 asset bytes'
+        required: true
+        default: verify-public-byte-install
+        type: choice
+        options:
+          - verify-public-byte-install
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pixh-public-v101-install-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit public installer (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+          - platform: macos-x64
+            runner: macos-26-intel
+            arch: X64
+          - platform: macos-arm64
+            runner: macos-26
+            arch: ARM64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      PIXH_PUBLIC_AUDIT_INTENT: ${{ inputs.intent }}
+      PIXH_PUBLIC_AUDIT_EXPECTED_WORKFLOW_SHA: ${{ inputs.audit_commit }}
+      PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+      PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: Require matching reviewed manual workflow and hosted runner
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          test "$PIXH_PUBLIC_AUDIT_INTENT" = verify-public-byte-install
+          [[ "$PIXH_PUBLIC_AUDIT_EXPECTED_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$PIXH_PUBLIC_AUDIT_EXPECTED_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+      - name: Checkout reviewed audit harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.audit_commit }}
+          path: audit-harness
+          persist-credentials: false
+      - name: Checkout exact published source for identity and notices
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3f89d5fad4ee2b003a7e363e16b02aaf2c4e933d
+          path: published-source
+          persist-credentials: false
+      - name: Install Linux native audit prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Verify offline public audit guard tests
+        working-directory: audit-harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s release -p 'test_public_release_audit_fetch.py'
+          python -m unittest discover -s release -p 'test_private_public_audit_install.py'
+      - name: Resolve authoritative current audit job identity
+        id: audit_context
+        working-directory: audit-harness
+        env:
+          PIXH_PUBLIC_AUDIT_LOOKUP_TOKEN: ${{ github.token }}
+        run: python release/public_release_audit_context.py
+      - name: Verify public asset bytes, install, relaunch, and remove
+        working-directory: audit-harness
+        shell: bash
+        env:
+          PIXH_PUBLIC_AUDIT_JOB_CONTEXT: ${{ steps.audit_context.outputs.context }}
+        run: |
+          set -euo pipefail
+          # No runner service or lookup credentials enter the installer process.
+          unset ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN PIXH_PUBLIC_AUDIT_LOOKUP_TOKEN
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/public_release_audit_install.py --source-root "$GITHUB_WORKSPACE/published-source" --platform "$PIXH_TARGET_PLATFORM"
+          else
+            python release/public_release_audit_install.py --source-root "$GITHUB_WORKSPACE/published-source" --platform "$PIXH_TARGET_PLATFORM"
+          fi
