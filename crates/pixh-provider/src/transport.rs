@@ -810,7 +810,7 @@ pub(crate) mod tests {
         let (endpoint, task) = serve(|mut socket| {
             let _ = read_request(&mut socket);
             headers(&mut socket, "text/event-stream", 10000);
-            for _ in 0..20 {
+            for _ in 0..45 {
                 if socket.write_all(b": heartbeat\n\n").is_err() {
                     break;
                 }
@@ -818,9 +818,9 @@ pub(crate) mod tests {
             }
         });
         let transport = Transport::new(Timeouts {
-            connect: Duration::from_millis(40),
-            idle: Duration::from_millis(120),
-            overall: Duration::from_millis(230),
+            connect: Duration::from_millis(200),
+            idle: Duration::from_millis(450),
+            overall: Duration::from_millis(700),
         })
         .unwrap();
         assert_eq!(
