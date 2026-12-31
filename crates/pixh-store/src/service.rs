@@ -123,7 +123,18 @@ impl HostService {
         profile: HostProfile,
         capabilities: HostCapabilities,
     ) -> Result<(Self, HostAuthority), StoreError> {
-        let store = CatalogStore::open(profile)?;
+        Self::open_mode(profile, capabilities, false)
+    }
+    fn open_mode(
+        profile: HostProfile,
+        capabilities: HostCapabilities,
+        admit_body_migration: bool,
+    ) -> Result<(Self, HostAuthority), StoreError> {
+        let store = if admit_body_migration {
+            CatalogStore::open_mode(profile, true)?
+        } else {
+            CatalogStore::open(profile)?
+        };
         let identity = Arc::new(());
         let auth = HostAuthority {
             identity: identity.clone(),
@@ -394,47 +405,69 @@ fn receive<T>(rx: Receiver<Result<T, StoreError>>) -> Result<T, StoreError> {
 }
 impl CatalogActor {
     pub fn open(profile: HostProfile, capabilities: HostCapabilities) -> Result<Self, StoreError> {
+        Self::open_mode(profile, capabilities, false)
+    }
+
+    /// Explicit trusted native opt-in to body storage. An existing validated
+    /// v2 catalog is upgraded transactionally, never by ordinary open; v2
+    /// inline records remain unchanged. Do not expose to renderer or invoke
+    /// automatically against previously released user profiles.
+    pub fn open_with_body_storage(
+        profile: HostProfile,
+        capabilities: HostCapabilities,
+    ) -> Result<Self, StoreError> {
+        Self::open_mode(profile, capabilities, true)
+    }
+
+    fn open_mode(
+        profile: HostProfile,
+        capabilities: HostCapabilities,
+        admit_body_migration: bool,
+    ) -> Result<Self, StoreError> {
         let (sender, receiver) = mpsc::sync_channel(MAILBOX);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("pixh-native-catalog".into())
-            .spawn(move || match HostService::open(profile, capabilities) {
-                Ok((mut service, auth)) => {
-                    if ready_tx.send(Ok(())).is_err() {
-                        return;
-                    }
-                    while let Ok(msg) = receiver.recv() {
-                        match msg {
-                            Message::Snapshot(reply) => {
-                                let _ = reply.send(service.snapshot(&auth));
-                            }
-                            Message::Create(rev, id, epoch, title, capacity, reply) => {
-                                let _ = reply.send(
-                                    service
-                                        .create_workspace(&auth, rev, id, epoch, &title, capacity),
-                                );
-                            }
-                            Message::Select(rev, id, reply) => {
-                                let _ = reply.send(service.select_workspace(&auth, rev, id));
-                            }
-                            Message::Queue(id, epoch, rev, reply) => {
-                                let _ = reply.send(service.queue_local(&auth, id, epoch, rev));
-                            }
-                            Message::Cancel(key, rev, reply) => {
-                                let _ = reply.send(service.cancel_queued_local(&auth, key, rev));
-                            }
-                            Message::TranscriptCommit(id, rev, write, reply) => {
-                                let _ =
-                                    reply.send(service.commit_transcript(&auth, id, rev, write));
-                            }
-                            Message::TranscriptRead(read, reply) => {
-                                let _ = reply.send(service.transcript(&auth, read));
+            .spawn(move || {
+                match HostService::open_mode(profile, capabilities, admit_body_migration) {
+                    Ok((mut service, auth)) => {
+                        if ready_tx.send(Ok(())).is_err() {
+                            return;
+                        }
+                        while let Ok(msg) = receiver.recv() {
+                            match msg {
+                                Message::Snapshot(reply) => {
+                                    let _ = reply.send(service.snapshot(&auth));
+                                }
+                                Message::Create(rev, id, epoch, title, capacity, reply) => {
+                                    let _ =
+                                        reply.send(service.create_workspace(
+                                            &auth, rev, id, epoch, &title, capacity,
+                                        ));
+                                }
+                                Message::Select(rev, id, reply) => {
+                                    let _ = reply.send(service.select_workspace(&auth, rev, id));
+                                }
+                                Message::Queue(id, epoch, rev, reply) => {
+                                    let _ = reply.send(service.queue_local(&auth, id, epoch, rev));
+                                }
+                                Message::Cancel(key, rev, reply) => {
+                                    let _ =
+                                        reply.send(service.cancel_queued_local(&auth, key, rev));
+                                }
+                                Message::TranscriptCommit(id, rev, write, reply) => {
+                                    let _ = reply
+                                        .send(service.commit_transcript(&auth, id, rev, write));
+                                }
+                                Message::TranscriptRead(read, reply) => {
+                                    let _ = reply.send(service.transcript(&auth, read));
+                                }
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
                 }
             })?;
         receive(ready_rx)?;
@@ -570,6 +603,38 @@ impl CatalogActor {
             None,
             expected_revision,
             transcript::TranscriptWrite::new(scope, Some(reply_to), text)?,
+        )
+    }
+
+    /// Body-backed user input, no dispatch. Requires previously admitted
+    /// body-storage schema. Same global CAS, auto ID and unknown-ACK policy.
+    pub fn append_user_message_body_local(
+        &self,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.commit_message(
+            None,
+            expected_revision,
+            transcript::TranscriptWrite::new_body(scope, None, text)?,
+        )
+    }
+
+    /// Body-backed confirmed reply, trusted native evidence ONLY. This
+    /// persists one full reply in the same transaction, not a model launch,
+    /// run settlement or stream fragment. Never expose as renderer command.
+    pub fn record_confirmed_reply_body_local(
+        &self,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        reply_to: RequestId,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.commit_message(
+            None,
+            expected_revision,
+            transcript::TranscriptWrite::new_body(scope, Some(reply_to), text)?,
         )
     }
 

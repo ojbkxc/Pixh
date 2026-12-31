@@ -22,6 +22,7 @@ use std::{
 const DB: &str = "catalog-v2.sqlite3";
 const APP_ID: i64 = 0x50495848;
 const VERSION: i64 = 2;
+const BODY_VERSION: i64 = 3;
 const MAX_ENTRIES: u64 = 16_384;
 const MAX_DB_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_WORKSPACES: usize = 1000;
@@ -31,6 +32,7 @@ const MAX_RECORD: usize = 2048;
 const CMD_BYTES: usize = 41;
 const META: &str = "CREATE TABLE catalog_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL CHECK(revision>=0), entries INTEGER NOT NULL CHECK(entries>=0), head BLOB NOT NULL CHECK(length(head)=32)) STRICT";
 const JOURNAL: &str = "CREATE TABLE request_journal (seq INTEGER PRIMARY KEY CHECK(seq>0), request_id TEXT NOT NULL UNIQUE, prior_revision INTEGER NOT NULL CHECK(prior_revision>=0), committed_revision INTEGER NOT NULL CHECK(committed_revision>=0), changed INTEGER NOT NULL CHECK(changed IN (0,1)), payload BLOB NOT NULL CHECK(length(payload)>0 AND length(payload)<=2048), digest BLOB NOT NULL CHECK(length(digest)=32)) STRICT";
+const BODY_TABLE: &str = "CREATE TABLE transcript_body (request_id TEXT PRIMARY KEY REFERENCES request_journal(request_id) DEFERRABLE INITIALLY DEFERRED, body BLOB NOT NULL CHECK(length(body)>0 AND length(body)<=262144)) STRICT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId(NonZeroU64);
@@ -309,9 +311,9 @@ fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, String)>, St
     let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
-fn verify_schema(conn: &Connection) -> Result<(), StoreError> {
+fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
     let actual = schema_objects(conn)?;
-    let expected = vec![
+    let mut expected = vec![
         (
             "table".to_owned(),
             "catalog_meta".to_owned(),
@@ -323,21 +325,69 @@ fn verify_schema(conn: &Connection) -> Result<(), StoreError> {
             JOURNAL.to_owned(),
         ),
     ];
+    match version {
+        VERSION => {}
+        BODY_VERSION => expected.push((
+            "table".to_owned(),
+            "transcript_body".to_owned(),
+            BODY_TABLE.to_owned(),
+        )),
+        _ => return Err(StoreError::UnsupportedSchema),
+    }
     if actual != expected {
         return Err(StoreError::UnsupportedSchema);
     }
     Ok(())
 }
 
-fn setup(conn: &mut Connection) -> Result<(), StoreError> {
+fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
+    let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ![VERSION, BODY_VERSION].contains(&version) {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    Ok(version)
+}
+
+fn check_health(conn: &Connection) -> Result<(), StoreError> {
+    let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if health != "ok" {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
+
+/// Explicit opt-in only; retain the original catalog and all inline bytes.
+/// Caller owns the sole profile and immediate transaction. No old rows,
+/// old database names, or recovery files are removed or rewritten.
+fn stage_body_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    if schema_version(tx)? != VERSION {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    verify_schema(tx, VERSION)?;
+    check_health(tx)?;
+    let (_, original_head) = reconstruct(tx)?;
+    tx.execute(BODY_TABLE, [])?;
+    tx.pragma_update(None, "user_version", BODY_VERSION)?;
+    verify_schema(tx, BODY_VERSION)?;
+    if metadata(tx)? != original_head
+        || tx.query_row("SELECT count(*) FROM transcript_body", [], |r| {
+            r.get::<_, i64>(0)
+        })? != 0
+    {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
+
+fn setup(conn: &mut Connection, admit_body_migration: bool) -> Result<(), StoreError> {
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let initialize = app == 0 && version == 0 && schema_objects(conn)?.is_empty();
     if !initialize {
-        if app != APP_ID || version != VERSION {
+        if app != APP_ID || ![VERSION, BODY_VERSION].contains(&version) {
             return Err(StoreError::UnsupportedSchema);
         }
-        verify_schema(conn)?;
+        verify_schema(conn, version)?;
     }
     let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     if !mode.eq_ignore_ascii_case("delete") {
@@ -346,8 +396,10 @@ fn setup(conn: &mut Connection) -> Result<(), StoreError> {
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "synchronous", "EXTRA")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
-    if sync != 3 {
+    let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    if sync != 3 || fk != 1 {
         return Err(StoreError::UnsupportedSchema);
     }
     let page = unsigned(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)?;
@@ -370,16 +422,34 @@ fn setup(conn: &mut Connection) -> Result<(), StoreError> {
             [&[0u8; 32][..]],
         )?;
         tx.pragma_update(None, "application_id", APP_ID)?;
-        tx.pragma_update(None, "user_version", VERSION)?;
+        if admit_body_migration {
+            tx.execute(BODY_TABLE, [])?;
+        }
+        tx.pragma_update(
+            None,
+            "user_version",
+            if admit_body_migration {
+                BODY_VERSION
+            } else {
+                VERSION
+            },
+        )?;
         tx.commit()?;
+    } else if version == VERSION && admit_body_migration {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match stage_body_migration(&tx) {
+            Ok(()) => tx.commit()?,
+            Err(error) => {
+                tx.rollback()?;
+                return Err(error);
+            }
+        }
     }
-    verify_schema(conn)?;
-    let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-    if health != "ok" {
-        return Err(StoreError::CorruptState);
-    }
+    verify_schema(conn, schema_version(conn)?)?;
+    check_health(conn)?;
     Ok(())
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Desk {
     title: String,
@@ -455,7 +525,13 @@ fn encode_record(record: &Record) -> Vec<u8> {
     }
     out
 }
-fn decode_record(raw: &[u8], catalog: &Catalog) -> Result<Record, StoreError> {
+fn decode_record(
+    raw: &[u8],
+    catalog: &Catalog,
+    conn: &Connection,
+    request: RequestId,
+    version: i64,
+) -> Result<Record, StoreError> {
     if raw.is_empty() || raw.len() > MAX_RECORD {
         return Err(StoreError::CorruptState);
     }
@@ -484,6 +560,9 @@ fn decode_record(raw: &[u8], catalog: &Catalog) -> Result<Record, StoreError> {
             }
         }
         4 => Record::Transcript(transcript::TranscriptWrite::decode(raw)?),
+        5 if version == BODY_VERSION => Record::Transcript(
+            transcript::TranscriptWrite::decode_body(raw, conn, request)?,
+        ),
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -679,6 +758,8 @@ fn step_digest(
     hash.finalize().into()
 }
 fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
+    let version = schema_version(conn)?;
+    let mut referenced_bodies = 0u64;
     let expected = metadata(conn)?;
     let mut state = Catalog::default();
     let mut head = Head {
@@ -712,7 +793,10 @@ fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
         if recorded.as_slice() != digest.as_slice() {
             return Err(StoreError::CorruptState);
         }
-        let record = decode_record(&payload, &state)?;
+        let record = decode_record(&payload, &state, conn, request, version)?;
+        if matches!(&record, Record::Transcript(write) if write.body_bytes().is_some()) {
+            referenced_bodies += 1;
+        }
         let p = state
             .propose(request, &record)
             .map_err(|_| StoreError::CorruptState)?;
@@ -729,6 +813,19 @@ fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
     }
     if head != expected {
         return Err(StoreError::CorruptState);
+    }
+    if version == BODY_VERSION {
+        let actual: i64 =
+            conn.query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))?;
+        if unsigned(actual)? != referenced_bodies {
+            return Err(StoreError::CorruptState);
+        }
+        // Count plus exact per-reference lookup rejects even a body attached
+        // to a valid inline/other ledger row, not just missing FK parents.
+        let mut foreign = conn.prepare("PRAGMA foreign_key_check(transcript_body)")?;
+        if foreign.exists([])? {
+            return Err(StoreError::CorruptState);
+        }
     }
     Ok((state, head))
 }
@@ -797,6 +894,13 @@ fn plan_tx(
         return Err(StoreError::RevisionConflict);
     }
     let record = build(state)?;
+    let body = match &record {
+        Record::Transcript(write) => write.body_bytes(),
+        _ => None,
+    };
+    if body.is_some() && schema_version(tx)? != BODY_VERSION {
+        return Err(StoreError::MigrationRequired);
+    }
     let payload = encode_record(&record);
     if payload.len() > MAX_RECORD {
         return Err(StoreError::Bound);
@@ -819,6 +923,9 @@ fn plan_tx(
             || revision > head.revision
         {
             return Err(StoreError::CorruptState);
+        }
+        if let Some(bytes) = body {
+            transcript::verify_body(tx, id, bytes)?;
         }
         return Ok(Plan::Duplicate(CommitReceipt {
             request_id: id,
@@ -860,6 +967,9 @@ fn plan_tx(
             &digest[..]
         ],
     )?;
+    if let Some(bytes) = body {
+        transcript::insert_body(tx, id, bytes)?;
+    }
     let changed=tx.execute("UPDATE catalog_meta SET revision=?1,entries=?2,head=?3 WHERE singleton=1 AND revision=?4 AND entries=?5 AND head=?6",
       params![sql_int(revision)?,sql_int(seq)?,&digest[..],sql_int(head.revision)?,sql_int(head.entries)?,&head.digest[..]])?;
     if changed != 1 {
@@ -920,13 +1030,16 @@ struct CatalogStore {
 }
 impl CatalogStore {
     fn open(profile: HostProfile) -> Result<Self, StoreError> {
+        Self::open_mode(profile, false)
+    }
+    fn open_mode(profile: HostProfile, admit_body_migration: bool) -> Result<Self, StoreError> {
         ensure_db(profile.root())?;
         let mut conn = Connection::open_with_flags(
             profile.root().join(DB),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(500))?;
-        setup(&mut conn)?;
+        setup(&mut conn, admit_body_migration)?;
         let (state, head) = reconstruct(&conn)?;
         check_file(&profile.root().join(DB), false)?;
         check_sidecars(profile.root())?;
@@ -990,7 +1103,8 @@ impl CatalogStore {
 
 mod transcript;
 pub use transcript::{
-    MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_TEXT_BYTES, TranscriptEntry, TranscriptPage,
+    MAX_REPLY_BODY_BYTES, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_PAGE_TEXT_BYTES,
+    MAX_TRANSCRIPT_TEXT_BYTES, MAX_USER_BODY_BYTES, TranscriptEntry, TranscriptPage,
     TranscriptRead, TranscriptScope,
 };
 mod service;
@@ -1636,6 +1750,424 @@ mod tests {
     }
 
     #[test]
+    fn body_storage_explicit_migration_keeps_inline_bytes_and_reads_full_reply() {
+        let scratch = Scratch::new();
+        let scope = transcript_scope(1, 1);
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let inline = actor
+            .append_user_message_local(1, scope, "legacy inline")
+            .unwrap();
+        let long_user = "😀".repeat(MAX_USER_BODY_BYTES / 4);
+        assert!(matches!(
+            actor.append_user_message_body_local(2, scope, &long_user),
+            Err(StoreError::MigrationRequired)
+        ));
+        assert_eq!(actor.snapshot().unwrap().revision, 2);
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), VERSION);
+        let old_head = s.head;
+        let old_row: (Vec<u8>, Vec<u8>) = s
+            .conn
+            .query_row(
+                "SELECT payload,digest FROM request_journal WHERE seq=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        drop(s);
+
+        let actor =
+            CatalogActor::open_with_body_storage(scratch.profile(), HostCapabilities::default())
+                .unwrap();
+        assert_eq!(actor.snapshot().unwrap().revision, 2);
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(scope, 2, 0, 10))
+                .unwrap()
+                .entries[0]
+                .id,
+            inline.request_id.get().to_string()
+        );
+        assert!(matches!(
+            actor.append_user_message_body_local(2, scope, &(long_user.clone() + "a")),
+            Err(StoreError::Bound)
+        ));
+        let user = actor
+            .append_user_message_body_local(2, scope, &long_user)
+            .unwrap();
+        assert_eq!(user.revision, 3);
+        assert_eq!(user.intent, None);
+        let long_reply = "好🙂".repeat(37_449); // 262143 bytes, no splitting
+        assert_eq!(long_reply.len(), MAX_REPLY_BODY_BYTES - 1);
+        assert!(matches!(
+            actor.record_confirmed_reply_body_local(
+                3,
+                scope,
+                user.request_id,
+                &(long_reply.clone() + "ab")
+            ),
+            Err(StoreError::Bound)
+        ));
+        let reply = actor
+            .record_confirmed_reply_body_local(3, scope, user.request_id, &long_reply)
+            .unwrap();
+        assert_eq!(reply.revision, 4);
+        assert_eq!(reply.intent, None);
+        let page = actor
+            .read_transcript(transcript_read(scope, 4, 0, 10))
+            .unwrap();
+        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.entries[1].text, long_user);
+        assert_eq!(page.entries[2].text, long_reply);
+        assert_eq!(
+            page.entries[2].reply_to.as_deref(),
+            Some(user.request_id.get().to_string().as_str())
+        );
+        actor.shutdown().unwrap();
+
+        // Ordinary open can read the already explicitly upgraded catalog,
+        // but never migrates a user's v2 database on its own.
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), BODY_VERSION);
+        let row: (Vec<u8>, Vec<u8>) = s
+            .conn
+            .query_row(
+                "SELECT payload,digest FROM request_journal WHERE seq=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, old_row);
+        assert_eq!(old_head.revision, 2);
+        assert_eq!(s.head.revision, 4);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            s.conn
+                .query_row(
+                    "SELECT length(payload) FROM request_journal WHERE seq=3",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            65
+        );
+        drop(s);
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(scope, 4, 0, 10))
+                .unwrap(),
+            page
+        );
+        actor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn body_page_budget_and_exact_duplicate_readback() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        let scope = transcript_scope(1, 1);
+        let body = "x".repeat(MAX_REPLY_BODY_BYTES);
+        for i in 0..5u64 {
+            let rev = s.head.revision;
+            let input = rid(100 + i * 2);
+            let answer = rid(101 + i * 2);
+            s.execute(
+                Some(input),
+                rev,
+                |_| {
+                    Ok(Record::Transcript(
+                        transcript::TranscriptWrite::new_body(scope, None, "question").unwrap(),
+                    ))
+                },
+                true,
+            )
+            .unwrap();
+            let write = transcript::TranscriptWrite::new_body(scope, Some(input), &body).unwrap();
+            let receipt = s
+                .execute(
+                    Some(answer),
+                    rev + 1,
+                    |_| Ok(Record::Transcript(write.clone())),
+                    true,
+                )
+                .unwrap();
+            let duplicate = s
+                .execute(
+                    Some(answer),
+                    rev + 1,
+                    |_| Ok(Record::Transcript(write)),
+                    true,
+                )
+                .unwrap();
+            assert_eq!(duplicate.disposition, Disposition::AlreadyCommitted);
+            assert_eq!(duplicate.revision, receipt.revision);
+            assert_eq!(duplicate.intent, None);
+        }
+        let rev = s.head.revision;
+        let first = transcript::page(&s.state, transcript_read(scope, rev, 0, 100)).unwrap();
+        let bytes = first.entries.iter().map(|e| e.text.len()).sum::<usize>();
+        assert!(bytes <= MAX_TRANSCRIPT_PAGE_TEXT_BYTES);
+        let cursor = first.next_after_revision.unwrap();
+        let second = transcript::page(&s.state, transcript_read(scope, rev, cursor, 100)).unwrap();
+        assert_eq!(second.next_after_revision, None);
+        assert_eq!(first.entries.len() + second.entries.len(), 10);
+        assert_eq!(s.head.entries, 11);
+        drop(s);
+        let s = scratch.store();
+        assert_eq!(
+            transcript::page(&s.state, transcript_read(scope, rev, 0, 100)).unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn corrupt_v2_refuses_explicit_body_migration_without_schema_change() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "Legacy");
+        let changed = encode_record(&Record::Create {
+            workspace: wid(1),
+            epoch: epoch(1),
+            capacity: 2,
+            title: "Corrupted legacy".into(),
+        });
+        let digest: Vec<u8> = s
+            .conn
+            .query_row("SELECT digest FROM request_journal WHERE seq=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE request_journal SET payload=?1 WHERE seq=1",
+                [&changed],
+            )
+            .unwrap();
+        drop(s);
+        assert!(matches!(
+            CatalogStore::open_mode(scratch.profile(), true),
+            Err(StoreError::CorruptState)
+        ));
+        // The fixed test profile is still in our custody. Read raw bytes to
+        // prove the failed upgrade did not change schema, corrupt row or hash.
+        let profile = scratch.profile();
+        let conn = Connection::open_with_flags(
+            profile.root().join(DB),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), VERSION);
+        verify_schema(&conn, VERSION).unwrap();
+        let row: (Vec<u8>, Vec<u8>) = conn
+            .query_row(
+                "SELECT payload,digest FROM request_journal WHERE seq=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (changed, digest));
+    }
+
+    #[test]
+    fn existing_body_duplicate_requires_exact_body_readback_or_poison() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        let scope = transcript_scope(1, 1);
+        let write = transcript::TranscriptWrite::new_body(scope, None, "first").unwrap();
+        s.execute(
+            Some(rid(100)),
+            1,
+            |_| Ok(Record::Transcript(write.clone())),
+            true,
+        )
+        .unwrap();
+        s.conn
+            .execute(
+                "UPDATE transcript_body SET body=?1 WHERE request_id='100'",
+                [&b"other"[..]],
+            )
+            .unwrap();
+        let head = s.head;
+        assert!(matches!(
+            s.execute(Some(rid(100)), 1, |_| Ok(Record::Transcript(write)), true),
+            Err(StoreError::CorruptState)
+        ));
+        assert_eq!(s.head, head);
+        assert!(matches!(s.available(), Err(StoreError::Unavailable)));
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM request_journal", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        drop(s);
+        assert!(matches!(
+            CatalogStore::open(scratch.profile()),
+            Err(StoreError::CorruptState)
+        ));
+    }
+
+    #[test]
+    fn body_hash_and_exact_row_bijection_refuse_corruption() {
+        for tamper in ["hash", "missing", "extra"] {
+            let scratch = Scratch::new();
+            let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+            create(&mut s, 1, "Desk");
+            let scope = transcript_scope(1, 1);
+            s.execute(
+                Some(rid(100)),
+                1,
+                |_| {
+                    Ok(Record::Transcript(
+                        transcript::TranscriptWrite::new_body(scope, None, "valid").unwrap(),
+                    ))
+                },
+                true,
+            )
+            .unwrap();
+            match tamper {
+                "hash" => {
+                    s.conn
+                        .execute(
+                            "UPDATE transcript_body SET body=?1 WHERE request_id='100'",
+                            [&b"other"[..]],
+                        )
+                        .unwrap();
+                }
+                "missing" => {
+                    s.conn
+                        .execute("DELETE FROM transcript_body WHERE request_id='100'", [])
+                        .unwrap();
+                }
+                "extra" => {
+                    s.conn
+                        .execute(
+                            "INSERT INTO transcript_body VALUES('1',?1)",
+                            [&b"not a message"[..]],
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            drop(s);
+            assert!(matches!(
+                CatalogStore::open(scratch.profile()),
+                Err(StoreError::CorruptState)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_body_commit_rolls_back_both_rows_and_poison_latches() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        s.conn.execute_batch("CREATE TRIGGER fixture_body_commit_failure BEFORE UPDATE ON catalog_meta BEGIN SELECT RAISE(ABORT,'fixed fixture'); END;").unwrap();
+        let scope = transcript_scope(1, 1);
+        assert!(matches!(
+            s.execute(
+                None,
+                1,
+                |_| Ok(Record::Transcript(
+                    transcript::TranscriptWrite::new_body(scope, None, "never confirmed").unwrap()
+                )),
+                true
+            ),
+            Err(StoreError::Sql(_))
+        ));
+        assert!(matches!(s.available(), Err(StoreError::Unavailable)));
+        assert_eq!(s.state.revision, 1);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM request_journal", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        s.conn
+            .execute_batch("DROP TRIGGER fixture_body_commit_failure")
+            .unwrap();
+        drop(s);
+        let s = scratch.store();
+        assert_eq!(s.head.revision, 1);
+        assert!(s.state.desks[&wid(1)].transcript.is_empty());
+    }
+
+    #[test]
+    fn migration_and_body_process_exit_boundaries_preserve_exact_catalog() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "Desk");
+        let before = s.head;
+        drop(s);
+        crash(&scratch, "migration-before", 76);
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), VERSION);
+        assert_eq!(s.head, before);
+        drop(s);
+        crash(&scratch, "migration-after", 75);
+        let s = scratch.store();
+        assert_eq!(schema_version(&s.conn).unwrap(), BODY_VERSION);
+        assert_eq!(s.head, before);
+        drop(s);
+        crash(&scratch, "body-before", 78);
+        let s = scratch.store();
+        assert_eq!(s.head, before);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(s);
+        crash(&scratch, "body-after", 77);
+        let mut s = scratch.store();
+        assert_eq!(s.head.revision, 2);
+        let scope = transcript_scope(1, 1);
+        let text = "固定🙂".repeat(500);
+        let page = transcript::page(&s.state, transcript_read(scope, 2, 0, 10)).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].text, text);
+        let receipt = s
+            .execute(
+                Some(rid(90)),
+                1,
+                |_| {
+                    Ok(Record::Transcript(
+                        transcript::TranscriptWrite::new_body(scope, None, &text).unwrap(),
+                    ))
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(receipt.intent, None);
+        assert_eq!(s.head.entries, 2);
+    }
+
+    #[test]
     #[ignore = "fixed child fixture only"]
     fn catalog_crash_child() {
         let root = PathBuf::from(std::env::var_os("PIXH_TEST_CATALOG_ROOT").unwrap());
@@ -1651,6 +2183,51 @@ mod tests {
         assert_eq!(root.canonicalize().unwrap(), root);
         let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
         let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
+        if mode == "migration-before" || mode == "migration-after" {
+            s.conn.pragma_update(None, "cache_size", 1).unwrap();
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            stage_body_migration(&tx).unwrap();
+            if mode == "migration-after" {
+                tx.commit().unwrap();
+                std::process::exit(75);
+            }
+            std::process::exit(76);
+        }
+        if mode == "body-before" || mode == "body-after" {
+            let record = Record::Transcript(
+                transcript::TranscriptWrite::new_body(
+                    transcript_scope(1, 1),
+                    None,
+                    &"固定🙂".repeat(500),
+                )
+                .unwrap(),
+            );
+            if mode == "body-after" {
+                let receipt = s.execute(Some(rid(90)), 1, |_| Ok(record), true).unwrap();
+                assert_eq!(receipt.intent, None);
+                std::process::exit(77);
+            }
+            s.conn.pragma_update(None, "cache_size", 1).unwrap();
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(rid(90)),
+                1,
+                |_| Ok(record),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(78);
+        }
         let k = key(1, 1, 1);
         if mode == "transcript-after" || mode == "transcript-before" {
             let record = Record::Transcript(

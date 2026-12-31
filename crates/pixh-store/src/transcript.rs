@@ -6,7 +6,14 @@ use std::sync::Arc;
 /// A message is bounded by UTF-8 bytes, not characters. Never truncate.
 pub const MAX_TRANSCRIPT_TEXT_BYTES: usize = 2000;
 pub const MAX_TRANSCRIPT_PAGE: usize = 100;
+pub const MAX_USER_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_REPLY_BODY_BYTES: usize = 256 * 1024;
+/// Text-byte budget, not serialized JSON size.
+pub const MAX_TRANSCRIPT_PAGE_TEXT_BYTES: usize = 1024 * 1024;
+const BODY_HEADER_BYTES: usize = 1 + 4 * 8 + 32;
 const _: () = assert!(1 + 3 * 8 + MAX_TRANSCRIPT_TEXT_BYTES <= MAX_RECORD);
+const _: () = assert!(BODY_HEADER_BYTES <= MAX_RECORD);
+const _: () = assert!(MAX_REPLY_BODY_BYTES <= MAX_TRANSCRIPT_PAGE_TEXT_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TranscriptScope {
@@ -19,6 +26,7 @@ pub(super) struct TranscriptWrite {
     pub(super) scope: TranscriptScope,
     pub(super) reply_to: Option<RequestId>,
     text: String,
+    body: bool,
 }
 
 impl fmt::Debug for TranscriptWrite {
@@ -27,6 +35,7 @@ impl fmt::Debug for TranscriptWrite {
             .field("scope", &self.scope)
             .field("reply_to", &self.reply_to)
             .field("text_bytes", &self.text.len())
+            .field("body", &self.body)
             .finish_non_exhaustive()
     }
 }
@@ -37,7 +46,31 @@ impl TranscriptWrite {
         reply_to: Option<RequestId>,
         text: &str,
     ) -> Result<Self, StoreError> {
-        if text.len() > MAX_TRANSCRIPT_TEXT_BYTES {
+        Self::bounded(scope, reply_to, text, false)
+    }
+
+    pub(super) fn new_body(
+        scope: TranscriptScope,
+        reply_to: Option<RequestId>,
+        text: &str,
+    ) -> Result<Self, StoreError> {
+        Self::bounded(scope, reply_to, text, true)
+    }
+
+    fn bounded(
+        scope: TranscriptScope,
+        reply_to: Option<RequestId>,
+        text: &str,
+        body: bool,
+    ) -> Result<Self, StoreError> {
+        let limit = if !body {
+            MAX_TRANSCRIPT_TEXT_BYTES
+        } else if reply_to.is_some() {
+            MAX_REPLY_BODY_BYTES
+        } else {
+            MAX_USER_BODY_BYTES
+        };
+        if text.len() > limit {
             return Err(StoreError::Bound);
         }
         if text.trim().is_empty() || text.contains('\0') {
@@ -47,11 +80,16 @@ impl TranscriptWrite {
             scope,
             reply_to,
             text: text.to_owned(),
+            body,
         })
     }
 
+    pub(super) fn body_bytes(&self) -> Option<&[u8]> {
+        self.body.then_some(self.text.as_bytes())
+    }
+
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
-        out.push(4);
+        out.push(if self.body { 5 } else { 4 });
         for n in [
             self.scope.workspace.get(),
             self.scope.epoch.get(),
@@ -59,7 +97,12 @@ impl TranscriptWrite {
         ] {
             out.extend_from_slice(&n.to_le_bytes());
         }
-        out.extend_from_slice(self.text.as_bytes());
+        if self.body {
+            out.extend_from_slice(&(self.text.len() as u64).to_le_bytes());
+            out.extend_from_slice(&Sha256::digest(self.text.as_bytes()));
+        } else {
+            out.extend_from_slice(self.text.as_bytes());
+        }
     }
 
     pub(super) fn decode(raw: &[u8]) -> Result<Self, StoreError> {
@@ -74,6 +117,77 @@ impl TranscriptWrite {
         let text = std::str::from_utf8(&raw[25..]).map_err(|_| StoreError::CorruptState)?;
         Self::new(scope, reply_to, text).map_err(|_| StoreError::CorruptState)
     }
+
+    /// The admitted body row has exactly the length and hash referenced by
+    /// the authoritative journal. Never materialize an unbounded SQL blob.
+    pub(super) fn decode_body(
+        raw: &[u8],
+        conn: &Connection,
+        request: RequestId,
+    ) -> Result<Self, StoreError> {
+        if raw.len() != BODY_HEADER_BYTES || raw[0] != 5 {
+            return Err(StoreError::CorruptState);
+        }
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(u64_at(raw, 1)?).ok_or(StoreError::CorruptState)?,
+            epoch: WorkspaceEpoch::new(u64_at(raw, 9)?).ok_or(StoreError::CorruptState)?,
+        };
+        let reply_to = RequestId::new(u64_at(raw, 17)?);
+        let length = u64_at(raw, 25)?;
+        let max = if reply_to.is_some() {
+            MAX_REPLY_BODY_BYTES
+        } else {
+            MAX_USER_BODY_BYTES
+        };
+        if length == 0 || length > max as u64 {
+            return Err(StoreError::CorruptState);
+        }
+        let bytes = read_body(conn, request, length)?;
+        if Sha256::digest(&bytes)[..] != raw[33..] {
+            return Err(StoreError::CorruptState);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| StoreError::CorruptState)?;
+        Self::new_body(scope, reply_to, &text).map_err(|_| StoreError::CorruptState)
+    }
+}
+
+fn read_body(conn: &Connection, request: RequestId, length: u64) -> Result<Vec<u8>, StoreError> {
+    let body = conn
+        .query_row(
+            "SELECT body FROM transcript_body WHERE request_id=?1 AND length(body)=?2",
+            params![request.get().to_string(), sql_int(length)?],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .ok_or(StoreError::CorruptState)?;
+    if body.len() as u64 != length {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(body)
+}
+
+/// Body writes use only the owning CatalogStore's existing transaction.
+pub(super) fn insert_body(
+    tx: &Transaction<'_>,
+    request: RequestId,
+    body: &[u8],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO transcript_body(request_id,body) VALUES(?1,?2)",
+        params![request.get().to_string(), body],
+    )?;
+    verify_body(tx, request, body)
+}
+
+pub(super) fn verify_body(
+    conn: &Connection,
+    request: RequestId,
+    body: &[u8],
+) -> Result<(), StoreError> {
+    if read_body(conn, request, body.len() as u64)?.as_slice() != body {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
 }
 
 /// IDs are canonical positive decimal strings. The request ID is also the
@@ -201,9 +315,23 @@ pub(super) fn page(catalog: &Catalog, read: TranscriptRead) -> Result<Transcript
             .map_err(|_| StoreError::InvalidInput)?
             + 1
     };
-    let end = start
-        .saturating_add(read.limit)
-        .min(source.transcript.len());
+    let mut end = start;
+    let mut bytes = 0usize;
+    for entry in source.transcript.iter().skip(start).take(read.limit) {
+        let total = bytes
+            .checked_add(entry.text.len())
+            .ok_or(StoreError::CorruptState)?;
+        if total > MAX_TRANSCRIPT_PAGE_TEXT_BYTES {
+            break;
+        }
+        bytes = total;
+        end += 1;
+    }
+    // Every individual admitted message fits; a non-progressing page means
+    // corrupt projection, not a valid empty page with more hidden rows.
+    if end == start && start < source.transcript.len() {
+        return Err(StoreError::CorruptState);
+    }
     let entries = source.transcript[start..end]
         .iter()
         .map(|entry| entry.as_ref().clone())
