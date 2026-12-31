@@ -1,0 +1,5 @@
+# Release evidence is bound to exact Git blob bytes on every platform.
+# -text preserves original LF, CRLF and mixed endings; do not normalize them.
+/LICENSE -text
+/Cargo.lock -text
+/third-party-notices/rust/** -text
