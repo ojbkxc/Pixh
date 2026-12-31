@@ -132,7 +132,7 @@ impl LocalOwner {
         self.revoked
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     fn verify_review(&self, review: &ReviewView) -> Result<(), ManagerError> {
         if self.revoked || std::process::id() != self.pid || review.detail.scope != self.scope {
             return Err(ManagerError::Unauthorized);
@@ -200,7 +200,7 @@ impl LocalOwner {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn confirm_for_test(
         &self,
         review: &ReviewView,
@@ -1105,7 +1105,7 @@ impl PluginManager {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn expire_pending_for_test(&mut self) {
         if let Some(ref mut pending) = self.pending {
             pending.deadline = Instant::now() - Duration::from_secs(1);
