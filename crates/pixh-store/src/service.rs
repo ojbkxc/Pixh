@@ -396,6 +396,16 @@ impl HostService {
             true,
         )
     }
+    fn end_model(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        end: model::End,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.model_runtime_authority(auth)?;
+        self.store
+            .execute(None, expected, |_| Ok(Record::ModelEnd(end)), true)
+    }
     fn cancel_model(
         &mut self,
         auth: &HostAuthority,
@@ -480,6 +490,11 @@ enum Message {
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
     ModelCancel(u64, RunKey, SyncSender<Result<CommitReceipt, StoreError>>),
+    ModelEnd(
+        u64,
+        model::End,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
 }
 /// The only production catalog owner. Its nonserializable authority never
 /// leaves this worker. No generic renderer core-command path.
@@ -573,6 +588,9 @@ impl CatalogActor {
                                 }
                                 Message::ModelCancel(rev, key, reply) => {
                                     let _ = reply.send(service.cancel_model(&auth, rev, key));
+                                }
+                                Message::ModelEnd(rev, end, reply) => {
+                                    let _ = reply.send(service.end_model(&auth, rev, end));
                                 }
                             }
                         }
@@ -878,6 +896,34 @@ impl CatalogActor {
     ) -> Result<CommitReceipt, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::ModelCancel(expected_revision, key, tx))?;
+        receive(rx)
+    }
+
+    /// TRUSTED native owner terminal evidence only, never renderer. Call
+    /// once after positively proving this exact admitted request was not
+    /// attempted, or after its local transport has actually returned and
+    /// remote effect is unknown. A timeout/remote cancel does not prove no
+    /// effect. This frees local capacity, never removes binding, never
+    /// fabricates a reply/result/remote stop/refund or authorizes a retry.
+    pub fn record_model_end(
+        &self,
+        expected_revision: u64,
+        key: RunKey,
+        fence: pixh_core::DispatchFence,
+        user_message: RequestId,
+        selection: &ModelSelection,
+        reason: ModelEndReason,
+    ) -> Result<CommitReceipt, StoreError> {
+        selection.validate()?;
+        let end = model::End {
+            key,
+            fence,
+            user_message,
+            selection_sha256: selection.digest(),
+            reason,
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ModelEnd(expected_revision, end, tx))?;
         receive(rx)
     }
 

@@ -2467,6 +2467,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pixh-runtime"
+version = "1.0.1"
+dependencies = [
+ "pixh-core",
+ "pixh-host",
+ "pixh-provider",
+ "pixh-store",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "pixh-store"
 version = "1.0.1"
 dependencies = [

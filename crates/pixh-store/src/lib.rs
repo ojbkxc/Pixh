@@ -456,6 +456,7 @@ struct Desk {
     workspace: Workspace,
     transcript: transcript::Transcript,
     models: BTreeMap<RunId, ModelBinding>,
+    model_ends: BTreeMap<RunId, ModelEndReason>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -479,6 +480,7 @@ enum Record {
     Transcript(transcript::TranscriptWrite),
     ModelAdmit(model::Admission),
     ModelComplete(model::Completion),
+    ModelEnd(model::End),
 }
 impl Record {
     fn body_bytes(&self) -> Option<&[u8]> {
@@ -489,7 +491,11 @@ impl Record {
         }
     }
     fn requires_body_schema(&self) -> bool {
-        self.body_bytes().is_some() || matches!(self, Self::ModelAdmit(_) | Self::ModelComplete(_))
+        self.body_bytes().is_some()
+            || matches!(
+                self,
+                Self::ModelAdmit(_) | Self::ModelComplete(_) | Self::ModelEnd(_)
+            )
     }
 }
 fn title_input(value: &str) -> Result<String, StoreError> {
@@ -539,6 +545,7 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::Transcript(write) => write.encode(&mut out),
         Record::ModelAdmit(admission) => admission.encode(&mut out),
         Record::ModelComplete(completion) => completion.encode(&mut out),
+        Record::ModelEnd(end) => end.encode(&mut out),
     }
     out
 }
@@ -584,6 +591,7 @@ fn decode_record(
         7 if version == BODY_VERSION => {
             Record::ModelComplete(model::Completion::decode(raw, conn, request)?)
         }
+        8 if version == BODY_VERSION => Record::ModelEnd(model::End::decode(raw)?),
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -625,6 +633,7 @@ impl Catalog {
                         workspace: ws,
                         transcript: Vec::new(),
                         models: BTreeMap::new(),
+                        model_ends: BTreeMap::new(),
                     },
                 );
             }
@@ -648,6 +657,7 @@ impl Catalog {
             }
             Record::ModelAdmit(admission) => intent = Some(model::admit(&mut next, admission)?),
             Record::ModelComplete(done) => model::complete(&mut next, request, done)?,
+            Record::ModelEnd(end) => model::end(&mut next, end)?,
         }
         if changed {
             next.revision = self
@@ -1134,7 +1144,7 @@ impl CatalogStore {
 }
 
 mod model;
-pub use model::{ModelBinding, ModelContext, ModelReadback, ModelSelection};
+pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, ModelSelection};
 mod transcript;
 pub use transcript::{
     MAX_REPLY_BODY_BYTES, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_PAGE_TEXT_BYTES,
@@ -2439,6 +2449,132 @@ mod tests {
             read
         );
         assert_eq!(s.state.desks[&wid(1)].transcript.len(), 1);
+    }
+
+    #[test]
+    fn exact_model_non_success_closure_keeps_remote_truth_and_frees_local_slot() {
+        for reason in [
+            ModelEndReason::NotAttempted,
+            ModelEndReason::RemoteOutcomeUnknown,
+        ] {
+            let scratch = Scratch::new();
+            let scope = transcript_scope(1, 1);
+            let actor =
+                CatalogActor::open_with_body_storage(scratch.profile(), runtime_caps()).unwrap();
+            actor
+                .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+                .unwrap();
+            let user = actor
+                .append_user_message_local(1, scope, "question")
+                .unwrap()
+                .request_id;
+            let selection = model_selection(actor.read_model_context(scope, user, 2).unwrap());
+            let admission = actor
+                .admit_model_run(2, scope, user, selection.clone())
+                .unwrap();
+            let Some(Intent::Launch { key, fence }) = admission.intent else {
+                panic!("fresh admission")
+            };
+            let mut wrong = selection.clone();
+            wrong.profile_revision += 1;
+            assert!(matches!(
+                actor.record_model_end(3, key, fence, user, &wrong, reason),
+                Err(StoreError::RequestConflict)
+            ));
+            assert!(matches!(
+                actor.record_model_end(
+                    3,
+                    key,
+                    pixh_core::DispatchFence::from_persisted(fence.get() + 1).unwrap(),
+                    user,
+                    &selection,
+                    reason
+                ),
+                Err(StoreError::Core(CoreError::WrongFence))
+            ));
+            let expected = if reason == ModelEndReason::NotAttempted {
+                actor.cancel_model_admission(3, key).unwrap().revision
+            } else {
+                3
+            };
+            let ended = actor
+                .record_model_end(expected, key, fence, user, &selection, reason)
+                .unwrap();
+            assert_eq!(ended.intent, None);
+            assert_eq!(ended.revision, expected + 1);
+            let status = actor
+                .read_model_for_user(scope, user, ended.revision)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.termination, Some(reason));
+            assert_eq!(status.run.phase, RunPhase::Closed);
+            assert!(status.run.result_id.is_none());
+            assert_eq!(
+                status.run.closed_by,
+                Some(match reason {
+                    ModelEndReason::NotAttempted => pixh_core::ClosedBy::ConfirmedNoEffect,
+                    ModelEndReason::RemoteOutcomeUnknown => pixh_core::ClosedBy::ConfirmedExit,
+                })
+            );
+            assert!(matches!(
+                actor.record_model_end(ended.revision, key, fence, user, &selection, reason),
+                Err(StoreError::Core(CoreError::InvalidPhase))
+            ));
+            assert!(matches!(
+                actor.admit_model_run(ended.revision, scope, user, selection.clone()),
+                Err(StoreError::RequestConflict)
+            ));
+            assert!(matches!(
+                actor.record_confirmed_model_reply(
+                    ended.revision,
+                    key,
+                    fence,
+                    user,
+                    &selection,
+                    "late body"
+                ),
+                Err(StoreError::Core(CoreError::InvalidPhase))
+            ));
+            assert_eq!(
+                actor
+                    .read_transcript(transcript_read(scope, ended.revision, 0, 10))
+                    .unwrap()
+                    .entries
+                    .len(),
+                1
+            );
+            let next = actor
+                .append_user_message_local(ended.revision, scope, "new deliberate question")
+                .unwrap();
+            let selection2 = model_selection(
+                actor
+                    .read_model_context(scope, next.request_id, next.revision)
+                    .unwrap(),
+            );
+            let next_admission = actor
+                .admit_model_run(next.revision, scope, next.request_id, selection2)
+                .unwrap();
+            assert!(matches!(next_admission.intent, Some(Intent::Launch { .. })));
+            actor.shutdown().unwrap();
+            let actor = CatalogActor::open(scratch.profile(), runtime_caps()).unwrap();
+            let replay = actor
+                .read_model_for_user(scope, user, next_admission.revision)
+                .unwrap()
+                .unwrap();
+            assert_eq!(replay.termination, Some(reason));
+            assert_eq!(replay.run, status.run);
+            assert_eq!(replay.binding, status.binding);
+            assert_eq!(
+                actor
+                    .read_model_for_user(scope, next.request_id, next_admission.revision)
+                    .unwrap()
+                    .unwrap()
+                    .run
+                    .phase,
+                RunPhase::DispatchUncertain
+            );
+            actor.shutdown().unwrap();
+        }
     }
 
     #[test]

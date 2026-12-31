@@ -1,0 +1,17 @@
+[package]
+name = "pixh-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+pixh-core = { path = "../pixh-core" }
+pixh-store = { path = "../pixh-store" }
+pixh-provider = { path = "../pixh-provider" }
+serde_json.workspace = true
+
+[dev-dependencies]
+pixh-host = { path = "../pixh-host" }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

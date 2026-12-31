@@ -59,6 +59,18 @@ pub struct ModelReadback {
     pub binding: ModelBinding,
     /// The existing core's authoritative state; not a parallel lifecycle.
     pub run: RunView,
+    /// Non-success fact independent of local core phase. None is not success;
+    /// success requires an actual core result ID. Remote unknown is never
+    /// a claim that the provider stopped, did not bill, or refunded.
+    pub termination: Option<ModelEndReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelEndReason {
+    /// Trusted owner positively established that this exact request was not attempted.
+    NotAttempted,
+    /// Exact local transport ended; external provider effect remains unknown.
+    RemoteOutcomeUnknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +92,46 @@ pub(super) struct Completion {
     pub(super) fence: DispatchFence,
     pub(super) selection_sha256: [u8; 32],
     pub(super) write: transcript::TranscriptWrite,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct End {
+    pub(super) key: RunKey,
+    pub(super) fence: DispatchFence,
+    pub(super) user_message: RequestId,
+    pub(super) selection_sha256: [u8; 32],
+    pub(super) reason: ModelEndReason,
+}
+impl End {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.push(8);
+        put_key(out, self.key);
+        out.extend_from_slice(&self.fence.get().to_le_bytes());
+        out.extend_from_slice(&self.user_message.get().to_le_bytes());
+        out.extend_from_slice(&self.selection_sha256);
+        out.push(match self.reason {
+            ModelEndReason::NotAttempted => 1,
+            ModelEndReason::RemoteOutcomeUnknown => 2,
+        });
+    }
+    pub(super) fn decode(raw: &[u8]) -> Result<Self, StoreError> {
+        if raw.len() != 74 {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(Self {
+            key: key_at(raw, 1)?,
+            fence: DispatchFence::from_persisted(u64_at(raw, 25)?)
+                .ok_or(StoreError::CorruptState)?,
+            user_message: RequestId::new(u64_at(raw, 33)?).ok_or(StoreError::CorruptState)?,
+            selection_sha256: raw[41..73]
+                .try_into()
+                .map_err(|_| StoreError::CorruptState)?,
+            reason: match raw[73] {
+                1 => ModelEndReason::NotAttempted,
+                2 => ModelEndReason::RemoteOutcomeUnknown,
+                _ => return Err(StoreError::CorruptState),
+            },
+        })
+    }
 }
 
 fn key_at(raw: &[u8], offset: usize) -> Result<RunKey, StoreError> {
@@ -201,6 +253,7 @@ pub(super) fn readback(
         revision: state.revision,
         binding: b.clone(),
         run: *d.workspace.get(key)?,
+        termination: d.model_ends.get(&key.run).copied(),
     })
 }
 
@@ -435,6 +488,46 @@ pub(super) fn complete(
         return Err(StoreError::CorruptState);
     }
     transcript::append(state, request, &completion.write)
+}
+
+/// Trusted native owner only: exact one local terminal fact, no assistant
+/// or result ID. The existing core alone controls phase/capacity.
+pub(super) fn end(state: &mut Catalog, end: &End) -> Result<(), StoreError> {
+    let (desk, binding) = bound(state, end.key)?;
+    let run = desk.workspace.get(end.key)?;
+    if run.fence != Some(end.fence) {
+        return Err(StoreError::Core(CoreError::WrongFence));
+    }
+    if run.phase != RunPhase::DispatchUncertain || desk.model_ends.contains_key(&end.key.run) {
+        return Err(StoreError::Core(CoreError::InvalidPhase));
+    }
+    if binding.user_message != end.user_message
+        || binding.selection.digest() != end.selection_sha256
+    {
+        return Err(StoreError::RequestConflict);
+    }
+    let rev = desk.workspace.revision();
+    let fact = match end.reason {
+        ModelEndReason::NotAttempted => Command::ConfirmNoEffect {
+            key: end.key,
+            fence: end.fence,
+        },
+        ModelEndReason::RemoteOutcomeUnknown => Command::ConfirmExit {
+            key: end.key,
+            fence: end.fence,
+        },
+    };
+    if state.apply_core(rev, fact)? != (true, None) {
+        return Err(StoreError::CorruptState);
+    }
+    let desk = state
+        .desks
+        .get_mut(&end.key.workspace)
+        .ok_or(StoreError::CorruptState)?;
+    if desk.model_ends.insert(end.key.run, end.reason).is_some() {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
 }
 
 /// Only a model-bound run can be cancelled through this dedicated API.
