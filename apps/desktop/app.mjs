@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed, queueAllowed } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -27,6 +27,8 @@ let snapshot = null;
 let bridgeBusy = false;
 let bridgeUncertain = false;
 let nativeFocus = null;
+let workspaceTitleDraft = "";
+let workspaceChoice = null;
 
 const notify = (message) => {
   $("notice").textContent = message;
@@ -148,13 +150,21 @@ function render() {
       )
     );
   } else {
-    for (const c of visible) {
+    const titleCounts = new Map();
+    for (const c of visible) titleCounts.set(c.title, (titleCounts.get(c.title) ?? 0) + 1);
+    const titleSeen = new Map();
+    for (const [index, c] of visible.entries()) {
+      const ordinal = (titleSeen.get(c.title) ?? 0) + 1;
+      titleSeen.set(c.title, ordinal);
+      const accessibleTitle = titleCounts.get(c.title) > 1
+        ? c.title + "（同名对话 " + ordinal + "/" + titleCounts.get(c.title) + "）"
+        : c.title;
       const li = el("li", undefined, "history-row");
       if (c.id === state.active) li.dataset.active = "true";
 
       const openBtn = el("button", c.title, "history-select");
       openBtn.type = "button";
-      openBtn.setAttribute("aria-label", "打开对话 " + c.title);
+      openBtn.setAttribute("aria-label", "打开对话 " + accessibleTitle);
       if (c.id === state.active) openBtn.setAttribute("aria-current", "true");
       openBtn.onclick = () => {
         if (commit(selectConversation(state, c.id))) show("chat");
@@ -162,10 +172,15 @@ function render() {
 
       const delBtn = el("button", "×", "history-delete");
       delBtn.type = "button";
-      delBtn.setAttribute("aria-label", "删除对话 " + c.title);
+      delBtn.setAttribute("aria-label", "删除对话 " + accessibleTitle);
       delBtn.title = "删除对话";
       delBtn.onclick = () => {
-        commit(deleteConversation(state, c.id));
+        if (!commit(deleteConversation(state, c.id))) return;
+        // The original focused button was removed. Keep keyboard navigation
+        // inside the history list, or return to search when no rows remain.
+        const remaining = history.querySelectorAll(".history-select");
+        const next = remaining[Math.min(index, remaining.length - 1)];
+        (next ?? $("history-search")).focus();
       };
 
       li.append(openBtn, delBtn);
@@ -243,10 +258,11 @@ function renderNative(){
   const refresh=action("刷新原生状态","refresh",true,refreshNative);controls.append(refresh);
   if(snapshot){
     const target=snapshot.workspaces.find(w=>w.id===snapshot.selectedWorkspaceId);
-    if(target)controls.append(el("p","当前工作区："+target.title));
+    if(target)controls.append(el("p","当前工作区："+target.title+" · #"+target.id));
     controls.append(action("加入原生任务队列","queue",!bridgeUncertain&&queueAllowed(snapshot),()=>mutateNative("queue")));
   }
   panel.append(controls);
+  if(snapshot)renderWorkspaceControls(panel,snapshot);
   if(snapshot)for(const r of snapshot.runs){
     const card=el("article",undefined,"task"),info=el("div");info.append(el("strong",snapshot.workspaces.find(w=>w.id===r.workspaceId)?.title??""),el("p","运行 #"+r.id+" · "+({queued:"排队中","dispatch-uncertain":"调度结果不确定",running:"运行中",stopping:"正在停止",closed:"已关闭"}[r.phase])+" · "+({none:"无结果",unreviewed:"待审核",accepted:"已接受",rejected:"已拒绝"}[r.resultState])));
     const button=action(r.cancelRequested?"已请求取消":"请求取消","cancel:"+r.id,!bridgeUncertain&&cancellationAllowed(snapshot,r),()=>mutateNative("cancel",r.id));button.setAttribute("aria-label",(r.cancelRequested?"已请求取消":"请求取消")+" · 运行 #"+r.id);
@@ -259,10 +275,36 @@ function renderNative(){
     if(target)target.focus();else if(!refresh.disabled)refresh.focus();else panel.focus();
   }
 }
-async function nativeOperation(work,{mutation=false,label="原生状态"}={}){
+function renderWorkspaceControls(panel,s){
+  const area=el("div",undefined,"native-workspaces");
+  area.append(el("h3","原生工作区"));
+  if(!workspaceManagementAllowed(s)){
+    area.append(el("p","服务未提供原生工作区管理能力。"));panel.append(area);return;
+  }
+  const locked=bridgeBusy||bridgeUncertain;
+  const choose=el("select");choose.id="native-workspace-choice";choose.dataset.nativeAction="workspace-choice";choose.disabled=locked;
+  const placeholder=el("option","请选择工作区");placeholder.value="";choose.append(placeholder);
+  for(const w of s.workspaces){const option=el("option",w.title+" · #"+w.id);option.value=w.id;choose.append(option)}
+  if(!s.workspaces.some(w=>w.id===workspaceChoice))workspaceChoice=s.selectedWorkspaceId;
+  choose.value=workspaceChoice??"";
+  const pickLabel=el("label","选择目标工作区");pickLabel.htmlFor=choose.id;area.append(pickLabel,choose);
+  const pick=el("button","切换原生工作区");pick.type="button";pick.dataset.nativeAction="workspace-select";pick.disabled=locked||!selectAllowed(s,workspaceChoice);
+  choose.onchange=()=>{workspaceChoice=choose.value||null;pick.disabled=locked||!selectAllowed(s,workspaceChoice)};
+  pick.onclick=()=>{if(!snapshot||!selectAllowed(snapshot,workspaceChoice))return;const target=workspaceChoice;return nativeOperation(()=>bridge.selectWorkspace(snapshot,target),{mutation:true,label:"切换工作区",afterSuccess:()=>{workspaceChoice=snapshot.selectedWorkspaceId}})};
+  area.append(pick);
+  const form=el("form",undefined,"native-workspace-create");
+  const field=el("input");field.id="native-workspace-title";field.dataset.nativeAction="workspace-title";field.maxLength=256;field.required=true;field.value=workspaceTitleDraft;field.disabled=locked;
+  const label=el("label","新工作区名称");label.htmlFor=field.id;
+  const submit=el("button","创建原生工作区");submit.type="submit";submit.dataset.nativeAction="workspace-create";
+  const update=()=>{workspaceTitleDraft=field.value;try{workspaceTitle(workspaceTitleDraft);submit.disabled=locked}catch{submit.disabled=true}};
+  field.oninput=update;update();form.append(label,field,submit);
+  form.onsubmit=e=>{e.preventDefault();if(!snapshot||locked||!workspaceManagementAllowed(snapshot)||bridgeBusy||bridgeUncertain)return;let title;try{title=workspaceTitle(workspaceTitleDraft)}catch{notify("请输入有效的工作区名称。");return}return nativeOperation(()=>bridge.createWorkspace(snapshot,title),{mutation:true,label:"创建工作区",afterSuccess:()=>{workspaceTitleDraft="";workspaceChoice=snapshot.selectedWorkspaceId}})};
+  area.append(form);panel.append(area);
+}
+async function nativeOperation(work,{mutation=false,label="原生状态",afterSuccess}={}){
   if(!bridge||bridgeBusy||(mutation&&bridgeUncertain))return;
   bridgeBusy=true;renderNative();
-  try{snapshot=await work();bridgeUncertain=false;$("connection").textContent="原生状态已读取";if(mutation)notify("原生状态已刷新，请以任务状态为准。")}
+  try{snapshot=await work();bridgeUncertain=false;afterSuccess?.();$("connection").textContent="原生状态已读取";if(mutation)notify("原生状态已刷新，请以任务状态为准。")}
   catch{if(mutation){bridgeUncertain=true;notify(label+"结果未确认，不自动重试。")}else{snapshot=null;$("connection").textContent="原生状态未确认"}}
   finally{bridgeBusy=false;renderNative()}
 }

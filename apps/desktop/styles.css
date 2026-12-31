@@ -735,3 +735,5 @@ select {
 }
 
 .native-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}.native-controls p{margin:0;overflow-wrap:anywhere}.native-controls button{flex:none}.task + .task{margin-top:8px}button:disabled{cursor:not-allowed;opacity:.65}
+
+.native-workspaces{border:1px solid var(--line);border-radius:12px;padding:14px;display:grid;gap:8px;margin:12px 0}.native-workspaces h3,.native-workspaces p{margin:0;overflow-wrap:anywhere}.native-workspace-create{display:grid;gap:8px;padding-top:8px;border-top:1px solid var(--line)}.native-workspaces input,.native-workspaces select{min-width:0;max-width:100%}

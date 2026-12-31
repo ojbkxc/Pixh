@@ -87,6 +87,82 @@ impl NativeHost {
             .map_err(|_| "native catalog unavailable")
     }
 
+    /// Extend the canonical serialized store view with one native-only
+    /// capability. The actor remains authoritative for every journal field;
+    /// no renderer object is accepted and no other field can be altered.
+    pub(crate) fn snapshot_wire(&self) -> Result<serde_json::Value, &'static str> {
+        let mut value =
+            serde_json::to_value(self.snapshot()?).map_err(|_| "native snapshot unavailable")?;
+        let capabilities = value
+            .get_mut("capabilities")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or("native snapshot unavailable")?;
+        if capabilities
+            .insert("workspaces".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn create_workspace(&self, title: &str, revision: u64) -> Result<(), &'static str> {
+        let title = title.trim();
+        if title.is_empty() || title.encode_utf16().count() > 256 || revision > MAX_REVISION {
+            return Err("native workspace request refused");
+        }
+        let snapshot = self.snapshot()?;
+        if snapshot.revision != revision {
+            return Err("native workspace revision conflict");
+        }
+        let mut highest_id = 0;
+        let mut highest_epoch = 0;
+        for workspace in &snapshot.workspaces {
+            highest_id =
+                highest_id.max(id(&workspace.id).ok_or("native workspace identity invalid")?);
+            highest_epoch = highest_epoch
+                .max(id(&workspace.workspace_epoch).ok_or("native workspace identity invalid")?);
+        }
+        let next_id = highest_id
+            .checked_add(1)
+            .and_then(WorkspaceId::new)
+            .ok_or("native workspace identity exhausted")?;
+        let next_epoch = highest_epoch
+            .checked_add(1)
+            .and_then(WorkspaceEpoch::new)
+            .ok_or("native workspace epoch exhausted")?;
+        // No workspace is deleted by this catalog, so maxima are durable.
+        // A concurrent mutation changes the global revision: exactly one
+        // attempt commits, the stale caller must refresh (never retry).
+        self.catalog
+            .create_workspace(revision, next_id, next_epoch, title, 6)
+            .map(|_| ())
+            .map_err(|_| "native workspace creation not confirmed; refresh state")
+    }
+
+    pub(crate) fn select_workspace(
+        &self,
+        workspace: &str,
+        epoch: &str,
+        revision: u64,
+    ) -> Result<(), &'static str> {
+        let (target, target_epoch) = scope(workspace, epoch, revision)?;
+        let snapshot = self.snapshot()?;
+        if snapshot.revision != revision
+            || snapshot.selected_workspace_id.as_deref() == Some(workspace)
+            || !snapshot.workspaces.iter().any(|w| {
+                id(&w.id) == Some(target.get())
+                    && id(&w.workspace_epoch) == Some(target_epoch.get())
+            })
+        {
+            return Err("native workspace selection refused");
+        }
+        self.catalog
+            .select_workspace(revision, Some(target))
+            .map(|_| ())
+            .map_err(|_| "native workspace selection not confirmed; refresh state")
+    }
+
     pub(crate) fn queue(
         &self,
         workspace: &str,
@@ -247,6 +323,68 @@ mod tests {
             host.cancel("9", "7", &actual.runs[0].id, actual.revision)
                 .is_err()
         );
+        host.create_workspace("Gamma", actual.revision).unwrap();
+        let added = host.snapshot().unwrap();
+        let next = added
+            .workspaces
+            .iter()
+            .find(|w| w.title == "Gamma")
+            .unwrap();
+        assert_eq!(
+            (next.id.as_str(), next.workspace_epoch.as_str()),
+            ("10", "8")
+        );
+        assert_eq!(added.selected_workspace_id.as_deref(), Some("9"));
+        assert!(host.select_workspace("10", "10", added.revision).is_err());
+        host.select_workspace("10", "8", added.revision).unwrap();
+        assert_eq!(
+            host.snapshot().unwrap().selected_workspace_id.as_deref(),
+            Some("10")
+        );
         host.shutdown();
+    }
+    #[test]
+    fn create_and_select_workspace_use_global_cas_without_auto_selection() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("app");
+        let host = NativeHost::open(&path).unwrap();
+        let initial = host.snapshot().unwrap();
+        let wire = host.snapshot_wire().unwrap();
+        assert_eq!(wire["capabilities"]["workspaces"], true);
+        let mut restored = wire.clone();
+        restored["capabilities"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspaces");
+        assert_eq!(restored, serde_json::to_value(initial).unwrap());
+        assert!(host.create_workspace("   ", 2).is_err());
+        assert!(host.create_workspace(&"😀".repeat(129), 2).is_err());
+        let first = host.clone();
+        let second = host.clone();
+        let one = std::thread::spawn(move || first.create_workspace(" Alpha ", 2));
+        let two = std::thread::spawn(move || second.create_workspace(" Beta ", 2));
+        let results = [one.join().unwrap(), two.join().unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        let created = host.snapshot().unwrap();
+        assert_eq!(created.revision, 3);
+        assert_eq!(created.workspaces.len(), 2);
+        assert_eq!(created.selected_workspace_id.as_deref(), Some("1"));
+        assert_eq!(created.workspaces[1].id, "2");
+        assert_eq!(created.workspaces[1].workspace_epoch, "2");
+        assert!(matches!(
+            created.workspaces[1].title.as_str(),
+            "Alpha" | "Beta"
+        ));
+        assert!(host.select_workspace("2", "1", 3).is_err());
+        assert!(host.select_workspace("2", "2", 2).is_err());
+        assert!(host.select_workspace("1", "1", 3).is_err());
+        host.select_workspace("2", "2", 3).unwrap();
+        let selected = host.snapshot().unwrap();
+        assert_eq!(selected.revision, 4);
+        assert_eq!(selected.selected_workspace_id.as_deref(), Some("2"));
+        host.shutdown();
+        let reopened = NativeHost::open(&path).unwrap();
+        assert_eq!(reopened.snapshot().unwrap(), selected);
+        reopened.shutdown();
     }
 }

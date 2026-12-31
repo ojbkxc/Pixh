@@ -2,5 +2,5 @@
   "identifier": "pixh-main",
   "description": "Read native catalog and manage queued local runs from PIXH's local workbench only.",
   "windows": ["main"],
-  "permissions": ["allow-get-snapshot", "allow-queue-run", "allow-request-cancel"]
+  "permissions": ["allow-get-snapshot", "allow-queue-run", "allow-request-cancel", "allow-create-workspace", "allow-select-workspace"]
 }

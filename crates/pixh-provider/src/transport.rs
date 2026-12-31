@@ -290,14 +290,26 @@ impl Transport {
                 response.status().as_u16(),
             )));
         }
-        if !response
-            .headers()
-            .get(header::CONTENT_TYPE)
+        // Content-Type is a singleton: never silently choose one of two
+        // conflicting header values.
+        let content_types = response.headers().get_all(header::CONTENT_TYPE);
+        let mut content_types = content_types.iter();
+        if !content_types
+            .next()
             .and_then(|x| x.to_str().ok())
             .and_then(|x| x.split(';').next())
             .is_some_and(|x| x.trim().eq_ignore_ascii_case("text/event-stream"))
+            || content_types.next().is_some()
         {
             return Err(Failure::after(FailureKind::InvalidContentType));
+        }
+        // Refuse a known oversized response before exposing any delta. For
+        // chunked/unknown-length responses, keep the existing running cap.
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(Failure::after(FailureKind::ResponseTooLarge));
         }
         let mut decoder = Decoder::new();
         let mut bytes = 0usize;
@@ -555,6 +567,48 @@ mod tests {
         assert!(matches!(redirect.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
         task.join().unwrap();
     }
+    #[tokio::test]
+    async fn ambiguous_content_type_and_known_oversize_refuse_before_events() {
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}", BODY.len()).unwrap();
+        });
+        assert_eq!(
+            normal_transport()
+                .stream(
+                    &endpoint,
+                    None,
+                    &request(),
+                    &Cancellation::new(),
+                    |_| panic!("ambiguous media type exposed an event")
+                )
+                .await,
+            Err(Failure::after(FailureKind::InvalidContentType))
+        );
+        task.join().unwrap();
+
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "text/event-stream", MAX_RESPONSE_BYTES + 1);
+            // Sending a prefix of a large response may otherwise allow valid
+            // SSE records to escape before the running cap is reached.
+            let _ = socket.write_all(BODY.as_bytes());
+        });
+        assert_eq!(
+            normal_transport()
+                .stream(
+                    &endpoint,
+                    None,
+                    &request(),
+                    &Cancellation::new(),
+                    |_| panic!("oversized body exposed an event")
+                )
+                .await,
+            Err(Failure::after(FailureKind::ResponseTooLarge))
+        );
+        task.join().unwrap();
+    }
+
     #[tokio::test]
     async fn incomplete_and_wrong_content_type_refuse_success() {
         let (endpoint, task) = serve(|mut socket| {

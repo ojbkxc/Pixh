@@ -34,7 +34,13 @@ try{
     // Colleague's history search/delete must remain intact; retain original note.
     if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Temporary second note");await page.locator("#prompt").press("Enter");
     if(mobile)await page.locator("#open-nav").click();const search=page.locator("#history-search");await search.fill("not found");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();await search.fill("Temporary second");await page.getByRole("button",{name:/打开对话 Temporary second/}).waitFor();assert.equal(await page.locator(".history-row").count(),1);
-    await page.getByRole("button",{name:/删除对话 Temporary second/}).click();await page.getByText("没有匹配的对话。",{exact:true}).waitFor();await search.fill("Actual local");await page.getByRole("button",{name:/打开对话 Actual local/}).click();assert.equal(await page.locator("#messages article").count(),1);await page.getByText("我的记录 · 未发送给模型").waitFor();await fits();
+    await page.getByRole("button",{name:/删除对话 Temporary second/}).focus();await page.keyboard.press("Enter");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();assert.equal(await search.evaluate(e=>document.activeElement===e),true,"keyboard delete returns to search when filtered rows empty");await search.fill("Actual local");await page.getByRole("button",{name:/打开对话 Actual local/}).click();assert.equal(await page.locator("#messages article").count(),1);await page.getByText("我的记录 · 未发送给模型").waitFor();await fits();
+    // Same-titled records have distinct accessible names, then delete one
+    // with keyboard and retain focus on the surviving history row.
+    for(let i=0;i<2;i++){if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Same title");await page.locator("#prompt").press("Enter")}
+    if(mobile)await page.locator("#open-nav").click();await search.fill("Same title");
+    const first=page.getByRole("button",{name:"打开对话 Same title（同名对话 1/2）",exact:true});const second=page.getByRole("button",{name:"打开对话 Same title（同名对话 2/2）",exact:true});assert.equal(await first.count(),1);assert.equal(await second.count(),1);
+    await page.getByRole("button",{name:"删除对话 Same title（同名对话 1/2）",exact:true}).focus();await page.keyboard.press("Enter");const surviving=page.getByRole("button",{name:"打开对话 Same title",exact:true});await surviving.waitFor();assert.equal(await surviving.evaluate(e=>document.activeElement===e),true);
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
   }
@@ -60,4 +66,36 @@ try{
   assert.equal(await page.getByRole("button",{name:"已请求取消 · 运行 #2",exact:true}).isDisabled(),true);
   assert.equal(await page.evaluate(()=>window.__smokeCalls.filter(c=>c.command==="request_cancel").length),1);
   await context.close();console.log("PIXH original browser synthetic native gating PASS (not native execution)");
+  // Explicit independent workspace capability and scoped CAS. Synthetic host only.
+  for(const width of [1280,390]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:3,workspaces:[{id:"1",workspaceEpoch:"2",title:"Research"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:true}};
+      window.__workspaceSmoke={s,calls:[],fail:false};
+      window.pixhHost={invoke:async(command,payload)=>{
+        window.__workspaceSmoke.calls.push({command,payload});
+        if(command==="get_snapshot")return structuredClone(s);
+        if(command==="create_workspace"){if(window.__workspaceSmoke.fail)throw Error("uncertain synthetic create");s.workspaces.push({id:"2",workspaceEpoch:"7",title:payload.title});s.revision++;return}
+        if(command==="select_workspace"){s.selectedWorkspaceId=payload.workspaceId;s.revision++;return}
+        if(command==="queue_run"){s.runs.push({id:"3",workspaceId:payload.workspaceId,workspaceEpoch:payload.workspaceEpoch,phase:"queued",cancelRequested:false,resultState:"none"});s.revision++;return}
+        throw Error("unexpected command");
+      }};
+    });
+    const page=await context.newPage();await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    await page.getByText("服务未提供原生工作区管理能力。",{exact:true}).waitFor();assert.equal(await page.getByRole("button",{name:"创建原生工作区",exact:true}).count(),0);
+    await page.evaluate(()=>{window.__workspaceSmoke.s.capabilities.workspaces=true});await page.getByRole("button",{name:"刷新原生状态"}).click();
+    const input=page.getByRole("textbox",{name:"新工作区名称"});await input.fill("Research");await input.press("Enter");await page.getByRole("option",{name:"Research · #2",exact:true}).waitFor({state:"attached"});
+    assert.equal(await input.inputValue(),"");assert.equal(await page.locator("#native-workspace-choice").inputValue(),"1");assert.equal(await page.getByRole("button",{name:"切换原生工作区",exact:true}).isDisabled(),true);
+    await page.locator("#native-workspace-choice").selectOption("2");await page.getByRole("button",{name:"切换原生工作区",exact:true}).click();await page.getByText("当前工作区：Research · #2",{exact:true}).waitFor();assert.equal(await page.getByRole("button",{name:"切换原生工作区",exact:true}).isDisabled(),true);
+    await page.getByRole("button",{name:"加入原生任务队列",exact:true}).click();await page.getByText("运行 #3 · 排队中 · 无结果",{exact:true}).waitFor();
+    await page.evaluate(()=>{window.__workspaceSmoke.fail=true});await input.fill("Do not lose draft");await page.getByRole("button",{name:"创建原生工作区",exact:true}).click();await page.getByText("创建工作区结果未确认，不自动重试。",{exact:true}).waitFor();
+    assert.equal(await input.inputValue(),"Do not lose draft");assert.equal(await input.isDisabled(),true);
+    const mutations=await page.evaluate(()=>window.__workspaceSmoke.calls.filter(c=>c.command!=="get_snapshot"));
+    assert.deepEqual(mutations,[{command:"create_workspace",payload:{title:"Research",expectedRevision:3}},{command:"select_workspace",payload:{workspaceId:"2",workspaceEpoch:"7",expectedRevision:4}},{command:"queue_run",payload:{workspaceId:"2",workspaceEpoch:"7",expectedRevision:5}},{command:"create_workspace",payload:{title:"Do not lose draft",expectedRevision:6}}]);
+    await page.getByRole("button",{name:"刷新原生状态"}).click();assert.equal(await input.inputValue(),"Do not lose draft");
+    assert.equal(await page.evaluate(()=>window.__workspaceSmoke.calls.filter(c=>c.command==="create_workspace").length),2);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    await context.close();console.log("PIXH synthetic native workspace CAS PASS",width);
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

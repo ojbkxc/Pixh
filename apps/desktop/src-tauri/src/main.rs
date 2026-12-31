@@ -2,7 +2,6 @@
 
 mod host;
 use host::NativeHost;
-use pixh_store::HostSnapshot;
 use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 fn local_asset_url(url: &tauri::Url) -> bool {
@@ -37,12 +36,12 @@ fn allowed_main(window: &WebviewWindow) -> bool {
 async fn get_snapshot(
     window: WebviewWindow,
     host: State<'_, NativeHost>,
-) -> Result<HostSnapshot, &'static str> {
+) -> Result<serde_json::Value, &'static str> {
     if !allowed_main(&window) {
         return Err("native request refused");
     }
     let host = host.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || host.snapshot())
+    tauri::async_runtime::spawn_blocking(move || host.snapshot_wire())
         .await
         .map_err(|_| "native journal unavailable")?
 }
@@ -86,13 +85,50 @@ async fn request_cancel(
     .map_err(|_| "native cancellation outcome unknown")?
 }
 
+#[tauri::command]
+async fn create_workspace(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    title: String,
+    expected_revision: u64,
+) -> Result<(), &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.create_workspace(&title, expected_revision))
+        .await
+        .map_err(|_| "native workspace outcome unknown")?
+}
+
+#[tauri::command]
+async fn select_workspace(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+) -> Result<(), &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.select_workspace(&workspace_id, &workspace_epoch, expected_revision)
+    })
+    .await
+    .map_err(|_| "native workspace selection outcome unknown")?
+}
+
 const BRIDGE: &str = r#"(() => {
     if (window.top !== window) return;
     const bridge = Object.freeze({
         invoke(command, payload) {
             const keys = command === 'get_snapshot' ? [] :
                 command === 'queue_run' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
-                command === 'request_cancel' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] : null;
+                command === 'request_cancel' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] :
+                command === 'create_workspace' ? ['title','expectedRevision'] :
+                command === 'select_workspace' ? ['workspaceId','workspaceEpoch','expectedRevision'] : null;
             if (!keys || !payload || Object.keys(payload).length !== keys.length ||
                 !keys.every(key => Object.hasOwn(payload, key)))
                 return Promise.reject(new Error('native command unavailable'));
@@ -109,7 +145,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             queue_run,
-            request_cancel
+            request_cancel,
+            create_workspace,
+            select_workspace
         ])
         .setup(|app| {
             let app_root = app.path().app_local_data_dir()?;

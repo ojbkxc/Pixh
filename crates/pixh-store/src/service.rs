@@ -320,13 +320,13 @@ impl HostService {
     fn commit_transcript(
         &mut self,
         auth: &HostAuthority,
-        id: RequestId,
+        id: Option<RequestId>,
         expected: u64,
         write: transcript::TranscriptWrite,
     ) -> Result<CommitReceipt, StoreError> {
         self.verify_authority(auth)?;
         self.store
-            .execute(Some(id), expected, |_| Ok(Record::Transcript(write)), true)
+            .execute(id, expected, |_| Ok(Record::Transcript(write)), true)
     }
     fn transcript(
         &self,
@@ -368,7 +368,7 @@ enum Message {
     ),
     Cancel(RunKey, u64, SyncSender<Result<HostSnapshot, StoreError>>),
     TranscriptCommit(
-        RequestId,
+        Option<RequestId>,
         u64,
         transcript::TranscriptWrite,
         SyncSender<Result<CommitReceipt, StoreError>>,
@@ -513,7 +513,7 @@ impl CatalogActor {
         text: &str,
     ) -> Result<CommitReceipt, StoreError> {
         self.commit_message(
-            request_id,
+            Some(request_id),
             expected_revision,
             transcript::TranscriptWrite::new(scope, None, text)?,
         )
@@ -531,7 +531,43 @@ impl CatalogActor {
         text: &str,
     ) -> Result<CommitReceipt, StoreError> {
         self.commit_message(
-            request_id,
+            Some(request_id),
+            expected_revision,
+            transcript::TranscriptWrite::new(scope, Some(reply_to), text)?,
+        )
+    }
+
+    /// Persists confirmed user-authored input with a host-allocated request
+    /// (also message) ID in the same catalog transaction. No dispatch.
+    ///
+    /// OutcomeUnknown means stop: read the exact scoped transcript and
+    /// reconcile; never automatically submit again with a fresh revision/ID.
+    pub fn append_user_message_local(
+        &self,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.commit_message(
+            None,
+            expected_revision,
+            transcript::TranscriptWrite::new(scope, None, text)?,
+        )
+    }
+
+    /// Trusted native evidence ONLY, after actual confirmed reply. The
+    /// caller supplies the existing user-message ID, never the new message
+    /// ID. This does not dispatch, confirm a run, or execute a provider.
+    /// Same no-resubmit rule applies on OutcomeUnknown.
+    pub fn record_confirmed_reply_local(
+        &self,
+        expected_revision: u64,
+        scope: TranscriptScope,
+        reply_to: RequestId,
+        text: &str,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.commit_message(
+            None,
             expected_revision,
             transcript::TranscriptWrite::new(scope, Some(reply_to), text)?,
         )
@@ -539,13 +575,28 @@ impl CatalogActor {
 
     fn commit_message(
         &self,
-        id: RequestId,
+        id: Option<RequestId>,
         expected: u64,
         write: transcript::TranscriptWrite,
     ) -> Result<CommitReceipt, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::TranscriptCommit(id, expected, write, tx))?;
         receive(rx)
+    }
+
+    // Test only: model an admitted request whose acknowledgement receiver
+    // disappears. The actual actor still owns the transaction and ID.
+    #[cfg(test)]
+    pub(super) fn abandon_local_message_ack_for_test(
+        &self,
+        expected: u64,
+        scope: TranscriptScope,
+        text: &str,
+    ) -> Result<(), StoreError> {
+        let write = transcript::TranscriptWrite::new(scope, None, text)?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        self.send(Message::TranscriptCommit(None, expected, write, tx))
     }
 
     pub fn read_transcript(&self, read: TranscriptRead) -> Result<TranscriptPage, StoreError> {

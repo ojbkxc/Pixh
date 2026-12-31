@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createBridge,validateSnapshot,cancellationAllowed,queueAllowed} from "./bridge.mjs";
+import test from "node:test";import assert from "node:assert/strict";import {createBridge,validateSnapshot,cancellationAllowed,queueAllowed,workspaceManagementAllowed,workspaceTitle,selectAllowed} from "./bridge.mjs";
 const s={schema:1,revision:3,workspaces:[{id:"1",workspaceEpoch:"7",title:"Research"}],selectedWorkspaceId:"1",runs:[{id:"2",workspaceId:"1",workspaceEpoch:"7",phase:"queued",cancelRequested:false,resultState:"none"}],capabilities:{runtime:false,teams:true}};
 test("validated native readback accepts exact state and rejects cross-workspace runs and malformed revision",()=>{assert.deepEqual(validateSnapshot(s),s);assert.throws(()=>validateSnapshot({...s,revision:-1}));assert.throws(()=>validateSnapshot({...s,runs:[{...s.runs[0],workspaceId:"other"}]}));assert.throws(()=>validateSnapshot({...s,runs:[{...s.runs[0],workspaceEpoch:"6"}]}));assert.throws(()=>validateSnapshot({...s,workspaces:[{...s.workspaces[0],id:"01"}]}));assert.throws(()=>validateSnapshot({...s,workspaces:[{...s.workspaces[0],workspaceEpoch:"0"}]}));assert.equal(createBridge(null),null)});
 test("cancel requires admitted state and exact revision, then reads real snapshot",async()=>{let calls=[];const final={...s,revision:4,runs:[{...s.runs[0],cancelRequested:true,phase:"closed"}]};const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return c==="get_snapshot"?final:undefined}});assert.deepEqual(await b.cancel(s,"2"),final);assert.deepEqual(calls,[["request_cancel",{workspaceId:"1",workspaceEpoch:"7",runId:"2",expectedRevision:3}],["get_snapshot",{}]]);calls=[];await assert.rejects(b.cancel(final,"2"));assert.equal(calls.length,0);assert.equal(cancellationAllowed(s,{...s.runs[0],phase:"dispatch-uncertain"}),false)});
@@ -27,4 +27,20 @@ test("queue gates on declared teams capability and selected scope; readback must
     ["stopping","rejected"],
     ["closed","accepted"],
   ]);
+});
+
+test("workspace management is independently capable, title bounded and CAS readback scoped",async()=>{
+ const calls=[],enabled={...s,capabilities:{...s.capabilities,workspaces:true}};
+ assert.equal(workspaceManagementAllowed(s),false);assert.equal(workspaceManagementAllowed(enabled),true);assert.throws(()=>validateSnapshot({...s,capabilities:{...s.capabilities,workspaces:"true"}}));
+ assert.equal(workspaceTitle("  研究 😀  "),"研究 😀");for(const invalid of [" ","😀".repeat(129),"\uD800",null])assert.throws(()=>workspaceTitle(invalid));
+ const created={...enabled,revision:4,workspaces:[...s.workspaces,{id:"2",workspaceEpoch:"8",title:"Research"}]};
+ let next=created;const bridge=createBridge({invoke:async(command,payload)=>{calls.push([command,payload]);return command==="get_snapshot"?next:undefined}});
+ await assert.rejects(bridge.createWorkspace(s,"Research"));assert.equal(calls.length,0);
+ assert.deepEqual(await bridge.createWorkspace(enabled," Research "),created);assert.deepEqual(calls,[["create_workspace",{title:"Research",expectedRevision:3}],["get_snapshot",{}]]);
+ calls.length=0;assert.equal(selectAllowed(created,"1"),false);await assert.rejects(bridge.selectWorkspace(created,"1"));assert.equal(calls.length,0);
+ next={...created,revision:5,selectedWorkspaceId:"2"};assert.deepEqual(await bridge.selectWorkspace(created,"2"),next);assert.deepEqual(calls,[["select_workspace",{workspaceId:"2",workspaceEpoch:"8",expectedRevision:4}],["get_snapshot",{}]]);
+ for(const stale of [{...enabled,revision:4},{...created,revision:3},{...created,workspaces:[s.workspaces[0],{id:"2",workspaceEpoch:"8",title:"Other"}]}]){
+  next=stale;calls.length=0;await assert.rejects(bridge.createWorkspace(enabled,"Research"),/outcome unconfirmed/);assert.equal(calls.filter(c=>c[0]==="create_workspace").length,1);
+ }
+ next={...created,revision:5,selectedWorkspaceId:"2",workspaces:[s.workspaces[0],{id:"2",workspaceEpoch:"9",title:"Research"}]};await assert.rejects(bridge.selectWorkspace(created,"2"),/outcome unconfirmed/);
 });

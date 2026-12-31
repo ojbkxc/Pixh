@@ -1467,6 +1467,101 @@ mod tests {
     }
 
     #[test]
+    fn local_transcript_ids_are_host_owned_and_lost_ack_requires_readback() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(2), "One", 2)
+            .unwrap();
+        actor
+            .create_workspace(1, wid(2), epoch(1), "Two", 2)
+            .unwrap();
+        let one = transcript_scope(1, 2);
+        let two = transcript_scope(2, 1);
+        assert!(matches!(
+            actor.append_user_message_local(2, transcript_scope(1, 1), "wrong epoch"),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        assert!(matches!(
+            actor.append_user_message_local(1, one, "stale"),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.append_user_message_local(2, one, ""),
+            Err(StoreError::InvalidInput)
+        ));
+        let receipt = actor
+            .append_user_message_local(2, one, "confirmed input")
+            .unwrap();
+        assert_eq!(receipt.request_id.get(), 3);
+        assert_eq!(receipt.revision, 3);
+        assert_eq!(receipt.disposition, Disposition::Committed);
+        assert_eq!(receipt.intent, None);
+        assert!(matches!(
+            actor.record_confirmed_reply_local(3, two, receipt.request_id, "wrong workspace"),
+            Err(StoreError::InvalidInput)
+        ));
+        let answer = actor
+            .record_confirmed_reply_local(
+                3,
+                one,
+                receipt.request_id,
+                "actual confirmed native reply",
+            )
+            .unwrap();
+        assert_eq!(answer.request_id.get(), 4);
+        assert_eq!(answer.revision, 4);
+        assert_eq!(answer.intent, None);
+        assert!(matches!(
+            actor.record_confirmed_reply_local(4, one, receipt.request_id, "duplicate reply"),
+            Err(StoreError::RequestConflict)
+        ));
+        // Same single actor, real mailbox and transaction, but the caller
+        // no longer receives acknowledgement. FIFO snapshot waits behind it.
+        actor
+            .abandon_local_message_ack_for_test(4, one, "lost acknowledgement")
+            .unwrap();
+        assert_eq!(actor.snapshot().unwrap().revision, 5);
+        actor.shutdown().unwrap();
+
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        // The original revision cannot re-admit the command. No fresh retry.
+        assert!(matches!(
+            actor.append_user_message_local(4, one, "lost acknowledgement"),
+            Err(StoreError::RevisionConflict)
+        ));
+        let page = actor
+            .read_transcript(transcript_read(one, 5, 0, 10))
+            .unwrap();
+        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.entries[0].id, "3");
+        assert_eq!(page.entries[1].id, "4");
+        assert_eq!(page.entries[1].reply_to.as_deref(), Some("3"));
+        assert_eq!(page.entries[2].id, "5");
+        assert_eq!(page.entries[2].text, "lost acknowledgement");
+        assert!(
+            actor
+                .read_transcript(transcript_read(two, 5, 0, 10))
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        // A genuinely new user action can proceed, but shares the exact
+        // global allocator with the existing team queue.
+        assert_eq!(actor.queue_local(wid(2), epoch(1), 5).unwrap().revision, 6);
+        let new = actor
+            .append_user_message_local(6, two, "distinct new input")
+            .unwrap();
+        assert_eq!(new.request_id.get(), 7);
+        assert_eq!(new.revision, 7);
+        assert_eq!(new.intent, None);
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(s.head.entries, 7);
+        assert_eq!(s.head.revision, 7);
+    }
+
+    #[test]
     fn transcript_payload_tampering_refuses_reopen() {
         let scratch = Scratch::new();
         let mut s = scratch.store();
