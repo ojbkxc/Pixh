@@ -1,3 +1,4 @@
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
@@ -36,14 +37,18 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
             profile=root/"profile-v1"
             profile.mkdir(parents=True)
             (profile/"host.lock").touch()
-            with sqlite3.connect(profile/"catalog-v2.sqlite3") as conn:
+            with closing(sqlite3.connect(profile/"catalog-v2.sqlite3")) as conn, conn:
                 conn.execute("CREATE TABLE catalog_meta(singleton INTEGER,revision INTEGER,entries INTEGER)")
                 conn.execute("INSERT INTO catalog_meta VALUES(1,0,0)")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
             identity=normal.profile_identity(root)
             self.assertEqual(identity[-1],(0,0))
             self.assertEqual(normal.profile_identity(root),identity)
-            with sqlite3.connect(profile/"catalog-v2.sqlite3") as conn:
+            with closing(sqlite3.connect(profile/"catalog-v2.sqlite3")) as conn, conn:
                 conn.execute("UPDATE catalog_meta SET revision=1")
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
             self.assertNotEqual(normal.profile_identity(root),identity)
 
     def test_linux_visible_brand_is_exact(self):
