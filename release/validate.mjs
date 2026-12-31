@@ -11,7 +11,7 @@ const commitPattern = /^[a-f0-9]{40}$/;
 const targets = ["windows-x64","linux-x64","macos-x64","macos-arm64"];
 export function validateIdentity(identity) {
   if (!keys(identity, ["schemaVersion","product","repository","version","appIdentifier","executable","dataNamespace","targets","publication","artifactExtensions"]) ||
-      identity.schemaVersion !== 1 || identity.product !== "Pixh" || identity.repository !== "ojbkxc/PIXH" ||
+      identity.schemaVersion !== 1 || identity.product !== "Pixh" || identity.repository !== "ojbkxc/Pixh" ||
       identity.appIdentifier !== "com.ojbkxc.pixh" || identity.executable !== "pixh" || identity.dataNamespace !== "Pixh") fail("identity-mismatch");
   if (typeof identity.version !== "string" || !versionPattern.test(identity.version) ||
       identity.version === "0.0.0" || identity.version.split(".").some(n => Number(n) > 65535)) fail("invalid-version");

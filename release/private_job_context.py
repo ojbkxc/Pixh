@@ -12,7 +12,7 @@ import re
 import urllib.error
 import urllib.request
 
-REPOSITORY = "ojbkxc/PIXH"
+from repo_identity import REPOSITORY, REPOSITORY_ID, same_repository
 API = "https://api.github.com"
 WORKFLOW = "PIXH native build"
 WORKFLOW_PATH = ".github/workflows/native.yml"
@@ -85,11 +85,19 @@ def read_json(path, token):
     return json.loads(raw)
 
 
+def exact_job_url(value, job_id):
+    prefix = f"{API}/repos/"
+    suffix = f"/actions/jobs/{job_id}"
+    return (isinstance(value, str) and value.startswith(prefix)
+            and value.endswith(suffix)
+            and same_repository(value[len(prefix):-len(suffix)]))
+
+
 def lookup_context(env, get_json):
     """Select an exact running job in the authenticated run-attempt response."""
     require(env.get("GITHUB_ACTIONS") == "true" and env.get("CI") == "true"
             and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and env.get("GITHUB_REPOSITORY") == REPOSITORY
+            and same_repository(env.get("GITHUB_REPOSITORY"))
             and env.get("GITHUB_JOB") == "native"
             and env.get("GITHUB_WORKFLOW") == WORKFLOW
             and env.get("GITHUB_REF", "").startswith("refs/heads/release-candidate/"),
@@ -110,7 +118,9 @@ def lookup_context(env, get_json):
             "job-context-run-id")
     require(run.get("head_sha") == source and run.get("head_branch") == branch
             and isinstance(run.get("repository"), dict)
-            and run["repository"].get("full_name") == REPOSITORY,
+            and same_repository(run["repository"].get("full_name"))
+            and type(run["repository"].get("id")) is int
+            and run["repository"]["id"] == REPOSITORY_ID,
             "job-context-run-source")
     require(run.get("name") == WORKFLOW
             and isinstance(run.get("path"), str)
@@ -139,7 +149,7 @@ def lookup_context(env, get_json):
             and job.get("head_sha") == source
             and ("run_attempt" not in job or
                  (type(job["run_attempt"]) is int and str(job["run_attempt"]) == attempt))
-            and job.get("url") == f"{API}/repos/{REPOSITORY}/actions/jobs/{job['id']}",
+            and exact_job_url(job.get("url"), job["id"]),
             "job-context-job-binding")
     require(job.get("status") == "in_progress" and job.get("conclusion") is None,
             "job-context-job-status")

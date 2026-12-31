@@ -6,6 +6,7 @@ embedded executable with the exact separately compiled normal release binary.
 The workflow must first pass the dedicated native feature smoke; that smoke
 binary is not the candidate executable.
 """
+from repo_identity import same_repository
 import argparse
 import hashlib
 import json
@@ -190,7 +191,7 @@ def main():
     platform = args.platform
     host_os, arch, triple, bundle = POLICY[platform]
     source = os.environ["GITHUB_SHA"]
-    require(os.environ.get("GITHUB_REPOSITORY") == "ojbkxc/PIXH" and os.environ.get("CI") == "true", "not-pixh-ci")
+    require(same_repository(os.environ.get("GITHUB_REPOSITORY")) and os.environ.get("CI") == "true", "not-pixh-ci")
     require(os.environ.get("RUNNER_OS") == host_os and os.environ.get("RUNNER_ARCH") == arch, "runner-architecture")
     require(re.fullmatch("[0-9a-f]{40}", source) and command("git", "rev-parse", "HEAD").decode().strip() == source, "source-mismatch")
     tree = command("git", "rev-parse", "HEAD^{tree}").decode().strip()

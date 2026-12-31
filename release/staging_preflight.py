@@ -23,7 +23,7 @@ def bind_candidate(identity, receipt, artifact, *, source, tree, run_id, attempt
     Expected run/source/target are supplied from a separately trusted runner,
     never derived from the receipt. This verifies consistency, not authenticity.
     """
-    require(identity["repository"] == "ojbkxc/PIXH" and
+    require(identity["repository"] == "ojbkxc/Pixh" and
             identity["product"] == "Pixh", "staging-repository")
     require(target in identity["targets"] and
             target in identity["artifactExtensions"], "staging-target")

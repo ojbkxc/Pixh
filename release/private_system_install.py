@@ -4,6 +4,7 @@ No command-line entrypoint, upload, signature bypass, package manager dependency
 installation or production profile use. Call from trusted candidate process
 after exact byte, notice, feature-smoke and normal-launch checks.
 """
+from repo_identity import same_repository
 import os
 from pathlib import Path, PurePosixPath
 import plistlib
@@ -32,11 +33,11 @@ def guard(candidate, record, identity, platform, work, env):
     host, arch, _, _ = POLICY[platform]
     require(env.get("GITHUB_ACTIONS")=="true" and env.get("CI")=="true" and
             env.get("RUNNER_ENVIRONMENT")=="github-hosted" and
-            env.get("GITHUB_REPOSITORY")=="ojbkxc/PIXH" and
+            same_repository(env.get("GITHUB_REPOSITORY")) and
             env.get("PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL")=="1" and
             env.get("RUNNER_OS")==host and env.get("RUNNER_ARCH")==arch,
             "system-install-hosted-opt-in-required")
-    require(identity["repository"]=="ojbkxc/PIXH" and identity["product"]=="Pixh" and
+    require(identity["repository"]=="ojbkxc/Pixh" and identity["product"]=="Pixh" and
             identity["appIdentifier"]=="com.ojbkxc.pixh" and
             identity["publication"]=={"state":"disabled","updateEndpoint":None,
                                       "updaterPublicKey":None,"signingEnabled":False},

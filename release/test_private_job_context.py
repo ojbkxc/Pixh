@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 
+from repo_identity import REPOSITORY_ID
 from private_job_context import (main, lookup_context, pair_after_system_install,
                                  JobContextRefusal, REPOSITORY, API, WORKFLOW)
 from staging_preflight import NORMAL
@@ -36,7 +37,7 @@ class JobContextTests(unittest.TestCase):
         run = {"id":int(RUN), "run_attempt":int(ATTEMPT), "head_sha":SOURCE,
                "head_branch":"release-candidate/private", "name":WORKFLOW,
                "status":"in_progress", "path":".github/workflows/native.yml@release-candidate/private",
-               "repository":{"full_name":REPOSITORY},
+               "repository":{"full_name":REPOSITORY, "id":REPOSITORY_ID},
                "head_commit":{"id":SOURCE, "tree_id":TREE}}
         job = {"id":int(JOB), "run_id":int(RUN), "head_sha":SOURCE,
                "name":f"Desktop compilation ({TARGET})", "status":"in_progress",
@@ -92,6 +93,16 @@ class JobContextTests(unittest.TestCase):
             self.assertIn("reason="+reason+";",log.getvalue())
             self.assertNotIn(sentinel,log.getvalue())
             self.assertNotIn("https://",log.getvalue())
+
+    def test_case_only_rename_keeps_exact_repository_identity(self):
+        data = self.responses()
+        data[ROOT]["repository"]["full_name"] = "ojbkxc/PIXH"
+        data[ROOT+"/jobs?per_page=100"]["jobs"][0]["url"] = f"{API}/repos/ojbkxc/PIXH/actions/jobs/{JOB}"
+        old_env = dict(ENV, GITHUB_REPOSITORY="ojbkxc/PIXH")
+        self.assertEqual(lookup_context(old_env, data.__getitem__)["jobId"], JOB)
+        data[ROOT]["repository"]["id"] = REPOSITORY_ID + 1
+        with self.assertRaises(ValueError):
+            lookup_context(old_env, data.__getitem__)
 
     def test_wrong_run_or_workflow_or_tree_rejected(self):
         for key, bad in (("id",124), ("run_attempt",1), ("head_sha","c"*40),

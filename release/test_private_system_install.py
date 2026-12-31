@@ -31,7 +31,7 @@ class SystemInstallGuards(unittest.TestCase):
                      "target":"linux-x64","asset":self.asset.name,"bytes":self.asset.stat().st_size,
                      "sha256":hashlib.sha256(self.asset.read_bytes()).hexdigest()}
         self.env={"GITHUB_ACTIONS":"true","CI":"true","RUNNER_ENVIRONMENT":"github-hosted",
-                  "GITHUB_REPOSITORY":"ojbkxc/PIXH","PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL":"1",
+                  "GITHUB_REPOSITORY":"ojbkxc/Pixh","PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL":"1",
                   "RUNNER_OS":"Linux","RUNNER_ARCH":"X64","RUNNER_TEMP":str(self.root),"GITHUB_SHA":SOURCE}
         self.plan=SimpleNamespace(files={"pixh-notices/LICENSE":(1,"a"*64),
                                         "pixh-notices/rust/manifest.json":(1,"b"*64)})

@@ -1,4 +1,5 @@
 """Run only the dedicated synthetic native CI executables; never normal PIXH."""
+from repo_identity import same_repository
 import argparse
 import os
 from pathlib import Path
@@ -85,7 +86,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=MODES)
     args = parser.parse_args()
-    if os.environ.get("CI") != "true" or os.environ.get("GITHUB_REPOSITORY") != "ojbkxc/PIXH":
+    if os.environ.get("CI") != "true" or not same_repository(os.environ.get("GITHUB_REPOSITORY")):
         raise SystemExit("native smoke requires isolated PIXH CI")
     platform = os.environ["RUNNER_OS"]
     if platform not in ("Windows", "Linux", "macOS"):

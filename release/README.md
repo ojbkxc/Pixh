@@ -1,5 +1,5 @@
 # Pixh release identity
-The single version source is release/identity.json; the first selected release is v1.0.1. The public repository is ojbkxc/PIXH. Every build must derive its version, binary/product identity and release tag from this source, never another repository's version or feed. No installer, updater endpoint, public signing key or private signing configuration is enabled by this document.
+The single version source is release/identity.json; the first selected release is v1.0.1. The public repository is ojbkxc/Pixh. Every build must derive its version, binary/product identity and release tag from this source, never another repository's version or feed. No installer, updater endpoint, public signing key or private signing configuration is enabled by this document.
 
 ## Runtime identity boundary
 - Product/display name: Pixh. Native executable: pixh (pixh.exe on Windows); app/bundle ID: com.ojbkxc.pixh.

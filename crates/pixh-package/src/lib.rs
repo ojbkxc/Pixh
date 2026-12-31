@@ -40,7 +40,7 @@ struct Identity {
 fn identity() -> Result<Identity, Error> {
     let id: Identity = serde_json::from_str(IDENTITY).map_err(|_| Error::InvalidIdentity)?;
     if id.product != "Pixh"
-        || id.repository != "ojbkxc/PIXH"
+        || id.repository != "ojbkxc/Pixh"
         || id.version != env!("CARGO_PKG_VERSION")
         || parse_version(&id.version).is_none()
     {

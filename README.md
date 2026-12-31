@@ -4,7 +4,7 @@ Pixh is an independent AI agent desktop workbench for Windows, macOS, and Linux,
 
 **First release: v1.0.1 (in preparation).** Pixh is an independently authored project with a fresh source history. Third-party dependencies are pinned and attributed. The compatibility edition remains available in [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop).
 
-[Releases](https://github.com/ojbkxc/PIXH/releases) · [Architecture](docs/architecture.md) · [Website source](docs/index.html)
+[Releases](https://github.com/ojbkxc/Pixh/releases) · [Architecture](docs/architecture.md) · [Website source](docs/index.html)
 
 ---
 
@@ -12,7 +12,7 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 **首版：v1.0.1（准备中）。** Pixh 采用独立实现和全新源码历史；必要的第三方依赖固定版本并保留署名。原 [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop) 仓库继续保留兼容版。正式安装包将在真实平台验收及最终资产校验完成后发布；当前不提供虚构下载地址。
 
-[版本](https://github.com/ojbkxc/PIXH/releases) · [架构](docs/architecture.md) · [官网源码](docs/index.html)
+[版本](https://github.com/ojbkxc/Pixh/releases) · [架构](docs/architecture.md) · [官网源码](docs/index.html)
 
 对外显示名称为 **Pixh**；GitHub 仓库路径、应用标识 com.ojbkxc.pixh 与可执行文件名 pixh 保持不变。 / Pixh is the display brand; the repository path, app identifier and executable name remain stable.
 

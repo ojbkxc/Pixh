@@ -4,6 +4,7 @@ No feature/smoke mode, injected JavaScript, test IPC, signing bypass or install
 into a user's production directories. Linux and Windows use the exact extracted
 native member; macOS copies the whole readonly DMG app into private scratch.
 """
+from repo_identity import same_repository
 import os
 from contextlib import closing
 from pathlib import Path
@@ -140,7 +141,7 @@ def launch_once(native, platform, work, env, expected_title):
             proc.wait(timeout=10)
 
 def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False):
-    require(os.environ.get("GITHUB_REPOSITORY")=="ojbkxc/PIXH" and os.environ.get("CI")=="true","not-pixh-ci")
+    require(same_repository(os.environ.get("GITHUB_REPOSITORY")) and os.environ.get("CI")=="true","not-pixh-ci")
     require(file_digest(native)==expected_digest,"normal-binary-digest")
     expected_title=identity.get("product")
     require(expected_title=="Pixh","normal-product-name")
