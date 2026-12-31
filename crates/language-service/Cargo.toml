@@ -1,0 +1,20 @@
+[package]
+name = "language-service"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85.0"
+description = "Independent language-server protocol transport primitives"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[features]
+synthetic-stdio = []
+
+[[bin]]
+name = "language-service-stdio-fixture"
+path = "src/bin/language-service-stdio-fixture.rs"
+required-features = ["synthetic-stdio"]

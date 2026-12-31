@@ -49,8 +49,8 @@ jobs:
           rustc -vV | grep -Fx "host: $EXPECTED_HOST"
           git rev-parse HEAD
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-features --all-targets
       - run: cargo build --locked --workspace
   ui-state:
     name: Workbench and release identity tests
