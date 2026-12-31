@@ -19,6 +19,7 @@ use pixh_store::{
 };
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
     net::{TcpListener, TcpStream},
     path::Path,
@@ -70,6 +71,7 @@ fn fail(code: u8) {
 struct Fixture {
     stop: Arc<AtomicBool>,
     seen: Arc<AtomicUsize>,
+    first_progress: Arc<AtomicUsize>,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
 impl Fixture {
@@ -85,6 +87,8 @@ impl Fixture {
         let seen = Arc::new(AtomicUsize::new(0));
         let s = stop.clone();
         let n = seen.clone();
+        let first_progress = Arc::new(AtomicUsize::new(0));
+        let progress = first_progress.clone();
         let thread=thread::Builder::new().name("pixh-runtime-fixture".into()).spawn(move||{
             let deadline=Instant::now()+Duration::from_secs(50);
             let text=full_text();
@@ -101,12 +105,18 @@ impl Fixture {
                         Err(e)=>return Err(e),
                     }
                 };
-                if read_post(&mut socket)?!=request{return Err(refused());}
+                if index==0 {progress.store(1,Ordering::Release);}
+                let received=read_post(&mut socket)?;
+                if index==0 {progress.store(2,Ordering::Release);}
+                if received!=request{return Err(refused());}
+                if index==0 {progress.store(3,Ordering::Release);}
                 n.store(index+1,Ordering::Release);
                 if index==0 {
                     let body=format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"index":0,"delta":{"role":"assistant","content":text.as_str()},"finish_reason":"stop"}]}));
                     write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len())?;
+                    progress.store(4,Ordering::Release);
                     socket.write_all(body.as_bytes())?;
+                    progress.store(5,Ordering::Release);
                 }else{
                     // No response or fabricated remote stop. Keep this
                     // synthetic socket until the owning worker has joined.
@@ -126,6 +136,7 @@ impl Fixture {
             Self {
                 stop,
                 seen,
+                first_progress,
                 thread: Some(thread),
             },
             endpoint,
@@ -151,6 +162,10 @@ impl Drop for Fixture {
     }
 }
 fn read_post(socket: &mut TcpStream) -> io::Result<Value> {
+    // A nonblocking listener's accepted socket may inherit nonblocking mode
+    // (notably Winsock and BSD). This fixture deliberately uses synchronous
+    // bounded read_exact/write_all; normalize the accepted stream itself.
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut header = Vec::new();
@@ -199,6 +214,7 @@ struct Session {
     profile: ProfileSummary,
     first: Option<RunTicket>,
     second: Option<RunTicket>,
+    last_status_markers: Cell<[u8; 8]>,
 }
 #[derive(Clone)]
 struct RehearsalState {
@@ -263,6 +279,7 @@ impl Session {
             profile,
             first: None,
             second: None,
+            last_status_markers: Cell::new([0; 8]),
         })
     }
     fn send(&mut self, scenario: u8, expected: u64, text: &str) -> io::Result<Value> {
@@ -323,47 +340,135 @@ impl Session {
         )
     }
     fn status(&self) -> io::Result<Value> {
-        let snapshot = self.actor.snapshot().map_err(|_| refused())?;
-        let page = self
-            .actor
-            .read_transcript(TranscriptRead {
+        // Reuse the exact existing observer reads; no extra actor query,
+        // blocking wait, or observer IPC. Preserve only fixed classifications
+        // of the latest observation for failure reporting after window exit.
+        let mut markers = [0; 8];
+        let result = (|| {
+            let snapshot = match self.actor.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    markers[0] = 131;
+                    return Err(refused());
+                }
+            };
+            markers[0] = revision_marker(snapshot.revision);
+            let page = match self.actor.read_transcript(TranscriptRead {
                 scope: scope(),
                 expected_revision: snapshot.revision,
                 after_revision: 0,
                 limit: 10,
-            })
-            .map_err(|_| refused())?;
-        let read = |ticket: &RunTicket| -> io::Result<Value> {
-            let status = self
-                .actor
-                .read_model_for_user(scope(), ticket.admission.user_message, snapshot.revision)
-                .map_err(|_| refused())?
-                .ok_or_else(refused)?;
-            if status.binding.key != ticket.admission.key {
-                return Err(refused());
+            }) {
+                Ok(page) => page,
+                Err(_) => {
+                    markers[5] = 151;
+                    return Err(refused());
+                }
+            };
+            markers[5] = message_count_marker(page.entries.len());
+            markers[6] = if page.entries.first().is_some_and(|message| {
+                message.id == "3"
+                    && message.revision == 3
+                    && message.role == "user"
+                    && message.reply_to.is_none()
+                    && message.text == QUESTION_ONE
+            }) {
+                156
+            } else {
+                157
+            };
+            markers[7] = if page.entries.get(1).is_some_and(|message| {
+                message.id == "5"
+                    && message.revision == 5
+                    && message.role == "assistant"
+                    && message.reply_to.as_deref() == Some("3")
+                    && message.text == full_text()
+            }) {
+                158
+            } else {
+                159
+            };
+            if self.first.is_none() {
+                markers[1] = 137;
             }
-            let termination = match status.termination {
-                None => None,
-                Some(ModelEndReason::NotAttempted) => Some("not-attempted"),
-                Some(ModelEndReason::RemoteOutcomeUnknown) => Some("remote-outcome-unknown"),
+            let mut read = |ticket: &RunTicket, first: bool| -> io::Result<Value> {
+                let status = match self.actor.read_model_for_user(
+                    scope(),
+                    ticket.admission.user_message,
+                    snapshot.revision,
+                ) {
+                    Ok(Some(status)) => status,
+                    Ok(None) => {
+                        if first {
+                            markers[1] = 137;
+                        }
+                        return Err(refused());
+                    }
+                    Err(_) => {
+                        if first {
+                            markers[1] = 136;
+                        }
+                        return Err(refused());
+                    }
+                };
+                if status.binding.key != ticket.admission.key {
+                    if first {
+                        markers[1] = 160;
+                    }
+                    return Err(refused());
+                }
+                let (termination_marker, termination) = match status.termination {
+                    None => (143, None),
+                    Some(ModelEndReason::NotAttempted) => (144, Some("not-attempted")),
+                    Some(ModelEndReason::RemoteOutcomeUnknown) => {
+                        (145, Some("remote-outcome-unknown"))
+                    }
+                };
+                let (phase_marker, phase) = match status.run.phase {
+                    RunPhase::Queued => (138, "queued"),
+                    RunPhase::DispatchUncertain => (139, "dispatch-uncertain"),
+                    RunPhase::Running => (140, "running"),
+                    RunPhase::Stopping => (141, "stopping"),
+                    RunPhase::Closed => (142, "closed"),
+                };
+                if first {
+                    markers[1] = phase_marker;
+                    markers[2] = termination_marker;
+                    markers[3] = match status.run.result_id {
+                        None => 146,
+                        Some(id) if id.get() == 5 => 147,
+                        Some(_) => 148,
+                    };
+                    markers[4] = if status.run.cancel_requested {
+                        150
+                    } else {
+                        149
+                    };
+                }
+                Ok(
+                    json!({"runId":status.run.key.run.get().to_string(),"phase":phase,
+                    "cancelRequested":status.run.cancel_requested,
+                    "resultId":status.run.result_id.map(|id|id.get().to_string()),"termination":termination}),
+                )
             };
-            let phase = match status.run.phase {
-                RunPhase::Queued => "queued",
-                RunPhase::DispatchUncertain => "dispatch-uncertain",
-                RunPhase::Running => "running",
-                RunPhase::Stopping => "stopping",
-                RunPhase::Closed => "closed",
-            };
+            let first = self
+                .first
+                .as_ref()
+                .map(|ticket| read(ticket, true))
+                .transpose()?;
+            let second = self
+                .second
+                .as_ref()
+                .map(|ticket| read(ticket, false))
+                .transpose()?;
             Ok(
-                json!({"runId":status.run.key.run.get().to_string(),"phase":phase,"cancelRequested":status.run.cancel_requested,
-                "resultId":status.run.result_id.map(|id|id.get().to_string()),"termination":termination}),
+                json!({"revision":snapshot.revision,"runtime":snapshot.capabilities.runtime,
+                "messages":page.entries,"first":first,"second":second,
+                "posts":self.fixture.seen.load(Ordering::Acquire),"model":self.profile.model.as_str()}),
             )
-        };
-        Ok(
-            json!({"revision":snapshot.revision,"runtime":snapshot.capabilities.runtime,"messages":page.entries,
-            "first":self.first.as_ref().map(&read).transpose()?,"second":self.second.as_ref().map(read).transpose()?,
-            "posts":self.fixture.seen.load(Ordering::Acquire),"model":self.profile.model.as_str()}),
-        )
+        })();
+        self.last_status_markers.set(markers);
+        result
     }
     fn cancel(&mut self, expected: u64, run: &str) -> io::Result<Value> {
         let ticket = self.second.as_ref().ok_or_else(refused)?;
@@ -415,6 +520,22 @@ impl Session {
         }
         Ok(())
     }
+    // Failure-only readback after the actual window exit. Emit only a fixed
+    // numeric classification of owned fixture progress and durable state;
+    // no message, endpoint, request body, error string or credential.
+    fn diagnose_failed_rehearsal(&self) {
+        stage(first_progress_marker(
+            self.fixture.first_progress.load(Ordering::Acquire),
+        ));
+        stage(post_count_marker(self.fixture.seen.load(Ordering::Acquire)));
+        // No actor call here: the real watchdog/cleanup deadlines must
+        // remain untouched even when the actor is unresponsive.
+        for marker in self.last_status_markers.get() {
+            if marker != 0 {
+                stage(marker);
+            }
+        }
+    }
     fn shutdown(mut self) -> io::Result<()> {
         // Explicit actual joins, then release sole catalog/profile. Never
         // delete private root if these steps failed.
@@ -424,6 +545,42 @@ impl Session {
             .map_err(|_| refused())?
             .shutdown()
             .map_err(|_| refused())
+    }
+}
+// Exhaustive bounded marker maps, including impossible/out-of-scope bins.
+fn first_progress_marker(progress: usize) -> u8 {
+    match progress {
+        0 => 120,
+        1 => 121,
+        2 => 122,
+        3 => 123,
+        4 => 124,
+        5 => 125,
+        _ => 126,
+    }
+}
+fn post_count_marker(posts: usize) -> u8 {
+    match posts {
+        0 => 127,
+        1 => 128,
+        2 => 129,
+        _ => 130,
+    }
+}
+fn revision_marker(revision: u64) -> u8 {
+    match revision {
+        2 => 132,
+        4 => 133,
+        5 => 134,
+        _ => 135,
+    }
+}
+fn message_count_marker(count: usize) -> u8 {
+    match count {
+        0 => 152,
+        1 => 153,
+        2 => 154,
+        _ => 155,
     }
 }
 fn page_at(actor: &CatalogActor, rev: u64) -> io::Result<pixh_store::TranscriptPage> {
@@ -553,7 +710,9 @@ fn runtime_smoke_diagnostic(
     code: u8,
     failed: bool,
 ) -> Result<(), &'static str> {
-    if !allowed_main(&window) || !(100..=108).contains(&code) {
+    if !allowed_main(&window)
+        || !((100..=108).contains(&code) || (failed && (109..=112).contains(&code)))
+    {
         return Err("runtime proof refused");
     }
     if failed {
@@ -678,6 +837,9 @@ pub(crate) fn rehearse(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Even on failed observer, revoke state and attempt actual worker join,
     // not cleanup of a still-owned private path.
     let session = custody.take()?;
+    if !verified {
+        session.diagnose_failed_rehearsal();
+    }
     session.shutdown()?;
     stage(9);
     if !verified {
@@ -695,4 +857,75 @@ pub(crate) fn rehearse(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
     stage(10);
     Ok(())
+}
+
+#[cfg(test)]
+mod failure_marker_tests {
+    use super::*;
+    #[test]
+    fn private_runtime_failure_counters_are_bounded() {
+        assert_eq!(
+            (0..=5).map(first_progress_marker).collect::<Vec<_>>(),
+            [120, 121, 122, 123, 124, 125]
+        );
+        assert_eq!(first_progress_marker(usize::MAX), 126);
+        assert_eq!(
+            (0..=2).map(post_count_marker).collect::<Vec<_>>(),
+            [127, 128, 129]
+        );
+        assert_eq!(post_count_marker(usize::MAX), 130);
+        assert_eq!(revision_marker(2), 132);
+        assert_eq!(revision_marker(4), 133);
+        assert_eq!(revision_marker(5), 134);
+        assert_eq!(revision_marker(u64::MAX), 135);
+        assert_eq!(
+            (0..=2).map(message_count_marker).collect::<Vec<_>>(),
+            [152, 153, 154]
+        );
+        assert_eq!(message_count_marker(usize::MAX), 155);
+    }
+    #[test]
+    fn inherited_nonblocking_fixture_stream_accepts_one_fragmented_post() {
+        use std::net::Shutdown;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        // Force the inherited mode even on platforms where accept clears it.
+        socket.set_nonblocking(true).unwrap();
+        assert_eq!(
+            socket.peek(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let expected = json!({"model":MODEL,"messages":[{"role":"user","content":QUESTION_ONE}],"stream":true,"n":1});
+        let body = serde_json::to_vec(&expected).unwrap();
+        let header = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        // Begin with an incomplete header, then deliberately fragment the
+        // remainder and body. The receiver owns only one exact loopback POST.
+        let split = 12;
+        client.write_all(&header.as_bytes()[..split]).unwrap();
+        let writer = thread::spawn(move || -> io::Result<()> {
+            thread::sleep(Duration::from_millis(50));
+            client.write_all(&header.as_bytes()[split..])?;
+            client.write_all(&body[..1])?;
+            thread::sleep(Duration::from_millis(50));
+            client.write_all(&body[1..])?;
+            client.shutdown(Shutdown::Write)
+        });
+        let result = read_post(&mut socket);
+        writer.join().unwrap().unwrap();
+        assert_eq!(result.unwrap(), expected);
+        assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+        listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
 }

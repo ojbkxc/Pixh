@@ -71,7 +71,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.runtime-smoke-overlay.json)" cargo build --locked -p pixh-desktop --bin pixh-runtime-smoke --features native-runtime-smoke,tauri/custom-protocol
+          export TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.runtime-smoke-overlay.json)"
+          cargo test --locked -p pixh-desktop --bin pixh-runtime-smoke --features native-runtime-smoke
+          cargo build --locked -p pixh-desktop --bin pixh-runtime-smoke --features native-runtime-smoke,tauri/custom-protocol
       - name: Verify actual native runtime IPC and two fixed loopback requests
         run: python release/native_smoke_ci.py runtime
       - name: Compile distinct private team WebView binary and test fixed sequence

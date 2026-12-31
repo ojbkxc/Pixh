@@ -50,13 +50,22 @@
     check(first.userMessageId === '3' && first.runId === '1' && first.revision === 4);
     await mark(102);
     const completed = await poll(s => s.revision === 5);
-    check(completed.posts === 1 && completed.first.runId === '1' &&
+    // Failure-only markers distinguish poll timeout, fixture count, first
+    // durable result, transcript metadata and exact synthetic text without
+    // another IPC call on the successful path.
+    reached = 109;
+    check(completed.posts === 1);
+    reached = 110;
+    check(completed.first.runId === '1' &&
       completed.first.phase === 'closed' && completed.first.resultId === '5' &&
-      completed.first.termination === null && !completed.first.cancelRequested &&
-      completed.messages.length === 2 && completed.messages[0].id === '3' &&
-      completed.messages[0].role === 'user' && completed.messages[0].text === questionOne &&
+      completed.first.termination === null && !completed.first.cancelRequested);
+    reached = 111;
+    check(completed.messages.length === 2 && completed.messages[0].id === '3' &&
+      completed.messages[0].role === 'user' &&
       completed.messages[1].id === '5' && completed.messages[1].role === 'assistant' &&
-      completed.messages[1].replyTo === '3' && completed.messages[1].text === full);
+      completed.messages[1].replyTo === '3');
+    reached = 112;
+    check(completed.messages[0].text === questionOne && completed.messages[1].text === full);
     await mark(103);
     const second = await invoke('runtime_smoke_send', {scenario:2,expectedRevision:5,text:questionTwo});
     check(second.userMessageId === '6' && second.runId === '2' && second.revision === 7);

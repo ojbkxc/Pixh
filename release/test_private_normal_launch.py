@@ -178,6 +178,11 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
         network.mkdir(parents=True)
         return network/"4a29be64-e066-4e6e-a39b-a76563257b93.tmp"
 
+    def cache_snapshot(self,root):
+        cache=root/"EBWebView"/"Default"/"Cache"/"No_Vary_Search"
+        cache.mkdir(parents=True)
+        return cache/"snapshot-new.baf"
+
     def vanished(self,path,code=2):
         err=FileNotFoundError(errno.ENOENT,"synthetic vanished leaf",str(path))
         err.winerror=code
@@ -203,6 +208,85 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 self.assertEqual(attempt.call_count,2)
                 sleep.assert_called_once_with(0.2)
             self.assertFalse(root.exists())
+
+    def test_windows_cleanup_observed_snapshot_unlink_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            leaf.write_bytes(b"temporary snapshot")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                if attempt.call_count==1:
+                    leaf.unlink()
+                    err=self.vanished(leaf)
+                    onerror(os.unlink,str(leaf),(type(err),err,None))
+                    self.fail("callback must raise bounded retry marker, not swallow")
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_snapshot_parent_replaced_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            err=self.vanished(leaf)
+            displaced=leaf.parent.with_name("displaced")
+            def raced(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            def replace(_):
+                leaf.parent.rename(displaced)
+                leaf.parent.mkdir()
+                (leaf.parent/"untouched").write_bytes(b"new directory")
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=replace):
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-descendant-changed"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+            self.assertEqual((leaf.parent/"untouched").read_bytes(),b"new directory")
+            self.assertTrue(displaced.is_dir())
+
+    def test_windows_cleanup_reappeared_snapshot_not_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            err=self.vanished(leaf)
+            def raced(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.write_bytes(b"replacement")):
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-descendant-changed"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+            self.assertEqual(leaf.read_bytes(),b"replacement")
+
+    def test_windows_cleanup_other_snapshot_cache_paths_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.cache_snapshot(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            wrong_paths=(leaf.with_name("snapshot.baf"),leaf.with_suffix(".tmp"),
+                         leaf.with_name("arbitrary.baf"),leaf.parent.parent/leaf.name,
+                         root/leaf.name,
+                         root/"EBWebView"/"Other"/"Cache"/"No_Vary_Search"/leaf.name)
+            for wrong in wrong_paths:
+                with self.subTest(path=wrong.name):
+                    err=self.vanished(wrong)
+                    def raced(_,*,onerror):
+                        onerror(os.unlink,str(wrong),(type(err),err,None))
+                    with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                         patch.object(normal.time,"sleep") as sleep:
+                        with self.assertRaises(FileNotFoundError):
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        self.assertEqual(remove.call_count,1)
+                        sleep.assert_not_called()
+                    self.assertTrue(root.exists())
 
     def test_windows_cleanup_persistent_network_unlink_race_bounded(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -157,9 +157,10 @@ def cleanup_identity(root, platform):
 
 class _RetryMissingOwnedDescendant(Exception):
     """Only raised by rmtree's actual unlink error callback."""
-    def __init__(self, path, error):
+    def __init__(self, path, error, parents):
         self.path=path
         self.error=error
+        self.parents=parents
         super().__init__("profile-cleanup-owned-descendant-vanished")
 
 
@@ -176,46 +177,53 @@ def _canonical_descendant(root, path, filename):
     except ValueError:
         return None
     parts=relative.parts
-    if (len(parts)!=4 or any(p in (".","..") or ":" in p for p in parts)
-            or tuple(p.casefold() for p in parts[:3])!=("ebwebview","default","network")
-            or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
-                            parts[3].casefold()) is None):
+    if any(p in (".","..") or ":" in p for p in parts):
         return None
-    return child
+    folded=tuple(p.casefold() for p in parts)
+    # Two independently observed WebView2 transient unlink shapes only.
+    # Do not allow arbitrary cache files, SQLite databases or other temps.
+    network=(len(folded)==4 and folded[:3]==("ebwebview","default","network")
+             and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+                             folded[3]) is not None)
+    snapshot=(folded==("ebwebview","default","cache","no_vary_search","snapshot-new.baf"))
+    return child if network or snapshot else None
 
 
 def _existing_cleanup_parents(root, child, observed):
-    # Walk only existing strict descendants; a missing directory, junction,
-    # reparse point or redirected parent is never the vanished-file case.
+    # Preserve exact identities, not just existence. A replaced ordinary
+    # directory is no more trusted than a redirected/reparse parent.
     require(cleanup_identity(root,"windows-x64")==observed,"profile-cleanup-identity")
+    identities=[]
     for parent in child.parents:
         if parent==root:
-            return True
+            return tuple(identities)
         try:
-            meta=parent.lstat()
-            if (not stat.S_ISDIR(meta.st_mode) or parent.is_symlink()
-                    or getattr(meta,"st_file_attributes",0)&0x400
-                    or parent.resolve(strict=True)!=parent.absolute()):
-                return False
-        except OSError:
-            return False
-    return False
+            identity=cleanup_identity(parent,"windows-x64")
+            if not identity[0] or not identity[1] or cleanup_identity(parent,"windows-x64")!=identity:
+                return None
+            identities.append(identity)
+        except (OSError,ValueError):
+            return None
+    return None
 
 
-def _missing_owned_leaf(root, child, observed):
-    if not _existing_cleanup_parents(root,child,observed):
-        return False
+def _missing_owned_leaf(root, child, observed, expected_parents=None):
+    parents=_existing_cleanup_parents(root,child,observed)
+    if parents is None or (expected_parents is not None and parents!=expected_parents):
+        return None
     try:
         child.lstat()
-        return False  # A present file, link or replacement cannot be retried.
+        return None  # A present file, link or replacement cannot be retried.
     except FileNotFoundError as probe:
         if (probe.errno!=errno.ENOENT
                 or (os.name=="nt" and getattr(probe,"winerror",None)!=2)
                 or getattr(probe,"winerror",2)!=2):
-            return False
+            return None
     except OSError:
-        return False
-    return _existing_cleanup_parents(root,child,observed)
+        return None
+    if _existing_cleanup_parents(root,child,observed)!=parents:
+        return None
+    return parents
 
 
 def _windows_cleanup_error(root, observed, func, path, exc_info):
@@ -224,8 +232,10 @@ def _windows_cleanup_error(root, observed, func, path, exc_info):
     # only a real vanished leaf at unlink, never a missing root/parent/scan.
     if func is os.unlink and isinstance(error,FileNotFoundError) and getattr(error,"winerror",None)==2:
         child=_canonical_descendant(root,path,error.filename)
-        if child is not None and _missing_owned_leaf(root,child,observed):
-            raise _RetryMissingOwnedDescendant(child,error) from error
+        if child is not None:
+            parents=_missing_owned_leaf(root,child,observed)
+            if parents is not None:
+                raise _RetryMissingOwnedDescendant(child,error,parents) from error
     if error is None:
         raise ValueError("profile-cleanup-unavailable-error")
     raise error
@@ -240,7 +250,9 @@ def remove_owned_profile(root, platform, observed):
         if missing is not None:
             # A leaf that reappeared, acquired a redirected parent, or lost
             # an ancestor during the wait must not be silently removed.
-            require(_missing_owned_leaf(root,missing,observed),"profile-cleanup-descendant-changed")
+            child,parents=missing
+            require(_missing_owned_leaf(root,child,observed,parents) is not None,
+                    "profile-cleanup-descendant-changed")
             missing=None
         try:
             if platform=="windows-x64":
@@ -258,7 +270,7 @@ def remove_owned_profile(root, platform, observed):
             if isinstance(caught,_RetryMissingOwnedDescendant):
                 if platform!="windows-x64":
                     raise
-                missing=caught.path
+                missing=(caught.path,caught.parents)
                 error=caught.error
             else:
                 if platform!="windows-x64" or getattr(caught,"winerror",None)!=32:

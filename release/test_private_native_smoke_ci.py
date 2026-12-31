@@ -26,6 +26,24 @@ class DiagnosticTests(unittest.TestCase):
                               "PIXH_RUNTIME_SMOKE_STAGE_107", "PIXH_TEAM_CATALOG_SMOKE_STAGE_110",
                               "PIXH_SMOKE_STAGE_8"])
 
+    def test_private_runtime_first_response_diagnostic_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lines = [
+                "PIXH_RUNTIME_SMOKE_FAILURE_102",
+                *[f"PIXH_RUNTIME_SMOKE_FAILURE_{code}" for code in range(109, 113)],
+                *[f"PIXH_RUNTIME_SMOKE_STAGE_{code}" for code in range(120, 161)],
+            ]
+            (root / "stdout.log").write_bytes(
+                ("\n".join(lines) + "\n").encode() +
+                b"PIXH_RUNTIME_SMOKE_STAGE_125 raw provider payload\n"
+                b"PIXH_RUNTIME_SMOKE_STAGE_1234\n"
+                b"unapproved fixture text\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fixed_diagnostics(root)
+            self.assertEqual(out.getvalue().splitlines(), lines)
+
     def test_large_log_is_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
