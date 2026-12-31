@@ -7,7 +7,7 @@
 //! `HostError::PendingRecovery` until an operator explicitly discards them.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -530,7 +530,7 @@ fn read_verified_file(path: &Path) -> Result<Option<Vec<u8>>, HostError> {
 fn sync_dir(root: &Path) -> Result<(), HostError> {
     #[cfg(unix)]
     {
-        File::open(root)?.sync_all()?;
+        fs::File::open(root)?.sync_all()?;
     }
     #[cfg(not(unix))]
     {
