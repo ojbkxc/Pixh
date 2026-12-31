@@ -81,7 +81,7 @@
     const deadline=performance.now()+30000;
     try {
       mark(120);
-      await until(()=>document.readyState==="complete"&&document.title==="PIXH"&&visible(el("sidebar"))&&visible(el("composer"))&&
+      await until(()=>document.readyState==="complete"&&document.title==="Pixh"&&visible(el("sidebar"))&&visible(el("composer"))&&
         text("connection","原生状态已读取"),deadline);
       mark(121);
       if(!exactState(await snapshot(),1,"1",2))throw Error("initial state mismatch");

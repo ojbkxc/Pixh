@@ -24,7 +24,7 @@ def bind_candidate(identity, receipt, artifact, *, source, tree, run_id, attempt
     never derived from the receipt. This verifies consistency, not authenticity.
     """
     require(identity["repository"] == "ojbkxc/PIXH" and
-            identity["product"] == "PIXH", "staging-repository")
+            identity["product"] == "Pixh", "staging-repository")
     require(target in identity["targets"] and
             target in identity["artifactExtensions"], "staging-target")
     require(isinstance(source,str) and HEX40.fullmatch(source) and
@@ -36,7 +36,7 @@ def bind_candidate(identity, receipt, artifact, *, source, tree, run_id, attempt
             receipt.get("runAttempt") == attempt, "staging-receipt-binding")
     candidate = receipt["candidate"]
     version = identity["version"]
-    asset = f"PIXH-{version}-{target}.{identity['artifactExtensions'][target]}"
+    asset = f"Pixh-{version}-{target}.{identity['artifactExtensions'][target]}"
     require(type(candidate.get("schemaVersion")) is int and candidate["schemaVersion"] == 1 and candidate.get("version") == version and
             candidate.get("tag") == "v"+version and candidate.get("sourceCommit") == source and
             candidate.get("target") == target and candidate.get("asset") == asset,

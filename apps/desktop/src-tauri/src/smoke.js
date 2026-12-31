@@ -54,7 +54,7 @@
     const deadline=performance.now()+30000;
     try {
       mark(100);
-      await until(()=>document.readyState==="complete"&&document.title==="PIXH"&&
+      await until(()=>document.readyState==="complete"&&document.title==="Pixh"&&
         visible(document.querySelector("#sidebar"))&&visible(document.querySelector("#composer"))&&
         visible(document.querySelector("#prompt"))&&text("#connection","原生状态已读取"),deadline);
       mark(101);

@@ -25,7 +25,7 @@ class SystemInstallGuards(unittest.TestCase):
         self.root=Path(self.tmp.name).resolve()
         self.work=self.root/"fresh"
         self.work.mkdir()
-        self.asset=self.work/"PIXH-1.0.1-linux-x64.deb"
+        self.asset=self.work/"Pixh-1.0.1-linux-x64.deb"
         self.asset.write_bytes(b"synthetic bytes not a package")
         self.record={"sourceCommit":SOURCE,"version":"1.0.1","tag":"v1.0.1",
                      "target":"linux-x64","asset":self.asset.name,"bytes":self.asset.stat().st_size,
@@ -61,16 +61,16 @@ class SystemInstallGuards(unittest.TestCase):
         with self.assertRaises(ValueError): member_path(special)
         with self.assertRaises(ValueError): member_path(item("usr/bin/pixh/"))
     def good_deb(self):
-        return [item("usr/bin/pixh"),item("usr/share/applications/PIXH.desktop"),
+        return [item("usr/bin/pixh"),item("usr/share/applications/Pixh.desktop"),
                 item("usr/share/icons/hicolor/32x32/apps/pixh.png"),
-                item("usr/lib/PIXH/pixh-notices/LICENSE"),
-                item("usr/lib/PIXH/pixh-notices/rust/manifest.json"),item("./usr/lib",tarfile.DIRTYPE)]
+                item("usr/lib/Pixh/pixh-notices/LICENSE"),
+                item("usr/lib/Pixh/pixh-notices/rust/manifest.json"),item("./usr/lib",tarfile.DIRTYPE)]
     def test_deb_exact_owned_payload(self):
         files,dirs=deb_paths(self.good_deb(),self.plan)
         self.assertEqual(len(files),5)
         self.assertIn("usr/bin",dirs)
         for bad in (item("etc/passwd"),item("usr/bin/bash"),item("usr/bin/pixh"),
-                    item("usr/lib/PIXH/pixh-notices/extra.txt"),item("usr/share/foo",tarfile.DIRTYPE)):
+                    item("usr/lib/Pixh/pixh-notices/extra.txt"),item("usr/share/foo",tarfile.DIRTYPE)):
             with self.assertRaises(ValueError): deb_paths(self.good_deb()+[bad],self.plan)
         with self.assertRaises(ValueError): deb_paths(self.good_deb()[1:],self.plan)
     def test_deb_no_maintainer_scripts(self):

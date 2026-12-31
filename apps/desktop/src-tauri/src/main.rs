@@ -238,7 +238,7 @@ fn main() {
             // No default window exists before this point.
             app.manage(host);
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("PIXH")
+                .title("Pixh")
                 .inner_size(1200.0, 800.0)
                 .min_inner_size(320.0, 480.0)
                 .use_https_scheme(false)
@@ -249,7 +249,7 @@ fn main() {
         })
         .run(tauri::generate_context!());
     if result.is_err() {
-        eprintln!("PIXH could not start");
+        eprintln!("Pixh could not start");
         std::process::exit(1);
     }
 }

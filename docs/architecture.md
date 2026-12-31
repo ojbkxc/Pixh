@@ -1,4 +1,4 @@
-# PIXH initial architecture (v1.0.1 development)
+# Pixh initial architecture (v1.0.1 development)
 
 This repository has a fresh history and contains independently authored implementation, not a clone of the older desktop project.
 The compatibility edition remains in the original repository. Existing original modules may be considered for inclusion after source provenance and dependency attribution review; the old UI, runtime server, upstream source, assets and history are not imported.

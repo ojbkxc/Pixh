@@ -36,7 +36,7 @@ def guard(candidate, record, identity, platform, work, env):
             env.get("PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL")=="1" and
             env.get("RUNNER_OS")==host and env.get("RUNNER_ARCH")==arch,
             "system-install-hosted-opt-in-required")
-    require(identity["repository"]=="ojbkxc/PIXH" and identity["product"]=="PIXH" and
+    require(identity["repository"]=="ojbkxc/PIXH" and identity["product"]=="Pixh" and
             identity["appIdentifier"]=="com.ojbkxc.pixh" and
             identity["publication"]=={"state":"disabled","updateEndpoint":None,
                                       "updaterPublicKey":None,"signingEnabled":False},
@@ -48,7 +48,7 @@ def guard(candidate, record, identity, platform, work, env):
     ordinary(candidate,stat.S_ISREG)
     source=env.get("GITHUB_SHA","")
     version=identity["version"]
-    name=f"PIXH-{version}-{platform}.{identity['artifactExtensions'][platform]}"
+    name=f"Pixh-{version}-{platform}.{identity['artifactExtensions'][platform]}"
     require(re.fullmatch("[0-9a-f]{40}",source) and
             command("git","rev-parse","HEAD").decode().strip()==source and
             not command("git","status","--porcelain","--untracked-files=no") and
@@ -88,8 +88,8 @@ def member_path(item):
 
 def deb_paths(items, plan):
     """Allow source-generated application resources only; no arbitrary /usr payload."""
-    notice_files={"usr/lib/PIXH/"+p for p in plan.files}
-    exact={"usr/bin/pixh","usr/share/applications/PIXH.desktop"}|notice_files
+    notice_files={"usr/lib/Pixh/"+p for p in plan.files}
+    exact={"usr/bin/pixh","usr/share/applications/Pixh.desktop"}|notice_files
     required=exact.copy()
     files=set()
     dirs=set()
@@ -147,7 +147,7 @@ def install_deb(candidate, platform, work, identity, expected, plan):
     require(dpkg_status() is None,"deb-install-existing-package")
     files,dirs=deb_paths(stream_members(candidate,"--fsys-tarfile"),plan)
     deb_controls(stream_members(candidate,"--ctrl-tarfile"))
-    fresh(Path("/usr/lib/PIXH"))
+    fresh(Path("/usr/lib/Pixh"))
     for name in files:
         fresh(Path("/")/name)
     for name in dirs:
@@ -161,7 +161,7 @@ def install_deb(candidate, platform, work, identity, expected, plan):
         # No apt-get/fix-broken or installing dependencies; refuse a non-ready image.
         subprocess.run(["sudo","-n","dpkg","--install",str(candidate)],check=True,timeout=180)
         require(dpkg_status()==("install ok installed",version,"amd64"),"deb-install-dpkg-state")
-        result=installed_proof(Path("/usr/bin/pixh"),Path("/usr/lib/PIXH"),platform,work,identity,expected,plan)
+        result=installed_proof(Path("/usr/bin/pixh"),Path("/usr/lib/Pixh"),platform,work,identity,expected,plan)
     finally:
         status=dpkg_status()
         if status is not None:
@@ -188,11 +188,11 @@ def windows_prep():
     local=Path(command("pwsh","-NoProfile","-NonInteractive","-Command",
         "[Environment]::GetFolderPath('LocalApplicationData')").decode().strip())
     ordinary(local,stat.S_ISDIR)
-    destination=local/"PIXH"
+    destination=local/"Pixh"
     fresh(destination)
     fresh(local/"com.ojbkxc.pixh")
-    key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PIXH"
-    manufacturer=r"Software\ojbkxc\PIXH"
+    key=r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Pixh"
+    manufacturer=r"Software\ojbkxc\Pixh"
     views=(winreg.KEY_WOW64_32KEY,winreg.KEY_WOW64_64KEY)
     for root in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
         for view in views:
@@ -216,7 +216,7 @@ def windows_installed_view(destination,key,views,version):
             def value(name): return win_read(winreg.HKEY_CURRENT_USER,key,view,name)
             require(value("InstallLocation")==f'"{destination}"' and
                     value("UninstallString")==f'"{destination/"uninstall.exe"}"' and
-                    value("DisplayVersion")==version and value("DisplayName")=="PIXH" and
+                    value("DisplayVersion")==version and value("DisplayName")=="Pixh" and
                     value("MainBinaryName")=="pixh.exe","windows-install-registry-binding")
             present.append(view)
     require(present,"windows-install-registry-missing")
@@ -263,7 +263,7 @@ def install_windows(candidate, platform, work, identity, expected, plan):
 
 def install_mac(extracted_native,platform,work,identity,expected,plan):
     source=extracted_native.parent.parent.parent
-    require(source.name=="PIXH.app" and source.parent==work and
+    require(source.name=="Pixh.app" and source.parent==work and
             extracted_native==source/"Contents/MacOS/pixh","mac-install-extracted-app")
     ordinary(source,stat.S_ISDIR)
     applications=Path.home()/"Applications"
@@ -272,7 +272,7 @@ def install_mac(extracted_native,platform,work,identity,expected,plan):
         fresh(applications)
         applications.mkdir(mode=0o700)
     ordinary(applications,stat.S_ISDIR)
-    destination=applications/"PIXH.app"
+    destination=applications/"Pixh.app"
     fresh(destination)
     command("ditto",str(source),str(destination))
     meta=ordinary(destination,stat.S_ISDIR)

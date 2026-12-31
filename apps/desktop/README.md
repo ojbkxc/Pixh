@@ -1,4 +1,4 @@
-# PIXH original workbench prototype
+# Pixh original workbench prototype
 
 All files in this directory are original implementation. No upstream code, bundled images, icons, dependencies, or model responses.
 

@@ -11,8 +11,8 @@ const commitPattern = /^[a-f0-9]{40}$/;
 const targets = ["windows-x64","linux-x64","macos-x64","macos-arm64"];
 export function validateIdentity(identity) {
   if (!keys(identity, ["schemaVersion","product","repository","version","appIdentifier","executable","dataNamespace","targets","publication","artifactExtensions"]) ||
-      identity.schemaVersion !== 1 || identity.product !== "PIXH" || identity.repository !== "ojbkxc/PIXH" ||
-      identity.appIdentifier !== "com.ojbkxc.pixh" || identity.executable !== "pixh" || identity.dataNamespace !== "PIXH") fail("identity-mismatch");
+      identity.schemaVersion !== 1 || identity.product !== "Pixh" || identity.repository !== "ojbkxc/PIXH" ||
+      identity.appIdentifier !== "com.ojbkxc.pixh" || identity.executable !== "pixh" || identity.dataNamespace !== "Pixh") fail("identity-mismatch");
   if (typeof identity.version !== "string" || !versionPattern.test(identity.version) ||
       identity.version === "0.0.0" || identity.version.split(".").some(n => Number(n) > 65535)) fail("invalid-version");
   if (!Array.isArray(identity.targets) || JSON.stringify(identity.targets) !== JSON.stringify(targets)) fail("target-mismatch");
@@ -35,7 +35,7 @@ export function validateCandidate(identity, candidate, expectedCommit) {
   if (!keys(candidate, ["schemaVersion","version","tag","sourceCommit","target","asset","bytes","sha256"]) ||
       candidate.schemaVersion !== 1 || candidate.version !== release.version || candidate.tag !== release.tag ||
       candidate.sourceCommit !== expectedCommit || !release.targets.includes(candidate.target)) fail("candidate-identity-mismatch");
-  if (candidate.asset !== `PIXH-${release.version}-${candidate.target}.${identity.artifactExtensions[candidate.target]}` ||
+  if (candidate.asset !== `Pixh-${release.version}-${candidate.target}.${identity.artifactExtensions[candidate.target]}` ||
       !Number.isSafeInteger(candidate.bytes) || candidate.bytes <= 0 ||
       typeof candidate.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(candidate.sha256)) fail("invalid-candidate-asset");
   return { status:"shape-checked-not-verified", target:candidate.target, publication:"disabled" };

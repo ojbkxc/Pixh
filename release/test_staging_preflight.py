@@ -20,7 +20,7 @@ class StageTests(unittest.TestCase):
         self.root=Path(self.tmp.name)
     def fixture(self,target):
         version=IDENTITY["version"]
-        asset=f"PIXH-{version}-{target}.{IDENTITY['artifactExtensions'][target]}"
+        asset=f"Pixh-{version}-{target}.{IDENTITY['artifactExtensions'][target]}"
         path=self.root/asset
         path.write_bytes(("synthetic "+target).encode())
         receipt={

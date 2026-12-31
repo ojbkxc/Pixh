@@ -39,7 +39,7 @@ struct Identity {
 
 fn identity() -> Result<Identity, Error> {
     let id: Identity = serde_json::from_str(IDENTITY).map_err(|_| Error::InvalidIdentity)?;
-    if id.product != "PIXH"
+    if id.product != "Pixh"
         || id.repository != "ojbkxc/PIXH"
         || id.version != env!("CARGO_PKG_VERSION")
         || parse_version(&id.version).is_none()
@@ -410,7 +410,7 @@ pub fn verify_candidate_artifact(
         .artifact_extensions
         .get(expected_target)
         .ok_or(Error::WrongTarget)?;
-    if record.asset != format!("PIXH-{}-{}.{}", id.version, expected_target, extension) {
+    if record.asset != format!("Pixh-{}-{}.{}", id.version, expected_target, extension) {
         return Err(Error::InvalidPath);
     }
     if record.bytes == 0 {
@@ -452,7 +452,7 @@ mod tests {
         let mut record = json!({
             "schemaVersion":1,"version":env!("CARGO_PKG_VERSION"),
             "tag":format!("v{}",env!("CARGO_PKG_VERSION")),"sourceCommit":source,
-            "target":"windows-x64","asset":format!("PIXH-{}-windows-x64.exe",env!("CARGO_PKG_VERSION")),
+            "target":"windows-x64","asset":format!("Pixh-{}-windows-x64.exe",env!("CARGO_PKG_VERSION")),
             "bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         });
         let verify = |r: &Value, bytes: &[u8], target: &str, rev: &str| {
@@ -482,7 +482,7 @@ mod tests {
             verify(&record, b"abc", "windows-x64", &"b".repeat(40)).unwrap_err(),
             Error::WrongRelease
         );
-        record["asset"] = json!("../PIXH-1.0.1-windows-x64.exe");
+        record["asset"] = json!("../Pixh-1.0.1-windows-x64.exe");
         assert_eq!(
             verify(&record, b"abc", "windows-x64", &source).unwrap_err(),
             Error::InvalidPath

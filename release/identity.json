@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "product": "PIXH",
+  "product": "Pixh",
   "repository": "ojbkxc/PIXH",
   "version": "1.0.1",
   "appIdentifier": "com.ojbkxc.pixh",
   "executable": "pixh",
-  "dataNamespace": "PIXH",
+  "dataNamespace": "Pixh",
   "targets": [
     "windows-x64",
     "linux-x64",

@@ -126,8 +126,8 @@ def notice_dirs(plan):
 def extract_deb_notice_member(tar, item, destination, plan, seen):
     raw=item.name
     name=raw.removeprefix("./").rstrip("/")
-    prefix="usr/lib/PIXH/"
-    ancestors={"usr","usr/lib","usr/lib/PIXH"}
+    prefix="usr/lib/Pixh/"
+    ancestors={"usr","usr/lib","usr/lib/Pixh"}
     normalized=posixpath.normpath(raw.replace("\\","/")).lstrip("/")
     notice_target=(prefix+PREFIX).rstrip("/")
     normalized_folded=normalized.casefold()

@@ -156,7 +156,7 @@ def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=Fa
     mount.mkdir()
     command("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(artifact))
     try:
-        app = mount / "PIXH.app"
+        app = mount / "Pixh.app"
         contents = app / "Contents"
         with (contents / "Info.plist").open("rb") as file:
             info = plistlib.load(file)
@@ -169,7 +169,7 @@ def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=Fa
         notice_result = verify_notice_readback(contents/"Resources",notice_plan,"macos") if notice_plan is not None else None
         copied = None
         if copy_app:
-            destination = work / "PIXH.app"
+            destination = work / "Pixh.app"
             require(not destination.exists(), "private-app-destination-exists")
             command("ditto", str(app), str(destination))
             copied = destination / "Contents" / "MacOS" / "pixh"
@@ -224,7 +224,7 @@ def main():
         overlay["bundle"]["resources"] = notice_plan.resources
         if host_os == "macOS":
             # Existing product artwork is preserved; prepare the required ICNS container.
-            iconset = config_root / "PIXH.iconset"
+            iconset = config_root / "Pixh.iconset"
             iconset.mkdir()
             image = ROOT / "apps/desktop/src-tauri/icons/icon.png"
             for dimension in (16, 32, 128, 256, 512):
@@ -232,7 +232,7 @@ def main():
                     name = f"icon_{dimension}x{dimension}" + ("@2x" if scale == 2 else "") + ".png"
                     pixels = dimension * scale
                     command("sips", "-z", str(pixels), str(pixels), str(image), "--out", str(iconset / name))
-            icns = config_root / "PIXH.icns"
+            icns = config_root / "Pixh.icns"
             command("iconutil", "-c", "icns", str(iconset), "-o", str(icns))
             overlay["bundle"]["icon"] = [str(icns)]
         config = config_root / "candidate.conf.json"
@@ -248,7 +248,7 @@ def main():
     size, digest = file_digest(actual)
     with tempfile.TemporaryDirectory(prefix="pixh-candidate-", dir=os.environ["RUNNER_TEMP"]) as directory:
         work = Path(directory)
-        asset_name = f"PIXH-{ident['version']}-{platform}.{extension}"
+        asset_name = f"Pixh-{ident['version']}-{platform}.{extension}"
         candidate = work / asset_name
         shutil.copyfile(actual, candidate)
         if bundle == "deb":

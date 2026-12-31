@@ -17,7 +17,7 @@ class NoticeExtractionTests(unittest.TestCase):
             root=Path(tmp)
             payload=io.BytesIO()
             with tarfile.open(fileobj=payload,mode="w") as tar:
-                info=tarfile.TarInfo("./usr/lib/PIXH/pixh-notices/LICENSE")
+                info=tarfile.TarInfo("./usr/lib/Pixh/pixh-notices/LICENSE")
                 info.size=3
                 tar.addfile(info,io.BytesIO(b"MIT"))
             payload.seek(0)
@@ -31,14 +31,14 @@ class NoticeExtractionTests(unittest.TestCase):
                     extract_deb_notice_member(tar,item,root,plan,seen)
 
     def test_deb_unexpected_notice_link_refused(self):
-        info=tarfile.TarInfo("usr/lib/PIXH/pixh-notices/LICENSE")
+        info=tarfile.TarInfo("usr/lib/Pixh/pixh-notices/LICENSE")
         info.type=tarfile.SYMTYPE
         info.linkname="/etc/passwd"
         with self.assertRaises(ValueError):
             extract_deb_notice_member(None,info,Path("unused"),self.plan(),set())
 
     def test_deb_linked_ancestor_and_alias_refused(self):
-        for path in ("usr/lib/PIXH","././usr/lib/PIXH/pixh-notices/LICENSE","usr/lib/PIXH/a/../pixh-notices/LICENSE","/usr/lib/PIXH/pixh-notices/LICENSE"):
+        for path in ("usr/lib/Pixh","././usr/lib/Pixh/pixh-notices/LICENSE","usr/lib/Pixh/a/../pixh-notices/LICENSE","/usr/lib/Pixh/pixh-notices/LICENSE"):
             info=tarfile.TarInfo(path)
             info.type=tarfile.SYMTYPE
             info.linkname="elsewhere"

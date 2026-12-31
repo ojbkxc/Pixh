@@ -22,7 +22,7 @@ $deadline=[DateTime]::UtcNow.AddSeconds(25)
 do {
     $p=Get-Process -Id $ExpectedPid -ErrorAction Stop
     $p.Refresh()
-    if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq 'PIXH') {
+    if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq 'Pixh') {
         if (-not $p.CloseMainWindow()) { throw 'normal close refused' }
         Write-Output 'native-window-close-requested'
         exit 0
@@ -49,7 +49,7 @@ repeat {
         else { return false }
         // macOS may redact titles without Screen Recording permission. In
         // that case prove exact owner PID and visible native window bounds.
-        return (w[kCGWindowName as String] as? String).map { $0 == "PIXH" } ?? true
+        return (w[kCGWindowName as String] as? String).map { $0 == "Pixh" } ?? true
     }
     if seen, let app = NSRunningApplication(processIdentifier: pid), app.terminate() {
         print("native-window-close-requested")
@@ -104,7 +104,7 @@ def linux_close(pid):
             raw=command("xdotool","search","--onlyvisible","--pid",str(pid)).decode().splitlines()
             ids=[]
             for window in raw:
-                if window.isdigit() and command("xdotool","getwindowpid",window).decode().strip()==str(pid) and command("xdotool","getwindowname",window).decode().strip()=="PIXH":
+                if window.isdigit() and command("xdotool","getwindowpid",window).decode().strip()==str(pid) and command("xdotool","getwindowname",window).decode().strip()=="Pixh":
                     ids.append(window)
             if len(ids)==1:
                 # wmctrl uses the window manager's close request, not XDestroyWindow.
