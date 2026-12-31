@@ -1021,12 +1021,19 @@ mod tests {
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed)
                 ));
-                let mut builder = fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
+                let builder = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        let mut b = fs::DirBuilder::new();
+                        b.mode(0o700);
+                        b
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::DirBuilder::new()
+                    }
+                };
                 match builder.create(&path) {
                     Ok(()) => return Self(path),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
