@@ -1,0 +1,1477 @@
+{
+  "scope": "pinned-official-repository-original-notices-not-package-archive-or-legal-clearance",
+  "lockSha256": "50b41fcec22db416befc62658520893f6a0d9f077328a5a9529a5496209ded31",
+  "sourceArchiveInventorySha256": "4bf5bdac33693b8b6362c8ae774511c1c17e068979a046283ff26c897ec15634",
+  "licenseComplianceVerified": false,
+  "priorSupplementManifestSha256": "7f16716b92a31058d5075c8d9e1062836929f28c2f941863dec0264b262ceec5",
+  "newSourcePinsManifestSha256": "8d8dcdb69117104249ff40112ecf65f263b4aa7331928842ef4dfa9ad839c428",
+  "packages": [
+    {
+      "package": "alloc-stdlib",
+      "version": "0.3.0",
+      "archiveSha256": "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1",
+      "declaredLicense": "BSD-3-Clause",
+      "repository": "https://github.com/dropbox/rust-alloc-no-stdlib",
+      "commit": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
+      "cratePath": "alloc-stdlib",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "895614d3516f6e73dc25eeb0dde0082ea899c53d",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "alloc-stdlib/Cargo.toml",
+        "gitBlobSha1": "75d6b948bd23f05a0c2331b9aa537c301a351c0f",
+        "sha256": "13c6e8d5ec2e75ae6b66542498e049e1100e71ef25e29ccb9cb083b40d6279ea",
+        "url": "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/alloc-stdlib/Cargo.toml",
+        "metadata": {
+          "name": "alloc-stdlib",
+          "version": "0.3.0",
+          "license": "BSD-3-Clause",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "cd496ba72eb37e83a44958358d1f89a8a28cbc15",
+          "url": "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE",
+          "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
+          "bytes": 1483,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "block2",
+      "version": "0.6.2",
+      "archiveSha256": "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+      "cratePath": "crates/block2",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "d0c0ec68bb362989649471ee9952db5a7fe43edc",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/block2/Cargo.toml",
+        "gitBlobSha1": "cc3f58295a573cc74849a638fe1c129afd88bf18",
+        "sha256": "d18aec0c39956f1a29b6d157c13ec51ce53d7c2a2982c307528215f8870720ac",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/b4167b582b2f75f9a1be75495c41b765344fd03c/crates/block2/Cargo.toml",
+        "metadata": {
+          "name": "block2",
+          "version": "0.6.2",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "dispatch2",
+      "version": "0.3.1",
+      "archiveSha256": "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+      "cratePath": "crates/dispatch2",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "f5faa3fe0ff7188b494870478597adf9d0d6ffd5",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/dispatch2/Cargo.toml",
+        "gitBlobSha1": "7400adc40a9873a5fc987fa240ddd18ea281bc3c",
+        "sha256": "f6aeef4bfe348b9e65e33db2bfb079be4149f9ab0f4b0b3bf3f5d04c144545af",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/crates/dispatch2/Cargo.toml",
+        "metadata": {
+          "name": "dispatch2",
+          "version": "0.3.1",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "dlopen2",
+      "version": "0.8.2",
+      "archiveSha256": "5e2c5bd4158e66d1e215c49b837e11d62f3267b30c92f1d171c4d3105e3dc4d4",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/OpenByteDev/dlopen2",
+      "commit": "cc80e4a0a90d499b677fdf7743699b4b3a43a989",
+      "cratePath": "dlopen2",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "0dacec2b6624533a6f59ee411fc7d03840c28261",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "dlopen2/Cargo.toml",
+        "gitBlobSha1": "51ad853aeaf65e937e26acfc9a918f4936de9e83",
+        "sha256": "0153c3c729490e105d65aa883c3891323ae801aedbf24eac4edbe21de6d2efa7",
+        "url": "https://raw.githubusercontent.com/OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/dlopen2/Cargo.toml",
+        "metadata": {
+          "name": "dlopen2",
+          "version": "0.8.2",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "d38093a7a564c64ad15e459f2e0a1f86a443c8b3",
+          "url": "https://raw.githubusercontent.com/OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE",
+          "sha256": "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2",
+          "bytes": 1184,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "dlopen2_derive",
+      "version": "0.4.3",
+      "archiveSha256": "0fbbb781877580993a8707ec48672673ec7b81eeba04cfd2310bd28c08e47c8f",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/OpenByteDev/dlopen2",
+      "commit": "cc80e4a0a90d499b677fdf7743699b4b3a43a989",
+      "cratePath": "dlopen2-derive",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "0dacec2b6624533a6f59ee411fc7d03840c28261",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "dlopen2-derive/Cargo.toml",
+        "gitBlobSha1": "22219c8c7e68216021094d111925caf485331573",
+        "sha256": "8a2558abfe3b44960eaca355b1f3262b86d27760978f8a34d317d1b3daa92965",
+        "url": "https://raw.githubusercontent.com/OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/dlopen2-derive/Cargo.toml",
+        "metadata": {
+          "name": "dlopen2_derive",
+          "version": "0.4.3",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "d38093a7a564c64ad15e459f2e0a1f86a443c8b3",
+          "url": "https://raw.githubusercontent.com/OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE",
+          "sha256": "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2",
+          "bytes": 1184,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "field-offset",
+      "version": "0.3.1",
+      "archiveSha256": "d9a4b5f77aec1a80531047f3485d2ca88abd80288cc789e9fcfb2c9e455bda42",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/Diggsey/rust-field-offset",
+      "commit": "3cecce3db9f99f7eebe742fd6a76f5f623ef5dac",
+      "cratePath": null,
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "07f03022e6431d480aef276da19f81f9c60a6a36",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "Cargo.toml",
+        "gitBlobSha1": "6d6942d7d29205391084b43529b50d07768437cc",
+        "sha256": "55581bd90ac4b7a458a4ddccf5bcc393606c859549ff2f7aa0c083fe1b33c605",
+        "url": "https://raw.githubusercontent.com/Diggsey/rust-field-offset/3cecce3db9f99f7eebe742fd6a76f5f623ef5dac/Cargo.toml",
+        "metadata": {
+          "name": "field-offset",
+          "version": "0.3.1",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [],
+      "unverifiedSourceNoticePaths": [],
+      "status": "no-repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "jni",
+      "version": "0.22.5",
+      "archiveSha256": "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/jni-rs/jni-rs",
+      "commit": "f396f5a9d21583e62df38d78bb66b705167bdde3",
+      "cratePath": "crates/jni",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "f5fa1c22ae6a0bcda36695b0e878524eef7791d7",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/jni/Cargo.toml",
+        "gitBlobSha1": "7a7b4b517d7156f831f6dcf824cff091ad20be0b",
+        "sha256": "156017793077baafc1ad2b78a5c6192a775ee20687a4f670f292417e15034c23",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/crates/jni/Cargo.toml",
+        "metadata": {
+          "name": "jni",
+          "version": "0.22.5",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+          "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "bytes": 10847,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "74323882c4eeb6ce9f75f1f3269d212038f394d2",
+          "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT",
+          "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
+          "bytes": 1104,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "jni-macros",
+      "version": "0.22.5",
+      "archiveSha256": "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/jni-rs/jni-rs",
+      "commit": "f396f5a9d21583e62df38d78bb66b705167bdde3",
+      "cratePath": "crates/jni-macros",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "f5fa1c22ae6a0bcda36695b0e878524eef7791d7",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/jni-macros/Cargo.toml",
+        "gitBlobSha1": "95ce3aa4fb8ac4194e0651efae809e250cd10fb3",
+        "sha256": "326078676ba2bb3f3aed933dd7e21e41c5d8d96f8424850ecf56b2ea879a4887",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/crates/jni-macros/Cargo.toml",
+        "metadata": {
+          "name": "jni-macros",
+          "version": "0.22.5",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+          "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "bytes": 10847,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "74323882c4eeb6ce9f75f1f3269d212038f394d2",
+          "url": "https://raw.githubusercontent.com/jni-rs/jni-rs/f396f5a9d21583e62df38d78bb66b705167bdde3/LICENSE-MIT",
+          "sha256": "fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960",
+          "bytes": 1104,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "jni-sys-macros",
+      "version": "0.4.1",
+      "archiveSha256": "38c0b942f458fe50cdac086d2f946512305e5631e720728f2a61aabcd47a6264",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/jni-rs/jni-sys",
+      "commit": "64d77b7a5f119d7b55b4e2c169a4668067ff59e6",
+      "cratePath": "jni-sys-macros",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "7e4d915dab45f01f392e7bf4dd71c6caab31c672",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "jni-sys-macros/Cargo.toml",
+        "gitBlobSha1": "66b0a800f19b3d6923bff335b45e4aad0141be11",
+        "sha256": "6501ef93eff9b37ab65ec846bd06992d79cc28d8ef1f02f13b0488ff441ed90a",
+        "url": "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/jni-sys-macros/Cargo.toml",
+        "metadata": {
+          "name": "jni-sys-macros",
+          "version": "0.4.1",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "8f71f43fee3f78649d238238cbde51e6d7055c82",
+          "url": "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-APACHE",
+          "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08",
+          "bytes": 11358,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "2008402b8a1299cf118ea38e02116bfcc72e53c3",
+          "url": "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-MIT",
+          "sha256": "1d85bd754b04ceec93e98e890edd1fa3c6a22e81bcb32135806beeccefa51cd1",
+          "bytes": 1071,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "libappindicator-sys",
+      "version": "0.9.0",
+      "archiveSha256": "6e9ec52138abedcc58dc17a7c6c0c00a2bdb4f3427c7f63fa97fd0d859155caf",
+      "declaredLicense": "Apache-2.0 OR MIT",
+      "repository": null,
+      "commit": "eafd1e3682a1247f595410266091e9684021cb6f",
+      "cratePath": "sys",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "status": "repository-pin-missing",
+      "repositoryNotices": [],
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "ndk",
+      "version": "0.9.0",
+      "archiveSha256": "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-mobile/ndk",
+      "commit": "49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25",
+      "cratePath": "ndk",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "a1763599517b663cdb8df23b1515acc3acc6025a",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "ndk/Cargo.toml",
+        "gitBlobSha1": "553c13555bb61cad82acd27564c3e1be02a21753",
+        "sha256": "2fef16f26085f508a2404e52d4ed9dc54dbc915cf89c2868f25fb49a2e940e2a",
+        "url": "https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/ndk/Cargo.toml",
+        "metadata": {
+          "name": "ndk",
+          "version": "0.9.0",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+          "url": "https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "bytes": 11357,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "9cf106272ac3b56b0c4c80218e8fc10a664ca5f4",
+          "url": "https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/LICENSE-MIT",
+          "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+          "bytes": 1036,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "ndk-context",
+      "version": "0.1.1",
+      "archiveSha256": "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-windowing/android-ndk-rs",
+      "commit": "10f2ba388fca20f7349996ebae26ccda7a6fda5c",
+      "cratePath": "ndk-context",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "c115b340b4ee428a2fc07e3c5d126b5eab86e44d",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "ndk-context/Cargo.toml",
+        "gitBlobSha1": "79d1c3078ef9514c236d5ebf16971a352d9c7335",
+        "sha256": "762e72071e7cdb369e564ddb2e11b2e489ec80ddfbd422bba774fae5818cf5c7",
+        "url": "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/10f2ba388fca20f7349996ebae26ccda7a6fda5c/ndk-context/Cargo.toml",
+        "metadata": {
+          "name": "ndk-context",
+          "version": "0.1.1",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+          "url": "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "bytes": 11357,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "9cf106272ac3b56b0c4c80218e8fc10a664ca5f4",
+          "url": "https://raw.githubusercontent.com/rust-windowing/android-ndk-rs/10f2ba388fca20f7349996ebae26ccda7a6fda5c/LICENSE-MIT",
+          "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+          "bytes": 1036,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "ndk-sys",
+      "version": "0.6.0+11769913",
+      "archiveSha256": "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-mobile/ndk",
+      "commit": "49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25",
+      "cratePath": "ndk-sys",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "a1763599517b663cdb8df23b1515acc3acc6025a",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "ndk-sys/Cargo.toml",
+        "gitBlobSha1": "40e6344383603aa21d51bed4dbd13897e02efe61",
+        "sha256": "c860c6b92e9c7fb701d0ab8ba09b2ec6f35c78a3c609fcc32e73581b3e230eb1",
+        "url": "https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/ndk-sys/Cargo.toml",
+        "metadata": {
+          "name": "ndk-sys",
+          "version": "0.6.0+11769913",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+          "url": "https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "bytes": 11357,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "9cf106272ac3b56b0c4c80218e8fc10a664ca5f4",
+          "url": "https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/LICENSE-MIT",
+          "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+          "bytes": 1036,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2",
+      "version": "0.6.5",
+      "archiveSha256": "08849bbd4767dfae9457696856ae1c84fe4e0281bbe4a7abff2d0e06fb7981f8",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+      "cratePath": "crates/objc2",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "6725a1f1378a8c0a7394d3c24bbb059e5c3e5765",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/objc2/Cargo.toml",
+        "gitBlobSha1": "d6ea622d9c0067f40ca92e54d5db5b0f51f05ce7",
+        "sha256": "4a1e1561612efc4a8aea4dd574c781f6215fa5416696425227558fc782353cba",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/crates/objc2/Cargo.toml",
+        "metadata": {
+          "name": "objc2",
+          "version": "0.6.5",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-app-kit",
+      "version": "0.3.2",
+      "archiveSha256": "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-app-kit",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-app-kit/Cargo.toml",
+        "gitBlobSha1": "04bdb6c20dcec3392a64f8595edb7f93e8d2837e",
+        "sha256": "a15eb82815ce282d59a2f5be179556695ce678790129c30e1d86567c1e2c684e",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-app-kit/Cargo.toml",
+        "metadata": {
+          "name": "objc2-app-kit",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-cloud-kit",
+      "version": "0.3.2",
+      "archiveSha256": "73ad74d880bb43877038da939b7427bba67e9dd42004a18b809ba7d87cee241c",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-cloud-kit",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-cloud-kit/Cargo.toml",
+        "gitBlobSha1": "3050a2cce3d8a877ede29a6528457f7157285546",
+        "sha256": "f69323687923479e1e6c37b2020ffc2c5e2be5535c60007746d54e5962090d43",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-cloud-kit/Cargo.toml",
+        "metadata": {
+          "name": "objc2-cloud-kit",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-core-data",
+      "version": "0.3.2",
+      "archiveSha256": "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-core-data",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-core-data/Cargo.toml",
+        "gitBlobSha1": "5339dcdb3fea8eb2d540ddae2bbc8a2690a87ee5",
+        "sha256": "64ddcb77e8e099866d45311e0d6b9a40e7e93bd07f741039e6edef3d1bd86b2f",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-data/Cargo.toml",
+        "metadata": {
+          "name": "objc2-core-data",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-core-foundation",
+      "version": "0.3.2",
+      "archiveSha256": "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-core-foundation",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-core-foundation/Cargo.toml",
+        "gitBlobSha1": "f235f792d5a173d2eec988d3860b275586bc512a",
+        "sha256": "44cd6a4440c3ea1ba85df240ab9b9e7a95da3a5873ce623ac426ac5acfbe507f",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-foundation/Cargo.toml",
+        "metadata": {
+          "name": "objc2-core-foundation",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-core-graphics",
+      "version": "0.3.2",
+      "archiveSha256": "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-core-graphics",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-core-graphics/Cargo.toml",
+        "gitBlobSha1": "7383b6d2ee946101e93508ab57da77b9a2595427",
+        "sha256": "8156455095991b7501f4fa30bdf29c5a541a41e3c479558e757932b07d0b16d1",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-graphics/Cargo.toml",
+        "metadata": {
+          "name": "objc2-core-graphics",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-core-image",
+      "version": "0.3.2",
+      "archiveSha256": "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-core-image",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-core-image/Cargo.toml",
+        "gitBlobSha1": "f49f6045df2419758e1ff6bdddeaa4b13d0d3f63",
+        "sha256": "9b80ba6d2f783dd4ae6cc1c3f6c18bcc5fe8d460dbd0f7d28c1ba802ed090241",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-image/Cargo.toml",
+        "metadata": {
+          "name": "objc2-core-image",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-core-location",
+      "version": "0.3.2",
+      "archiveSha256": "ca347214e24bc973fc025fd0d36ebb179ff30536ed1f80252706db19ee452009",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-core-location",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-core-location/Cargo.toml",
+        "gitBlobSha1": "62ab78962816aeeeee8d8729846516c3330858f7",
+        "sha256": "7d8b256ebbaf23b094a02dbb1287eabac78e29c334d434529723ceadf5814002",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-location/Cargo.toml",
+        "metadata": {
+          "name": "objc2-core-location",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-core-text",
+      "version": "0.3.2",
+      "archiveSha256": "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-core-text",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-core-text/Cargo.toml",
+        "gitBlobSha1": "47344d5232daeaa7eba1f1147126e9ca93443fc3",
+        "sha256": "03598c2d46443f2cff2d4898c72d78b8be884768ef946f42515babe773faf021",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-core-text/Cargo.toml",
+        "metadata": {
+          "name": "objc2-core-text",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-encode",
+      "version": "4.1.0",
+      "archiveSha256": "ef25abbcd74fb2609453eb695bd2f860d389e457f67dc17cafc8b8cbc89d0c33",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+      "cratePath": "crates/objc2-encode",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "83c3be1498e17f9ac4ec91f786dd1c1615a9acfe",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/objc2-encode/Cargo.toml",
+        "gitBlobSha1": "23b775fc8c647005b853e1aa48c5452d776a2cde",
+        "sha256": "12972b1faf213492f9e78226f23642c461284b739f7be5437d9401465a2869a6",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/crates/objc2-encode/Cargo.toml",
+        "metadata": {
+          "name": "objc2-encode",
+          "version": "4.1.0",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-exception-helper",
+      "version": "0.1.1",
+      "archiveSha256": "c7a1c5fbb72d7735b076bb47b578523aedc40f3c439bea6dfd595c089d79d98a",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+      "cratePath": "crates/objc2-exception-helper",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "83c3be1498e17f9ac4ec91f786dd1c1615a9acfe",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/objc2-exception-helper/Cargo.toml",
+        "gitBlobSha1": "d4251242d9b0f04711df0fe9f5a29279fdfc55c3",
+        "sha256": "b8bf2ffec7fd293d53a316893362ca12e06c3f1fef1fa2d476161e256214ee6e",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/crates/objc2-exception-helper/Cargo.toml",
+        "metadata": {
+          "name": "objc2-exception-helper",
+          "version": "0.1.1",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-io-surface",
+      "version": "0.3.2",
+      "archiveSha256": "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-io-surface",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-io-surface/Cargo.toml",
+        "gitBlobSha1": "e221babac366df58e6c3f53088aec1eb6ff110a3",
+        "sha256": "80c0f7bac2add855807e6abadbc220473b982041b99339bacf17e2885b3752c9",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-io-surface/Cargo.toml",
+        "metadata": {
+          "name": "objc2-io-surface",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-quartz-core",
+      "version": "0.3.2",
+      "archiveSha256": "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-quartz-core",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-quartz-core/Cargo.toml",
+        "gitBlobSha1": "b00cdfe2806d5ff8c2e4975544ee7da37747c869",
+        "sha256": "ca303efdd2bcb7958d3e0a08f9b7adb327a2942d0730cda5991365c48016f4d4",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-quartz-core/Cargo.toml",
+        "metadata": {
+          "name": "objc2-quartz-core",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-ui-kit",
+      "version": "0.3.2",
+      "archiveSha256": "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-ui-kit",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-ui-kit/Cargo.toml",
+        "gitBlobSha1": "a6551788374a9e98cb23df1b9b9f7862d49ff4a3",
+        "sha256": "e775983c6d4a0e049038a52f5f94850336ae3060a03e3a1245e4583e298ea6f1",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-ui-kit/Cargo.toml",
+        "metadata": {
+          "name": "objc2-ui-kit",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-user-notifications",
+      "version": "0.3.2",
+      "archiveSha256": "9df9128cbbfef73cda168416ccf7f837b62737d748333bfe9ab71c245d76613e",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-user-notifications",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-user-notifications/Cargo.toml",
+        "gitBlobSha1": "2b511a77a5a411ed2bb57ffbad60f27c893aad7f",
+        "sha256": "f389b8f73362305f31fbc4583b6048818f5d7abfe18f884d1058532d5396e3a0",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-user-notifications/Cargo.toml",
+        "metadata": {
+          "name": "objc2-user-notifications",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "objc2-web-kit",
+      "version": "0.3.2",
+      "archiveSha256": "b2e5aaab980c433cf470df9d7af96a7b46a9d892d521a2cbbb2f8a4c16751e7f",
+      "declaredLicense": "Zlib OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/madsmtm/objc2",
+      "commit": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "cratePath": "framework-crates/objc2-web-kit",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "710642442d33002a98d95957801b30551b4edf82",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "framework-crates/objc2-web-kit/Cargo.toml",
+        "gitBlobSha1": "0ee32743174573a9b8e9f8365dd296f46c0d2ed3",
+        "sha256": "c18d575811ed67608266557f3c5b673b2430accb55c86c6547a833000dd78a40",
+        "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/framework-crates/objc2-web-kit/Cargo.toml",
+        "metadata": {
+          "name": "objc2-web-kit",
+          "version": "0.3.2",
+          "license": "Zlib OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE.md",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "540ae4c81adb5f64a9f61e222b688880da24300e",
+          "url": "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+          "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54",
+          "bytes": 1339,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "rustls-platform-verifier-android",
+      "version": "0.2.0",
+      "archiveSha256": "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f",
+      "declaredLicense": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rustls/rustls-platform-verifier",
+      "commit": "252e25161a91af476cbea620e29d277592d27ec7",
+      "cratePath": "android-release-support",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "d4ab06432d73562d1b64c2698d4739bda31af0ec",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "android-release-support/Cargo.toml",
+        "gitBlobSha1": "601611b15bd3170b9f70f3ff42eb7f0a67f3345f",
+        "sha256": "e78f460d378e8fbf3cb90e96a249c8d23cd7cfc97e83cd7b95d979472de4adad",
+        "url": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/android-release-support/Cargo.toml",
+        "metadata": {
+          "name": "rustls-platform-verifier-android",
+          "version": "0.2.0",
+          "license": "MIT OR Apache-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+          "url": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-APACHE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "bytes": 11357,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "9964122648c6348a3c8e61d6d46a87d5942d036c",
+          "url": "https://raw.githubusercontent.com/rustls/rustls-platform-verifier/252e25161a91af476cbea620e29d277592d27ec7/LICENSE-MIT",
+          "sha256": "1c7cf76689c837a68ed8d704994e52a0f2940c087958f860d17f3186afbdcc0c",
+          "bytes": 1066,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [
+        {
+          "path": "android-release-support/LICENSE-APACHE",
+          "status": "unverified-source-notice"
+        },
+        {
+          "path": "android-release-support/LICENSE-MIT",
+          "status": "unverified-source-notice"
+        }
+      ],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "selectors",
+      "version": "0.38.0",
+      "archiveSha256": "8adfa1c298912827b8a28b223b3b874357397ae706e6190acd9bf28cee99114d",
+      "declaredLicense": "MPL-2.0",
+      "repository": "https://github.com/servo/stylo",
+      "commit": "572ecba2d1600e7c3d490586692a209faf703baa",
+      "cratePath": "selectors",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "f2fdcc0ee347ce28a12060fb8b07ef7ea403d7ed",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "selectors/Cargo.toml",
+        "gitBlobSha1": "de27b2e60e22ba384db4b4a5abaa2a96f5779274",
+        "sha256": "26a19ba53c3dfff3f572e04f72ed224dca7b03a76a8e0593fc48b458ec6ab535",
+        "url": "https://raw.githubusercontent.com/servo/stylo/572ecba2d1600e7c3d490586692a209faf703baa/selectors/Cargo.toml",
+        "metadata": {
+          "name": "selectors",
+          "version": "0.38.0",
+          "license": "MPL-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [],
+      "unverifiedSourceNoticePaths": [],
+      "status": "no-repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "selectors",
+      "version": "0.41.0",
+      "archiveSha256": "8322aebea94a6cc288ff884e8a49bdbceef60206c400c6c46d22e62fc4fd91a6",
+      "declaredLicense": "MPL-2.0",
+      "repository": "https://github.com/servo/stylo",
+      "commit": "34d25f741765a0bdb894f8271852e633299352d8",
+      "cratePath": "selectors",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "764ddf7e5203417565c3dc42c7787abb6896c1b1",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "selectors/Cargo.toml",
+        "gitBlobSha1": "161740876e35075ca4c58fb2ba27004d6a8e6ef0",
+        "sha256": "83a81d4b9309f7a2eefa9e2309c30d131b18e2d6737a2057bcb1583f2a465fb3",
+        "url": "https://raw.githubusercontent.com/servo/stylo/34d25f741765a0bdb894f8271852e633299352d8/selectors/Cargo.toml",
+        "metadata": {
+          "name": "selectors",
+          "version": "0.41.0",
+          "license": "MPL-2.0",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [],
+      "unverifiedSourceNoticePaths": [],
+      "status": "no-repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "wasip2",
+      "version": "1.0.1+wasi-0.2.4",
+      "archiveSha256": "0562428422c63773dad2c345a1882263bbf4d65cf3f42e90921f787ef5ad58e7",
+      "declaredLicense": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "repository": "https://github.com/bytecodealliance/wasi-rs",
+      "commit": "3da562c06214feafc14d37bf290671636caa6718",
+      "cratePath": "crates/wasip2",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "6266efef57ab7ef224f9b38e7c0f059c36705643",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/wasip2/Cargo.toml",
+        "gitBlobSha1": "52340d61e341264ced3104c3ba8fcdbcda5dd428",
+        "sha256": "064c751923c59463e2587ee85890cac5eca5059714087d62a95151df23e2bdf6",
+        "url": "https://raw.githubusercontent.com/bytecodealliance/wasi-rs/3da562c06214feafc14d37bf290671636caa6718/crates/wasip2/Cargo.toml",
+        "metadata": {
+          "name": "wasip2",
+          "version": "1.0.1+wasi-0.2.4",
+          "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE-APACHE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+          "url": "https://raw.githubusercontent.com/bytecodealliance/wasi-rs/3da562c06214feafc14d37bf290671636caa6718/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+          "bytes": 10847,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465",
+          "url": "https://raw.githubusercontent.com/bytecodealliance/wasi-rs/3da562c06214feafc14d37bf290671636caa6718/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+          "bytes": 12243,
+          "storage": "archive-inventory-text"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "31aa79387f27e730e33d871925e152e35e428031",
+          "url": "https://raw.githubusercontent.com/bytecodealliance/wasi-rs/3da562c06214feafc14d37bf290671636caa6718/LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+          "bytes": 1023,
+          "storage": "archive-inventory-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "webview2-com",
+      "version": "0.39.1",
+      "archiveSha256": "3f89fca7a704cee10dcb3654c1dbb8941d1783132f1917358af75bec37a7d7e6",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/wravery/webview2-rs",
+      "commit": "edc2caf886175ccaebe86078c9cfe1ae2a187328",
+      "cratePath": "crates/webview2-com",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "393c305921514223def5043dfcf88a7dc023ff2d",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/webview2-com/Cargo.toml",
+        "gitBlobSha1": "f9e5a07782a4f62c3250112b58c31bfc66110662",
+        "sha256": "bee8a11a0f7c152ff835ea5ca64bcb5558e8a6079be56eccc4086dddb383288c",
+        "url": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/crates/webview2-com/Cargo.toml",
+        "metadata": {
+          "name": "webview2-com",
+          "version": "0.39.1",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "de9a7e660e173136b351982a34f715af424ff812",
+          "url": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE",
+          "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+          "bytes": 1067,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "webview2-com-macros",
+      "version": "0.8.1",
+      "archiveSha256": "67a921c1b6914c367b2b823cd4cde6f96beec77d30a939c8199bb377cf9b9b54",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/wravery/webview2-rs",
+      "commit": "dffa41a8a46d3f5565eefbff2de57d38d399f158",
+      "cratePath": "crates/callback-macros",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "b5c681de95add5dfc1ea93b79174b669761e86c7",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/callback-macros/Cargo.toml",
+        "gitBlobSha1": "6fddda2393e35884555b9eed20c2e82e22b520e0",
+        "sha256": "a615e325d5acebc64f6553724028cd5e3639397e534cef107f172540cb78d0fd",
+        "url": "https://raw.githubusercontent.com/wravery/webview2-rs/dffa41a8a46d3f5565eefbff2de57d38d399f158/crates/callback-macros/Cargo.toml",
+        "metadata": {
+          "name": "webview2-com-macros",
+          "version": "0.8.1",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "de9a7e660e173136b351982a34f715af424ff812",
+          "url": "https://raw.githubusercontent.com/wravery/webview2-rs/dffa41a8a46d3f5565eefbff2de57d38d399f158/LICENSE",
+          "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+          "bytes": 1067,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "webview2-com-sys",
+      "version": "0.39.1",
+      "archiveSha256": "b3a07132775117d6065853d9d1178157b8c90e228de47129d6bce2c7edebedfb",
+      "declaredLicense": "MIT",
+      "repository": "https://github.com/wravery/webview2-rs",
+      "commit": "edc2caf886175ccaebe86078c9cfe1ae2a187328",
+      "cratePath": "crates/bindings",
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "gitTreeSha1": "393c305921514223def5043dfcf88a7dc023ff2d",
+      "sourcePackageIdentity": "matched-source-name-version-license",
+      "sourceManifest": {
+        "path": "crates/bindings/Cargo.toml",
+        "gitBlobSha1": "f229a893528a12d9c034f6f3a82582e6f1617848",
+        "sha256": "00229c125c597e4f0ddb9e598738ee5b38a9086fd59eea6d2577cdda5f8e5875",
+        "url": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/crates/bindings/Cargo.toml",
+        "metadata": {
+          "name": "webview2-com-sys",
+          "version": "0.39.1",
+          "license": "MIT",
+          "license-file": null
+        }
+      },
+      "repositoryNotices": [
+        {
+          "path": "LICENSE",
+          "scope": "ancestor-repository",
+          "gitBlobSha1": "de9a7e660e173136b351982a34f715af424ff812",
+          "url": "https://raw.githubusercontent.com/wravery/webview2-rs/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE",
+          "sha256": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73",
+          "bytes": 1067,
+          "storage": "supplement-text"
+        }
+      ],
+      "unverifiedSourceNoticePaths": [],
+      "status": "repository-original-notice-observed",
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "winapi-i686-pc-windows-gnu",
+      "version": "0.4.0",
+      "archiveSha256": "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6",
+      "declaredLicense": "MIT/Apache-2.0",
+      "repository": "https://github.com/retep998/winapi-rs",
+      "commit": null,
+      "cratePath": null,
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "status": "repository-pin-missing",
+      "repositoryNotices": [],
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    },
+    {
+      "package": "winapi-x86_64-pc-windows-gnu",
+      "version": "0.4.0",
+      "archiveSha256": "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f",
+      "declaredLicense": "MIT/Apache-2.0",
+      "repository": "https://github.com/retep998/winapi-rs",
+      "commit": null,
+      "cratePath": null,
+      "provenanceStatus": "archive-original-notice-unobserved",
+      "status": "repository-pin-missing",
+      "repositoryNotices": [],
+      "packageArchiveNoticeAbsent": true,
+      "licenseComplianceVerified": false
+    }
+  ]
+}

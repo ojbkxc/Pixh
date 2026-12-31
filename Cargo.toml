@@ -23,3 +23,7 @@ license = "MIT"
 serde = "=1.0.230"
 serde_json = "=1.0.157"
 sha2 = "=0.10.9"
+reqwest = { version = "=0.13.6", default-features = false }
+rustls = { version = "=0.23.49", default-features = false }
+webpki-roots = "=1.0.12"
+tokio = "=1.55.1"

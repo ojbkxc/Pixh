@@ -8,3 +8,7 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+webpki-roots.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

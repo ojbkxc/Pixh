@@ -551,3 +551,5 @@ mod tests {
         assert_eq!(d.eof(), Err(DecodeError::Closed));
     }
 }
+
+pub mod transport;

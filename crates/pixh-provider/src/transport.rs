@@ -1,0 +1,685 @@
+//! Shared async HTTP transport for Chat Completions SSE.
+//! No retry/failover, redirect, automatic proxy or credential logging. Only
+//! admitted HTTPS endpoints (or explicit literal loopback HTTP) may receive
+//! a request. The caller owns endpoint authorization and credential custody.
+use crate::{DecodeError, Decoder, Event};
+use reqwest::{Client, Url, header};
+use serde_json::Value;
+use std::{future::Future, io, net::IpAddr, time::Duration};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep_until},
+};
+
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WALL_TIME: Duration = Duration::from_secs(900);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    pub connect: Duration,
+    /// Maximum wait for response headers or next body chunk.
+    pub idle: Duration,
+    pub overall: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            idle: Duration::from_secs(60),
+            overall: Duration::from_secs(300),
+        }
+    }
+}
+
+impl Timeouts {
+    fn valid(self) -> bool {
+        !self.connect.is_zero()
+            && self.connect <= self.idle
+            && self.idle <= self.overall
+            && self.overall <= MAX_WALL_TIME
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    NotAttempted,
+    /// A POST was admitted to the HTTP client. It may have reached the service
+    /// even if no response arrived. Never automatically retry on this basis.
+    MayHaveReachedProvider,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    InvalidConfiguration,
+    InvalidEndpoint,
+    InvalidRequest,
+    InvalidCredential,
+    ClientInitialization,
+    Cancelled,
+    ConnectTimeout,
+    IdleTimeout,
+    OverallTimeout,
+    Transport,
+    HttpStatus(u16),
+    InvalidContentType,
+    ResponseTooLarge,
+    Decode(DecodeError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub delivery: Delivery,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?} ({:?})", self.kind, self.delivery)
+    }
+}
+impl std::error::Error for Failure {}
+
+impl Failure {
+    fn before(kind: FailureKind) -> Self {
+        Self {
+            kind,
+            delivery: Delivery::NotAttempted,
+        }
+    }
+    fn after(kind: FailureKind) -> Self {
+        Self {
+            kind,
+            delivery: Delivery::MayHaveReachedProvider,
+        }
+    }
+}
+
+/// No Debug implementation: a supplied endpoint can contain private data.
+pub struct Endpoint(Url);
+impl Endpoint {
+    pub fn https(url: &str) -> Result<Self, Failure> {
+        Self::parse(url, false)
+    }
+
+    /// Explicit local-only transport. DNS names such as localhost are refused:
+    /// the URL must contain a literal IPv4 or IPv6 loopback address.
+    pub fn loopback_http(url: &str) -> Result<Self, Failure> {
+        Self::parse(url, true)
+    }
+
+    fn parse(input: &str, local: bool) -> Result<Self, Failure> {
+        let invalid = || Failure::before(FailureKind::InvalidEndpoint);
+        if input.len() > 4096 {
+            return Err(invalid());
+        }
+        let url = Url::parse(input).map_err(|_| invalid())?;
+        let host = url.host_str().ok_or_else(invalid)?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || host.is_empty()
+        {
+            return Err(invalid());
+        }
+        let accepted = if local {
+            url.scheme() == "http"
+                && host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        } else {
+            url.scheme() == "https"
+        };
+        if !accepted {
+            return Err(invalid());
+        }
+        Ok(Self(url))
+    }
+}
+
+/// Explicit reusable cancellation signal for one logical request. A caller
+/// should create a fresh signal for every independently authorized request.
+#[derive(Clone)]
+pub struct Cancellation(watch::Sender<bool>);
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
+impl Cancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+}
+
+struct Limited(Vec<u8>);
+impl io::Write for Limited {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > MAX_REQUEST_BYTES.saturating_sub(self.0.len()) {
+            return Err(io::Error::other("request limit"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn request_bytes(request: &Value) -> Result<Vec<u8>, Failure> {
+    if !request.is_object() || request.get("stream").and_then(Value::as_bool) != Some(true) {
+        return Err(Failure::before(FailureKind::InvalidRequest));
+    }
+    let mut body = Limited(Vec::new());
+    serde_json::to_writer(&mut body, request)
+        .map_err(|_| Failure::before(FailureKind::InvalidRequest))?;
+    Ok(body.0)
+}
+
+fn auth_header(key: Option<&str>) -> Result<Option<header::HeaderValue>, Failure> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    if key.is_empty() || key.len() > 8192 || key.bytes().any(|b| !matches!(b, 33..=126)) {
+        return Err(Failure::before(FailureKind::InvalidCredential));
+    }
+    let mut value = header::HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| Failure::before(FailureKind::InvalidCredential))?;
+    value.set_sensitive(true);
+    Ok(Some(value))
+}
+
+/// The client pools connections; there is no process-per-stream or
+/// platform-specific HTTP implementation.
+pub struct Transport {
+    client: Client,
+    timeouts: Timeouts,
+}
+
+impl Transport {
+    pub fn new(timeouts: Timeouts) -> Result<Self, Failure> {
+        if !timeouts.valid() {
+            return Err(Failure::before(FailureKind::InvalidConfiguration));
+        }
+        // reqwest 0.13 has no WebPKI-only feature. Provide an explicit pinned
+        // rustls config instead of accepting OS roots or adding a second TLS
+        // backend. Ring is selected per client, not globally.
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Ring is already shared by PIXH's other dependencies. Rustls 0.23.49
+        // warns because this provider has no post-quantum algorithms, not
+        // because conventional verified TLS 1.2/1.3 is disabled. Revisit
+        // provider selection once a single PQ backend is selected for PIXH.
+        #[allow(
+            deprecated,
+            reason = "explicit shared Ring provider; no post-quantum claim"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Failure::before(FailureKind::ClientInitialization))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = Client::builder()
+            .tls_backend_preconfigured(tls)
+            .connect_timeout(timeouts.connect)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .http1_only()
+            .pool_max_idle_per_host(4)
+            .build()
+            .map_err(|_| Failure::before(FailureKind::ClientInitialization))?;
+        Ok(Self { client, timeouts })
+    }
+
+    /// Returns success only on valid stream terminal marker followed by clean
+    /// HTTP body EOF, under all bounds. Event::Done is observation, not proof
+    /// of successful transport completion. The event callback must be quick
+    /// and nonblocking. Cancellation drops the in-flight client future/body;
+    /// it does not prove that a remote provider stopped execution or billing.
+    pub async fn stream(
+        &self,
+        endpoint: &Endpoint,
+        key: Option<&str>,
+        request: &Value,
+        cancellation: &Cancellation,
+        mut emit: impl FnMut(Event),
+    ) -> Result<(), Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        let body = request_bytes(request)?;
+        let auth = auth_header(key)?;
+        let mut builder = self
+            .client
+            .post(endpoint.0.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(body);
+        if let Some(auth) = auth {
+            builder = builder.header(header::AUTHORIZATION, auth);
+        }
+        let mut cancel = cancellation.0.subscribe();
+        if *cancel.borrow() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        let deadline = Instant::now() + self.timeouts.overall;
+        // Conservatively ambiguous once dispatch is attempted, even on DNS or
+        // timeout. Do not expose reqwest errors: their URLs can be sensitive.
+        let mut response = wait(builder.send(), &mut cancel, deadline, self.timeouts.idle).await?;
+        if !response.status().is_success() {
+            return Err(Failure::after(FailureKind::HttpStatus(
+                response.status().as_u16(),
+            )));
+        }
+        if !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|x| x.to_str().ok())
+            .and_then(|x| x.split(';').next())
+            .is_some_and(|x| x.trim().eq_ignore_ascii_case("text/event-stream"))
+        {
+            return Err(Failure::after(FailureKind::InvalidContentType));
+        }
+        let mut decoder = Decoder::new();
+        let mut bytes = 0usize;
+        loop {
+            let Some(chunk) =
+                wait(response.chunk(), &mut cancel, deadline, self.timeouts.idle).await?
+            else {
+                if cancellation.is_cancelled() {
+                    return Err(Failure::after(FailureKind::Cancelled));
+                }
+                return decoder
+                    .eof()
+                    .map_err(|x| Failure::after(FailureKind::Decode(x)));
+            };
+            if cancellation.is_cancelled() {
+                decoder.cancel();
+                return Err(Failure::after(FailureKind::Cancelled));
+            }
+            if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes) {
+                return Err(Failure::after(FailureKind::ResponseTooLarge));
+            }
+            bytes += chunk.len();
+            // Don't forward later events of the same chunk after observed
+            // cancellation, even if the callback itself cancels the stream.
+            let result = decoder.feed(&chunk, |event| {
+                if !cancellation.is_cancelled() {
+                    emit(event);
+                }
+            });
+            if cancellation.is_cancelled() {
+                decoder.cancel();
+                return Err(Failure::after(FailureKind::Cancelled));
+            }
+            result.map_err(|x| Failure::after(FailureKind::Decode(x)))?;
+        }
+    }
+}
+
+async fn wait<T>(
+    operation: impl Future<Output = Result<T, reqwest::Error>>,
+    cancellation: &mut watch::Receiver<bool>,
+    deadline: Instant,
+    idle: Duration,
+) -> Result<T, Failure> {
+    let idle_deadline = Instant::now() + idle;
+    tokio::select! {
+        biased;
+        _ = cancellation.wait_for(|v| *v) => Err(Failure::after(FailureKind::Cancelled)),
+        _ = sleep_until(deadline) => Err(Failure::after(FailureKind::OverallTimeout)),
+        _ = sleep_until(idle_deadline) => Err(Failure::after(FailureKind::IdleTimeout)),
+        result = operation => result.map_err(|e| {
+            let kind = if e.is_connect() && e.is_timeout() {FailureKind::ConnectTimeout} else {FailureKind::Transport};
+            Failure::after(kind)
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Usage;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    const BODY: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    fn request() -> Value {
+        serde_json::json!({"model":"fixture", "messages":[{"role":"user","content":"fixed"}], "stream":true})
+    }
+    fn read_request(socket: &mut TcpStream) -> (String, Value) {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut buf).unwrap();
+            assert!(n > 0);
+            data.extend_from_slice(&buf[..n]);
+            assert!(data.len() < 4096);
+            if let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8(data[..header_end].to_vec()).unwrap();
+                let len: usize = header
+                    .lines()
+                    .find_map(|l| {
+                        let (key, val) = l.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                if data.len() >= header_end + 4 + len {
+                    return (
+                        header,
+                        serde_json::from_slice(&data[header_end + 4..header_end + 4 + len])
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+    fn serve(
+        handler: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (Endpoint, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = Endpoint::loopback_http(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let task = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        handler(socket);
+                        assert!(
+                            matches!(listener.accept(),Err(ref x) if x.kind()==io::ErrorKind::WouldBlock),
+                            "unexpected second POST"
+                        );
+                        return;
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(_) => panic!("fixture received no request"),
+                }
+            }
+        });
+        (endpoint, task)
+    }
+    fn headers(socket: &mut TcpStream, content_type: &str, len: usize) {
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();
+    }
+    fn normal_transport() -> Transport {
+        Transport::new(Timeouts {
+            connect: Duration::from_secs(1),
+            idle: Duration::from_secs(2),
+            overall: Duration::from_secs(4),
+        })
+        .unwrap()
+    }
+    #[test]
+    fn validates_policy_without_network() {
+        for url in [
+            "http://example.test/api",
+            "https://user:secret@host.test/api",
+            "https://host.test/api?token=secret",
+            "https://host.test/api#part",
+            "file:///tmp/a",
+        ] {
+            assert!(matches!(
+                Endpoint::https(url),
+                Err(Failure {
+                    kind: FailureKind::InvalidEndpoint,
+                    ..
+                })
+            ));
+        }
+        assert!(Endpoint::loopback_http("http://localhost:80/v1").is_err());
+        assert!(Endpoint::loopback_http("http://192.0.2.1/v1").is_err());
+        assert!(Endpoint::loopback_http("http://[::1]:80/v1").is_ok());
+        assert!(Endpoint::https("https://example.test/v1").is_ok());
+        assert!(auth_header(Some("not\nvalid")).is_err());
+        assert!(
+            auth_header(Some("fixture"))
+                .unwrap()
+                .unwrap()
+                .is_sensitive()
+        );
+        assert!(request_bytes(&serde_json::json!({"stream":false})).is_err());
+        assert!(
+            request_bytes(&serde_json::json!({"stream":true,"text":"x".repeat(MAX_REQUEST_BYTES)}))
+                .is_err()
+        );
+        assert!(
+            Transport::new(Timeouts {
+                connect: Duration::ZERO,
+                ..Timeouts::default()
+            })
+            .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn actual_loopback_post_stream_and_eof() {
+        let (endpoint, task) = serve(|mut socket| {
+            let (header, body) = read_request(&mut socket);
+            assert!(header.starts_with("POST /v1/chat/completions HTTP/1.1"));
+            assert!(
+                header
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-key")
+            );
+            assert_eq!(body, request());
+            headers(&mut socket, "text/event-stream; charset=utf-8", BODY.len());
+            for fragment in BODY.as_bytes().chunks(7) {
+                socket.write_all(fragment).unwrap();
+            }
+        });
+        let mut events = Vec::new();
+        normal_transport()
+            .stream(
+                &endpoint,
+                Some("fixture-key"),
+                &request(),
+                &Cancellation::new(),
+                |e| events.push(e),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events[2],
+            Event::Usage(Usage {
+                prompt_tokens: 1,
+                completion_tokens: 2,
+                total_tokens: 3
+            })
+        );
+        assert_eq!(events[3], Event::Done);
+        task.join().unwrap();
+    }
+    #[tokio::test]
+    async fn http_redirect_is_not_followed_and_error_is_sanitized() {
+        let redirect = TcpListener::bind("127.0.0.1:0").unwrap();
+        redirect.set_nonblocking(true).unwrap();
+        let location = format!("http://{}/secret", redirect.local_addr().unwrap());
+        let (endpoint, task) = serve(move |mut socket| {
+            let _ = read_request(&mut socket);
+            write!(socket,"HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let err = normal_transport()
+            .stream(
+                &endpoint,
+                Some("fixture-key"),
+                &request(),
+                &Cancellation::new(),
+                |_| panic!("unexpected event"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, Failure::after(FailureKind::HttpStatus(307)));
+        assert!(!format!("{err} {err:?}").contains("fixture-key"));
+        assert!(matches!(redirect.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        task.join().unwrap();
+    }
+    #[tokio::test]
+    async fn incomplete_and_wrong_content_type_refuse_success() {
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            let body = BODY.split("data: [DONE]").next().unwrap();
+            headers(&mut socket, "text/event-stream", body.len());
+            socket.write_all(body.as_bytes()).unwrap();
+        });
+        let err = normal_transport()
+            .stream(&endpoint, None, &request(), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Failure::after(FailureKind::Decode(DecodeError::Incomplete))
+        );
+        task.join().unwrap();
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "application/json", 0);
+        });
+        assert_eq!(
+            normal_transport()
+                .stream(
+                    &endpoint,
+                    None,
+                    &request(),
+                    &Cancellation::new(),
+                    |_| panic!("bad type")
+                )
+                .await,
+            Err(Failure::after(FailureKind::InvalidContentType))
+        );
+        task.join().unwrap();
+    }
+    #[tokio::test]
+    async fn cancellation_prevents_dispatch_or_later_emissions() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint =
+            Endpoint::loopback_http(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        assert_eq!(
+            normal_transport()
+                .stream(&endpoint, None, &request(), &cancel, |_| panic!(
+                    "cancelled"
+                ))
+                .await,
+            Err(Failure::before(FailureKind::Cancelled))
+        );
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "text/event-stream", BODY.len());
+            socket.write_all(BODY.as_bytes()).unwrap();
+        });
+        let cancel = Cancellation::new();
+        let mut count = 0;
+        assert_eq!(
+            normal_transport()
+                .stream(&endpoint, None, &request(), &cancel, |_| {
+                    count += 1;
+                    cancel.cancel();
+                })
+                .await,
+            Err(Failure::after(FailureKind::Cancelled))
+        );
+        assert_eq!(count, 1);
+        task.join().unwrap();
+    }
+    #[tokio::test]
+    async fn idle_timeout_drops_stalled_body() {
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "text/event-stream", BODY.len());
+            thread::sleep(Duration::from_millis(300));
+        });
+        let transport = Transport::new(Timeouts {
+            connect: Duration::from_millis(50),
+            idle: Duration::from_millis(100),
+            overall: Duration::from_secs(1),
+        })
+        .unwrap();
+        assert_eq!(
+            transport
+                .stream(
+                    &endpoint,
+                    None,
+                    &request(),
+                    &Cancellation::new(),
+                    |_| panic!("unexpected body")
+                )
+                .await,
+            Err(Failure::after(FailureKind::IdleTimeout))
+        );
+        task.join().unwrap();
+    }
+    #[tokio::test]
+    async fn heartbeat_does_not_extend_overall_deadline() {
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "text/event-stream", 10000);
+            for _ in 0..20 {
+                if socket.write_all(b": heartbeat\n\n").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let transport = Transport::new(Timeouts {
+            connect: Duration::from_millis(40),
+            idle: Duration::from_millis(120),
+            overall: Duration::from_millis(230),
+        })
+        .unwrap();
+        assert_eq!(
+            transport
+                .stream(
+                    &endpoint,
+                    None,
+                    &request(),
+                    &Cancellation::new(),
+                    |_| panic!("unexpected event")
+                )
+                .await,
+            Err(Failure::after(FailureKind::OverallTimeout))
+        );
+        task.join().unwrap();
+    }
+}
