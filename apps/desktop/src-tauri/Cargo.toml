@@ -1,5 +1,6 @@
 [package]
 name = "pixh-desktop"
+default-run = "pixh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,14 +12,29 @@ build = "build.rs"
 name = "pixh"
 path = "src/main.rs"
 
+[[bin]]
+name = "pixh-runtime-smoke"
+path = "src/bin/runtime-smoke.rs"
+required-features = ["native-runtime-smoke"]
+
 [features]
 native-smoke = []
 native-transcript-smoke = ["native-smoke"]
+native-team-catalog-smoke = ["dep:pixh-team"]
+native-runtime-smoke = ["dep:pixh-provider", "dep:pixh-runtime"]
+
+[[test]]
+name = "native_team_catalog"
+path = "tests/native_team_catalog.rs"
+required-features = ["native-team-catalog-smoke"]
 
 [dependencies]
 pixh-host = { path = "../../../crates/pixh-host" }
 pixh-core = { path = "../../../crates/pixh-core" }
 pixh-store = { path = "../../../crates/pixh-store" }
+pixh-team = { path = "../../../crates/pixh-team", optional = true }
+pixh-provider = { path = "../../../crates/pixh-provider", optional = true }
+pixh-runtime = { path = "../../../crates/pixh-runtime", features = ["native-worker"], optional = true }
 tauri = { version = "=2.12.1", features = [] }
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }

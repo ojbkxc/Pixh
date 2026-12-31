@@ -1,0 +1,14 @@
+{
+  "identifier": "pixh-runtime-smoke",
+  "description": "Private fixed synthetic runtime rehearsal IPC only; no production provider or normal profile.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-runtime-smoke-status",
+    "allow-runtime-smoke-send",
+    "allow-runtime-smoke-cancel",
+    "allow-runtime-smoke-diagnostic",
+    "allow-runtime-smoke-finish"
+  ]
+}
