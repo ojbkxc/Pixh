@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -26,6 +26,7 @@ const bridge = createBridge(window.pixhHost ?? window.__TAURI__?.core);
 let snapshot = null;
 let bridgeBusy = false;
 let bridgeUncertain = false;
+let nativeFocus = null;
 
 const notify = (message) => {
   $("notice").textContent = message;
@@ -231,76 +232,47 @@ function render() {
   renderNative();
 }
 
-function renderNative() {
-  const panel = $("native-teams");
-  panel.replaceChildren();
-  panel.append(
-    el(
-      "p",
-      !bridge
-        ? "尚未连接 Rust 服务。"
-        : bridgeUncertain
-          ? "上一操作结果不确定。请刷新状态，系统不会自动重试。"
-          : !snapshot
-            ? "尚未取得有效原生状态。"
-            : snapshot.capabilities.teams
-              ? "原生状态已读取。"
-              : "服务未提供团队执行能力。"
-    )
-  );
-  if (!bridge) return;
-  const refresh = el("button", "刷新原生状态");
-  refresh.type = "button";
-  refresh.disabled = bridgeBusy;
-  refresh.onclick = () => refreshNative();
-  panel.append(refresh);
-  if (!snapshot) return;
-  const allowed = snapshot.capabilities.teams && !bridgeUncertain;
-  for (const r of snapshot.runs) {
-    const card = el("article", undefined, "task");
-    const info = el("div");
-    info.append(
-      el("strong", snapshot.workspaces.find((w) => w.id === r.workspaceId)?.title ?? ""),
-      el("p", r.id + " · " + r.phase + " · " + r.resultState)
-    );
-    const button = el("button", r.cancelRequested ? "已请求取消" : "请求取消");
-    button.type = "button";
-    button.disabled = !allowed || bridgeBusy || !cancellationAllowed(snapshot, r);
-    button.onclick = async () => {
-      bridgeBusy = true;
-      renderNative();
-      try {
-        snapshot = await bridge.cancel(snapshot, r.id);
-        notify("原生状态已刷新，请以任务状态为准。");
-      } catch {
-        bridgeUncertain = true;
-        notify("取消结果未确认，不自动重试。");
-      } finally {
-        bridgeBusy = false;
-        renderNative();
-      }
-    };
-    card.append(info, button);
-    panel.append(card);
+function renderNative(){
+  const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
+  if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
+  panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
+  panel.append(el("p",!bridge?"尚未连接 Rust 服务。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):"服务未提供团队执行能力。"));
+  if(!bridge)return;
+  function action(label,key,enabled,handler){const b=el("button",label);b.dataset.nativeAction=key;b.type="button";b.disabled=!enabled||bridgeBusy;b.onclick=handler;return b}
+  const controls=el("div",undefined,"native-controls");
+  const refresh=action("刷新原生状态","refresh",true,refreshNative);controls.append(refresh);
+  if(snapshot){
+    const target=snapshot.workspaces.find(w=>w.id===snapshot.selectedWorkspaceId);
+    if(target)controls.append(el("p","当前工作区："+target.title));
+    controls.append(action("加入原生任务队列","queue",!bridgeUncertain&&queueAllowed(snapshot),()=>mutateNative("queue")));
+  }
+  panel.append(controls);
+  if(snapshot)for(const r of snapshot.runs){
+    const card=el("article",undefined,"task"),info=el("div");info.append(el("strong",snapshot.workspaces.find(w=>w.id===r.workspaceId)?.title??""),el("p","运行 #"+r.id+" · "+({queued:"排队中","dispatch-uncertain":"调度结果不确定",running:"运行中",stopping:"正在停止",closed:"已关闭"}[r.phase])+" · "+({none:"无结果",unreviewed:"待审核",accepted:"已接受",rejected:"已拒绝"}[r.resultState])));
+    const button=action(r.cancelRequested?"已请求取消":"请求取消","cancel:"+r.id,!bridgeUncertain&&cancellationAllowed(snapshot,r),()=>mutateNative("cancel",r.id));button.setAttribute("aria-label",(r.cancelRequested?"已请求取消":"请求取消")+" · 运行 #"+r.id);
+    card.append(info,button);panel.append(card);
+  }
+  // A rerender must not move keyboard focus out of the native panel when it
+  // was there, or steal it after the person has navigated elsewhere.
+  if(hadFocus){
+    const target=[...panel.querySelectorAll("[data-native-action]")].find(b=>b.dataset.nativeAction===nativeFocus&&!b.disabled);
+    if(target)target.focus();else if(!refresh.disabled)refresh.focus();else panel.focus();
   }
 }
-
-async function refreshNative() {
-  if (!bridge || bridgeBusy) return;
-  bridgeBusy = true;
-  renderNative();
-  try {
-    snapshot = await bridge.snapshot();
-    bridgeUncertain = false;
-    $("connection").textContent = "原生状态已读取";
-  } catch {
-    snapshot = null;
-    $("connection").textContent = "原生状态未确认";
-  } finally {
-    bridgeBusy = false;
-    renderNative();
-  }
+async function nativeOperation(work,{mutation=false,label="原生状态"}={}){
+  if(!bridge||bridgeBusy||(mutation&&bridgeUncertain))return;
+  bridgeBusy=true;renderNative();
+  try{snapshot=await work();bridgeUncertain=false;$("connection").textContent="原生状态已读取";if(mutation)notify("原生状态已刷新，请以任务状态为准。")}
+  catch{if(mutation){bridgeUncertain=true;notify(label+"结果未确认，不自动重试。")}else{snapshot=null;$("connection").textContent="原生状态未确认"}}
+  finally{bridgeBusy=false;renderNative()}
 }
+function mutateNative(kind,id){
+  if(!snapshot||bridgeBusy||bridgeUncertain)return;
+  if(kind==="queue"&&queueAllowed(snapshot))return nativeOperation(()=>bridge.queue(snapshot),{mutation:true,label:"创建队列任务"});
+  const r=snapshot.runs.find(x=>x.id===id);
+  if(kind==="cancel"&&r&&cancellationAllowed(snapshot,r))return nativeOperation(()=>bridge.cancel(snapshot,id),{mutation:true,label:"取消"});
+}
+function refreshNative(){return nativeOperation(()=>bridge.snapshot())}
 
 $("open-nav").onclick = openNav;
 $("close-nav").onclick = () => closeNav();

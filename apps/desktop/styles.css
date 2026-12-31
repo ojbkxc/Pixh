@@ -733,3 +733,5 @@ select {
     opacity: 0.75;
   }
 }
+
+.native-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}.native-controls p{margin:0;overflow-wrap:anywhere}.native-controls button{flex:none}.task + .task{margin-top:8px}button:disabled{cursor:not-allowed;opacity:.65}
