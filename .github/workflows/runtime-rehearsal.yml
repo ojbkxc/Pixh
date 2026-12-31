@@ -1,0 +1,73 @@
+name: Pixh private native runtime and team rehearsal
+on:
+  push:
+    branches: [main, 'engineering-check/**']
+    paths:
+      - 'apps/desktop/src-tauri/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'release/native_smoke_ci.py'
+      - 'release/test_private_native_smoke_ci.py'
+      - '.github/workflows/runtime-rehearsal.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rehearsal:
+    name: Native private rehearsal (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+            host: x86_64-pc-windows-msvc
+          - platform: macos-x64
+            runner: macos-26-intel
+            arch: X64
+            host: x86_64-apple-darwin
+          - platform: macos-arm64
+            runner: macos-26
+            arch: ARM64
+            host: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    concurrency:
+      group: pixh-rehearsal-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Confirm exact host and checkout
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Verify ordinary host and shared custody
+        run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
+      - name: Verify private native team catalog
+        run: cargo test --locked -p pixh-desktop --features native-team-catalog-smoke --test native_team_catalog
+      - name: Compile distinct private runtime binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.runtime-smoke-overlay.json)" cargo build --locked -p pixh-desktop --bin pixh-runtime-smoke --features native-runtime-smoke,tauri/custom-protocol
+      - name: Verify actual native runtime IPC and two fixed loopback requests
+        run: python release/native_smoke_ci.py runtime

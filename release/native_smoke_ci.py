@@ -13,8 +13,9 @@ import sys
 MODES = {
     "catalog": ("--pixh-native-smoke", b"PIXH_NATIVE_SMOKE_VERIFIED_V1"),
     "transcript": ("--pixh-native-transcript-smoke", b"PIXH_NATIVE_TRANSCRIPT_SMOKE_VERIFIED_V1"),
+    "runtime": ("--pixh-native-runtime-smoke", b"PIXH_NATIVE_RUNTIME_SMOKE_VERIFIED_V1"),
 }
-DIAGNOSTIC = re.compile(rb"PIXH_SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
+DIAGNOSTIC = re.compile(rb"PIXH_(?:RUNTIME_)?SMOKE_(?:STAGE|FAILURE)_[0-9]{1,3}")
 MAX_LOG = 65536
 # This is a distinct post-exit curtain, never an extension of the native
 # 40-second functional watchdog or the existing 75-second launch timeout.
@@ -90,7 +91,9 @@ def main():
     if platform not in ("Windows", "Linux", "macOS"):
         raise SystemExit("unexpected runner")
     flag, marker = MODES[args.mode]
-    binary = Path("target/debug/pixh.exe" if platform == "Windows" else "target/debug/pixh").resolve(strict=True)
+    executable = "pixh-runtime-smoke" if args.mode == "runtime" else "pixh"
+    binary = Path("target/debug") / (executable + (".exe" if platform == "Windows" else ""))
+    binary = binary.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="pixh-native-ci-", dir=os.environ["RUNNER_TEMP"]))
     env = os.environ.copy()
     env.pop("TAURI_CONFIG", None)
