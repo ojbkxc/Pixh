@@ -201,6 +201,7 @@ def main():
     ident = json.loads((ROOT / "release/identity.json").read_text())
     conf = json.loads((ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text())
     require(ident["publication"] == {"state":"disabled","updateEndpoint":None,"updaterPublicKey":None,"signingEnabled":False}, "publication-not-disabled")
+    require(conf["productName"] == ident["product"] == "Pixh", "base-product")
     require(conf["bundle"]["active"] is False and conf["bundle"]["createUpdaterArtifacts"] is False and conf["version"] == ident["version"] and conf["identifier"] == ident["appIdentifier"], "base-config")
     extension = ident["artifactExtensions"][platform]
     require({"nsis":"exe","deb":"deb","dmg":"dmg"}[bundle] == extension, "bundle-format-policy")

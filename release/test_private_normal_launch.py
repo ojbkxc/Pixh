@@ -3,7 +3,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import private_normal_launch as normal
 
@@ -46,6 +46,35 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 conn.execute("UPDATE catalog_meta SET revision=1")
             self.assertNotEqual(normal.profile_identity(root),identity)
 
+    def test_linux_visible_brand_is_exact(self):
+        with patch.object(normal,"command",side_effect=[b"42\n",b"7\n",b"Pixh\n",b""]) as call:
+            normal.linux_close(7,"Pixh")
+            call.assert_called_with("wmctrl","-ic","0x2a")
+        for title in (b"PIXH\n",b"Pixh \n"):
+            with patch.object(normal,"command",side_effect=[b"42\n",b"7\n",title]) as call, \
+                 patch.object(normal.time,"monotonic",side_effect=[0,0,26]), \
+                 patch.object(normal.time,"sleep"):
+                with self.assertRaisesRegex(ValueError,"normal-window-not-observed"):
+                    normal.linux_close(7,"Pixh")
+                self.assertEqual(call.call_count,3)
+
+    def test_windows_and_macos_title_arg_is_exact(self):
+        for platform,tool,script_name,expected_code in (
+            ("windows-x64","pwsh","close-window.ps1","-ceq $ExpectedTitle"),
+            ("macos-arm64","swift","close-window.swift",'$0 == expectedTitle'),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                work=Path(tmp)
+                proc=Mock(pid=7)
+                proc.wait.return_value=0
+                proc.poll.return_value=0
+                with patch.object(normal.subprocess,"Popen",return_value=proc), \
+                     patch.object(normal.subprocess,"run",return_value=Mock(stdout=b"native-window-close-requested")) as run:
+                    normal.launch_once(work/"pixh",platform,work,{},"Pixh")
+                    argv=run.call_args.args[0]
+                    self.assertEqual(argv[0],tool)
+                    self.assertEqual(argv[-2:],["7","Pixh"])
+                    self.assertIn(expected_code,(work/script_name).read_text())
     @unittest.skipUnless(os.name != "nt", "unprivileged symlink fixture")
     def test_profile_lock_symlink_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

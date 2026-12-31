@@ -16,13 +16,13 @@ import time
 from private_candidate import require, command, file_digest
 
 WINDOWS_CLOSE = r"""
-param([int]$ExpectedPid)
+param([int]$ExpectedPid, [string]$ExpectedTitle)
 $ErrorActionPreference='Stop'
 $deadline=[DateTime]::UtcNow.AddSeconds(25)
 do {
     $p=Get-Process -Id $ExpectedPid -ErrorAction Stop
     $p.Refresh()
-    if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq 'Pixh') {
+    if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -ceq $ExpectedTitle) {
         if (-not $p.CloseMainWindow()) { throw 'normal close refused' }
         Write-Output 'native-window-close-requested'
         exit 0
@@ -36,7 +36,8 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-guard CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]) else { exit(2) }
+guard CommandLine.arguments.count == 3, let pid = Int32(CommandLine.arguments[1]) else { exit(2) }
+let expectedTitle = CommandLine.arguments[2]
 let deadline = Date().addingTimeInterval(25)
 repeat {
     let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -49,7 +50,7 @@ repeat {
         else { return false }
         // macOS may redact titles without Screen Recording permission. In
         // that case prove exact owner PID and visible native window bounds.
-        return (w[kCGWindowName as String] as? String).map { $0 == "Pixh" } ?? true
+        return (w[kCGWindowName as String] as? String).map { $0 == expectedTitle } ?? true
     }
     if seen, let app = NSRunningApplication(processIdentifier: pid), app.terminate() {
         print("native-window-close-requested")
@@ -97,14 +98,14 @@ def profile_identity(root):
         require(row is not None and len(row)==2, "profile-catalog-meta")
     return (root_meta.st_dev,root_meta.st_ino,lock.stat().st_dev,lock.stat().st_ino,row)
 
-def linux_close(pid):
+def linux_close(pid, expected_title):
     deadline=time.monotonic()+25
     while time.monotonic()<deadline:
         try:
             raw=command("xdotool","search","--onlyvisible","--pid",str(pid)).decode().splitlines()
             ids=[]
             for window in raw:
-                if window.isdigit() and command("xdotool","getwindowpid",window).decode().strip()==str(pid) and command("xdotool","getwindowname",window).decode().strip()=="Pixh":
+                if window.isdigit() and command("xdotool","getwindowpid",window).decode().strip()==str(pid) and command("xdotool","getwindowname",window).decode().rstrip("\r\n")==expected_title:
                     ids.append(window)
             if len(ids)==1:
                 # wmctrl uses the window manager's close request, not XDestroyWindow.
@@ -116,21 +117,21 @@ def linux_close(pid):
         time.sleep(0.2)
     raise ValueError("normal-window-not-observed")
 
-def launch_once(native, platform, work, env):
+def launch_once(native, platform, work, env, expected_title):
     proc=subprocess.Popen([str(native)],cwd=work,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         if platform=="windows-x64":
             script=work/"close-window.ps1"
             script.write_text(WINDOWS_CLOSE,encoding="utf-8")
-            result=subprocess.run(["pwsh","-NoProfile","-NonInteractive","-File",str(script),str(proc.pid)],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
+            result=subprocess.run(["pwsh","-NoProfile","-NonInteractive","-File",str(script),str(proc.pid),expected_title],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
             require(result.stdout.strip()==b"native-window-close-requested","windows-window")
         elif platform.startswith("macos-"):
             script=work/"close-window.swift"
             script.write_text(MAC_CLOSE,encoding="utf-8")
-            result=subprocess.run(["swift",str(script),str(proc.pid)],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=75)
+            result=subprocess.run(["swift",str(script),str(proc.pid),expected_title],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=75)
             require(result.stdout.strip()==b"native-window-close-requested","macos-window")
         else:
-            linux_close(proc.pid)
+            linux_close(proc.pid,expected_title)
         require(proc.wait(timeout=20)==0,"normal-exit-not-success")
     finally:
         # Failure path only: reap the exact child, never kill by global name.
@@ -141,6 +142,8 @@ def launch_once(native, platform, work, env):
 def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False):
     require(os.environ.get("GITHUB_REPOSITORY")=="ojbkxc/PIXH" and os.environ.get("CI")=="true","not-pixh-ci")
     require(file_digest(native)==expected_digest,"normal-binary-digest")
+    expected_title=identity.get("product")
+    require(expected_title=="Pixh","normal-product-name")
     env=os.environ.copy()
     # No development or smoke permissions are passed to this binary.
     require(not any(k.startswith("PIXH_NATIVE_SMOKE") for k in env),"unexpected-smoke-environment")
@@ -157,10 +160,10 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
             # Allow WM initialization; the actual window checks still gate success.
             time.sleep(1)
             require(wm.poll() is None,"linux-window-manager")
-        launch_once(native,platform,work,env)
+        launch_once(native,platform,work,env,expected_title)
         first=profile_identity(root)
         observed_root=first[:2]
-        launch_once(native,platform,work,env)
+        launch_once(native,platform,work,env,expected_title)
         require(profile_identity(root)==first,"profile-not-reopened-exactly")
         require(file_digest(native)==expected_digest,"normal-binary-modified")
         clean=True
