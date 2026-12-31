@@ -5,18 +5,23 @@ harness commit and the public release source commit are distinct provenance.
 No rebuild, signing, upload, release/tag mutation, or original pair replay.
 """
 import argparse
+from contextlib import contextmanager
+import errno
 import json
 import os
 import platform as host_platform
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
+import subprocess
 import tempfile
 
 from private_candidate import (ROOT, POLICY, assert_arch, command, file_digest,
                                inspect_deb, inspect_dmg, inspect_nsis, require)
 from private_notice_resources import prepare_notice_resources, verify_notice_readback
+import private_normal_launch as normal_launch
 from private_normal_launch import verify_normal_launch, cleanup_identity
 from private_system_install import ordinary, _install_after_verified_guard
 from public_release_audit_context import (CONTEXT_ENV, TOKEN_ENV, audit_environment, read_context)
@@ -63,6 +68,80 @@ SOURCE_HELPERS = {
 NORMAL_FLAGS = ("normalBinaryExecution", "normalWindowObserved", "normalExitVerified",
                 "profileReopenVerified", "profileRemoved")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+
+# Diagnostics are deliberately limited to fixed labels. Never print exception
+# strings, traceback paths, command arguments, stdout/stderr or actual profile
+# data. Inspect code object identity only to distinguish trusted helper phases.
+_NORMAL_PHASES = {
+    normal_launch.verify_normal_launch.__code__: "NORMAL",
+    normal_launch.fresh_profile.__code__: "NORMAL_PROFILE_CREATE",
+    normal_launch.profile_identity.__code__: "NORMAL_PROFILE_READBACK",
+    normal_launch.launch_once.__code__: "NORMAL_LAUNCH_EXIT",
+    normal_launch.cleanup_identity.__code__: "NORMAL_PROFILE_IDENTITY",
+    normal_launch.remove_owned_profile.__code__: "NORMAL_PROFILE_CLEANUP",
+}
+_KNOWN_VALUE_ERRORS = frozenset({
+    "public-audit-asset-changed", "profile-not-owned-directory",
+    "profile-file-not-regular", "profile-db-integrity", "profile-catalog-meta",
+    "known-local-appdata", "existing-profile-refused", "ambiguous-native-window",
+    "normal-window-not-observed", "windows-window", "macos-window",
+    "normal-exit-not-success", "profile-cleanup-identity", "profile-cleanup",
+    "profile-cleanup-unavailable-error", "profile-cleanup-descendant-changed",
+    "not-pixh-ci", "normal-binary-digest", "normal-product-name",
+    "unexpected-smoke-environment", "installed-native-not-executable",
+    "linux-window-tools", "linux-window-manager", "profile-not-reopened-exactly",
+    "normal-binary-modified", "normal-launch-failed",
+})
+
+
+def failure_reason(error):
+    if type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str:
+        if error.args[0] in _KNOWN_VALUE_ERRORS:
+            return error.args[0].upper().replace("-", "_")
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "SUBPROCESS_TIMEOUT"
+    if isinstance(error, subprocess.CalledProcessError):
+        return "SUBPROCESS_FAILED"
+    if isinstance(error, sqlite3.Error):
+        return "SQLITE_FAILED"
+    if isinstance(error, OSError):
+        windows = {2: "WIN_FILE_NOT_FOUND", 3: "WIN_PATH_NOT_FOUND",
+                   5: "WIN_ACCESS_DENIED", 32: "WIN_SHARING_VIOLATION",
+                   145: "WIN_DIR_NOT_EMPTY"}
+        code = getattr(error, "winerror", None)
+        if type(code) is int and code in windows:
+            return windows[code]
+        posix = {errno.ENOENT: "FILE_NOT_FOUND", errno.EACCES: "ACCESS_DENIED",
+                 errno.EPERM: "OPERATION_NOT_PERMITTED", errno.ENOTEMPTY: "DIR_NOT_EMPTY"}
+        if type(error.errno) is int and error.errno in posix:
+            return posix[error.errno]
+        return "OS_ERROR"
+    return "UNCLASSIFIED"
+
+
+@contextmanager
+def audit_failure_boundary(stage):
+    # Only two fixed call sites. Not a retry/suppression mechanism; original
+    # error continues unchanged to the generic outer refusal.
+    if stage not in ("ASSET_CHECK", "EXTRACTED_NORMAL"):
+        raise ValueError("invalid-audit-diagnostic-boundary")
+    try:
+        yield
+    except Exception as error:
+        phase = stage
+        if stage == "EXTRACTED_NORMAL":
+            tb = error.__traceback__
+            while tb is not None:
+                label = _NORMAL_PHASES.get(tb.tb_frame.f_code)
+                # Cleanup remains the outer semantic phase, even if its
+                # inner identity recheck is the deepest trusted frame.
+                if label and phase != "NORMAL_PROFILE_CLEANUP":
+                    phase = label
+                tb = tb.tb_next
+        print("PIXH_PUBLIC_AUDIT_FAILURE_" + phase + "_" + failure_reason(error), flush=True)
+        raise
 
 
 def git_text(root, *args):
@@ -262,8 +341,11 @@ def audit(source_root, target):
     print("PIXH_PUBLIC_AUDIT_STAGE_3", flush=True)
     native, expected, notices = extract_public(candidate, target, work, identity, plan, verified.asset)
     print("PIXH_PUBLIC_AUDIT_STAGE_4", flush=True)
-    check_same_asset(candidate, asset_identity, verified.asset)
-    normal = verify_normal_launch(native, target, work, identity, expected)
+    with audit_failure_boundary("ASSET_CHECK"):
+        check_same_asset(candidate, asset_identity, verified.asset)
+    print("PIXH_PUBLIC_AUDIT_STAGE_41", flush=True)
+    with audit_failure_boundary("EXTRACTED_NORMAL"):
+        normal = verify_normal_launch(native, target, work, identity, expected)
     print("PIXH_PUBLIC_AUDIT_STAGE_5", flush=True)
     post_context, installed = exact_public_install(verified, source_root, target, work, env,
                  normal, native, expected, plan, asset_identity)

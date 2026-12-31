@@ -209,6 +209,81 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 sleep.assert_called_once_with(0.2)
             self.assertFalse(root.exists())
 
+    def test_windows_cleanup_observed_sdch_dictionary_unlink_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root).with_name(
+                "Sdch Dictionaries17b2cdfc-5957-42dd-996a-e7c334447830.tmp")
+            leaf.write_bytes(b"temporary")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                if attempt.call_count==1:
+                    leaf.unlink()
+                    err=self.vanished(leaf)
+                    onerror(os.unlink,str(leaf),(type(err),err,None))
+                    self.fail("callback must raise bounded retry marker, not swallow")
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_sdch_prefix_exact_network_leaf_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            root.mkdir()
+            uuid="17b2cdfc-5957-42dd-996a-e7c334447830"
+            leaf="Sdch Dictionaries"+uuid+".tmp"
+            default=root/"EBWebView"/"Default"
+            network=default/"Network"
+            forbidden=(
+                root/leaf,
+                default/leaf,
+                default/"Cache"/leaf,
+                default/"IndexedDB"/leaf,
+                network/"nested"/leaf,
+                root/"EBWebView"/"Profile 1"/"Network"/leaf,
+                network/("Other Dictionaries"+uuid+".tmp"),
+                network/("Sdch Dictionaries "+uuid+".tmp"),
+                network/"Sdch Dictionariesbad.tmp",
+                network/("Sdch Dictionaries"+uuid+".db"),
+                network/("Sdch Dictionaries"+uuid+".tmp-wal"),
+            )
+            for wrong in forbidden:
+                wrong.parent.mkdir(parents=True,exist_ok=True)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            for wrong in forbidden:
+                with self.subTest(path=str(wrong.relative_to(root))):
+                    err=self.vanished(wrong)
+                    def raced(_,*,onerror):
+                        onerror(os.unlink,str(wrong),(type(err),err,None))
+                    with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                         patch.object(normal.time,"sleep") as sleep:
+                        with self.assertRaises(FileNotFoundError):
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        self.assertEqual(remove.call_count,1)
+                        sleep.assert_not_called()
+                    self.assertTrue(root.exists())
+
+    def test_windows_cleanup_reappeared_sdch_dictionary_not_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root).with_name(
+                "Sdch Dictionaries17b2cdfc-5957-42dd-996a-e7c334447830.tmp")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            err=self.vanished(leaf)
+            def raced(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.write_bytes(b"replacement")):
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-descendant-changed"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+            self.assertEqual(leaf.read_bytes(),b"replacement")
+
     def test_windows_cleanup_observed_snapshot_unlink_race(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"

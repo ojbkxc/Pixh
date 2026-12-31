@@ -190,8 +190,15 @@ def _canonical_descendant(root, path, filename):
     uuid_temp=(cache_scope and re.fullmatch(
         r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
         folded[-1]) is not None)
+    # Network's SDCH dictionary cache uses this exact prefixed UUID
+    # temporary filename (observed during Windows WebView2 shutdown).
+    # Do not permit prefixed files in Cache, other profiles or nested paths.
+    sdch_temp=(len(folded)==4 and folded[:3]==("ebwebview","default","network")
+               and re.fullmatch(
+                   r"sdch dictionaries[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+                   folded[-1]) is not None)
     snapshot=(folded==("ebwebview","default","cache","no_vary_search","snapshot-new.baf"))
-    return child if uuid_temp or snapshot else None
+    return child if uuid_temp or sdch_temp or snapshot else None
 
 
 def _existing_cleanup_parents(root, child, observed):

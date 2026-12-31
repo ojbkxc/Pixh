@@ -3,10 +3,14 @@
 The only paths are temporary synthetic local fixtures. The real system
 installer core is mocked and must never be reached on a refusal.
 """
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import sqlite3
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -217,6 +221,62 @@ class InstallGuardTests(unittest.TestCase):
                     {},self.work/"pixh",(1,"a"*64),SimpleNamespace(inventory_sha256=audit.NOTICE),meta,
                     harness=self.harness)
             install.assert_not_called()
+
+
+
+class DiagnosticBoundaryTests(unittest.TestCase):
+    def capture_refusal(self, stage, action, error, expected):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(type(error)) as raised:
+            with audit.audit_failure_boundary(stage):
+                action()
+        self.assertIs(raised.exception, error)
+        self.assertEqual(out.getvalue(), "PIXH_PUBLIC_AUDIT_FAILURE_" + expected + "\n")
+
+    def test_asset_changed_vs_unknown_exact_error_no_raw_data(self):
+        for error, expected in (
+                (ValueError("public-audit-asset-changed"), "PUBLIC_AUDIT_ASSET_CHANGED"),
+                (ValueError("public-audit-asset-changed SECRET/path"), "UNCLASSIFIED"),
+                (ValueError("SECRET", "public-audit-asset-changed"), "UNCLASSIFIED")):
+            with self.subTest(expected=expected):
+                self.capture_refusal("ASSET_CHECK", mock.Mock(side_effect=error), error,
+                                     "ASSET_CHECK_" + expected)
+
+    def test_normal_helper_cleanup_phase_and_windows_error_without_paths(self):
+        for code, expected in ((2, "WIN_FILE_NOT_FOUND"), (3, "WIN_PATH_NOT_FOUND"),
+                               (5, "WIN_ACCESS_DENIED"), (32, "WIN_SHARING_VIOLATION"),
+                               (145, "WIN_DIR_NOT_EMPTY"), (999, "OS_ERROR")):
+            with self.subTest(code=code):
+                error = OSError("SECRET OS ERROR and path")
+                error.winerror = code
+                with mock.patch.object(audit.normal_launch,"cleanup_identity",side_effect=error):
+                    self.capture_refusal("EXTRACTED_NORMAL",
+                        lambda: audit.normal_launch.remove_owned_profile(
+                            Path("never-touched"), "windows-x64", (1, 2, 3)),
+                        error, "NORMAL_PROFILE_CLEANUP_" + expected)
+
+    def test_launch_subprocess_class_without_arguments_or_stderr(self):
+        for error, expected in (
+                (subprocess.CalledProcessError(17, ["SECRET"], stderr=b"SECRET"), "SUBPROCESS_FAILED"),
+                (subprocess.TimeoutExpired(["SECRET"], 2, stderr=b"SECRET"), "SUBPROCESS_TIMEOUT")):
+            with self.subTest(expected=expected):
+                with mock.patch.object(audit.normal_launch.subprocess,"Popen",side_effect=error):
+                    self.capture_refusal("EXTRACTED_NORMAL",
+                        lambda: audit.normal_launch.launch_once(
+                            Path("never-touched"), "windows-x64", Path("."), {}, "Pixh"),
+                        error, "NORMAL_LAUNCH_EXIT_" + expected)
+
+    def test_unclassified_sqlite_is_fixed_and_success_is_silent(self):
+        error = sqlite3.OperationalError("SECRET database path")
+        self.capture_refusal("EXTRACTED_NORMAL", mock.Mock(side_effect=error), error,
+                             "EXTRACTED_NORMAL_SQLITE_FAILED")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            with audit.audit_failure_boundary("ASSET_CHECK"):
+                pass
+            with audit.audit_failure_boundary("EXTRACTED_NORMAL"):
+                pass
+        self.assertEqual(out.getvalue(), "")
 
 
 class DmgBoundaryTests(unittest.TestCase):

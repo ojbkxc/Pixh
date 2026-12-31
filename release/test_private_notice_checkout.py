@@ -161,11 +161,15 @@ def clone_failure_state(base, fixture, checkout, target_before):
 def clone_fixture(base, fixture, checkout):
     target_before = path_kind(checkout)
     try:
-        git(base, "clone", "--quiet", "--no-hardlinks", "-c", "core.autocrlf=true",
+        # The fixture tests checkout attributes, not Git's local object-copy
+        # optimization. Use the regular Git transport with this same private
+        # local repository so platform-specific filesystem copying cannot
+        # prevent the real autocrlf checkout. No policy override or retry.
+        git(base, "clone", "--quiet", "--no-local", "-c", "core.autocrlf=true",
             "--", str(fixture), str(checkout))
     except subprocess.CalledProcessError as exc:
-        # Preserve fail-closed behavior and the exact clone command. No
-        # policy override, retry, or weakened byte-preservation assertion.
+        # Preserve fail-closed behavior: no fallback, policy override, retry,
+        # or weakened byte-preservation assertion.
         category = local_clone_failure_category(exc.stderr or b"")
         state = clone_failure_state(base, fixture, checkout, target_before)
         raise AssertionError(
@@ -230,6 +234,41 @@ class NoticeCheckoutTests(unittest.TestCase):
                     r"^notice-checkout-local-clone-failed: exit=128; category=file-transport-denied; fixed-state$"):
                 clone_fixture(Path("."), Path("source"), Path("checkout"))
 
+    def test_clone_uses_regular_git_transport_once_without_policy_override(self):
+        base = Path(".")
+        source, target = base / "source", base / "target"
+        with mock.patch(__name__ + ".git", return_value=b"") as invoke:
+            clone_fixture(base, source, target)
+            invoke.assert_called_once_with(base, "clone", "--quiet", "--no-local",
+                                           "-c", "core.autocrlf=true", "--",
+                                           str(source), str(target))
+        with mock.patch(__name__ + ".git", side_effect=subprocess.CalledProcessError(
+            128, ["git"], stderr=b"fatal: transport 'file' not allowed"
+        )) as invoke, mock.patch(__name__ + ".clone_failure_state", return_value="fixed-state"):
+            with self.assertRaisesRegex(AssertionError, r"category=file-transport-denied"):
+                clone_fixture(base, source, target)
+            invoke.assert_called_once_with(base, "clone", "--quiet", "--no-local",
+                                           "-c", "core.autocrlf=true", "--",
+                                           str(source), str(target))
+
+    def test_normal_transport_respects_existing_file_protocol_policy(self):
+        with tempfile.TemporaryDirectory(prefix="pixh-notice-policy-") as temporary:
+            base = Path(temporary).resolve()
+            fixture, checkout = base / "source", base / "target"
+            fixture.mkdir()
+            git(fixture, "init", "-q")
+            git(fixture, "config", "user.name", "Synthetic policy")
+            git(fixture, "config", "user.email", "policy@example.invalid")
+            git(fixture, "config", "commit.gpgsign", "false")
+            (fixture / "file").write_bytes(b"synthetic")
+            git(fixture, "add", "--", "file")
+            git(fixture, "commit", "-qm", "Synthetic policy")
+            # Deliberately deny file transport at the existing Git policy
+            # boundary. The fixture must not bypass it or retry a local copy.
+            with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "https"}):
+                with self.assertRaisesRegex(AssertionError, r"category=file-transport-denied"):
+                    clone_fixture(base, fixture, checkout)
+
     def test_failure_state_only_fixed_categories_from_real_source_repo(self):
         with tempfile.TemporaryDirectory(prefix="pixh-notice-diagnostic-") as temporary:
             base = Path(temporary).resolve()
@@ -287,6 +326,13 @@ class NoticeCheckoutTests(unittest.TestCase):
             checkout = base/"windows-style"
             clone_fixture(base, fixture, checkout)
             self.assertEqual(git(checkout,"config","--get","core.autocrlf").strip(),b"true")
+            # Normal transport must copy the exact source commit/tree and
+            # own its objects, never borrow the source via alternates.
+            for ref in ("HEAD^{commit}", "HEAD^{tree}"):
+                self.assertEqual(git(checkout,"rev-parse","--verify",ref),
+                                 git(fixture,"rev-parse","--verify",ref))
+            self.assertEqual(path_kind(checkout/".git"/"objects"/"info"/"alternates"),"missing")
+            git(checkout,"fsck","--full","--no-dangling","--no-progress")
             # Negative-control witness proves the clone really applied CRLF.
             self.assertEqual((checkout/ordinary).read_bytes(),ordinary_bytes.replace(b"\n",b"\r\n"))
             all_inputs = {**actual_inputs,**fixture_witnesses}
