@@ -136,6 +136,11 @@ fn transport() -> Transport {
     .unwrap()
 }
 fn read_post(socket: &mut TcpStream) -> Value {
+    // Darwin/BSD can inherit the listener's nonblocking mode on accept.
+    // This fixture reads synchronously with bounded socket timeouts: make
+    // accepted streams explicitly blocking without changing the listener
+    // used for the zero/one-connection assertions.
+    socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -207,6 +212,42 @@ fn full_response(text: &str) -> String {
         json!({"choices":[{"index":0,"delta":{"role":"assistant","content":text},"finish_reason":"stop"}]})
     )
 }
+#[test]
+fn synchronous_fixture_reads_delayed_post_from_inherited_nonblocking_stream() {
+    let listen = listener();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let task = serve_once(&listen, move |mut socket| {
+        // Force the Darwin/BSD accepted-stream condition on every target.
+        socket.set_nonblocking(true).unwrap();
+        let mut probe = [0u8; 1];
+        assert!(
+            matches!(socket.peek(&mut probe),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+        );
+        ready_tx.send(()).unwrap();
+        assert_eq!(read_post(&mut socket), fixed_request());
+    });
+    let mut client = TcpStream::connect(listen.local_addr().unwrap()).unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // No complete request exists when the synchronous reader enters.
+    // Fragment header/body across two actual writes so WouldBlock must
+    // wait, not be mistaken for a fatal provider transport failure.
+    thread::sleep(Duration::from_millis(50));
+    let body = fixed_request().to_string();
+    write!(
+        client,
+        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n",
+        body.len()
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(25));
+    write!(client, "\r\n{body}").unwrap();
+    task.join().unwrap();
+    no_request(&listen);
+}
+
 #[tokio::test]
 async fn actual_post_once_and_long_reply_durable_after_reopen() {
     let scratch = Scratch::new();
