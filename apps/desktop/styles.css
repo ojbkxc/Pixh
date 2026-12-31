@@ -734,8 +734,179 @@ select {
   }
 }
 
-.native-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}.native-controls p{margin:0;overflow-wrap:anywhere}.native-controls button{flex:none}.task + .task{margin-top:8px}button:disabled{cursor:not-allowed;opacity:.65}
+.native-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
 
-.native-workspaces{border:1px solid var(--line);border-radius:12px;padding:14px;display:grid;gap:8px;margin:12px 0}.native-workspaces h3,.native-workspaces p{margin:0;overflow-wrap:anywhere}.native-workspace-create{display:grid;gap:8px;padding-top:8px;border-top:1px solid var(--line)}.native-workspaces input,.native-workspaces select{min-width:0;max-width:100%}
+.native-controls p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 
-#native-chat{display:flex;flex-direction:column;gap:12px;min-width:0}.transcript-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}.transcript-toolbar h2{font-size:16px;margin:0;overflow-wrap:anywhere;min-width:0}.transcript-toolbar button{flex:none}#transcript-status{font-size:14px;color:var(--muted);overflow-wrap:anywhere;margin:0}#transcript-form{display:grid;gap:8px;border:1px solid var(--line);border-radius:16px;padding:12px;background:var(--surface)}#transcript-input{min-height:80px;resize:vertical;max-height:36vh}#transcript-entries .assistant-entry{align-self:flex-start;max-width:95%;background:transparent;border:1px solid var(--line)}#transcript-entries .message{white-space:pre-wrap;overflow-wrap:anywhere}#transcript-reconcile{align-self:flex-start}#transcript-more{align-self:center}
+.native-controls button {
+  flex: none;
+}
+
+.task + .task {
+  margin-top: 8px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+
+.native-workspaces {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 14px 16px;
+  background: var(--surface);
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.native-workspaces h3,
+.native-workspaces p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.native-workspaces h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.native-workspace-create {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--separator);
+}
+
+.native-workspaces input,
+.native-workspaces select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+#native-chat {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.transcript-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--separator);
+}
+
+.transcript-toolbar h2 {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.transcript-toolbar button {
+  flex: none;
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+#transcript-status {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+#transcript-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+#transcript-entries .assistant-entry {
+  align-self: flex-start;
+  max-width: 95%;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 12px 16px;
+}
+
+#transcript-entries .message {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#transcript-form {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  padding: 12px 14px;
+  background: var(--surface);
+  box-shadow: var(--composer-shadow);
+}
+
+#transcript-form:focus-within {
+  border-color: var(--muted);
+}
+
+#transcript-input {
+  min-height: 76px;
+  resize: vertical;
+  max-height: 36vh;
+  width: 100%;
+  border: 0;
+  padding: 4px 2px;
+  background: transparent;
+  line-height: 1.5;
+}
+
+#transcript-input:focus {
+  outline: none;
+}
+
+#transcript-reconcile {
+  align-self: flex-start;
+  border-radius: 999px;
+}
+
+#transcript-more {
+  align-self: center;
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+@media (max-width: 720px) {
+  .native-workspaces {
+    padding: 12px;
+  }
+
+  #transcript-form {
+    padding: 10px 12px;
+    border-radius: 18px;
+  }
+
+  #transcript-entries .assistant-entry {
+    max-width: 100%;
+  }
+}
