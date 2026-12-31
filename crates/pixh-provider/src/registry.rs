@@ -10,7 +10,7 @@ use crate::{
     transport::{Cancellation, Endpoint, Transport},
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use zeroize::Zeroizing;
 
 const MAX_PROFILES: usize = 64;
@@ -90,6 +90,7 @@ pub enum RegistryError {
     MissingProfile,
     StaleRevision,
     WrongApproval,
+    WrongRegistry,
     ModelMismatch,
     Credential(CredentialError),
     Profile(ProfileError),
@@ -139,11 +140,7 @@ pub enum Operation {
 pub struct Approval {
     scope: ProfileVersion,
     operation: Operation,
-}
-impl Approval {
-    pub fn confirmed_by_host(scope: ProfileVersion, operation: Operation) -> Self {
-        Self { scope, operation }
-    }
+    incarnation: Arc<()>,
 }
 
 struct Entry {
@@ -170,12 +167,16 @@ impl Entry {
 /// Registry has no Clone, Debug or serialization. Dropping it drops all owned
 /// credentials. IDs never reuse within this registry lifetime; no persistence.
 pub struct ProviderRegistry {
+    // Pointer identity is process-local, private and held alive by admitted
+    // values. Equal profile numbers from a different registry never match.
+    incarnation: Arc<()>,
     next_id: u64,
     entries: BTreeMap<ProfileId, Entry>,
 }
 impl Default for ProviderRegistry {
     fn default() -> Self {
         Self {
+            incarnation: Arc::new(()),
             next_id: 1,
             entries: BTreeMap::new(),
         }
@@ -184,6 +185,16 @@ impl Default for ProviderRegistry {
 impl ProviderRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Trusted host attests this exact operation and version for this registry
+    /// only. This method still does not authenticate an untrusted IPC caller.
+    pub fn confirmed_approval(&self, scope: ProfileVersion, operation: Operation) -> Approval {
+        Approval {
+            scope,
+            operation,
+            incarnation: Arc::clone(&self.incarnation),
+        }
     }
 
     pub fn create(&mut self, approved: ApprovedProfile) -> Result<ProfileSummary, RegistryError> {
@@ -220,6 +231,9 @@ impl ProviderRegistry {
         approval: Approval,
         operation: Operation,
     ) -> Result<ProfileId, RegistryError> {
+        if !Arc::ptr_eq(&self.incarnation, &approval.incarnation) {
+            return Err(RegistryError::WrongRegistry);
+        }
         if approval.operation != operation {
             return Err(RegistryError::WrongApproval);
         }
@@ -310,8 +324,12 @@ mod tests {
             mode,
         )
     }
-    fn approval(version: ProfileVersion, operation: Operation) -> Approval {
-        Approval::confirmed_by_host(version, operation)
+    fn approval(
+        registry: &ProviderRegistry,
+        version: ProfileVersion,
+        operation: Operation,
+    ) -> Approval {
+        registry.confirmed_approval(version, operation)
     }
 
     #[test]
@@ -324,7 +342,7 @@ mod tests {
         assert_eq!(start.version.revision(), 1);
         assert_eq!(
             registry.set_bearer(
-                approval(start.version, Operation::Remove),
+                approval(&registry, start.version, Operation::Remove),
                 "synthetic-secret".into()
             ),
             Err(RegistryError::WrongApproval)
@@ -332,7 +350,7 @@ mod tests {
         assert_eq!(registry.summary(start.version.id()).unwrap(), start);
         let ready = registry
             .set_bearer(
-                approval(start.version, Operation::SetBearer),
+                approval(&registry, start.version, Operation::SetBearer),
                 "synthetic-secret".into(),
             )
             .unwrap();
@@ -341,28 +359,28 @@ mod tests {
         assert!(!format!("{:?}", registry.list()).contains("synthetic-secret"));
         assert!(!format!("{:?}", registry.list()).contains("private-path"));
         assert_eq!(
-            registry.clear_bearer(approval(start.version, Operation::ClearBearer)),
+            registry.clear_bearer(approval(&registry, start.version, Operation::ClearBearer)),
             Err(RegistryError::StaleRevision)
         );
         assert_eq!(
             registry.set_bearer(
-                approval(ready.version, Operation::SetBearer),
+                approval(&registry, ready.version, Operation::SetBearer),
                 "bad\nsecret".into()
             ),
             Err(RegistryError::Credential(CredentialError::InvalidBearer))
         );
         assert_eq!(registry.summary(ready.version.id()).unwrap(), ready);
         let cleared = registry
-            .clear_bearer(approval(ready.version, Operation::ClearBearer))
+            .clear_bearer(approval(&registry, ready.version, Operation::ClearBearer))
             .unwrap();
         assert_eq!(cleared.credential_status, CredentialStatus::Missing);
         assert_eq!(cleared.version.revision(), 3);
         assert_eq!(
-            registry.remove(approval(ready.version, Operation::Remove)),
+            registry.remove(approval(&registry, ready.version, Operation::Remove)),
             Err(RegistryError::StaleRevision)
         );
         registry
-            .remove(approval(cleared.version, Operation::Remove))
+            .remove(approval(&registry, cleared.version, Operation::Remove))
             .unwrap();
         assert_eq!(
             registry.summary(cleared.version.id()),
@@ -376,6 +394,34 @@ mod tests {
     }
 
     #[test]
+    fn same_numeric_scope_in_another_registry_cannot_mutate() {
+        let mut a = ProviderRegistry::new();
+        let mut b = ProviderRegistry::new();
+        let a_scope = a
+            .create(approved(AuthenticationMode::BearerRequired))
+            .unwrap()
+            .version;
+        let b_scope = b
+            .create(approved(AuthenticationMode::BearerRequired))
+            .unwrap()
+            .version;
+        assert_eq!(a_scope, b_scope);
+        let wrong = a.confirmed_approval(a_scope, Operation::SetBearer);
+        assert_eq!(
+            b.set_bearer(wrong, "fixture-secret".into()),
+            Err(RegistryError::WrongRegistry)
+        );
+        assert_eq!(
+            b.summary(b_scope.id()).unwrap().credential_status,
+            CredentialStatus::Missing
+        );
+        assert_eq!(
+            a.summary(a_scope.id()).unwrap().credential_status,
+            CredentialStatus::Missing
+        );
+    }
+
+    #[test]
     fn independent_profile_scope_and_explicit_anonymous() {
         let mut registry = ProviderRegistry::new();
         let a = registry
@@ -386,13 +432,13 @@ mod tests {
             .unwrap();
         let ready = registry
             .set_bearer(
-                approval(a.version, Operation::SetBearer),
+                approval(&registry, a.version, Operation::SetBearer),
                 "fixture-a".into(),
             )
             .unwrap();
         assert_eq!(
             registry.set_bearer(
-                approval(b.version, Operation::SetBearer),
+                approval(&registry, b.version, Operation::SetBearer),
                 "fixture-b".into()
             ),
             Err(RegistryError::Credential(CredentialError::AnonymousProfile))
@@ -400,7 +446,7 @@ mod tests {
         assert_eq!(registry.summary(b.version.id()).unwrap(), b);
         assert_eq!(registry.summary(a.version.id()).unwrap(), ready);
         registry
-            .remove(approval(b.version, Operation::Remove))
+            .remove(approval(&registry, b.version, Operation::Remove))
             .unwrap();
         assert_eq!(registry.summary(a.version.id()).unwrap(), ready);
     }
@@ -452,7 +498,10 @@ mod tests {
             .revision = u64::MAX;
         let scope = registry.summary(scope.id()).unwrap().version;
         assert_eq!(
-            registry.set_bearer(approval(scope, Operation::SetBearer), "fixture".into()),
+            registry.set_bearer(
+                approval(&registry, scope, Operation::SetBearer),
+                "fixture".into()
+            ),
             Err(RegistryError::RevisionExhausted)
         );
         assert_eq!(
@@ -479,7 +528,7 @@ mod tests {
             .version;
         let ready = registry
             .set_bearer(
-                approval(scope, Operation::SetBearer),
+                approval(&registry, scope, Operation::SetBearer),
                 "fixture-secret".into(),
             )
             .unwrap()
@@ -491,7 +540,7 @@ mod tests {
         assert_eq!(
             registry
                 .stream(
-                    approval(ready, Operation::Dispatch),
+                    approval(&registry, ready, Operation::Dispatch),
                     &transport,
                     &wrong,
                     &cancel,
@@ -503,7 +552,7 @@ mod tests {
         assert_eq!(
             registry
                 .stream(
-                    approval(ready, Operation::ClearBearer),
+                    approval(&registry, ready, Operation::ClearBearer),
                     &transport,
                     &request,
                     &cancel,
@@ -515,7 +564,7 @@ mod tests {
         assert_eq!(
             registry
                 .stream(
-                    approval(scope, Operation::Dispatch),
+                    approval(&registry, scope, Operation::Dispatch),
                     &transport,
                     &request,
                     &cancel,
@@ -528,7 +577,7 @@ mod tests {
         assert_eq!(
             registry
                 .stream(
-                    approval(ready, Operation::Dispatch),
+                    approval(&registry, ready, Operation::Dispatch),
                     &transport,
                     &request,
                     &cancel,

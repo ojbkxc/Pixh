@@ -11,6 +11,7 @@ use crate::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 pub const MAX_ASSISTANT_BODY_BYTES: usize = 262_144;
 
@@ -71,6 +72,7 @@ impl ExecutionFailure {
 /// Single-use, owned request authorized for one exact profile/model/context.
 /// No Clone, Debug, Serialize or public constructor.
 pub struct PreparedExecution {
+    incarnation: Arc<()>,
     scope: ProfileVersion,
     model: ModelId,
     context_sha256: [u8; 32],
@@ -98,6 +100,7 @@ impl PreparedExecution {
 /// token. The trusted owner must verify all binding fields before publishing
 /// or atomically committing into its own durable journal.
 pub struct CompletionEvidence {
+    incarnation: Arc<()>,
     scope: ProfileVersion,
     model: ModelId,
     context_sha256: [u8; 32],
@@ -105,6 +108,11 @@ pub struct CompletionEvidence {
     body: String,
 }
 impl CompletionEvidence {
+    /// Verify process-local registry identity only; caller must additionally
+    /// match the durable run/fence/selection and request/context digests.
+    pub fn belongs_to(&self, registry: &ProviderRegistry) -> bool {
+        Arc::ptr_eq(&self.incarnation, &registry.incarnation)
+    }
     pub fn profile_version(&self) -> ProfileVersion {
         self.scope
     }
@@ -249,6 +257,7 @@ impl ProviderRegistry {
         })?;
         let request_sha256 = Sha256::digest(bytes).into();
         Ok(PreparedExecution {
+            incarnation: Arc::clone(&self.incarnation),
             scope,
             model,
             context_sha256,
@@ -266,10 +275,16 @@ impl ProviderRegistry {
         transport: &Transport,
         cancellation: &Cancellation,
     ) -> Result<CompletionEvidence, ExecutionFailure> {
+        if !Arc::ptr_eq(&self.incarnation, &prepared.incarnation) {
+            return Err(ExecutionFailure::before(ExecutionErrorKind::Registry(
+                RegistryError::WrongRegistry,
+            )));
+        }
         if cancellation.is_cancelled() {
             return Err(ExecutionFailure::before(ExecutionErrorKind::Cancelled));
         }
         let PreparedExecution {
+            incarnation,
             scope,
             model,
             context_sha256,
@@ -289,7 +304,7 @@ impl ProviderRegistry {
                 return Err(ExecutionFailure::after(ExecutionErrorKind::Cancelled));
             }
             result=self.stream(
-                Approval{scope,operation:Operation::Dispatch},
+                Approval{scope,operation:Operation::Dispatch,incarnation: Arc::clone(&incarnation)},
                 transport,&request,&inner,
                 |event|{
                     if rejected.is_none() && let Err(err) = collector.accept(event) {
@@ -312,6 +327,7 @@ impl ProviderRegistry {
             return Err(ExecutionFailure::after(ExecutionErrorKind::Cancelled));
         }
         Ok(CompletionEvidence {
+            incarnation,
             scope,
             model,
             context_sha256,
@@ -356,8 +372,8 @@ mod tests {
             .unwrap();
         (registry, profile)
     }
-    fn approved(summary: &ProfileSummary) -> Approval {
-        Approval::confirmed_by_host(summary.version, Operation::Dispatch)
+    fn approved(registry: &ProviderRegistry, summary: &ProfileSummary) -> Approval {
+        registry.confirmed_approval(summary.version, Operation::Dispatch)
     }
     fn request() -> Value {
         serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"fixed"}],"stream":true,"n":1})
@@ -445,7 +461,7 @@ mod tests {
         let context = [7u8; 32];
         let prepared = registry
             .prepare_execution(
-                approved(&profile),
+                approved(&registry, &profile),
                 context,
                 profile.model.clone(),
                 request(),
@@ -457,6 +473,12 @@ mod tests {
             .execute(prepared, &normal_transport(), &Cancellation::new())
             .await
             .unwrap();
+        assert!(evidence.belongs_to(&registry));
+        let (other, other_profile) =
+            self::registry(Endpoint::https("https://other.invalid/v1").unwrap());
+        assert_eq!(other_profile.version, profile.version);
+        assert_eq!(other_profile.model, profile.model);
+        assert!(!evidence.belongs_to(&other));
         assert_eq!(evidence.profile_version(), profile.version);
         assert_eq!(evidence.model(), &profile.model);
         assert_eq!(evidence.context_sha256(), context);
@@ -485,7 +507,7 @@ mod tests {
             let (registry, profile) = registry(endpoint);
             let prepared = registry
                 .prepare_execution(
-                    approved(&profile),
+                    approved(&registry, &profile),
                     [1; 32],
                     profile.model.clone(),
                     request(),
@@ -518,7 +540,7 @@ mod tests {
         let (registry, profile) = registry(endpoint);
         let prepared = registry
             .prepare_execution(
-                approved(&profile),
+                approved(&registry, &profile),
                 [2; 32],
                 profile.model.clone(),
                 request(),
@@ -537,6 +559,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_execution_cannot_cross_equal_profile_versions_between_registries() {
+        let a_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        a_listener.set_nonblocking(true).unwrap();
+        b_listener.set_nonblocking(true).unwrap();
+        let (a, a_profile) = registry(
+            Endpoint::loopback_http(&format!("http://{}", a_listener.local_addr().unwrap()))
+                .unwrap(),
+        );
+        let (b, b_profile) = registry(
+            Endpoint::loopback_http(&format!("http://{}", b_listener.local_addr().unwrap()))
+                .unwrap(),
+        );
+        assert_eq!(a_profile.version, b_profile.version);
+        assert_eq!(a_profile.model, b_profile.model);
+        let wrong_approval = a.confirmed_approval(a_profile.version, Operation::Dispatch);
+        assert!(matches!(
+            b.prepare_execution(wrong_approval, [1; 32], b_profile.model.clone(), request()),
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::WrongRegistry),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        let prepared = a
+            .prepare_execution(
+                approved(&a, &a_profile),
+                [1; 32],
+                a_profile.model.clone(),
+                request(),
+            )
+            .unwrap();
+        assert!(matches!(
+            b.execute(prepared, &normal_transport(), &Cancellation::new())
+                .await,
+            Err(ExecutionFailure {
+                kind: ExecutionErrorKind::Registry(RegistryError::WrongRegistry),
+                delivery: Delivery::NotAttempted
+            })
+        ));
+        assert!(matches!(a_listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        assert!(matches!(b_listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    }
+
+    #[tokio::test]
     async fn stale_prepared_request_cancel_and_unsupported_config_never_dispatch() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -546,7 +612,12 @@ mod tests {
         let mut invalid = request();
         invalid["n"] = 2.into();
         assert!(matches!(
-            registry.prepare_execution(approved(&profile), [0; 32], profile.model.clone(), invalid),
+            registry.prepare_execution(
+                approved(&registry, &profile),
+                [0; 32],
+                profile.model.clone(),
+                invalid
+            ),
             Err(ExecutionFailure {
                 kind: ExecutionErrorKind::InvalidRequest,
                 delivery: Delivery::NotAttempted
@@ -554,7 +625,7 @@ mod tests {
         ));
         let prepared = registry
             .prepare_execution(
-                approved(&profile),
+                approved(&registry, &profile),
                 [0; 32],
                 profile.model.clone(),
                 request(),
@@ -562,10 +633,7 @@ mod tests {
             .unwrap();
         let transport = Transport::new(Timeouts::default()).unwrap();
         let updated = registry
-            .clear_bearer(Approval::confirmed_by_host(
-                profile.version,
-                Operation::ClearBearer,
-            ))
+            .clear_bearer(registry.confirmed_approval(profile.version, Operation::ClearBearer))
             .unwrap();
         assert!(matches!(
             registry
@@ -578,7 +646,7 @@ mod tests {
         ));
         let cancelled = registry
             .prepare_execution(
-                approved(&updated),
+                approved(&registry, &updated),
                 [0; 32],
                 updated.model.clone(),
                 request(),
