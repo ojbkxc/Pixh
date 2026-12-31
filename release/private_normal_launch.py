@@ -5,9 +5,11 @@ into a user's production directories. Linux and Windows use the exact extracted
 native member; macOS copies the whole readonly DMG app into private scratch.
 """
 from repo_identity import same_repository
+import errno
 import os
 from contextlib import closing
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
@@ -153,27 +155,123 @@ def cleanup_identity(root, platform):
         identity+=(getattr(meta,"st_birthtime_ns",meta.st_ctime_ns),)
     return identity
 
+class _RetryMissingOwnedDescendant(Exception):
+    """Only raised by rmtree's actual unlink error callback."""
+    def __init__(self, path, error):
+        self.path=path
+        self.error=error
+        super().__init__("profile-cleanup-owned-descendant-vanished")
+
+
+def _canonical_descendant(root, path, filename):
+    # Callback path and OS error filename must denote the same absolute
+    # ordinary child. No relative/parent traversal, ADS or alternate spelling.
+    if not isinstance(path,(str,Path)) or not isinstance(filename,(str,Path)):
+        return None
+    child=Path(path)
+    if not child.is_absolute() or child!=Path(filename) or child==root:
+        return None
+    try:
+        relative=child.relative_to(root)
+    except ValueError:
+        return None
+    parts=relative.parts
+    if (len(parts)!=4 or any(p in (".","..") or ":" in p for p in parts)
+            or tuple(p.casefold() for p in parts[:3])!=("ebwebview","default","network")
+            or re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+                            parts[3].casefold()) is None):
+        return None
+    return child
+
+
+def _existing_cleanup_parents(root, child, observed):
+    # Walk only existing strict descendants; a missing directory, junction,
+    # reparse point or redirected parent is never the vanished-file case.
+    require(cleanup_identity(root,"windows-x64")==observed,"profile-cleanup-identity")
+    for parent in child.parents:
+        if parent==root:
+            return True
+        try:
+            meta=parent.lstat()
+            if (not stat.S_ISDIR(meta.st_mode) or parent.is_symlink()
+                    or getattr(meta,"st_file_attributes",0)&0x400
+                    or parent.resolve(strict=True)!=parent.absolute()):
+                return False
+        except OSError:
+            return False
+    return False
+
+
+def _missing_owned_leaf(root, child, observed):
+    if not _existing_cleanup_parents(root,child,observed):
+        return False
+    try:
+        child.lstat()
+        return False  # A present file, link or replacement cannot be retried.
+    except FileNotFoundError as probe:
+        if (probe.errno!=errno.ENOENT
+                or (os.name=="nt" and getattr(probe,"winerror",None)!=2)
+                or getattr(probe,"winerror",2)!=2):
+            return False
+    except OSError:
+        return False
+    return _existing_cleanup_parents(root,child,observed)
+
+
+def _windows_cleanup_error(root, observed, func, path, exc_info):
+    error=exc_info[1]
+    # Python 3.12 rmtree reports enumeration/unlink/rmdir separately. Accept
+    # only a real vanished leaf at unlink, never a missing root/parent/scan.
+    if func is os.unlink and isinstance(error,FileNotFoundError) and getattr(error,"winerror",None)==2:
+        child=_canonical_descendant(root,path,error.filename)
+        if child is not None and _missing_owned_leaf(root,child,observed):
+            raise _RetryMissingOwnedDescendant(child,error) from error
+    if error is None:
+        raise ValueError("profile-cleanup-unavailable-error")
+    raise error
+
+
 def remove_owned_profile(root, platform, observed):
+    root=Path(root)
     deadline=time.monotonic()+5 if platform=="windows-x64" else None
+    missing=None
     while True:
         require(cleanup_identity(root,platform)==observed,"profile-cleanup-identity")
+        if missing is not None:
+            # A leaf that reappeared, acquired a redirected parent, or lost
+            # an ancestor during the wait must not be silently removed.
+            require(_missing_owned_leaf(root,missing,observed),"profile-cleanup-descendant-changed")
+            missing=None
         try:
-            shutil.rmtree(root)
+            if platform=="windows-x64":
+                shutil.rmtree(root,onerror=lambda func,path,info:
+                    _windows_cleanup_error(root,observed,func,path,info))
+            else:
+                shutil.rmtree(root)
             break
-        except PermissionError as err:
+        except (PermissionError,_RetryMissingOwnedDescendant) as caught:
             # The normal process has exited and both launches were verified.
-            # A fresh WebView2 child may still hold a temporary cache handle.
-            # Retry only the observed Windows sharing violation, with the
-            # same exact root identity checked again before each attempt.
-            if platform!="windows-x64" or getattr(err,"winerror",None)!=32:
-                raise
+            # A fresh WebView2 child may hold a temporary cache handle or
+            # remove a file already enumerated by Python 3.12's rmtree.
+            # Never ignore errors; retry only the exact sharing violation or
+            # positively verified vanished descendant unlink in this root.
+            if isinstance(caught,_RetryMissingOwnedDescendant):
+                if platform!="windows-x64":
+                    raise
+                missing=caught.path
+                error=caught.error
+            else:
+                if platform!="windows-x64" or getattr(caught,"winerror",None)!=32:
+                    raise
+                error=caught
             remaining=deadline-time.monotonic()
             if remaining<=0:
-                raise
+                raise error
             time.sleep(min(0.2,remaining))
             if time.monotonic()>=deadline:
-                raise
+                raise error
     require(not root.exists() and not root.is_symlink(),"profile-cleanup")
+
 
 def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False):
     require(same_repository(os.environ.get("GITHUB_REPOSITORY")) and os.environ.get("CI")=="true","not-pixh-ci")

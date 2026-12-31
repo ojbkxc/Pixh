@@ -1,4 +1,5 @@
 from contextlib import closing
+import errno
 import os
 from pathlib import Path
 import sqlite3
@@ -88,7 +89,7 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
             original=normal.shutil.rmtree
             error=PermissionError("synthetic sharing violation")
             error.winerror=32
-            def remove_then_release(path):
+            def remove_then_release(path, **kwargs):
                 if attempt.call_count==1:
                     raise error
                 original(path)
@@ -123,7 +124,7 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
             displaced=root.with_name("displaced")
             error=PermissionError("synthetic sharing violation")
             error.winerror=32
-            def replace_root(path):
+            def replace_root(path, **kwargs):
                 root.rename(displaced)
                 root.mkdir()
                 (root/"untouched").write_text("keep")
@@ -132,7 +133,9 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                  patch.object(normal.time,"sleep"):
                 with self.assertRaisesRegex(ValueError,"profile-cleanup-identity"):
                     normal.remove_owned_profile(root,"windows-x64",observed)
-                remove.assert_called_once_with(root)
+                self.assertEqual(remove.call_count,1)
+            self.assertEqual(remove.call_args.args,(root,))
+            self.assertTrue(callable(remove.call_args.kwargs["onerror"]))
             self.assertEqual((root/"untouched").read_text(),"keep")
 
     def test_windows_cleanup_creation_time_mismatch_refused(self):
@@ -161,9 +164,165 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                      patch.object(normal.time,"sleep") as sleep:
                     with self.assertRaises(PermissionError):
                         normal.remove_owned_profile(root,platform,observed)
-                    remove.assert_called_once_with(root)
+                    self.assertEqual(remove.call_count,1)
+                    self.assertEqual(remove.call_args.args,(root,))
+                    if platform=="windows-x64":
+                        self.assertTrue(callable(remove.call_args.kwargs["onerror"]))
+                    else:
+                        self.assertEqual(remove.call_args.kwargs,{})
                     sleep.assert_not_called()
                 self.assertTrue(root.exists())
+
+    def network_temp(self,root):
+        network=root/"EBWebView"/"Default"/"Network"
+        network.mkdir(parents=True)
+        return network/"4a29be64-e066-4e6e-a39b-a76563257b93.tmp"
+
+    def vanished(self,path,code=2):
+        err=FileNotFoundError(errno.ENOENT,"synthetic vanished leaf",str(path))
+        err.winerror=code
+        return err
+
+    def test_windows_cleanup_observed_network_uuid_unlink_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root)
+            leaf.write_bytes(b"temporary")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                if attempt.call_count==1:
+                    leaf.unlink()
+                    err=self.vanished(leaf)
+                    onerror(os.unlink,str(leaf),(type(err),err,None))
+                    self.fail("missing link callback should return a retry marker, not ignore")
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_persistent_network_unlink_race_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            err=self.vanished(leaf)
+            def raced(path,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"monotonic",side_effect=[0,0,0.2,5.1]), \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertTrue(root.exists())
+
+    def test_windows_cleanup_missing_other_path_or_operation_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            cases=[
+                (os.unlink,root/"ordinary.db",root/"ordinary.db",2),
+                (os.unlink,root/"4a29be64-e066-4e6e-a39b-a76563257b93.tmp",
+                 root/"4a29be64-e066-4e6e-a39b-a76563257b93.tmp",2),
+                (os.unlink,leaf.with_name("not-a-uuid.tmp"),leaf.with_name("not-a-uuid.tmp"),2),
+                (os.unlink,leaf,leaf,3),
+                (os.unlink,leaf,leaf.with_suffix(".db"),2),
+                (os.unlink,leaf.name,leaf.name,2),
+                (os.unlink,root,root,2),
+                (os.unlink,root.parent/"foreign.tmp",root.parent/"foreign.tmp",2),
+                (os.unlink,root/".."/"owned"/"EBWebView"/"Default"/"Network"/leaf.name,
+                 root/".."/"owned"/"EBWebView"/"Default"/"Network"/leaf.name,2),
+                (os.scandir,leaf,leaf,2),
+                (os.rmdir,leaf,leaf,2),
+            ]
+            for func,path,filename,code in cases:
+                with self.subTest(func=func.__name__,code=code,path=Path(path).name):
+                    err=self.vanished(filename,code)
+                    def raced(_,*,onerror):
+                        onerror(func,str(path),(type(err),err,None))
+                    with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                         patch.object(normal.time,"sleep") as sleep:
+                        with self.assertRaises(FileNotFoundError):
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        self.assertEqual(remove.call_count,1)
+                        sleep.assert_not_called()
+                    self.assertTrue(root.exists())
+            # A generic outer missing-file exception with no actual callback
+            # is not evidence of an unlink race, even with the same filename.
+            with patch.object(normal.shutil,"rmtree",side_effect=self.vanished(leaf)) as remove, \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_not_called()
+
+    def test_windows_cleanup_missing_ancestor_and_present_leaf_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            err=self.vanished(leaf)
+            def raced(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            leaf.write_bytes(b"present")
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_not_called()
+            self.assertEqual(leaf.read_bytes(),b"present")
+            leaf.unlink()
+            leaf.parent.rmdir()
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_not_called()
+
+    def test_windows_cleanup_reappeared_leaf_not_removed_after_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            err=self.vanished(leaf)
+            def raced(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.write_bytes(b"replacement")):
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-descendant-changed"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+            self.assertEqual(leaf.read_bytes(),b"replacement")
+
+    @unittest.skipUnless(os.name != "nt", "unprivileged symlink fixture")
+    def test_windows_cleanup_redirected_network_parent_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            leaf=self.network_temp(root)
+            observed=normal.cleanup_identity(root,"windows-x64")
+            foreign=Path(tmp).resolve()/"foreign"
+            foreign.mkdir()
+            (foreign/"untouched").write_bytes(b"keep")
+            leaf.parent.rmdir()
+            leaf.parent.symlink_to(foreign,target_is_directory=True)
+            err=self.vanished(leaf)
+            def raced(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(err),err,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep") as sleep:
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_not_called()
+            self.assertEqual((foreign/"untouched").read_bytes(),b"keep")
 
     @unittest.skipUnless(os.name != "nt", "unprivileged symlink fixture")
     def test_profile_lock_symlink_refused(self):
