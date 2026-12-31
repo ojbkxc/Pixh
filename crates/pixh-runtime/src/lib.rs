@@ -1,6 +1,9 @@
 //! Native model orchestration. No IPC, boot replay, provider registry mutation,
 //! executable process, automatic retry or model invocation in default app.
 //! Only a fresh durable admission can produce the single-use ActiveRun.
+#[cfg(feature = "native-worker")]
+pub mod worker;
+
 use pixh_core::{DispatchFence, Intent, RunKey, RunPhase};
 use pixh_provider::{
     profile::CredentialStatus,
@@ -393,6 +396,34 @@ impl<'a> ActiveRun<'a> {
         }
     }
 
+    // Only the native worker can use this consuming path if its actual
+    // admission acknowledgement receiver disappeared before first poll.
+    // No ActiveRun can be reconstructed from durable readback.
+    #[cfg(feature = "native-worker")]
+    fn abandon_before_dispatch(self) -> RuntimeError {
+        let Self {
+            owner,
+            binding,
+            fence,
+            gate,
+            ..
+        } = self;
+        let Ok(mut state) = gate.lock() else {
+            return RuntimeError::GateUnavailable;
+        };
+        if !matches!(*state, Gate::Ready | Gate::Cancelled) {
+            return RuntimeError::Inactive;
+        }
+        let ended = owner.end_once(&binding, fence, ModelEndReason::NotAttempted, None);
+        if matches!(
+            &ended,
+            RuntimeError::Ended { .. } | RuntimeError::CommittedNeedsReadback(_)
+        ) {
+            *state = Gate::Finished;
+        }
+        ended
+    }
+
     /// Consumes the admitted request exactly once. The runtime owner must
     /// run this on its own worker, not a UI thread. No implicit retry.
     pub async fn execute(self) -> Result<RunCompletion, RuntimeError> {
@@ -556,6 +587,23 @@ pub struct CancelHandle<'a> {
     cancellation: Cancellation,
 }
 impl CancelHandle<'_> {
+    /// Worker shutdown safety only, never the public cancel operation. Try
+    /// durable latch first in native worker; if it is unavailable/refused
+    /// we still stop local transport or prevent first poll. No cancellation
+    /// receipt or remote no-effect claim is fabricated; actual terminal
+    /// evidence may be recorded by the consumed owner if store is available.
+    #[cfg(feature = "native-worker")]
+    fn halt_local_for_shutdown(&self) {
+        if let Ok(mut state) = self.gate.lock() {
+            if *state != Gate::Finished {
+                *state = Gate::Cancelled;
+                self.cancellation.cancel();
+            }
+        } else {
+            self.cancellation.cancel();
+        }
+    }
+
     pub fn cancel(&self, expected_revision: u64) -> Result<CommitReceipt, RuntimeError> {
         let mut state = self
             .gate

@@ -498,3 +498,233 @@ async fn incomplete_actual_stream_never_creates_reply_or_retries() {
     no_request(&listen);
     actor.shutdown().unwrap();
 }
+
+#[cfg(feature = "native-worker")]
+fn worker_timeouts() -> Timeouts {
+    Timeouts {
+        connect: Duration::from_secs(3),
+        idle: Duration::from_secs(8),
+        overall: Duration::from_secs(12),
+    }
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn threaded_worker_actual_post_result_and_real_join_releases_profile() {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let actor = Arc::new(actor);
+    let listen = listener();
+    let (registry, p) = profile(&listen);
+    let full = "native worker synthetic 🙂".repeat(200);
+    let body = full_response(&full);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        respond(&mut socket, &body);
+    });
+    let worker = NativeRuntimeWorker::start(actor.clone(), registry, worker_timeouts()).unwrap();
+    let handle = worker.handle();
+    let profiles = handle.profiles().unwrap();
+    assert_eq!(profiles, vec![p.clone()]);
+    let context = actor.read_model_context(scope(), user, 2).unwrap();
+    let approved = handle.confirmed_by_host(scope(), user, 2, context.sha256, p.version);
+    let ticket = handle.start_run(approved).unwrap();
+    assert_eq!(ticket.admission.revision, 3);
+    let result = ticket.wait(Duration::from_secs(20)).unwrap();
+    assert_eq!(result.receipt.revision, 4);
+    task.join().unwrap();
+    no_request(&listen);
+    worker.shutdown().unwrap();
+    assert!(matches!(handle.profiles(), Err(WorkerError::Closed)));
+    assert_eq!(Arc::strong_count(&actor), 1);
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+    let actor = CatalogActor::open(scratch.profile(), caps()).unwrap();
+    let page = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: 4,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[1].text, full);
+    assert_eq!(
+        page.entries[1].id,
+        result.receipt.request_id.get().to_string()
+    );
+    actor.shutdown().unwrap();
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn threaded_worker_busy_wrong_run_cancel_and_known_local_terminal() {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let actor = Arc::new(actor);
+    let listen = listener();
+    let (registry, p) = profile(&listen);
+    let (seen_tx, seen_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        seen_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    });
+    let worker = NativeRuntimeWorker::start(actor.clone(), registry, worker_timeouts()).unwrap();
+    let handle = worker.handle();
+    let ctx = actor.read_model_context(scope(), user, 2).unwrap();
+    let ticket = handle
+        .start_run(handle.confirmed_by_host(scope(), user, 2, ctx.sha256, p.version))
+        .unwrap();
+    seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let ctx = actor.read_model_context(scope(), user, 3).unwrap();
+    assert!(matches!(
+        handle.start_run(handle.confirmed_by_host(scope(), user, 3, ctx.sha256, p.version)),
+        Err(WorkerError::Busy)
+    ));
+    let key = ticket.admission.key;
+    let foreign = pixh_core::RunKey {
+        run: pixh_core::RunId::new(key.run.get() + 1).unwrap(),
+        ..key
+    };
+    assert!(matches!(
+        handle.cancel(foreign, 3),
+        Err(WorkerError::Inactive)
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, 3);
+    let cancel = handle.cancel(key, 3).unwrap();
+    assert_eq!(cancel.revision, 4);
+    release_tx.send(()).unwrap();
+    assert!(
+        matches!(ticket.wait(Duration::from_secs(20)),Err(WorkerError::Runtime(RuntimeError::Ended{reason:ModelEndReason::RemoteOutcomeUnknown,receipt,..})) if receipt.revision==5)
+    );
+    task.join().unwrap();
+    no_request(&listen);
+    let status = actor
+        .read_model_for_user(scope(), user, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.run.phase, RunPhase::Closed);
+    assert!(status.run.cancel_requested);
+    assert!(status.run.result_id.is_none());
+    assert_eq!(
+        status.termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    assert!(matches!(handle.cancel(key, 5), Err(WorkerError::Inactive)));
+    worker.shutdown().unwrap();
+    assert_eq!(Arc::strong_count(&actor), 1);
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn threaded_worker_shutdown_active_post_joins_before_profile_release() {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let actor = Arc::new(actor);
+    let listen = listener();
+    let (registry, p) = profile(&listen);
+    let (seen_tx, seen_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        seen_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+    });
+    let worker = NativeRuntimeWorker::start(actor.clone(), registry, worker_timeouts()).unwrap();
+    let handle = worker.handle();
+    let ctx = actor.read_model_context(scope(), user, 2).unwrap();
+    let ticket = handle
+        .start_run(handle.confirmed_by_host(scope(), user, 2, ctx.sha256, p.version))
+        .unwrap();
+    seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(HostProfile::open(&scratch.0).is_err());
+    worker.shutdown().unwrap();
+    release_tx.send(()).unwrap();
+    task.join().unwrap();
+    assert!(
+        matches!(ticket.wait(Duration::from_secs(5)),Err(WorkerError::Runtime(RuntimeError::Ended{reason:ModelEndReason::RemoteOutcomeUnknown,receipt,..})) if receipt.revision==5)
+    );
+    assert!(matches!(handle.profiles(), Err(WorkerError::Closed)));
+    no_request(&listen);
+    assert_eq!(Arc::strong_count(&actor), 1);
+    let status = actor
+        .read_model_for_user(scope(), user, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    assert!(status.run.result_id.is_none());
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+    let actor = CatalogActor::open(scratch.profile(), caps()).unwrap();
+    assert_eq!(
+        actor
+            .read_model_for_user(scope(), user, 5)
+            .unwrap()
+            .unwrap(),
+        status
+    );
+    actor.shutdown().unwrap();
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn threaded_worker_default_runtime_refused_and_foreign_marker_never_admitted() {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let default_scratch = Scratch::new();
+    let default = Arc::new(
+        CatalogActor::open(default_scratch.profile(), HostCapabilities::default()).unwrap(),
+    );
+    let default_listener = listener();
+    let (registry, _) = profile(&default_listener);
+    assert!(matches!(
+        NativeRuntimeWorker::start(default.clone(), registry, worker_timeouts()),
+        Err(WorkerError::RuntimeDisabled)
+    ));
+    no_request(&default_listener);
+    Arc::try_unwrap(default).ok().unwrap().shutdown().unwrap();
+
+    let a = Scratch::new();
+    let b = Scratch::new();
+    let (actor_a, user_a) = initialize(&a);
+    let (actor_b, user_b) = initialize(&b);
+    assert_eq!(user_a, user_b);
+    let actor_a = Arc::new(actor_a);
+    let actor_b = Arc::new(actor_b);
+    let listen_a = listener();
+    let listen_b = listener();
+    let (registry_a, p) = profile(&listen_a);
+    let (registry_b, q) = profile(&listen_b);
+    assert_eq!(p.version, q.version);
+    let worker_a =
+        NativeRuntimeWorker::start(actor_a.clone(), registry_a, worker_timeouts()).unwrap();
+    let worker_b =
+        NativeRuntimeWorker::start(actor_b.clone(), registry_b, worker_timeouts()).unwrap();
+    let handle_a = worker_a.handle();
+    let handle_b = worker_b.handle();
+    let ctx = actor_a.read_model_context(scope(), user_a, 2).unwrap();
+    let foreign = handle_a.confirmed_by_host(scope(), user_a, 2, ctx.sha256, p.version);
+    assert!(matches!(
+        handle_b.start_run(foreign),
+        Err(WorkerError::WrongWorker)
+    ));
+    assert!(actor_b.snapshot().unwrap().runs.is_empty());
+    assert_eq!(actor_b.snapshot().unwrap().revision, 2);
+    no_request(&listen_a);
+    no_request(&listen_b);
+    worker_a.shutdown().unwrap();
+    worker_b.shutdown().unwrap();
+    Arc::try_unwrap(actor_a).ok().unwrap().shutdown().unwrap();
+    Arc::try_unwrap(actor_b).ok().unwrap().shutdown().unwrap();
+}
