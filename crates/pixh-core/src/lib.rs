@@ -114,7 +114,7 @@ pub enum Command {
     },
 }
 impl Command {
-    fn key(self) -> RunKey {
+    pub fn key(self) -> RunKey {
         match self {
             Self::Queue(key) | Self::ArmDispatch(key) | Self::RequestCancel(key) => key,
             Self::ConfirmStarted { key, .. }

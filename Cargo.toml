@@ -5,6 +5,7 @@ members = [
   "crates/pixh-host",
   "crates/pixh-package",
   "crates/pixh-provider",
+  "crates/pixh-store",
   "crates/plugin-contract",
   "crates/plugin-package",
   "crates/language-service",

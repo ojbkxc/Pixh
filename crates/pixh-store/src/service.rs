@@ -1,0 +1,476 @@
+//! Native-only authenticated boundary. Renderer adapters must expose only
+//! approved local methods, not arbitrary core facts or command construction.
+use super::*;
+use serde::Serialize;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct HostCapabilities {
+    pub runtime: bool,
+    pub teams: bool,
+}
+impl Default for HostCapabilities {
+    fn default() -> Self {
+        Self {
+            runtime: false,
+            teams: true,
+        }
+    }
+}
+/// Non-cloneable, non-serializable process-local capability. No predictable
+/// secret, raw token or custom cryptography in this trust boundary.
+pub struct HostAuthority {
+    identity: Arc<()>,
+    revoked: bool,
+}
+impl fmt::Debug for HostAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostAuthority")
+            .field("revoked", &self.revoked)
+            .finish_non_exhaustive()
+    }
+}
+impl HostAuthority {
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+    }
+    pub fn is_revoked(&self) -> bool {
+        self.revoked
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotWorkspace {
+    pub id: String,
+    pub workspace_epoch: String,
+    pub title: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRun {
+    pub id: String,
+    pub workspace_id: String,
+    pub workspace_epoch: String,
+    pub phase: &'static str,
+    pub cancel_requested: bool,
+    pub result_state: &'static str,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSnapshot {
+    pub schema: u32,
+    pub revision: u64,
+    pub workspaces: Vec<SnapshotWorkspace>,
+    pub selected_workspace_id: Option<String>,
+    pub runs: Vec<SnapshotRun>,
+    pub capabilities: HostCapabilities,
+}
+impl HostSnapshot {
+    /// Struct consists exclusively of bounded strings, integers and boolean
+    /// fields; standard serializer handles escaping once for all consumers.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("primitive snapshot serializes")
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedTransition {
+    pub revision: u64,
+    pub changed: bool,
+    pub intent: Option<Intent>,
+}
+impl From<CommitReceipt> for CommittedTransition {
+    fn from(r: CommitReceipt) -> Self {
+        Self {
+            revision: r.revision,
+            changed: r.disposition == Disposition::Committed,
+            intent: r.intent,
+        }
+    }
+}
+fn phase_str(phase: RunPhase) -> &'static str {
+    match phase {
+        RunPhase::Queued => "queued",
+        RunPhase::DispatchUncertain => "dispatch-uncertain",
+        RunPhase::Running => "running",
+        RunPhase::Stopping => "stopping",
+        RunPhase::Closed => "closed",
+    }
+}
+fn result_state_str(present: bool, review: pixh_core::Review) -> &'static str {
+    if !present {
+        return "none";
+    }
+    match review {
+        pixh_core::Review::Unreviewed => "unreviewed",
+        pixh_core::Review::Accepted(_) => "accepted",
+        pixh_core::Review::Rejected(_) => "rejected",
+    }
+}
+pub struct HostService {
+    identity: Arc<()>,
+    capabilities: HostCapabilities,
+    store: CatalogStore,
+}
+impl fmt::Debug for HostService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostService")
+            .field("capabilities", &self.capabilities)
+            .finish_non_exhaustive()
+    }
+}
+impl HostService {
+    pub fn open(
+        profile: HostProfile,
+        capabilities: HostCapabilities,
+    ) -> Result<(Self, HostAuthority), StoreError> {
+        let store = CatalogStore::open(profile)?;
+        let identity = Arc::new(());
+        let auth = HostAuthority {
+            identity: identity.clone(),
+            revoked: false,
+        };
+        Ok((
+            Self {
+                identity,
+                capabilities,
+                store,
+            },
+            auth,
+        ))
+    }
+    fn verify_authority(&self, auth: &HostAuthority) -> Result<(), StoreError> {
+        if auth.revoked || !Arc::ptr_eq(&self.identity, &auth.identity) {
+            return Err(StoreError::Unauthorized);
+        }
+        self.store.available()
+    }
+    fn teams(&self) -> Result<(), StoreError> {
+        if !self.capabilities.teams {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+    pub fn snapshot(&self, auth: &HostAuthority) -> Result<HostSnapshot, StoreError> {
+        self.verify_authority(auth)?;
+        let mut workspaces = Vec::new();
+        let mut runs = Vec::new();
+        for desk in self.store.state.desks.values() {
+            let id = desk.workspace.id().get().to_string();
+            let epoch = desk.workspace.epoch().get().to_string();
+            workspaces.push(SnapshotWorkspace {
+                id: id.clone(),
+                workspace_epoch: epoch.clone(),
+                title: desk.title.clone(),
+            });
+            for run in desk.workspace.list() {
+                runs.push(SnapshotRun {
+                    id: run.key.run.get().to_string(),
+                    workspace_id: id.clone(),
+                    workspace_epoch: epoch.clone(),
+                    phase: phase_str(run.phase),
+                    cancel_requested: run.cancel_requested,
+                    result_state: result_state_str(run.result_id.is_some(), run.review),
+                });
+            }
+        }
+        Ok(HostSnapshot {
+            schema: 1,
+            revision: self.store.state.revision,
+            workspaces,
+            selected_workspace_id: self.store.state.selected.map(|id| id.get().to_string()),
+            runs,
+            capabilities: self.capabilities,
+        })
+    }
+    /// Trusted native setup/catalog operations, not renderer-supplied IDs.
+    pub fn create_workspace(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        id: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        title: &str,
+        capacity: usize,
+    ) -> Result<u64, StoreError> {
+        self.verify_authority(auth)?;
+        let title = title_input(title)?;
+        let r = self.store.execute(
+            None,
+            expected,
+            |_| {
+                Ok(Record::Create {
+                    workspace: id,
+                    epoch,
+                    title,
+                    capacity,
+                })
+            },
+            false,
+        )?;
+        Ok(r.revision)
+    }
+    pub fn select_workspace(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        id: Option<WorkspaceId>,
+    ) -> Result<u64, StoreError> {
+        self.verify_authority(auth)?;
+        Ok(self
+            .store
+            .execute(None, expected, |_| Ok(Record::Select(id)), false)?
+            .revision)
+    }
+    /// Trusted in-process core fact path only. Do not expose as Tauri command
+    /// or let renderer supply a Command/dispatch fence/Confirm* fact.
+    pub fn apply_command(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        command: Command,
+    ) -> Result<CommittedTransition, StoreError> {
+        self.verify_authority(auth)?;
+        Ok(self
+            .store
+            .execute(
+                None,
+                expected,
+                |catalog| catalog.core_record(command),
+                false,
+            )?
+            .into())
+    }
+    /// Exact native retry envelope: preserve original prior GLOBAL and
+    /// workspace revision. Duplicate committed request gets no intent.
+    pub fn apply_command_with_id(
+        &mut self,
+        auth: &HostAuthority,
+        id: RequestId,
+        expected_global: u64,
+        workspace_revision: u64,
+        command: Command,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.execute(
+            Some(id),
+            expected_global,
+            |_| {
+                Ok(Record::Core {
+                    workspace_revision,
+                    command,
+                })
+            },
+            false,
+        )
+    }
+    /// Trusted legacy API retained for original boundary tests/runtime owner.
+    /// Renderer uses cancel_queued_local ONLY, so disabled runtime cannot
+    /// produce Stop intent from UI or pretend to terminate a live process.
+    pub fn request_cancel(
+        &mut self,
+        auth: &HostAuthority,
+        workspace_id: WorkspaceId,
+        workspace_epoch: WorkspaceEpoch,
+        run_id: RunId,
+        expected: u64,
+    ) -> Result<CommittedTransition, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        self.apply_command(
+            auth,
+            expected,
+            Command::RequestCancel(RunKey {
+                workspace: workspace_id,
+                epoch: workspace_epoch,
+                run: run_id,
+            }),
+        )
+    }
+    /// Actual durable local queue with host allocated positive global RunId
+    /// and request ID in the same transaction. No external launch.
+    pub fn queue_local(
+        &mut self,
+        auth: &HostAuthority,
+        workspace: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        expected: u64,
+    ) -> Result<HostSnapshot, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        self.store.execute(
+            None,
+            expected,
+            |catalog| catalog.local_queue(workspace, epoch),
+            true,
+        )?;
+        self.snapshot(auth)
+    }
+    pub fn cancel_queued_local(
+        &mut self,
+        auth: &HostAuthority,
+        key: RunKey,
+        expected: u64,
+    ) -> Result<HostSnapshot, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        self.store
+            .execute(None, expected, |catalog| catalog.local_cancel(key), true)?;
+        self.snapshot(auth)
+    }
+    pub fn into_profile(self) -> HostProfile {
+        self.store.into_profile()
+    }
+}
+
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
+const MAILBOX: usize = 32;
+const REPLY_WAIT: Duration = Duration::from_secs(30);
+enum Message {
+    Snapshot(SyncSender<Result<HostSnapshot, StoreError>>),
+    Create(
+        u64,
+        WorkspaceId,
+        WorkspaceEpoch,
+        String,
+        usize,
+        SyncSender<Result<u64, StoreError>>,
+    ),
+    Select(
+        u64,
+        Option<WorkspaceId>,
+        SyncSender<Result<u64, StoreError>>,
+    ),
+    Queue(
+        WorkspaceId,
+        WorkspaceEpoch,
+        u64,
+        SyncSender<Result<HostSnapshot, StoreError>>,
+    ),
+    Cancel(RunKey, u64, SyncSender<Result<HostSnapshot, StoreError>>),
+}
+/// The only production catalog owner. Its nonserializable authority never
+/// leaves this worker. No generic renderer core-command path.
+pub struct CatalogActor {
+    sender: Option<SyncSender<Message>>,
+    worker: Option<JoinHandle<()>>,
+}
+fn receive<T>(rx: Receiver<Result<T, StoreError>>) -> Result<T, StoreError> {
+    match rx.recv_timeout(REPLY_WAIT) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+            Err(StoreError::OutcomeUnknown)
+        }
+    }
+}
+impl CatalogActor {
+    pub fn open(profile: HostProfile, capabilities: HostCapabilities) -> Result<Self, StoreError> {
+        let (sender, receiver) = mpsc::sync_channel(MAILBOX);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("pixh-native-catalog".into())
+            .spawn(move || match HostService::open(profile, capabilities) {
+                Ok((mut service, auth)) => {
+                    if ready_tx.send(Ok(())).is_err() {
+                        return;
+                    }
+                    while let Ok(msg) = receiver.recv() {
+                        match msg {
+                            Message::Snapshot(reply) => {
+                                let _ = reply.send(service.snapshot(&auth));
+                            }
+                            Message::Create(rev, id, epoch, title, capacity, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .create_workspace(&auth, rev, id, epoch, &title, capacity),
+                                );
+                            }
+                            Message::Select(rev, id, reply) => {
+                                let _ = reply.send(service.select_workspace(&auth, rev, id));
+                            }
+                            Message::Queue(id, epoch, rev, reply) => {
+                                let _ = reply.send(service.queue_local(&auth, id, epoch, rev));
+                            }
+                            Message::Cancel(key, rev, reply) => {
+                                let _ = reply.send(service.cancel_queued_local(&auth, key, rev));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            })?;
+        receive(ready_rx)?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        })
+    }
+    fn send(&self, msg: Message) -> Result<(), StoreError> {
+        self.sender
+            .as_ref()
+            .ok_or(StoreError::Unavailable)?
+            .try_send(msg)
+            .map_err(|e| match e {
+                TrySendError::Full(_) => StoreError::QueueFull,
+                TrySendError::Disconnected(_) => StoreError::Unavailable,
+            })
+    }
+    pub fn snapshot(&self) -> Result<HostSnapshot, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::Snapshot(tx))?;
+        receive(rx)
+    }
+    /// Trusted native bootstrap only. Renderer cannot allocate its own ID.
+    pub fn create_workspace(
+        &self,
+        rev: u64,
+        id: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        title: &str,
+        capacity: usize,
+    ) -> Result<u64, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::Create(
+            rev,
+            id,
+            epoch,
+            title_input(title)?,
+            capacity,
+            tx,
+        ))?;
+        receive(rx)
+    }
+    pub fn select_workspace(&self, rev: u64, id: Option<WorkspaceId>) -> Result<u64, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::Select(rev, id, tx))?;
+        receive(rx)
+    }
+    pub fn queue_local(
+        &self,
+        workspace: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        expected: u64,
+    ) -> Result<HostSnapshot, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::Queue(workspace, epoch, expected, tx))?;
+        receive(rx)
+    }
+    pub fn cancel_queued_local(
+        &self,
+        key: RunKey,
+        expected: u64,
+    ) -> Result<HostSnapshot, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::Cancel(key, expected, tx))?;
+        receive(rx)
+    }
+    pub fn shutdown(mut self) -> Result<(), StoreError> {
+        self.sender.take();
+        if let Some(w) = self.worker.take() {
+            w.join().map_err(|_| StoreError::Unavailable)?;
+        }
+        Ok(())
+    }
+}

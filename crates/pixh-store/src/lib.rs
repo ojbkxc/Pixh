@@ -1,0 +1,1374 @@
+//! PIXH's sole native catalog journal: original core transitions and private
+//! profile custody, durable SQLite request receipts, no provider/tool execution.
+use pixh_core::{
+    Command, Error as CoreError, Intent, ResultId, ReviewId, RunId, RunKey, RunPhase, Workspace,
+    WorkspaceEpoch, WorkspaceId,
+};
+use pixh_host::HostProfile;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::{self, OpenOptions},
+    io,
+    num::NonZeroU64,
+    path::Path,
+    time::Duration,
+};
+
+const DB: &str = "catalog-v2.sqlite3";
+const APP_ID: i64 = 0x50495848;
+const VERSION: i64 = 2;
+const MAX_ENTRIES: u64 = 16_384;
+const MAX_DB_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_WORKSPACES: usize = 1000;
+const MAX_RUNS: usize = 10_000;
+const MAX_REV: u64 = 9_007_199_254_740_991;
+const MAX_RECORD: usize = 2048;
+const CMD_BYTES: usize = 41;
+const META: &str = "CREATE TABLE catalog_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL CHECK(revision>=0), entries INTEGER NOT NULL CHECK(entries>=0), head BLOB NOT NULL CHECK(length(head)=32)) STRICT";
+const JOURNAL: &str = "CREATE TABLE request_journal (seq INTEGER PRIMARY KEY CHECK(seq>0), request_id TEXT NOT NULL UNIQUE, prior_revision INTEGER NOT NULL CHECK(prior_revision>=0), committed_revision INTEGER NOT NULL CHECK(committed_revision>=0), changed INTEGER NOT NULL CHECK(changed IN (0,1)), payload BLOB NOT NULL CHECK(length(payload)>0 AND length(payload)<=2048), digest BLOB NOT NULL CHECK(length(digest)=32)) STRICT";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId(NonZeroU64);
+impl RequestId {
+    pub fn new(value: u64) -> Option<Self> {
+        NonZeroU64::new(value).map(Self)
+    }
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Committed,
+    NoChange,
+    AlreadyCommitted,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitReceipt {
+    pub request_id: RequestId,
+    pub revision: u64,
+    pub disposition: Disposition,
+    pub intent: Option<Intent>,
+}
+#[derive(Debug)]
+pub enum StoreError {
+    Io(io::Error),
+    Sql(rusqlite::Error),
+    UnsafeStore,
+    UnsupportedSchema,
+    MigrationRequired,
+    CorruptState,
+    Bound,
+    Core(CoreError),
+    RequestConflict,
+    Unavailable,
+    OutcomeUnknown,
+    QueueFull,
+    Unauthorized,
+    RevisionConflict,
+    WorkspaceNotFound,
+    WorkspaceExists,
+    CapabilitiesDisabled,
+    InvalidInput,
+}
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Io(_) => "private journal filesystem unavailable",
+            Self::Sql(_) => "private journal transaction unavailable",
+            Self::UnsafeStore => "unsafe private journal path",
+            Self::UnsupportedSchema => "unsupported private journal schema",
+            Self::MigrationRequired => "prior journal exists; explicit verified migration required",
+            Self::CorruptState => "private journal integrity failure",
+            Self::Bound => "private journal bound reached",
+            Self::Core(_) => "workspace transition refused",
+            Self::RequestConflict => "request identity conflict",
+            Self::Unavailable => "private journal unavailable; reopen required",
+            Self::OutcomeUnknown => "journal acknowledgement unavailable; reconcile",
+            Self::QueueFull => "journal mailbox full; not admitted",
+            Self::Unauthorized => "unauthorized host request",
+            Self::RevisionConflict => "stale host revision",
+            Self::WorkspaceNotFound => "workspace not found",
+            Self::WorkspaceExists => "workspace exists",
+            Self::CapabilitiesDisabled => "requested capability disabled",
+            Self::InvalidInput => "invalid host request",
+        })
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sql(e)
+    }
+}
+impl From<CoreError> for StoreError {
+    fn from(e: CoreError) -> Self {
+        Self::Core(e)
+    }
+}
+// HostProfile ownership is transferred to this one catalog writer, not cloned.
+fn reject_legacy(root: &Path) -> Result<(), StoreError> {
+    for name in [
+        "journal-v1.log",
+        "journal-v1.log.next",
+        "workspace-v1.sqlite3",
+        "workspace-v1.sqlite3-journal",
+        "workspace-v1.sqlite3-wal",
+        "workspace-v1.sqlite3-shm",
+    ] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(_) => return Err(StoreError::MigrationRequired), // do not open/read/delete
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+fn positive(text: &str) -> Result<u64, StoreError> {
+    let n = text.parse::<u64>().map_err(|_| StoreError::CorruptState)?;
+    if n == 0 || n.to_string() != text {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(n)
+}
+fn unsigned(n: i64) -> Result<u64, StoreError> {
+    u64::try_from(n).map_err(|_| StoreError::CorruptState)
+}
+fn sql_int(n: u64) -> Result<i64, StoreError> {
+    i64::try_from(n).map_err(|_| StoreError::Bound)
+}
+/// Fixed canonical binary encoding for journal v1. No arbitrary JSON,
+/// strings, unknown command fields, dynamic SQL or external file references.
+fn encode_core(command: Command) -> [u8; CMD_BYTES] {
+    let key = command.key();
+    let (tag, a, b) = match command {
+        Command::Queue(_) => (1, 0, 0),
+        Command::ArmDispatch(_) => (2, 0, 0),
+        Command::ConfirmStarted { fence, .. } => (3, fence.get(), 0),
+        Command::ConfirmNoEffect { fence, .. } => (4, fence.get(), 0),
+        Command::RequestCancel(_) => (5, 0, 0),
+        Command::ConfirmExit { fence, .. } => (6, fence.get(), 0),
+        Command::RecordResult { fence, result, .. } => (7, fence.get(), result.get()),
+        Command::ReviewResult {
+            result,
+            reviewer,
+            accept: true,
+            ..
+        } => (8, result.get(), reviewer.get()),
+        Command::ReviewResult {
+            result,
+            reviewer,
+            accept: false,
+            ..
+        } => (9, result.get(), reviewer.get()),
+    };
+    let mut out = [0; CMD_BYTES];
+    out[0] = tag;
+    for (slot, value) in out[1..].chunks_exact_mut(8).zip([
+        key.workspace.get(),
+        key.epoch.get(),
+        key.run.get(),
+        a,
+        b,
+    ]) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+fn decode_core(data: &[u8], state: &Workspace) -> Result<Command, StoreError> {
+    if data.len() != CMD_BYTES {
+        return Err(StoreError::CorruptState);
+    }
+    let mut v = [0u64; 5];
+    for (n, slot) in v.iter_mut().zip(data[1..].chunks_exact(8)) {
+        *n = u64::from_le_bytes(slot.try_into().map_err(|_| StoreError::CorruptState)?);
+    }
+    let key = RunKey {
+        workspace: WorkspaceId::new(v[0]).ok_or(StoreError::CorruptState)?,
+        epoch: WorkspaceEpoch::new(v[1]).ok_or(StoreError::CorruptState)?,
+        run: RunId::new(v[2]).ok_or(StoreError::CorruptState)?,
+    };
+    let fence = || {
+        state
+            .get(key)
+            .ok()
+            .and_then(|r| r.fence)
+            .filter(|f| f.get() == v[3])
+            .ok_or(StoreError::CorruptState)
+    };
+    let command = match data[0] {
+        1 => Command::Queue(key),
+        2 => Command::ArmDispatch(key),
+        3 => Command::ConfirmStarted {
+            key,
+            fence: fence()?,
+        },
+        4 => Command::ConfirmNoEffect {
+            key,
+            fence: fence()?,
+        },
+        5 => Command::RequestCancel(key),
+        6 => Command::ConfirmExit {
+            key,
+            fence: fence()?,
+        },
+        7 => Command::RecordResult {
+            key,
+            fence: fence()?,
+            result: ResultId::new(v[4]).ok_or(StoreError::CorruptState)?,
+        },
+        8 | 9 => Command::ReviewResult {
+            key,
+            result: ResultId::new(v[3]).ok_or(StoreError::CorruptState)?,
+            reviewer: ReviewId::new(v[4]).ok_or(StoreError::CorruptState)?,
+            accept: data[0] == 8,
+        },
+        _ => return Err(StoreError::CorruptState),
+    };
+    if encode_core(command).as_slice() != data {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(command)
+}
+
+// The caller supplies an already held HostProfile. These checks defend
+// against accidental overlap and existing unsafe paths; they do not claim
+// a same-user adversarial filesystem sandbox or OS-level owner isolation.
+fn check_file(path: &Path, allow_missing: bool) -> Result<bool, StoreError> {
+    let st = match fs::symlink_metadata(path) {
+        Ok(st) => st,
+        Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if st.file_type().is_symlink() || !st.is_file() || st.len() > MAX_DB_BYTES {
+        return Err(StoreError::UnsafeStore);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if st.nlink() != 1 || st.mode() & 0o077 != 0 {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if st.file_attributes() & 0x400 != 0 {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    Ok(true)
+}
+fn check_sidecars(root: &Path) -> Result<(), StoreError> {
+    // A hot rollback journal may be needed for actual recovery. Let SQLite
+    // recover it rather than deleting or interpreting private pages.
+    check_file(&root.join(format!("{DB}-journal")), true)?;
+    for suffix in ["-wal", "-shm"] {
+        if check_file(&root.join(format!("{DB}{suffix}")), true)? {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    Ok(())
+}
+fn ensure_db(root: &Path) -> Result<(), StoreError> {
+    reject_legacy(root)?;
+    check_sidecars(root)?;
+    let path = root.join(DB);
+    if !check_file(&path, true)? {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&path)?;
+        file.sync_all()?;
+        // Parent directory durability for the exclusively created name on
+        // Unix. SQLite EXTRA below controls its own transaction/journal sync.
+        #[cfg(unix)]
+        std::fs::File::open(root)?.sync_all()?;
+    }
+    check_file(&path, false)?;
+    Ok(())
+}
+fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, String)>, StoreError> {
+    let mut st = conn.prepare(
+        "SELECT type,name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name",
+    )?;
+    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+fn verify_schema(conn: &Connection) -> Result<(), StoreError> {
+    let actual = schema_objects(conn)?;
+    let expected = vec![
+        (
+            "table".to_owned(),
+            "catalog_meta".to_owned(),
+            META.to_owned(),
+        ),
+        (
+            "table".to_owned(),
+            "request_journal".to_owned(),
+            JOURNAL.to_owned(),
+        ),
+    ];
+    if actual != expected {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    Ok(())
+}
+
+fn setup(conn: &mut Connection) -> Result<(), StoreError> {
+    let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let initialize = app == 0 && version == 0 && schema_objects(conn)?.is_empty();
+    if !initialize {
+        if app != APP_ID || version != VERSION {
+            return Err(StoreError::UnsupportedSchema);
+        }
+        verify_schema(conn)?;
+    }
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
+    conn.pragma_update(None, "synchronous", "EXTRA")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    if sync != 3 {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    let page = unsigned(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)?;
+    let pages = unsigned(conn.query_row("PRAGMA page_count", [], |r| r.get(0))?)?;
+    if !(512..=65536).contains(&page) || !page.is_power_of_two() || pages > MAX_DB_BYTES / page {
+        return Err(StoreError::Bound);
+    }
+    let max = MAX_DB_BYTES / page;
+    let actual =
+        unsigned(conn.query_row(&format!("PRAGMA max_page_count={max}"), [], |r| r.get(0))?)?;
+    if actual != max {
+        return Err(StoreError::Bound);
+    }
+    if initialize {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(META, [])?;
+        tx.execute(JOURNAL, [])?;
+        tx.execute(
+            "INSERT INTO catalog_meta VALUES(1,0,0,?1)",
+            [&[0u8; 32][..]],
+        )?;
+        tx.pragma_update(None, "application_id", APP_ID)?;
+        tx.pragma_update(None, "user_version", VERSION)?;
+        tx.commit()?;
+    }
+    verify_schema(conn)?;
+    let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if health != "ok" {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Desk {
+    title: String,
+    workspace: Workspace,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Catalog {
+    revision: u64,
+    desks: BTreeMap<WorkspaceId, Desk>,
+    selected: Option<WorkspaceId>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Record {
+    Create {
+        workspace: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        capacity: usize,
+        title: String,
+    },
+    Select(Option<WorkspaceId>),
+    Core {
+        workspace_revision: u64,
+        command: Command,
+    },
+}
+fn title_input(value: &str) -> Result<String, StoreError> {
+    let trimmed = value.trim();
+    // Match renderer JS string length, not Unicode scalar count.
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 256 {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok(trimmed.to_owned())
+}
+fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, StoreError> {
+    Ok(u64::from_le_bytes(
+        bytes
+            .get(offset..offset + 8)
+            .ok_or(StoreError::CorruptState)?
+            .try_into()
+            .map_err(|_| StoreError::CorruptState)?,
+    ))
+}
+fn encode_record(record: &Record) -> Vec<u8> {
+    let mut out = Vec::new();
+    match record {
+        Record::Create {
+            workspace,
+            epoch,
+            capacity,
+            title,
+        } => {
+            out.push(1);
+            for n in [workspace.get(), epoch.get(), *capacity as u64] {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            out.extend_from_slice(title.as_bytes());
+        }
+        Record::Select(id) => {
+            out.push(2);
+            out.extend_from_slice(&id.map_or(0, WorkspaceId::get).to_le_bytes());
+        }
+        Record::Core {
+            workspace_revision,
+            command,
+        } => {
+            out.push(3);
+            out.extend_from_slice(&workspace_revision.to_le_bytes());
+            out.extend_from_slice(&encode_core(*command));
+        }
+    }
+    out
+}
+fn decode_record(raw: &[u8], catalog: &Catalog) -> Result<Record, StoreError> {
+    if raw.is_empty() || raw.len() > MAX_RECORD {
+        return Err(StoreError::CorruptState);
+    }
+    let record = match raw[0] {
+        1 => {
+            if raw.len() < 26 {
+                return Err(StoreError::CorruptState);
+            }
+            let title = std::str::from_utf8(&raw[25..]).map_err(|_| StoreError::CorruptState)?;
+            Record::Create {
+                workspace: WorkspaceId::new(u64_at(raw, 1)?).ok_or(StoreError::CorruptState)?,
+                epoch: WorkspaceEpoch::new(u64_at(raw, 9)?).ok_or(StoreError::CorruptState)?,
+                capacity: usize::try_from(u64_at(raw, 17)?)
+                    .map_err(|_| StoreError::CorruptState)?,
+                title: title_input(title).map_err(|_| StoreError::CorruptState)?,
+            }
+        }
+        2 if raw.len() == 9 => Record::Select(WorkspaceId::new(u64_at(raw, 1)?)),
+        3 if raw.len() == 9 + CMD_BYTES => {
+            let payload = &raw[9..];
+            let id = WorkspaceId::new(u64_at(payload, 1)?).ok_or(StoreError::CorruptState)?;
+            let desk = catalog.desks.get(&id).ok_or(StoreError::CorruptState)?;
+            Record::Core {
+                workspace_revision: u64_at(raw, 1)?,
+                command: decode_core(payload, &desk.workspace)?,
+            }
+        }
+        _ => return Err(StoreError::CorruptState),
+    };
+    if encode_record(&record) != raw {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(record)
+}
+struct Proposal {
+    next: Catalog,
+    changed: bool,
+    intent: Option<Intent>,
+}
+impl Catalog {
+    fn propose(&self, record: &Record) -> Result<Proposal, StoreError> {
+        let mut next = self.clone();
+        let mut intent = None;
+        let mut changed = true;
+        match record {
+            Record::Create {
+                workspace,
+                epoch,
+                capacity,
+                title,
+            } => {
+                if self.desks.contains_key(workspace) {
+                    return Err(StoreError::WorkspaceExists);
+                }
+                if self.desks.len() >= MAX_WORKSPACES {
+                    return Err(StoreError::Bound);
+                }
+                if title_input(title)? != *title {
+                    return Err(StoreError::InvalidInput);
+                }
+                let ws = Workspace::new(*workspace, *epoch, *capacity)?;
+                next.desks.insert(
+                    *workspace,
+                    Desk {
+                        title: title.clone(),
+                        workspace: ws,
+                    },
+                );
+            }
+            Record::Select(id) => {
+                if id.is_some_and(|id| !self.desks.contains_key(&id)) {
+                    return Err(StoreError::WorkspaceNotFound);
+                }
+                changed = self.selected != *id;
+                next.selected = *id;
+            }
+            Record::Core {
+                workspace_revision,
+                command,
+            } => {
+                let key = command.key();
+                let current = self
+                    .desks
+                    .get(&key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                if current.workspace.epoch() != key.epoch {
+                    return Err(StoreError::Core(CoreError::ScopeMismatch));
+                }
+                // Global run IDs keep the existing renderer's ID lookup sound.
+                // A RunKey remains workspace/epoch scoped for every command.
+                if matches!(command, Command::Queue(_)) {
+                    if self
+                        .desks
+                        .values()
+                        .any(|d| d.workspace.list().any(|r| r.key.run == key.run))
+                    {
+                        return Err(StoreError::Core(CoreError::RunIdAlreadyUsed));
+                    }
+                    if self
+                        .desks
+                        .values()
+                        .map(|d| d.workspace.list().count())
+                        .sum::<usize>()
+                        >= MAX_RUNS
+                    {
+                        return Err(StoreError::Bound);
+                    }
+                }
+                let desk = next
+                    .desks
+                    .get_mut(&key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                let p = desk.workspace.propose(*workspace_revision, *command)?;
+                intent = p.intent();
+                changed = p.changed();
+                desk.workspace = p.into_next();
+            }
+        }
+        if changed {
+            next.revision = self
+                .revision
+                .checked_add(1)
+                .filter(|v| *v <= MAX_REV)
+                .ok_or(StoreError::Bound)?;
+        }
+        Ok(Proposal {
+            next,
+            changed,
+            intent,
+        })
+    }
+    fn core_record(&self, command: Command) -> Result<Record, StoreError> {
+        let desk = self
+            .desks
+            .get(&command.key().workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        Ok(Record::Core {
+            workspace_revision: desk.workspace.revision(),
+            command,
+        })
+    }
+    fn local_queue(
+        &self,
+        workspace: WorkspaceId,
+        epoch: WorkspaceEpoch,
+    ) -> Result<Record, StoreError> {
+        let desk = self
+            .desks
+            .get(&workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.workspace.epoch() != epoch {
+            return Err(StoreError::Core(CoreError::ScopeMismatch));
+        }
+        let high = self
+            .desks
+            .values()
+            .flat_map(|d| d.workspace.list())
+            .map(|r| r.key.run.get())
+            .max()
+            .unwrap_or(0);
+        let run =
+            RunId::new(high.checked_add(1).ok_or(StoreError::Bound)?).ok_or(StoreError::Bound)?;
+        self.core_record(Command::Queue(desk.workspace.key(run)))
+    }
+    fn local_cancel(&self, key: RunKey) -> Result<Record, StoreError> {
+        let desk = self
+            .desks
+            .get(&key.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.workspace.get(key)?.phase != RunPhase::Queued {
+            return Err(StoreError::Core(CoreError::InvalidPhase));
+        }
+        self.core_record(Command::RequestCancel(key))
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Head {
+    revision: u64,
+    entries: u64,
+    digest: [u8; 32],
+}
+fn metadata(conn: &Connection) -> Result<Head, StoreError> {
+    let (rev, entries, digest): (i64, i64, Vec<u8>) = conn.query_row(
+        "SELECT revision,entries,head FROM catalog_meta WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let revision = unsigned(rev)?;
+    let entries = unsigned(entries)?;
+    if revision > entries || entries > MAX_ENTRIES || revision > MAX_REV {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(Head {
+        revision,
+        entries,
+        digest: digest.try_into().map_err(|_| StoreError::CorruptState)?,
+    })
+}
+// Incremental corruption detection. Not an authenticated log or proof against
+// a same-user attacker capable of replacing every row and metadata digest.
+fn step_digest(
+    previous: [u8; 32],
+    seq: u64,
+    request: RequestId,
+    prior: u64,
+    after: u64,
+    changed: bool,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"PIXH-catalog-v2\0");
+    hash.update(previous);
+    for n in [seq, request.get(), prior, after, payload.len() as u64] {
+        hash.update(n.to_le_bytes());
+    }
+    hash.update([u8::from(changed)]);
+    hash.update(payload);
+    hash.finalize().into()
+}
+fn reconstruct(conn: &Connection) -> Result<(Catalog, Head), StoreError> {
+    let expected = metadata(conn)?;
+    let mut state = Catalog::default();
+    let mut head = Head {
+        revision: 0,
+        entries: 0,
+        digest: [0; 32],
+    };
+    let mut st=conn.prepare("SELECT seq,request_id,prior_revision,committed_revision,changed,payload,digest FROM request_journal ORDER BY seq")?;
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        let seq = unsigned(row.get(0)?)?;
+        let request =
+            RequestId::new(positive(&row.get::<_, String>(1)?)?).ok_or(StoreError::CorruptState)?;
+        let prior = unsigned(row.get(2)?)?;
+        let after = unsigned(row.get(3)?)?;
+        let changed = match row.get::<_, i64>(4)? {
+            0 => false,
+            1 => true,
+            _ => return Err(StoreError::CorruptState),
+        };
+        let payload: Vec<u8> = row.get(5)?;
+        let recorded: Vec<u8> = row.get(6)?;
+        if seq != head.entries + 1
+            || seq > MAX_ENTRIES
+            || prior != head.revision
+            || payload.len() > MAX_RECORD
+        {
+            return Err(StoreError::CorruptState);
+        }
+        let digest = step_digest(head.digest, seq, request, prior, after, changed, &payload);
+        if recorded.as_slice() != digest.as_slice() {
+            return Err(StoreError::CorruptState);
+        }
+        let record = decode_record(&payload, &state)?;
+        let p = state
+            .propose(&record)
+            .map_err(|_| StoreError::CorruptState)?;
+        if p.changed != changed || p.next.revision != after {
+            return Err(StoreError::CorruptState);
+        }
+        // Pure state reconstruction; discard historical intent unconditionally.
+        state = p.next;
+        head = Head {
+            revision: after,
+            entries: seq,
+            digest,
+        };
+    }
+    if head != expected {
+        return Err(StoreError::CorruptState);
+    }
+    Ok((state, head))
+}
+
+struct Prepared {
+    next: Catalog,
+    head: Head,
+    receipt: CommitReceipt,
+}
+enum Plan {
+    Duplicate(CommitReceipt),
+    New(Prepared),
+}
+struct Fault {
+    error: StoreError,
+    poison: bool,
+}
+impl Fault {
+    fn poison(error: impl Into<StoreError>) -> Self {
+        Self {
+            error: error.into(),
+            poison: true,
+        }
+    }
+    fn rolled_back(error: StoreError) -> Self {
+        let poison = matches!(
+            error,
+            StoreError::Sql(_)
+                | StoreError::Io(_)
+                | StoreError::CorruptState
+                | StoreError::UnsafeStore
+                | StoreError::UnsupportedSchema
+        );
+        Self { error, poison }
+    }
+}
+fn next_request(tx: &Transaction<'_>) -> Result<RequestId, StoreError> {
+    let old:Option<String>=tx.query_row("SELECT request_id FROM request_journal ORDER BY length(request_id) DESC, request_id COLLATE BINARY DESC LIMIT 1",[],|r|r.get(0)).optional()?;
+    let high = old.as_deref().map(positive).transpose()?.unwrap_or(0);
+    RequestId::new(high.checked_add(1).ok_or(StoreError::Bound)?).ok_or(StoreError::Bound)
+}
+fn plan_tx(
+    tx: &Transaction<'_>,
+    state: &Catalog,
+    head: Head,
+    requested: Option<RequestId>,
+    expected: u64,
+    build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
+    local_only: bool,
+) -> Result<Plan, StoreError> {
+    if metadata(tx)? != head || state.revision != head.revision {
+        return Err(StoreError::CorruptState);
+    }
+    let (n, last): (i64, i64) = tx.query_row(
+        "SELECT count(*),coalesce(max(seq),0) FROM request_journal",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if unsigned(n)? != head.entries || unsigned(last)? != head.entries {
+        return Err(StoreError::CorruptState);
+    }
+    // Explicit native retry carries the original typed Record, not a
+    // reconstructed current workspace revision. Local auto-ID requests never
+    // retry unknown delivery: stale global revision is refused first.
+    if requested.is_none() && expected != head.revision {
+        return Err(StoreError::RevisionConflict);
+    }
+    let record = build(state)?;
+    let payload = encode_record(&record);
+    if payload.len() > MAX_RECORD {
+        return Err(StoreError::Bound);
+    }
+    let id = match requested {
+        Some(id) => id,
+        None => next_request(tx)?,
+    };
+    let text = id.get().to_string();
+    let old:Option<(i64,i64,i64,Vec<u8>)>=tx.query_row(
+      "SELECT prior_revision,committed_revision,changed,payload FROM request_journal WHERE request_id=?1",[&text],
+      |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+    if let Some((prior, after, changed, stored)) = old {
+        if unsigned(prior)? != expected || stored != payload {
+            return Err(StoreError::RequestConflict);
+        }
+        let revision = unsigned(after)?;
+        if ![0, 1].contains(&changed)
+            || revision.checked_sub(expected) != Some(changed as u64)
+            || revision > head.revision
+        {
+            return Err(StoreError::CorruptState);
+        }
+        return Ok(Plan::Duplicate(CommitReceipt {
+            request_id: id,
+            revision,
+            disposition: Disposition::AlreadyCommitted,
+            intent: None,
+        }));
+    }
+    if expected != head.revision {
+        return Err(StoreError::RevisionConflict);
+    }
+    if head.entries >= MAX_ENTRIES {
+        return Err(StoreError::Bound);
+    }
+    let p = state.propose(&record)?;
+    if local_only && (p.intent.is_some() || !p.changed) {
+        return Err(StoreError::CorruptState);
+    }
+    let revision = p.next.revision;
+    let seq = head.entries + 1;
+    let digest = step_digest(
+        head.digest,
+        seq,
+        id,
+        expected,
+        revision,
+        p.changed,
+        &payload,
+    );
+    tx.execute(
+        "INSERT INTO request_journal VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            sql_int(seq)?,
+            text,
+            sql_int(expected)?,
+            sql_int(revision)?,
+            if p.changed { 1 } else { 0 },
+            payload,
+            &digest[..]
+        ],
+    )?;
+    let changed=tx.execute("UPDATE catalog_meta SET revision=?1,entries=?2,head=?3 WHERE singleton=1 AND revision=?4 AND entries=?5 AND head=?6",
+      params![sql_int(revision)?,sql_int(seq)?,&digest[..],sql_int(head.revision)?,sql_int(head.entries)?,&head.digest[..]])?;
+    if changed != 1 {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(Plan::New(Prepared {
+        next: p.next,
+        head: Head {
+            revision,
+            entries: seq,
+            digest,
+        },
+        receipt: CommitReceipt {
+            request_id: id,
+            revision,
+            disposition: if p.changed {
+                Disposition::Committed
+            } else {
+                Disposition::NoChange
+            },
+            intent: p.intent,
+        },
+    }))
+}
+fn transact(
+    conn: &mut Connection,
+    state: &Catalog,
+    head: Head,
+    requested: Option<RequestId>,
+    expected: u64,
+    build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
+    local_only: bool,
+) -> Result<Plan, Fault> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(Fault::poison)?;
+    match plan_tx(&tx, state, head, requested, expected, build, local_only) {
+        Ok(Plan::Duplicate(r)) => {
+            tx.rollback().map_err(Fault::poison)?;
+            Ok(Plan::Duplicate(r))
+        }
+        Ok(Plan::New(p)) => {
+            tx.commit().map_err(Fault::poison)?;
+            Ok(Plan::New(p))
+        }
+        Err(error) => {
+            tx.rollback().map_err(Fault::poison)?;
+            Err(Fault::rolled_back(error))
+        }
+    }
+}
+struct CatalogStore {
+    conn: Connection,
+    state: Catalog,
+    head: Head,
+    poisoned: bool,
+    profile: HostProfile,
+}
+impl CatalogStore {
+    fn open(profile: HostProfile) -> Result<Self, StoreError> {
+        ensure_db(profile.root())?;
+        let mut conn = Connection::open_with_flags(
+            profile.root().join(DB),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        setup(&mut conn)?;
+        let (state, head) = reconstruct(&conn)?;
+        check_file(&profile.root().join(DB), false)?;
+        check_sidecars(profile.root())?;
+        Ok(Self {
+            conn,
+            state,
+            head,
+            poisoned: false,
+            profile,
+        })
+    }
+    fn available(&self) -> Result<(), StoreError> {
+        if self.poisoned {
+            Err(StoreError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+    fn execute(
+        &mut self,
+        requested: Option<RequestId>,
+        expected: u64,
+        build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
+        local_only: bool,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.available()?;
+        if let Err(e) = reject_legacy(self.profile.root())
+            .and_then(|_| check_file(&self.profile.root().join(DB), false))
+            .and_then(|_| check_sidecars(self.profile.root()))
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
+        match transact(
+            &mut self.conn,
+            &self.state,
+            self.head,
+            requested,
+            expected,
+            build,
+            local_only,
+        ) {
+            Ok(Plan::Duplicate(r)) => Ok(r),
+            Ok(Plan::New(p)) => {
+                self.state = p.next;
+                self.head = p.head;
+                Ok(p.receipt)
+            }
+            Err(fault) => {
+                self.poisoned |= fault.poison;
+                Err(fault.error)
+            }
+        }
+    }
+    fn into_profile(self) -> HostProfile {
+        let Self { conn, profile, .. } = self;
+        drop(conn);
+        profile
+    }
+}
+
+mod service;
+pub use service::{
+    CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
+    SnapshotRun, SnapshotWorkspace,
+};
+pub type HostError = StoreError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        path::PathBuf,
+        process::{Command as ProcessCommand, Stdio},
+        sync::atomic::{AtomicU64, Ordering},
+        thread,
+        time::Instant,
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let temp = std::env::temp_dir().canonicalize().unwrap();
+            loop {
+                let path = temp.join(format!(
+                    "pixh-catalog-fixture-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("fixture unavailable: {e}"),
+                }
+            }
+        }
+        fn profile(&self) -> HostProfile {
+            HostProfile::open(&self.0).unwrap()
+        }
+        fn store(&self) -> CatalogStore {
+            CatalogStore::open(self.profile()).unwrap()
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn wid(n: u64) -> WorkspaceId {
+        WorkspaceId::new(n).unwrap()
+    }
+    fn epoch(n: u64) -> WorkspaceEpoch {
+        WorkspaceEpoch::new(n).unwrap()
+    }
+    fn rid(n: u64) -> RequestId {
+        RequestId::new(n).unwrap()
+    }
+    fn key(w: u64, e: u64, r: u64) -> RunKey {
+        RunKey {
+            workspace: wid(w),
+            epoch: epoch(e),
+            run: RunId::new(r).unwrap(),
+        }
+    }
+    fn create(s: &mut CatalogStore, n: u64, title: &str) {
+        let rev = s.head.revision;
+        s.execute(
+            None,
+            rev,
+            |_| {
+                Ok(Record::Create {
+                    workspace: wid(n),
+                    epoch: epoch(1),
+                    capacity: 2,
+                    title: title.into(),
+                })
+            },
+            false,
+        )
+        .unwrap();
+    }
+    fn queue(s: &mut CatalogStore, k: RunKey) {
+        let rev = s.head.revision;
+        s.execute(
+            None,
+            rev,
+            |state| state.core_record(Command::Queue(k)),
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn multiworkspace_global_cas_selection_local_ids_and_reopen() {
+        let scratch = Scratch::new();
+        let (mut service, auth) =
+            HostService::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(
+            service
+                .create_workspace(&auth, 0, wid(1), epoch(2), "Alpha", 1)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            service
+                .create_workspace(&auth, 1, wid(2), epoch(3), "Beta", 1)
+                .unwrap(),
+            2
+        );
+        let a = service.queue_local(&auth, wid(1), epoch(2), 2).unwrap();
+        assert_eq!(a.revision, 3);
+        assert_eq!(a.runs[0].id, "1");
+        assert!(matches!(
+            service.queue_local(&auth, wid(2), epoch(3), 2),
+            Err(StoreError::RevisionConflict)
+        ));
+        let b = service.queue_local(&auth, wid(2), epoch(3), 3).unwrap();
+        assert_eq!(b.runs[1].id, "2");
+        assert!(matches!(
+            service.cancel_queued_local(&auth, key(1, 3, 1), 4),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        let c = service.cancel_queued_local(&auth, key(1, 2, 1), 4).unwrap();
+        assert_eq!(c.runs[0].phase, "closed");
+        assert_eq!(c.runs[1].phase, "queued");
+        assert_eq!(service.select_workspace(&auth, 5, Some(wid(2))).unwrap(), 6);
+        let before = service.snapshot(&auth).unwrap();
+        drop(service);
+        let (service, auth) =
+            HostService::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(service.snapshot(&auth).unwrap(), before);
+        assert_eq!(before.selected_workspace_id.as_deref(), Some("2"));
+    }
+    #[test]
+    fn exact_request_duplicate_reopen_does_not_reissue_dispatch_intent() {
+        let scratch = Scratch::new();
+        let (mut s, a) = HostService::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        s.create_workspace(&a, 0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let k = key(1, 1, 1);
+        s.apply_command_with_id(&a, rid(100), 1, 0, Command::Queue(k))
+            .unwrap();
+        let launch = s
+            .apply_command_with_id(&a, rid(101), 2, 1, Command::ArmDispatch(k))
+            .unwrap();
+        assert!(matches!(launch.intent, Some(Intent::Launch { .. })));
+        assert!(matches!(
+            s.apply_command_with_id(&a, rid(101), 2, 1, Command::RequestCancel(k)),
+            Err(StoreError::RequestConflict)
+        ));
+        drop(s);
+        let (mut s, a) = HostService::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let retry = s
+            .apply_command_with_id(&a, rid(101), 2, 1, Command::ArmDispatch(k))
+            .unwrap();
+        assert_eq!(retry.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(retry.intent, None);
+        assert_eq!(retry.revision, 3);
+        assert_eq!(s.snapshot(&a).unwrap().runs[0].phase, "dispatch-uncertain");
+        assert!(matches!(
+            s.cancel_queued_local(&a, k, 3),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+    }
+    #[test]
+    fn hash_chain_detects_valid_shape_payload_change() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "Alpha");
+        let new = encode_record(&Record::Create {
+            workspace: wid(1),
+            epoch: epoch(1),
+            capacity: 2,
+            title: "Other".into(),
+        });
+        s.conn
+            .execute("UPDATE request_journal SET payload=?1 WHERE seq=1", [new])
+            .unwrap();
+        drop(s);
+        assert!(matches!(
+            CatalogStore::open(scratch.profile()),
+            Err(StoreError::CorruptState)
+        ));
+    }
+    #[test]
+    fn sql_failure_poison_does_not_publish_state() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "Desk");
+        s.conn.execute_batch("CREATE TRIGGER fixture_failure BEFORE INSERT ON request_journal BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(matches!(
+            s.execute(
+                None,
+                1,
+                |c| c.core_record(Command::Queue(key(1, 1, 1))),
+                false
+            ),
+            Err(StoreError::Sql(_))
+        ));
+        assert!(matches!(s.available(), Err(StoreError::Unavailable)));
+        assert_eq!(s.state.revision, 1);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT count(*) FROM request_journal", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    #[test]
+    fn actor_owns_single_profile_and_returns_durable_local_snapshot() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert!(HostProfile::open(&scratch.0).is_err());
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let snap = actor.queue_local(wid(1), epoch(1), 1).unwrap();
+        assert_eq!(snap.runs[0].phase, "queued");
+        let after = actor.cancel_queued_local(key(1, 1, 1), 2).unwrap();
+        assert_eq!(after.runs[0].phase, "closed");
+        actor.shutdown().unwrap();
+        let s = scratch.store();
+        assert_eq!(s.head.revision, 3);
+    }
+    #[test]
+    fn title_utf16_bound_and_global_duplicate_run_refuse() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        assert!(matches!(
+            s.execute(
+                None,
+                0,
+                |_| Ok(Record::Create {
+                    workspace: wid(1),
+                    epoch: epoch(1),
+                    capacity: 1,
+                    title: "😀".repeat(129)
+                }),
+                false
+            ),
+            Err(StoreError::InvalidInput)
+        ));
+        create(&mut s, 1, "One");
+        create(&mut s, 2, "Two");
+        queue(&mut s, key(1, 1, 7));
+        assert!(matches!(
+            s.execute(
+                None,
+                3,
+                |c| c.core_record(Command::Queue(key(2, 2, 7))),
+                false
+            ),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        assert!(matches!(
+            s.execute(
+                None,
+                3,
+                |c| c.core_record(Command::Queue(key(2, 1, 7))),
+                false
+            ),
+            Err(StoreError::Core(CoreError::RunIdAlreadyUsed))
+        ));
+    }
+    #[test]
+    #[ignore = "fixed child fixture only"]
+    fn catalog_crash_child() {
+        let root = PathBuf::from(std::env::var_os("PIXH_TEST_CATALOG_ROOT").unwrap());
+        assert_eq!(
+            root.parent(),
+            Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+        );
+        assert!(
+            root.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("pixh-catalog-fixture-"))
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
+        let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
+        let k = key(1, 1, 1);
+        if mode == "after" {
+            let r = s
+                .execute(
+                    Some(rid(90)),
+                    2,
+                    |c| c.core_record(Command::ArmDispatch(k)),
+                    false,
+                )
+                .unwrap();
+            assert!(matches!(r.intent, Some(Intent::Launch { .. })));
+            std::process::exit(71);
+        } else if mode == "before" {
+            s.conn.pragma_update(None, "cache_size", 1).unwrap();
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let p = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(rid(90)),
+                2,
+                |c| c.core_record(Command::ArmDispatch(k)),
+                false,
+            )
+            .unwrap();
+            assert!(matches!(p, Plan::New(_)));
+            std::process::exit(72);
+        } else {
+            panic!("bad fixed mode");
+        }
+    }
+    fn crash(scratch: &Scratch, mode: &str, code: i32) {
+        let mut command = ProcessCommand::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", "tests::catalog_crash_child"])
+            .env_clear()
+            .env("PIXH_TEST_CATALOG_ROOT", &scratch.0)
+            .env("PIXH_TEST_CATALOG_MODE", mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(v) = std::env::var_os(key) {
+                command.env(key, v);
+            }
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(code));
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("fixture deadline");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[test]
+    fn process_exit_before_commit_rolls_back_and_after_commit_never_reemits() {
+        let scratch = Scratch::new();
+        let mut s = scratch.store();
+        create(&mut s, 1, "Desk");
+        let k = key(1, 1, 1);
+        queue(&mut s, k);
+        drop(s);
+        crash(&scratch, "before", 72);
+        let s = scratch.store();
+        assert_eq!(s.head.revision, 2);
+        assert_eq!(
+            s.state.desks[&wid(1)].workspace.get(k).unwrap().phase,
+            RunPhase::Queued
+        );
+        drop(s);
+        crash(&scratch, "after", 71);
+        let mut s = scratch.store();
+        assert_eq!(s.head.revision, 3);
+        let r = s
+            .execute(
+                Some(rid(90)),
+                2,
+                |_| {
+                    Ok(Record::Core {
+                        workspace_revision: 1,
+                        command: Command::ArmDispatch(k),
+                    })
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(r.disposition, Disposition::AlreadyCommitted);
+        assert_eq!(r.intent, None);
+        assert_eq!(
+            s.state.desks[&wid(1)].workspace.get(k).unwrap().phase,
+            RunPhase::DispatchUncertain
+        );
+    }
+}

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pixh_core::{Command, Intent, ResultId, ReviewId, RunId, RunKey, WorkspaceEpoch, WorkspaceId};
-use pixh_host::{HostCapabilities, HostError, HostProfile, HostService};
+use pixh_host::HostProfile;
+use pixh_store::{HostCapabilities, HostError, HostService};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -16,14 +17,12 @@ impl Scratch {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let builder = fs::DirBuilder::new();
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        let builder = {
+        {
             use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
             builder.mode(0o700);
-            builder
-        };
+        }
         builder.create(&path).unwrap();
         Self(path)
     }
@@ -238,59 +237,22 @@ fn rejects_stale_revision_and_disabled_teams_capability() {
 }
 
 #[test]
-fn detects_corrupt_journal_and_blocks_pending_recovery_until_discarded() {
+fn refuses_legacy_journal_without_reading_replacing_or_discarding_it() {
     let s = Scratch::new();
     let root = s.app_root();
-    let (mut svc, auth) = HostService::open(
-        HostProfile::open(&root).unwrap(),
-        HostCapabilities::default(),
-    )
-    .unwrap();
-    svc.create_workspace(
-        &auth,
-        0,
-        WorkspaceId::new(1).unwrap(),
-        WorkspaceEpoch::new(1).unwrap(),
-        "Original",
-        1,
-    )
-    .unwrap();
-    let profile_dir = svc.into_profile().root().to_path_buf();
-
-    // Plant uncommitted staging file -> must fail closed with PendingRecovery.
-    let next_file = profile_dir.join("journal-v1.log.next");
-    fs::write(&next_file, b"uncommitted").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&next_file, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
     let profile = HostProfile::open(&root).unwrap();
+    let legacy = profile.root().join("journal-v1.log");
+    let pending = profile.root().join("journal-v1.log.next");
+    let newdb = profile.root().join("catalog-v2.sqlite3");
+    fs::write(&legacy, b"legacy fixture").unwrap();
+    fs::write(&pending, b"uncommitted fixture").unwrap();
     assert!(matches!(
         HostService::open(profile, HostCapabilities::default()),
-        Err(HostError::PendingRecovery)
+        Err(HostError::MigrationRequired)
     ));
-
-    let profile = HostProfile::open(&root).unwrap();
-    assert!(HostService::discard_pending_recovery(&profile).unwrap());
-    assert!(!HostService::discard_pending_recovery(&profile).unwrap());
-    let (svc, auth) = HostService::open(profile, HostCapabilities::default()).unwrap();
-    assert_eq!(svc.snapshot(&auth).unwrap().revision, 1);
-    drop(svc);
-
-    // Tamper with live journal byte -> must fail closed with CorruptState.
-    let live_file = profile_dir.join("journal-v1.log");
-    let mut bytes = fs::read(&live_file).unwrap();
-    let last = bytes.len() - 2;
-    bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
-    fs::write(&live_file, bytes).unwrap();
-
-    let profile = HostProfile::open(&root).unwrap();
-    assert!(matches!(
-        HostService::open(profile, HostCapabilities::default()),
-        Err(HostError::CorruptState)
-    ));
+    assert_eq!(fs::read(&legacy).unwrap(), b"legacy fixture");
+    assert_eq!(fs::read(&pending).unwrap(), b"uncommitted fixture");
+    assert!(!newdb.exists());
 }
 
 #[test]

@@ -7,4 +7,3 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-pixh-core = { path = "../pixh-core" }

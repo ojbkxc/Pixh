@@ -62,6 +62,18 @@ class InventoryTests(unittest.TestCase):
         self.assertFalse(json.loads((self.output / "manifest.json").read_text())["licenseComplianceVerified"])
         self.assertEqual(audit.main(["--lock", str(self.lock), "--cache", str(self.cache), "--output", str(self.output)]), 1)
 
+    def test_two_cache_roots_without_copying_existing_archives(self):
+        p = self.package("first", notices={"LICENSE": b"first"})
+        q = self.package("second", notices={"NOTICE": b"second"})
+        other = self.root / "other"
+        other.mkdir()
+        (self.cache / "second-1.0.0.crate").rename(other / "second-1.0.0.crate")
+        self.write_lock(p, q)
+        manifest, texts = audit.build_inventory(self.lock, [self.cache, other])
+        self.assertEqual(len(manifest["packages"]), 2)
+        self.assertEqual(set(texts.values()), {b"first", b"second"})
+        self.assertFalse((self.cache / "second-1.0.0.crate").exists())
+
     def test_missing_notice_truthful_result(self):
         self.write_lock(self.package())
         rc = audit.main(["--lock", str(self.lock), "--cache", str(self.cache), "--output", str(self.output)])

@@ -211,7 +211,12 @@ def archive_notices(raw, name, version):
 
 def build_inventory(lock: Path, cache: Path):
     lock_bytes = read_bounded(lock, MAX_LOCK)
-    dirs = cache_dirs(cache)
+    caches = [cache] if isinstance(cache, Path) else cache
+    if not caches or len(caches) > MAX_CACHE_DIRS:
+        raise AuditError("too-many-caches")
+    dirs = list(dict.fromkeys(path for item in caches for path in cache_dirs(item)))
+    if len(dirs) > MAX_CACHE_DIRS:
+        raise AuditError("too-many-cache-directories")
     packages, texts = [], {}
     total = refs = 0
     for name, version, checksum in lock_packages(lock_bytes):
@@ -261,7 +266,7 @@ def write_inventory(destination: Path, manifest, texts):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lock", required=True, type=Path)
-    parser.add_argument("--cache", required=True, type=Path)
+    parser.add_argument("--cache", required=True, type=Path, action="append", help="Cargo cache root; repeat to reuse multiple local caches")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:

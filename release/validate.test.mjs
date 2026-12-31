@@ -18,7 +18,7 @@ test("rejects foreign repo, identity, noncanonical versions and active publicati
   for (const patch of [
     {repository:"ojbkxc/pi-agent-desktop"}, {appIdentifier:"other"},
     {version:"v1.0.1"}, {version:"01.0.1"}, {version:"1.0.65536"}, {version:"0.0.0"},
-    {targets:["macos-x64"]}, {publication:{...identity.publication,signingEnabled:true}},
+    {targets:["macos-x64"]}, {artifactExtensions:{}}, {artifactExtensions:{...identity.artifactExtensions,"windows-x64":"../exe"}}, {publication:{...identity.publication,signingEnabled:true}},
     {publication:{...identity.publication,updateEndpoint:"https://example.invalid/latest.json"}},
     {publication:{...identity.publication,updaterPublicKey:"not-a-public-key"}},
     {privateKey:"sentinel"}

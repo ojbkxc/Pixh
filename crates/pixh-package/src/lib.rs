@@ -33,6 +33,8 @@ struct Identity {
     repository: String,
     version: String,
     targets: Vec<String>,
+    #[serde(rename = "artifactExtensions")]
+    artifact_extensions: BTreeMap<String, String>,
 }
 
 fn identity() -> Result<Identity, Error> {
@@ -41,6 +43,20 @@ fn identity() -> Result<Identity, Error> {
         || id.repository != "ojbkxc/PIXH"
         || id.version != env!("CARGO_PKG_VERSION")
         || parse_version(&id.version).is_none()
+    {
+        return Err(Error::InvalidIdentity);
+    }
+    if id.targets.len() != id.artifact_extensions.len()
+        || id.targets.iter().any(|target| !match id
+            .artifact_extensions
+            .get(target)
+            .map(String::as_str)
+        {
+            Some("exe" | "msi") => target.starts_with("windows-"),
+            Some("deb") => target.starts_with("linux-"),
+            Some("dmg") => target.starts_with("macos-"),
+            _ => false,
+        })
     {
         return Err(Error::InvalidIdentity);
     }
@@ -317,6 +333,101 @@ pub fn plan(
         on_confirmed_activation_failure: failure,
     })
 }
+/// Same wire schema as release/validate.mjs; JS checks shape only. This
+/// Rust path additionally verifies the entire actual artifact byte stream.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CandidateRecord {
+    schema_version: u32,
+    version: String,
+    tag: String,
+    source_commit: String,
+    target: String,
+    asset: String,
+    bytes: u64,
+    sha256: String,
+}
+
+/// A byte-match receipt, not an architecture inspection, signature, install,
+/// or authorization. A caller still needs trusted same-run provenance plus
+/// actual archive and native executable inspection.
+#[derive(Debug)]
+pub struct ByteVerifiedCandidate {
+    record: CandidateRecord,
+}
+impl ByteVerifiedCandidate {
+    pub fn source_commit(&self) -> &str {
+        &self.record.source_commit
+    }
+    pub fn version(&self) -> &str {
+        &self.record.version
+    }
+    pub fn target(&self) -> &str {
+        &self.record.target
+    }
+    pub fn asset(&self) -> &str {
+        &self.record.asset
+    }
+    pub fn bytes(&self) -> u64 {
+        self.record.bytes
+    }
+    pub fn sha256(&self) -> &str {
+        &self.record.sha256
+    }
+}
+
+/// Expected target and source must come independently from the verified
+/// build job, not from the record itself. The supplied stream must already
+/// be opened under the caller's file custody. No file path is opened here.
+pub fn verify_candidate_artifact(
+    record_json: &[u8],
+    expected_target: &str,
+    expected_source: &str,
+    stream: impl Read,
+) -> Result<ByteVerifiedCandidate, Error> {
+    let id = identity()?;
+    if !id.targets.iter().any(|t| t == expected_target) {
+        return Err(Error::WrongTarget);
+    }
+    if record_json.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    let record: CandidateRecord =
+        serde_json::from_slice(record_json).map_err(|_| Error::InvalidManifest)?;
+    if record.schema_version != 1 || !hex(expected_source, 40) {
+        return Err(Error::InvalidManifest);
+    }
+    if record.version != id.version
+        || record.tag != format!("v{}", id.version)
+        || record.source_commit != expected_source
+    {
+        return Err(Error::WrongRelease);
+    }
+    if record.target != expected_target {
+        return Err(Error::WrongTarget);
+    }
+    let extension = id
+        .artifact_extensions
+        .get(expected_target)
+        .ok_or(Error::WrongTarget)?;
+    if record.asset != format!("PIXH-{}-{}.{}", id.version, expected_target, extension) {
+        return Err(Error::InvalidPath);
+    }
+    if record.bytes == 0 {
+        return Err(Error::SizeMismatch);
+    }
+    // Reuse the payload verifier instead of a second hash or length policy.
+    verify_file(
+        &FileEntry {
+            path: record.asset.clone(),
+            bytes: record.bytes,
+            sha256: record.sha256.clone(),
+        },
+        stream,
+    )?;
+    Ok(ByteVerifiedCandidate { record })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +444,54 @@ mod tests {
             "windows-x64",
             &"a".repeat(40),
         )
+    }
+
+    #[test]
+    fn artifact_record_hashes_real_bytes_and_binds_job_source_and_target() {
+        let source = "a".repeat(40);
+        let mut record = json!({
+            "schemaVersion":1,"version":env!("CARGO_PKG_VERSION"),
+            "tag":format!("v{}",env!("CARGO_PKG_VERSION")),"sourceCommit":source,
+            "target":"windows-x64","asset":format!("PIXH-{}-windows-x64.exe",env!("CARGO_PKG_VERSION")),
+            "bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        });
+        let verify = |r: &Value, bytes: &[u8], target: &str, rev: &str| {
+            verify_candidate_artifact(&serde_json::to_vec(r).unwrap(), target, rev, bytes)
+        };
+        let good = verify(&record, b"abc", "windows-x64", &source).unwrap();
+        assert_eq!(good.bytes(), 3);
+        assert_eq!(good.source_commit(), source);
+        assert_eq!(good.target(), "windows-x64");
+        assert_eq!(
+            verify(&record, b"abd", "windows-x64", &source).unwrap_err(),
+            Error::DigestMismatch
+        );
+        assert_eq!(
+            verify(&record, b"ab", "windows-x64", &source).unwrap_err(),
+            Error::SizeMismatch
+        );
+        assert_eq!(
+            verify(&record, b"abcd", "windows-x64", &source).unwrap_err(),
+            Error::SizeMismatch
+        );
+        assert_eq!(
+            verify(&record, b"abc", "linux-x64", &source).unwrap_err(),
+            Error::WrongTarget
+        );
+        assert_eq!(
+            verify(&record, b"abc", "windows-x64", &"b".repeat(40)).unwrap_err(),
+            Error::WrongRelease
+        );
+        record["asset"] = json!("../PIXH-1.0.1-windows-x64.exe");
+        assert_eq!(
+            verify(&record, b"abc", "windows-x64", &source).unwrap_err(),
+            Error::InvalidPath
+        );
+        record["signed"] = json!(true);
+        assert_eq!(
+            verify(&record, b"abc", "windows-x64", &source).unwrap_err(),
+            Error::InvalidManifest
+        );
     }
 
     #[test]

@@ -17,5 +17,11 @@
     "updateEndpoint": null,
     "updaterPublicKey": null,
     "signingEnabled": false
+  },
+  "artifactExtensions": {
+    "windows-x64": "exe",
+    "linux-x64": "deb",
+    "macos-x64": "dmg",
+    "macos-arm64": "dmg"
   }
 }
