@@ -296,6 +296,27 @@ impl Scratch {
         }
         #[cfg(not(unix))]
         let _ = self.identity;
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match fs::remove_dir_all(&self.root) {
+                    Ok(()) => break,
+                    Err(err)
+                        if matches!(err.raw_os_error(), Some(5 | 32 | 33 | 145))
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let current = fs::symlink_metadata(&self.root)?;
+                        if !ordinary(&current) || self.root.canonicalize()? != self.root {
+                            return Err(io::Error::other("private smoke root changed"));
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        #[cfg(not(windows))]
         fs::remove_dir_all(&self.root)?;
         if self.root.exists() {
             return Err(io::Error::other("private smoke cleanup incomplete"));
