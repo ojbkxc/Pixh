@@ -11,6 +11,9 @@ build = "build.rs"
 name = "pixh"
 path = "src/main.rs"
 
+[features]
+native-smoke = []
+
 [dependencies]
 pixh-host = { path = "../../../crates/pixh-host" }
 pixh-core = { path = "../../../crates/pixh-core" }

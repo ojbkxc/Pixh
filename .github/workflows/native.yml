@@ -8,7 +8,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'release/identity.json'
+      - 'release/**'
       - '.github/workflows/native.yml'
   workflow_dispatch:
 permissions:
@@ -49,7 +49,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
       - name: Verify native host architecture and source
         shell: bash
         env:
@@ -63,4 +63,74 @@ jobs:
           git rev-parse HEAD^{tree}
       - run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
       - run: cargo test --locked -p pixh-desktop --all-targets
-      - run: cargo build --locked -p pixh-desktop --release
+      - run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile private native smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-smoke,tauri/custom-protocol
+      - name: Verify actual embedded WebView and durable catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, pathlib, shutil, signal, subprocess, tempfile
+          platform = os.environ["RUNNER_OS"]
+          binary = pathlib.Path("target/debug/pixh.exe" if platform == "Windows" else "target/debug/pixh").resolve(strict=True)
+          root = pathlib.Path(tempfile.mkdtemp(prefix="pixh-native-ci-", dir=os.environ["RUNNER_TEMP"]))
+          env = os.environ.copy()
+          env.pop("TAURI_CONFIG", None)
+          for key in ["TMPDIR","TMP","TEMP"]:
+              path = root/"tmp"
+              path.mkdir(mode=0o700, exist_ok=True)
+              env[key] = str(path)
+          command = [str(binary), "--pixh-native-smoke"]
+          if platform == "Linux":
+              for key,name in [("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")]:
+                  path=root/name
+                  path.mkdir(mode=0o700)
+                  env[key]=str(path)
+              command=["xvfb-run","--auto-servernum","--server-args=-screen 0 1600x1000x24","dbus-run-session","--",*command]
+          # Temporary CI logs avoid leaking raw child output. Only the fixed
+          # receipt marker is read on a successful bounded native exit.
+          with (root/"stdout.log").open("wb") as out, (root/"stderr.log").open("wb") as err:
+              child=subprocess.Popen(command,env=env,stdout=out,stderr=err,start_new_session=os.name!="nt")
+              try:
+                  status=child.wait(timeout=75)
+              except subprocess.TimeoutExpired:
+                  if os.name!="nt":
+                      try: os.killpg(child.pid,signal.SIGKILL)
+                      except ProcessLookupError: pass
+                  else: child.kill()
+                  child.wait(timeout=10)
+                  raise SystemExit("PIXH native smoke timed out")
+          marker=b"PIXH_NATIVE_SMOKE_VERIFIED_V1"
+          stdout=root/"stdout.log"
+          if status != 0 or stdout.stat().st_size > 65536 or stdout.read_bytes().splitlines().count(marker) != 1:
+              raise SystemExit("PIXH native smoke failed")
+          # Clean up only after native actor, WebView and private directory
+          # proof succeeded. Failed/timeout roots remain in ephemeral CI.
+          if os.name!="nt":
+              try:
+                  os.killpg(child.pid,0)
+              except ProcessLookupError: pass
+              else: raise SystemExit("PIXH native smoke process group not quiescent")
+          shutil.rmtree(root)
+          print(marker.decode("ascii"))
+          PY
+      - name: Verify private candidate tooling
+        shell: bash
+        run: |
+          python -c 'import sys,hashlib,sqlite3; assert sys.version_info >= (3,11) and hasattr(hashlib, "file_digest")'
+          python -m unittest discover -s release -p 'test_private*.py'
+      - name: Build and inspect unsigned candidate and launch normal executable
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch
+          else
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch
+          fi

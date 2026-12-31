@@ -200,6 +200,15 @@ impl NativeHost {
             .map_err(|_| "native cancellation not confirmed; refresh state")
     }
 
+    #[cfg(feature = "native-smoke")]
+    pub(crate) fn shutdown_smoke(self) -> Result<(), &'static str> {
+        let catalog =
+            Arc::try_unwrap(self.catalog).map_err(|_| "native catalog still referenced")?;
+        catalog
+            .shutdown()
+            .map_err(|_| "native catalog shutdown unavailable")
+    }
+
     #[cfg(test)]
     fn shutdown(self) {
         let catalog = match Arc::try_unwrap(self.catalog) {

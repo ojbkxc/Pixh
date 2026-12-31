@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod host;
+#[cfg(feature = "native-smoke")]
+mod smoke;
 use host::NativeHost;
 use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -41,9 +43,14 @@ async fn get_snapshot(
         return Err("native request refused");
     }
     let host = host.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || host.snapshot_wire())
+    let result = tauri::async_runtime::spawn_blocking(move || host.snapshot_wire())
         .await
-        .map_err(|_| "native journal unavailable")?
+        .map_err(|_| "native journal unavailable")?;
+    #[cfg(feature = "native-smoke")]
+    if result.is_ok() {
+        window.state::<smoke::SmokeState>().observe_snapshot();
+    }
+    result
 }
 
 #[tauri::command]
@@ -140,7 +147,19 @@ const BRIDGE: &str = r#"(() => {
     Object.defineProperty(window, 'pixhHost', {value: bridge, writable: false, configurable: false});
 })();"#;
 
+#[cfg(feature = "native-smoke")]
 fn main() {
+    smoke::run();
+}
+
+#[cfg(not(feature = "native-smoke"))]
+fn main() {
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--pixh-native-smoke")
+    {
+        std::process::exit(2);
+    }
     let result = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_snapshot,

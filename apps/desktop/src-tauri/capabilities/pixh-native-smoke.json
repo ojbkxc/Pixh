@@ -1,0 +1,6 @@
+{
+  "identifier":"pixh-native-smoke",
+  "description":"Private compiled native-smoke receipt, never selected by normal configuration.",
+  "windows":["main"],
+  "permissions":["allow-report-native-smoke"]
+}

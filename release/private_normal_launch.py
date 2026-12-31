@@ -1,0 +1,181 @@
+"""Normal candidate executable launch on a disposable native CI runner.
+
+No feature/smoke mode, injected JavaScript, test IPC, signing bypass or install
+into a user's production directories. Linux and Windows use the exact extracted
+native member; macOS copies the whole readonly DMG app into private scratch.
+"""
+import os
+from contextlib import closing
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import subprocess
+import time
+
+from private_candidate import require, command, file_digest
+
+WINDOWS_CLOSE = r"""
+param([int]$ExpectedPid)
+$ErrorActionPreference='Stop'
+$deadline=[DateTime]::UtcNow.AddSeconds(25)
+do {
+    $p=Get-Process -Id $ExpectedPid -ErrorAction Stop
+    $p.Refresh()
+    if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -eq 'PIXH') {
+        if (-not $p.CloseMainWindow()) { throw 'normal close refused' }
+        Write-Output 'native-window-close-requested'
+        exit 0
+    }
+    Start-Sleep -Milliseconds 200
+} while ([DateTime]::UtcNow -lt $deadline)
+throw 'normal window not observed'
+"""
+MAC_CLOSE = r"""
+import AppKit
+import CoreGraphics
+import Foundation
+
+guard CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]) else { exit(2) }
+let deadline = Date().addingTimeInterval(25)
+repeat {
+    let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let seen = windows.contains { w in
+        guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              let bounds = w[kCGWindowBounds as String] as? [String: Any],
+              ((bounds["Width"] as? NSNumber)?.doubleValue ?? 0) >= 320,
+              ((bounds["Height"] as? NSNumber)?.doubleValue ?? 0) >= 480
+        else { return false }
+        // macOS may redact titles without Screen Recording permission. In
+        // that case prove exact owner PID and visible native window bounds.
+        return (w[kCGWindowName as String] as? String).map { $0 == "PIXH" } ?? true
+    }
+    if seen, let app = NSRunningApplication(processIdentifier: pid), app.terminate() {
+        print("native-window-close-requested")
+        exit(0)
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+} while Date() < deadline
+exit(3)
+"""
+
+def fresh_profile(platform, work, identifier, env):
+    if platform == "windows-x64":
+        local = command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
+                        "[Environment]::GetFolderPath('LocalApplicationData')").decode().strip()
+        require(local and Path(local).is_absolute(), "known-local-appdata")
+        root = Path(local) / identifier
+    elif platform.startswith("macos-"):
+        root = Path.home() / "Library" / "Application Support" / identifier
+    else:
+        # Native XDG data origin in an isolated Linux profile, not an app flag.
+        for name in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+            path = work / name.lower()
+            path.mkdir(mode=0o700)
+            env[name] = str(path)
+        root = Path(env["XDG_DATA_HOME"]) / identifier
+    require(not root.exists() and not root.is_symlink(), "existing-profile-refused")
+    return root
+
+def profile_identity(root):
+    root_meta = root.lstat()
+    require(stat.S_ISDIR(root_meta.st_mode) and not getattr(root_meta,"st_file_attributes",0) & 0x400, "profile-not-owned-directory")
+    profile = root / "profile-v1"
+    profile_meta = profile.lstat()
+    require(stat.S_ISDIR(profile_meta.st_mode) and not getattr(profile_meta,"st_file_attributes",0) & 0x400, "profile-not-owned-directory")
+    lock = profile / "host.lock"
+    db = profile / "catalog-v2.sqlite3"
+    for path in (lock,db):
+        meta=path.lstat()
+        require(stat.S_ISREG(meta.st_mode) and not getattr(meta,"st_file_attributes",0) & 0x400, "profile-file-not-regular")
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "profile-db-integrity")
+        # Do not read or display actual customer data. This profile was absent
+        # before launch and no user actions were sent to the application.
+        row=conn.execute("SELECT revision,entries FROM catalog_meta WHERE singleton=1").fetchone()
+        require(row is not None and len(row)==2, "profile-catalog-meta")
+    return (root_meta.st_dev,root_meta.st_ino,lock.stat().st_dev,lock.stat().st_ino,row)
+
+def linux_close(pid):
+    deadline=time.monotonic()+25
+    while time.monotonic()<deadline:
+        try:
+            raw=command("xdotool","search","--onlyvisible","--pid",str(pid)).decode().splitlines()
+            ids=[]
+            for window in raw:
+                if window.isdigit() and command("xdotool","getwindowpid",window).decode().strip()==str(pid) and command("xdotool","getwindowname",window).decode().strip()=="PIXH":
+                    ids.append(window)
+            if len(ids)==1:
+                # wmctrl uses the window manager's close request, not XDestroyWindow.
+                command("wmctrl","-ic",hex(int(ids[0])))
+                return
+            require(len(ids)<=1,"ambiguous-native-window")
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(0.2)
+    raise ValueError("normal-window-not-observed")
+
+def launch_once(native, platform, work, env):
+    proc=subprocess.Popen([str(native)],cwd=work,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        if platform=="windows-x64":
+            script=work/"close-window.ps1"
+            script.write_text(WINDOWS_CLOSE,encoding="utf-8")
+            result=subprocess.run(["pwsh","-NoProfile","-NonInteractive","-File",str(script),str(proc.pid)],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
+            require(result.stdout.strip()==b"native-window-close-requested","windows-window")
+        elif platform.startswith("macos-"):
+            script=work/"close-window.swift"
+            script.write_text(MAC_CLOSE,encoding="utf-8")
+            result=subprocess.run(["swift",str(script),str(proc.pid)],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=75)
+            require(result.stdout.strip()==b"native-window-close-requested","macos-window")
+        else:
+            linux_close(proc.pid)
+        require(proc.wait(timeout=20)==0,"normal-exit-not-success")
+    finally:
+        # Failure path only: reap the exact child, never kill by global name.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+
+def verify_normal_launch(native, platform, work, identity, expected_digest):
+    require(os.environ.get("GITHUB_REPOSITORY")=="ojbkxc/PIXH" and os.environ.get("CI")=="true","not-pixh-ci")
+    require(file_digest(native)==expected_digest,"normal-binary-digest")
+    env=os.environ.copy()
+    # No development or smoke permissions are passed to this binary.
+    require(not any(k.startswith("PIXH_NATIVE_SMOKE") for k in env),"unexpected-smoke-environment")
+    root=fresh_profile(platform,work,identity["appIdentifier"],env)
+    if platform=="linux-x64": native.chmod(0o700)
+    wm=None
+    observed_root=None
+    clean=False
+    try:
+        if platform=="linux-x64":
+            require(env.get("DISPLAY") and shutil.which("openbox") and shutil.which("wmctrl") and shutil.which("xdotool"),"linux-window-tools")
+            wm=subprocess.Popen(["openbox"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            # Allow WM initialization; the actual window checks still gate success.
+            time.sleep(1)
+            require(wm.poll() is None,"linux-window-manager")
+        launch_once(native,platform,work,env)
+        first=profile_identity(root)
+        observed_root=first[:2]
+        launch_once(native,platform,work,env)
+        require(profile_identity(root)==first,"profile-not-reopened-exactly")
+        require(file_digest(native)==expected_digest,"normal-binary-modified")
+        clean=True
+    finally:
+        if wm is not None and wm.poll() is None:
+            wm.terminate()
+            wm.wait(timeout=10)
+        # Do not delete an unexpected or previously unobserved directory.
+        # On a failed run retain only the disposable runner's isolated profile;
+        # the job cannot pass and the runner is destroyed.
+        if clean and observed_root is not None:
+            meta=root.lstat()
+            require(stat.S_ISDIR(meta.st_mode) and (meta.st_dev,meta.st_ino)==observed_root and not getattr(meta,"st_file_attributes",0)&0x400,"profile-cleanup-identity")
+            shutil.rmtree(root)
+            require(not root.exists() and not root.is_symlink(),"profile-cleanup")
+    require(clean,"normal-launch-failed")
+    return {"normalBinaryExecution":True,"normalWindowObserved":True,"normalExitVerified":True,
+            "profileReopenVerified":True,"profileRemoved":True,"systemInstallationPerformed":False,
+            "scope":"private-extracted-normal-executable"}

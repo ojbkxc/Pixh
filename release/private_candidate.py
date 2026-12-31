@@ -1,0 +1,223 @@
+"""Private unsigned candidate packaging on an isolated native CI runner.
+
+No public uploads, installer execution, credentials, or updater activation.
+All platform adapters produce the same evidence after comparing the package's
+embedded executable with the exact separately compiled normal release binary.
+The workflow must first pass the dedicated native feature smoke; that smoke
+binary is not the candidate executable.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+CLI = "@tauri-apps/cli@2.12.1"
+LIMIT = 2 * 1024 * 1024 * 1024
+POLICY = {
+    "windows-x64": ("Windows", "X64", "x86_64-pc-windows-msvc", "nsis"),
+    "linux-x64": ("Linux", "X64", "x86_64-unknown-linux-gnu", "deb"),
+    "macos-x64": ("macOS", "X64", "x86_64-apple-darwin", "dmg"),
+    "macos-arm64": ("macOS", "ARM64", "aarch64-apple-darwin", "dmg"),
+}
+
+def require(ok, code):
+    if not ok:
+        raise ValueError(code)
+
+def command(*args, cwd=ROOT):
+    return subprocess.run(args, cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+def file_digest(path):
+    meta = path.lstat()
+    require(stat.S_ISREG(meta.st_mode) and not getattr(meta, "st_file_attributes", 0) & 0x400, "not-regular")
+    require(0 < meta.st_size <= LIMIT, "file-limit")
+    with path.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    require(path.stat().st_size == meta.st_size, "size-changed")
+    return meta.st_size, digest
+
+def assert_arch(path, platform):
+    with path.open("rb") as file:
+        head = file.read(64)
+        if platform == "linux-x64":
+            require(len(head) >= 20 and head[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", head, 18)[0] == 62, "not-linux-x64")
+        elif platform == "windows-x64":
+            require(len(head) == 64 and head[:2] == b"MZ", "not-pe")
+            pos = struct.unpack_from("<I", head, 60)[0]
+            require(64 <= pos <= 1024 * 1024, "bad-pe-offset")
+            file.seek(pos)
+            pe = file.read(6)
+            require(pe == b"PE\0\0\x64\x86", "not-windows-x64")
+        else:
+            expected = b"x86_64" if platform == "macos-x64" else b"arm64"
+            require(command("lipo", "-archs", str(path)).strip() == expected, "not-exact-macos-architecture")
+
+def inspect_deb(artifact, work, version):
+    require(command("dpkg-deb", "-f", str(artifact), "Architecture").strip() == b"amd64", "deb-architecture")
+    require(command("dpkg-deb", "-f", str(artifact), "Version").decode().strip() == version, "deb-version")
+    out = work / "pixh"
+    count = 0
+    proc = subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(artifact)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|*") as tar:
+            for item in tar:
+                # Read only this exact payload member, never extract a tree.
+                if item.name in ("./usr/bin/pixh", "usr/bin/pixh"):
+                    require(item.isfile() and 0 < item.size <= LIMIT and count == 0, "deb-payload-member")
+                    with out.open("xb") as file:
+                        shutil.copyfileobj(tar.extractfile(item), file)
+                    count += 1
+        proc.stdout.close()
+        require(proc.wait() == 0 and count == 1, "deb-payload-missing")
+    finally:
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return out
+
+def inspect_nsis(artifact, work):
+    seven = shutil.which("7z") or str(Path(os.environ["ProgramFiles"]) / "7-Zip" / "7z.exe")
+    listing = command(seven, "l", "-slt", "-ba", str(artifact)).decode("utf-8", "strict")
+    members = [line[len("Path = "):] for line in listing.splitlines() if line.startswith("Path = ")]
+    exact = [m for m in members if m.replace("\\", "/") in ("pixh.exe", "$INSTDIR/pixh.exe")]
+    require(len(exact) == 1, "nsis-payload-missing-or-ambiguous")
+    out = work / "pixh.exe"
+    # -spd disables wildcard interpretation. Stream a single member to a new file.
+    with out.open("xb") as file:
+        proc = subprocess.run([seven, "x", "-so", "-spd", str(artifact), exact[0]], stdout=file, stderr=subprocess.PIPE)
+    require(proc.returncode == 0, "nsis-readback")
+    return out
+
+def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=False):
+    mount = work / "mount"
+    mount.mkdir()
+    command("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", str(mount), str(artifact))
+    try:
+        app = mount / "PIXH.app"
+        contents = app / "Contents"
+        with (contents / "Info.plist").open("rb") as file:
+            info = plistlib.load(file)
+        require(info.get("CFBundleIdentifier") == identity["appIdentifier"] and
+                info.get("CFBundleShortVersionString") == identity["version"] and
+                info.get("CFBundleExecutable") == "pixh", "dmg-app-metadata")
+        native = contents / "MacOS" / "pixh"
+        require(file_digest(native) == expected_digest, "dmg-native-byte-mismatch")
+        assert_arch(native, platform)
+        if copy_app:
+            destination = work / "PIXH.app"
+            require(not destination.exists(), "private-app-destination-exists")
+            command("ditto", str(app), str(destination))
+            copied = destination / "Contents" / "MacOS" / "pixh"
+            require(file_digest(copied) == expected_digest, "dmg-copied-native-mismatch")
+            return copied
+    finally:
+        command("hdiutil", "detach", str(mount))
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", required=True, choices=POLICY)
+    parser.add_argument("--normal-launch", action="store_true")
+    args = parser.parse_args()
+    platform = args.platform
+    host_os, arch, triple, bundle = POLICY[platform]
+    source = os.environ["GITHUB_SHA"]
+    require(os.environ.get("GITHUB_REPOSITORY") == "ojbkxc/PIXH" and os.environ.get("CI") == "true", "not-pixh-ci")
+    require(os.environ.get("RUNNER_OS") == host_os and os.environ.get("RUNNER_ARCH") == arch, "runner-architecture")
+    require(re.fullmatch("[0-9a-f]{40}", source) and command("git", "rev-parse", "HEAD").decode().strip() == source, "source-mismatch")
+    tree = command("git", "rev-parse", "HEAD^{tree}").decode().strip()
+    require(re.fullmatch("[0-9a-f]{40}", tree) and not command("git", "status", "--porcelain", "--untracked-files=no"), "source-not-clean")
+    require(f"host: {triple}" in command("rustc", "-vV").decode().splitlines(), "rust-host")
+    signing_names = {"APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY", "APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID", "APPLE_API_KEY", "APPLE_API_ISSUER", "WINDOWS_CERTIFICATE", "WINDOWS_CERTIFICATE_PASSWORD"}
+    require(not any(key.startswith("TAURI_SIGNING_") or key in signing_names for key in os.environ), "unexpected-signing-environment")
+    ident = json.loads((ROOT / "release/identity.json").read_text())
+    conf = json.loads((ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text())
+    require(ident["publication"] == {"state":"disabled","updateEndpoint":None,"updaterPublicKey":None,"signingEnabled":False}, "publication-not-disabled")
+    require(conf["bundle"]["active"] is False and conf["bundle"]["createUpdaterArtifacts"] is False and conf["version"] == ident["version"] and conf["identifier"] == ident["appIdentifier"], "base-config")
+    extension = ident["artifactExtensions"][platform]
+    require({"nsis":"exe","deb":"deb","dmg":"dmg"}[bundle] == extension, "bundle-format-policy")
+    target = Path(json.loads(command("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))["target_directory"])
+    native = target / "release" / ("pixh.exe" if host_os == "Windows" else "pixh")
+    before = file_digest(native)
+    assert_arch(native, platform)
+    bundle_dir = target / "release" / "bundle" / bundle
+    require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
+    # Bundle only the normal release executable, not the dedicated smoke feature binary.
+    # Override only in this invocation, and never enable updater artifacts.
+    overlay = {"bundle":{"active":True,"createUpdaterArtifacts":False}}
+    npx = shutil.which("npx.cmd" if host_os == "Windows" else "npx")
+    require(npx is not None, "tauri-cli-missing")
+    cli = [npx, "--yes", "--package", CLI, "tauri"]
+    app_dir = ROOT / "apps/desktop"
+    require(command(*cli, "--version", cwd=app_dir).decode().strip() == "tauri-cli 2.12.1", "tauri-cli-version")
+    with tempfile.TemporaryDirectory(prefix="pixh-bundle-config-", dir=os.environ["RUNNER_TEMP"]) as config_dir:
+        config_root = Path(config_dir)
+        if host_os == "macOS":
+            # Existing product artwork is preserved; prepare the required ICNS container.
+            iconset = config_root / "PIXH.iconset"
+            iconset.mkdir()
+            image = ROOT / "apps/desktop/src-tauri/icons/icon.png"
+            for dimension in (16, 32, 128, 256, 512):
+                for scale in (1, 2):
+                    name = f"icon_{dimension}x{dimension}" + ("@2x" if scale == 2 else "") + ".png"
+                    pixels = dimension * scale
+                    command("sips", "-z", str(pixels), str(pixels), str(image), "--out", str(iconset / name))
+            icns = config_root / "PIXH.icns"
+            command("iconutil", "-c", "icns", str(iconset), "-o", str(icns))
+            overlay["bundle"]["icon"] = [str(icns)]
+        config = config_root / "candidate.conf.json"
+        config.write_text(json.dumps(overlay,separators=(",",":")),encoding="utf-8")
+        subprocess.run([*cli, "bundle", "--bundles", bundle, "--no-binary-patching", "--no-sign", "--config", str(config)], cwd=app_dir, check=True)
+    require(file_digest(native) == before, "native-binary-changed-by-bundler")
+    require(not command("git", "status", "--porcelain", "--untracked-files=no"), "bundle-mutated-source")
+    candidates = [p for p in bundle_dir.iterdir() if p.suffix.lower() == "." + extension]
+    require(len(candidates) == 1, "expected-single-candidate")
+    actual = candidates[0]
+    if host_os == "Windows":
+        require(f"_{ident['version']}_" in actual.name, "nsis-version-filename")
+    size, digest = file_digest(actual)
+    with tempfile.TemporaryDirectory(prefix="pixh-candidate-", dir=os.environ["RUNNER_TEMP"]) as directory:
+        work = Path(directory)
+        asset_name = f"PIXH-{ident['version']}-{platform}.{extension}"
+        candidate = work / asset_name
+        shutil.copyfile(actual, candidate)
+        if bundle == "deb":
+            payload = inspect_deb(candidate, work, ident["version"])
+            assert_arch(payload, platform)
+            require(file_digest(payload) == before, "deb-payload-byte-mismatch")
+        elif bundle == "nsis":
+            payload = inspect_nsis(candidate, work)
+            assert_arch(payload, platform)
+            require(file_digest(payload) == before, "nsis-payload-byte-mismatch")
+        else:
+            payload = inspect_dmg(candidate, work, ident, platform, before, args.normal_launch)
+        record = {"schemaVersion":1,"version":ident["version"],"tag":"v"+ident["version"],"sourceCommit":source,"target":platform,"asset":asset_name,"bytes":size,"sha256":digest}
+        manifest = work / "candidate.json"
+        manifest.write_text(json.dumps(record, separators=(",",":")),encoding="utf-8")
+        verified = command("cargo", "run", "--locked", "--quiet", "-p", "pixh-package", "--bin", "verify-candidate", "--", str(manifest), str(candidate), platform, source)
+        require(verified.strip() == b"candidate-artifact-byte-match", "rust-byte-verifier")
+        require(file_digest(actual) == (size,digest), "candidate-changed")
+        normal = {"normalBinaryExecution":False}
+        if args.normal_launch:
+            from private_normal_launch import verify_normal_launch
+            normal = verify_normal_launch(payload, platform, work, ident, before)
+        print(json.dumps({"status":"verified-unsigned-candidate-byte-inspection","candidate":record,
+                          "nativeSha256":before[1],"sourceTree":tree,
+                          "runId":os.environ["GITHUB_RUN_ID"],"runAttempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                          "signatureStatus":"not-verified","actualSystemInstallation":False,
+                          **normal,"functionalSmokeScope":"separate-feature-workflow-gate",
+                          "publication":"disabled"},separators=(",",":")))
+
+if __name__ == "__main__":
+    main()
