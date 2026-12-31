@@ -1,7 +1,7 @@
 name: PIXH native build
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-candidate/**']
     paths:
       - 'apps/desktop/**'
       - 'crates/**'
@@ -9,6 +9,9 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - 'release/**'
+      - 'third-party-notices/**'
+      - 'scripts/verify_installer_notices.py'
+      - 'scripts/rust_dependency_notices.py'
       - '.github/workflows/native.yml'
   workflow_dispatch:
 permissions:
@@ -37,7 +40,7 @@ jobs:
             arch: ARM64
             host: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     concurrency:
       group: pixh-native-${{ matrix.platform }}-${{ github.ref }}
       cancel-in-progress: false
@@ -70,54 +73,14 @@ jobs:
           set -euo pipefail
           TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-smoke,tauri/custom-protocol
       - name: Verify actual embedded WebView and durable catalog
+        run: python release/native_smoke_ci.py catalog
+      - name: Compile private native transcript smoke executable
         shell: bash
         run: |
           set -euo pipefail
-          python - <<'PY'
-          import os, pathlib, shutil, signal, subprocess, tempfile
-          platform = os.environ["RUNNER_OS"]
-          binary = pathlib.Path("target/debug/pixh.exe" if platform == "Windows" else "target/debug/pixh").resolve(strict=True)
-          root = pathlib.Path(tempfile.mkdtemp(prefix="pixh-native-ci-", dir=os.environ["RUNNER_TEMP"]))
-          env = os.environ.copy()
-          env.pop("TAURI_CONFIG", None)
-          for key in ["TMPDIR","TMP","TEMP"]:
-              path = root/"tmp"
-              path.mkdir(mode=0o700, exist_ok=True)
-              env[key] = str(path)
-          command = [str(binary), "--pixh-native-smoke"]
-          if platform == "Linux":
-              for key,name in [("HOME","home"),("XDG_CONFIG_HOME","config"),("XDG_DATA_HOME","data"),("XDG_CACHE_HOME","cache"),("XDG_RUNTIME_DIR","runtime")]:
-                  path=root/name
-                  path.mkdir(mode=0o700)
-                  env[key]=str(path)
-              command=["xvfb-run","--auto-servernum","--server-args=-screen 0 1600x1000x24","dbus-run-session","--",*command]
-          # Temporary CI logs avoid leaking raw child output. Only the fixed
-          # receipt marker is read on a successful bounded native exit.
-          with (root/"stdout.log").open("wb") as out, (root/"stderr.log").open("wb") as err:
-              child=subprocess.Popen(command,env=env,stdout=out,stderr=err,start_new_session=os.name!="nt")
-              try:
-                  status=child.wait(timeout=75)
-              except subprocess.TimeoutExpired:
-                  if os.name!="nt":
-                      try: os.killpg(child.pid,signal.SIGKILL)
-                      except ProcessLookupError: pass
-                  else: child.kill()
-                  child.wait(timeout=10)
-                  raise SystemExit("PIXH native smoke timed out")
-          marker=b"PIXH_NATIVE_SMOKE_VERIFIED_V1"
-          stdout=root/"stdout.log"
-          if status != 0 or stdout.stat().st_size > 65536 or stdout.read_bytes().splitlines().count(marker) != 1:
-              raise SystemExit("PIXH native smoke failed")
-          # Clean up only after native actor, WebView and private directory
-          # proof succeeded. Failed/timeout roots remain in ephemeral CI.
-          if os.name!="nt":
-              try:
-                  os.killpg(child.pid,0)
-              except ProcessLookupError: pass
-              else: raise SystemExit("PIXH native smoke process group not quiescent")
-          shutil.rmtree(root)
-          print(marker.decode("ascii"))
-          PY
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.transcript-smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-transcript-smoke,tauri/custom-protocol
+      - name: Verify actual embedded transcript and durable scoped readback
+        run: python release/native_smoke_ci.py transcript
       - name: Verify private candidate tooling
         shell: bash
         run: |

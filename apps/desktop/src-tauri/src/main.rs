@@ -40,15 +40,23 @@ async fn get_snapshot(
     host: State<'_, NativeHost>,
 ) -> Result<serde_json::Value, &'static str> {
     if !allowed_main(&window) {
+        #[cfg(feature = "native-smoke")]
+        eprintln!("PIXH_SMOKE_FAILURE_34");
         return Err("native request refused");
     }
     let host = host.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || host.snapshot_wire())
         .await
-        .map_err(|_| "native journal unavailable")?;
+        .map_err(|_| {
+            #[cfg(feature = "native-smoke")]
+            eprintln!("PIXH_SMOKE_FAILURE_35");
+            "native journal unavailable"
+        })?;
     #[cfg(feature = "native-smoke")]
     if result.is_ok() {
         window.state::<smoke::SmokeState>().observe_snapshot();
+    } else {
+        eprintln!("PIXH_SMOKE_FAILURE_35");
     }
     result
 }
@@ -127,7 +135,7 @@ async fn select_workspace(
     .map_err(|_| "native workspace selection outcome unknown")?
 }
 
-#[cfg(not(feature = "native-smoke"))]
+#[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 #[tauri::command]
 async fn read_transcript(
     window: WebviewWindow,
@@ -154,7 +162,7 @@ async fn read_transcript(
     .await
     .map_err(|_| "native transcript unavailable")?
 }
-#[cfg(not(feature = "native-smoke"))]
+#[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 #[tauri::command]
 async fn append_user_message(
     window: WebviewWindow,
@@ -206,7 +214,7 @@ fn main() {
 fn main() {
     if std::env::args_os()
         .skip(1)
-        .any(|arg| arg == "--pixh-native-smoke")
+        .any(|arg| arg == "--pixh-native-smoke" || arg == "--pixh-native-transcript-smoke")
     {
         std::process::exit(2);
     }

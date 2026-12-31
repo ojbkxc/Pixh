@@ -3,19 +3,19 @@
 use pixh_core::{RunId, RunKey, WorkspaceEpoch, WorkspaceId};
 use pixh_host::HostProfile;
 use pixh_store::{CatalogActor, HostCapabilities, HostSnapshot};
-#[cfg(not(feature = "native-smoke"))]
+#[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 use pixh_store::{
     Disposition, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_TEXT_BYTES, TranscriptPage, TranscriptRead,
     TranscriptScope,
 };
-#[cfg(not(feature = "native-smoke"))]
+#[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 use serde::Serialize;
 use std::{fs, io, path::Path, sync::Arc};
 
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const DEFAULT_TITLE: &str = "本地工作区";
 
-#[cfg(not(feature = "native-smoke"))]
+#[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppendMessageReceipt {
@@ -120,7 +120,7 @@ impl NativeHost {
         {
             return Err("native snapshot capability collision");
         }
-        #[cfg(not(feature = "native-smoke"))]
+        #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
         if capabilities
             .insert("transcript".to_owned(), serde_json::Value::Bool(true))
             .is_some()
@@ -130,7 +130,7 @@ impl NativeHost {
         Ok(value)
     }
 
-    #[cfg(not(feature = "native-smoke"))]
+    #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
     fn selected_transcript_scope(
         &self,
         workspace: &str,
@@ -154,7 +154,7 @@ impl NativeHost {
         })
     }
 
-    #[cfg(not(feature = "native-smoke"))]
+    #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
     pub(crate) fn read_transcript(
         &self,
         workspace: &str,
@@ -177,7 +177,7 @@ impl NativeHost {
             .map_err(|_| "native transcript unavailable; refresh state")
     }
 
-    #[cfg(not(feature = "native-smoke"))]
+    #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
     pub(crate) fn append_user_message(
         &self,
         workspace: &str,
@@ -467,7 +467,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("workspaces");
-        #[cfg(not(feature = "native-smoke"))]
+        #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
         restored["capabilities"]
             .as_object_mut()
             .unwrap()
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(reopened.snapshot().unwrap(), selected);
         reopened.shutdown();
     }
-    #[cfg(not(feature = "native-smoke"))]
+    #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
     #[test]
     fn native_transcript_is_scoped_cas_bound_and_reopens_exactly() {
         let scratch = Scratch::new();
@@ -574,7 +574,7 @@ mod tests {
         );
         reopened.shutdown();
     }
-    #[cfg(feature = "native-smoke")]
+    #[cfg(all(feature = "native-smoke", not(feature = "native-transcript-smoke")))]
     #[test]
     fn private_smoke_does_not_advertise_transcript() {
         let scratch = Scratch::new();

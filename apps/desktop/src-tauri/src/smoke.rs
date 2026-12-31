@@ -1,6 +1,7 @@
 //! Feature-only startup and UI/IPC rehearsal. No normal product profile or
 //! durable model/runtime action is admitted in this executable.
 use super::{BRIDGE, NativeHost, local_asset_url};
+#[cfg(not(feature = "native-transcript-smoke"))]
 use pixh_store::HostSnapshot;
 use std::{
     fs::{self, DirBuilder, Metadata},
@@ -15,8 +16,22 @@ use std::{
 };
 use tauri::{Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+#[cfg(not(feature = "native-transcript-smoke"))]
 const ID: &str = "com.ojbkxc.pixh.native-smoke";
+#[cfg(feature = "native-transcript-smoke")]
+const ID: &str = "com.ojbkxc.pixh.transcript-smoke";
+#[cfg(not(feature = "native-transcript-smoke"))]
 const OBSERVER: &str = include_str!("smoke.js");
+#[cfg(feature = "native-transcript-smoke")]
+const OBSERVER: &str = include_str!("transcript-smoke.js");
+#[cfg(not(feature = "native-transcript-smoke"))]
+const ARG: &str = "--pixh-native-smoke";
+#[cfg(feature = "native-transcript-smoke")]
+const ARG: &str = "--pixh-native-transcript-smoke";
+#[cfg(not(feature = "native-transcript-smoke"))]
+const MARKER: &str = "PIXH_NATIVE_SMOKE_VERIFIED_V1";
+#[cfg(feature = "native-transcript-smoke")]
+const MARKER: &str = "PIXH_NATIVE_TRANSCRIPT_SMOKE_VERIFIED_V1";
 
 #[derive(Default)]
 pub(crate) struct SmokeState {
@@ -26,10 +41,28 @@ pub(crate) struct SmokeState {
 
 impl SmokeState {
     pub(crate) fn observe_snapshot(&self) {
-        self.snapshots.fetch_add(1, Ordering::Relaxed);
+        let count = self.snapshots.fetch_add(1, Ordering::Relaxed) + 1;
+        if count == 1 {
+            stage(8);
+        }
+        if count == 10 {
+            stage(9);
+        }
     }
 }
 
+// Fixed diagnostic codes only; no paths, content, native errors or URLs.
+fn stage(code: u8) {
+    eprintln!("PIXH_SMOKE_STAGE_{code}");
+}
+fn failure(code: u8) {
+    eprintln!("PIXH_SMOKE_FAILURE_{code}");
+}
+
+// Stages 1–19 are native lifecycle; 100–119 workspace observer;
+// 120–139 transcript observer. Observer failure codes mirror the last
+// reached observer stage. Diagnostic calls cannot settle the receipt.
+#[cfg(not(feature = "native-transcript-smoke"))]
 fn exact_closed(s: &HostSnapshot) -> bool {
     s.schema == 1
         && s.revision == 6
@@ -52,26 +85,109 @@ fn exact_closed(s: &HostSnapshot) -> bool {
         && s.capabilities.teams
 }
 
+#[cfg(not(feature = "native-transcript-smoke"))]
+fn verify_final(host: &NativeHost) -> bool {
+    host.snapshot()
+        .is_ok_and(|snapshot| exact_closed(&snapshot))
+}
+
+#[cfg(feature = "native-transcript-smoke")]
+fn verify_final(host: &NativeHost) -> bool {
+    const TEXT: &str = "  PIXH 原生记录 😀  ";
+    let Ok(snapshot) = host.snapshot() else {
+        return false;
+    };
+    if !(snapshot.schema == 1
+        && snapshot.revision == 7
+        && snapshot.selected_workspace_id.as_deref() == Some("1")
+        && snapshot.workspaces.len() == 2
+        && snapshot.workspaces[0].id == "1"
+        && snapshot.workspaces[0].workspace_epoch == "1"
+        && snapshot.workspaces[0].title == "本地工作区"
+        && snapshot.workspaces[1].id == "2"
+        && snapshot.workspaces[1].workspace_epoch == "2"
+        && snapshot.workspaces[1].title == "CI transcript scope"
+        && snapshot.runs.is_empty()
+        && snapshot.capabilities.teams
+        && !snapshot.capabilities.runtime)
+    {
+        return false;
+    }
+    let Ok(first) = host.read_transcript("1", "1", 7, 0, 1) else {
+        return false;
+    };
+    let Ok(second) = host.read_transcript("1", "1", 7, 3, 1) else {
+        return false;
+    };
+    let matches_row =
+        |page: &pixh_store::TranscriptPage, id: &str, revision: u64, next: Option<u64>| {
+            page.workspace_id == "1"
+                && page.workspace_epoch == "1"
+                && page.revision == 7
+                && page.entries.len() == 1
+                && page.entries[0].id == id
+                && page.entries[0].revision == revision
+                && page.entries[0].text == TEXT
+                && page.entries[0].role == "user"
+                && page.entries[0].reply_to.is_none()
+                && page.next_after_revision == next
+        };
+    matches_row(&first, "3", 3, Some(3))
+        && matches_row(&second, "4", 4, None)
+        && host.read_transcript("2", "2", 7, 0, 1).is_err()
+}
+
 #[tauri::command]
 fn report_native_smoke(
     window: WebviewWindow,
     state: State<'_, SmokeState>,
     host: State<'_, NativeHost>,
+    observer_stage: Option<u8>,
+    observer_failure: Option<u8>,
 ) -> Result<(), &'static str> {
-    if window.label() != "main"
-        || !window.url().is_ok_and(|url| local_asset_url(&url))
-        || !window.is_visible().unwrap_or(false)
-        || state.snapshots.load(Ordering::Relaxed) < 10
-        || !host
-            .snapshot()
-            .is_ok_and(|snapshot| exact_closed(&snapshot))
-        || state
-            .received
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-    {
+    if window.label() != "main" || !window.url().is_ok_and(|url| local_asset_url(&url)) {
+        failure(20);
         return Err("native smoke receipt refused");
     }
+    if observer_stage.is_some() || observer_failure.is_some() {
+        #[cfg(not(feature = "native-transcript-smoke"))]
+        let allowed = 100..=111;
+        #[cfg(feature = "native-transcript-smoke")]
+        let allowed = 120..=132;
+        return match (observer_stage, observer_failure) {
+            (Some(code), None) if allowed.contains(&code) => {
+                stage(code);
+                Ok(())
+            }
+            (None, Some(code)) if allowed.contains(&code) => {
+                failure(code);
+                Ok(())
+            }
+            _ => Err("native smoke diagnostic refused"),
+        };
+    }
+    stage(10);
+    if !window.is_visible().unwrap_or(false) {
+        failure(21);
+        return Err("native smoke receipt refused");
+    }
+    if state.snapshots.load(Ordering::Relaxed) < 10 {
+        failure(22);
+        return Err("native smoke receipt refused");
+    }
+    if !verify_final(&host) {
+        failure(23);
+        return Err("native smoke receipt refused");
+    }
+    if state
+        .received
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        failure(24);
+        return Err("native smoke receipt refused");
+    }
+    stage(11);
     window.app_handle().exit(0);
     Ok(())
 }
@@ -157,37 +273,52 @@ impl Scratch {
 
 fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() != 1 || args[0] != "--pixh-native-smoke" {
+    if args.len() != 1 || args[0] != ARG {
         return Err(io::Error::other("private smoke command required").into());
     }
+    stage(1);
     let context = tauri::generate_context!();
     if context.config().identifier != ID || context.config().bundle.active {
         return Err(io::Error::other("private smoke configuration refused").into());
     }
+    stage(2);
     let scratch = Scratch::new()?;
     let root = scratch.root.clone();
     let private_app = root.join("application");
     let webview = root.join("webview");
     private_directory(&webview)?;
     let host = NativeHost::open(&private_app)?;
+    stage(3);
     let owned_host = host.clone();
     let state = SmokeState::default();
     let receipt = Arc::clone(&state.received);
     let watch = Arc::new(Mutex::new(None));
     let watch_setup = Arc::clone(&watch);
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let app = tauri::Builder::default()
-        .manage(host)
-        .manage(state)
-        .invoke_handler(tauri::generate_handler![
-            super::get_snapshot,
-            super::queue_run,
-            super::request_cancel,
-            super::create_workspace,
-            super::select_workspace,
-            report_native_smoke
-        ])
+    let builder = tauri::Builder::default().manage(host).manage(state);
+    #[cfg(not(feature = "native-transcript-smoke"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        super::get_snapshot,
+        super::queue_run,
+        super::request_cancel,
+        super::create_workspace,
+        super::select_workspace,
+        report_native_smoke
+    ]);
+    #[cfg(feature = "native-transcript-smoke")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        super::get_snapshot,
+        super::queue_run,
+        super::request_cancel,
+        super::create_workspace,
+        super::select_workspace,
+        super::read_transcript,
+        super::append_user_message,
+        report_native_smoke
+    ]);
+    let app = builder
         .setup(move |app| {
+            stage(4);
             // This never uses the production OS app-local-data resolver.
             // All supported desktop backends use incognito, with an explicit
             // private data directory where supported (Linux/Windows).
@@ -197,6 +328,14 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
                     .inner_size(1200.0, 800.0)
                     .use_https_scheme(false)
                     .on_navigation(local_asset_url)
+                    .on_page_load(|_, event| {
+                        if local_asset_url(event.url()) {
+                            match event.event() {
+                                tauri::webview::PageLoadEvent::Started => stage(6),
+                                tauri::webview::PageLoadEvent::Finished => stage(7),
+                            }
+                        }
+                    })
                     .incognito(true)
                     .devtools(false)
                     .initialization_script(BRIDGE)
@@ -206,11 +345,13 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(target_os = "macos")]
             let _ = webview;
             builder.build()?;
+            stage(5);
             let handle = app.handle().clone();
             let thread = std::thread::Builder::new()
                 .name("pixh-smoke-watch".to_owned())
                 .spawn(move || {
                     if stop_rx.recv_timeout(Duration::from_secs(40)).is_err() {
+                        failure(25);
                         handle.exit(2);
                     }
                 })?;
@@ -227,6 +368,16 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
             exit_flag.store(true, Ordering::SeqCst);
         }
     });
+    stage(12);
+    if status != 0 {
+        failure(26);
+    }
+    if !observed_exit.load(Ordering::SeqCst) {
+        failure(27);
+    }
+    if !receipt.load(Ordering::SeqCst) {
+        failure(28);
+    }
     let _ = stop_tx.send(());
     if let Some(thread) = watch
         .lock()
@@ -237,21 +388,39 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
             .join()
             .map_err(|_| io::Error::other("native smoke watchdog failed"))?;
     }
+    stage(13);
     let verified =
         status == 0 && receipt.load(Ordering::SeqCst) && observed_exit.load(Ordering::SeqCst);
     // Verify the same closed durable row after stopping the sole live
     // catalog actor and opening the same private DB with a fresh lock.
     let released = owned_host.shutdown_smoke().is_ok();
+    if released {
+        stage(14);
+    } else {
+        failure(29);
+    }
     let readback = if released {
         match NativeHost::open(&private_app) {
             Ok(reopened) => {
-                let exact = reopened
-                    .snapshot()
-                    .is_ok_and(|snapshot| exact_closed(&snapshot));
+                stage(15);
+                let exact = verify_final(&reopened);
                 let shutdown = reopened.shutdown_smoke().is_ok();
+                if exact {
+                    stage(16);
+                } else {
+                    failure(30);
+                }
+                if shutdown {
+                    stage(17);
+                } else {
+                    failure(31);
+                }
                 exact && shutdown
             }
-            Err(_) => false,
+            Err(_) => {
+                failure(32);
+                false
+            }
         }
     } else {
         false
@@ -261,12 +430,13 @@ fn rehearse() -> Result<(), Box<dyn std::error::Error>> {
         return Err(io::Error::other("native smoke proof incomplete").into());
     }
     scratch.finish()?;
-    println!("PIXH_NATIVE_SMOKE_VERIFIED_V1");
+    stage(18);
+    println!("{MARKER}");
     Ok(())
 }
 pub(crate) fn run() {
     if rehearse().is_err() {
-        eprintln!("PIXH_NATIVE_SMOKE_FAILED");
+        failure(33);
         std::process::exit(2);
     }
 }
