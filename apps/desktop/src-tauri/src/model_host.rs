@@ -1,0 +1,1142 @@
+//! Explicit product-only model setup and execution adapter. One catalog actor
+//! owns the whole profile; secrets are move-only and volatile. No automatic
+//! activation, migration, retries, or renderer-supplied consent.
+use crate::{
+    host::{MAX_REVISION, NativeHost, id, scope},
+    native_consent::{self, ConsentDisplay, ConsentText, DestinationPolicy, NativeDecision},
+    native_origin::allowed_main,
+};
+use pixh_core::{RunId, RunKey, RunPhase};
+use pixh_provider::{
+    profile::{AuthenticationMode, CredentialStatus},
+    registry::{ActivationCredential, ProfileSetupDraft},
+    transport::Timeouts,
+};
+use pixh_runtime::{
+    RuntimeError,
+    profile_activation::{
+        ActivatedProfileWorker, ActivationError, activate_current_profile_worker,
+    },
+    worker::WorkerError,
+};
+use pixh_store::{
+    ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason, ProfileMode, ProfileState,
+    ProviderVersion, RequestId, StoreError, TranscriptScope,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{
+    State, WebviewWindow,
+    ipc::{InvokeBody, Request},
+};
+
+const REFUSED: &str = "native model request refused";
+const UNKNOWN: &str = "native model outcome unknown; refresh state";
+const UNAVAILABLE: &str = "native model runtime unavailable";
+
+#[derive(Default)]
+struct Session {
+    worker: Option<ActivatedProfileWorker>,
+    // An unconfirmed admission/configuration must not be replaced/replayed
+    // by a subsequent renderer operation in this session.
+    uncertain: bool,
+}
+pub(crate) struct ModelHost {
+    actor: RwLock<Option<Arc<CatalogActor>>>,
+    session: Mutex<Session>,
+    closing: AtomicBool,
+}
+impl ModelHost {
+    pub(crate) fn new(actor: Arc<CatalogActor>) -> Self {
+        Self {
+            actor: RwLock::new(Some(actor)),
+            session: Mutex::new(Session::default()),
+            closing: AtomicBool::new(false),
+        }
+    }
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Session>, &'static str> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
+        let state = self.session.try_lock().map_err(|_| UNAVAILABLE)?;
+        if self.closing.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(state)
+    }
+    pub(crate) fn shutdown(&self) -> Result<(), &'static str> {
+        self.closing.store(true, Ordering::Release);
+        let mut session = self.session.lock().map_err(|_| UNAVAILABLE)?;
+        let worker_closed = session
+            .worker
+            .take()
+            .is_none_or(|worker| worker.shutdown().is_ok());
+        // No retained managed clone has independent catalog ownership.
+        // Wait for in-flight ordinary read guards, revoke the sole actor,
+        // and join it only after the model worker's actual thread join.
+        let actor = self
+            .actor
+            .write()
+            .map_err(|_| UNAVAILABLE)?
+            .take()
+            .ok_or(UNAVAILABLE)?;
+        let actor = Arc::try_unwrap(actor).map_err(|_| UNKNOWN)?;
+        let catalog_closed = actor.shutdown().is_ok();
+        if worker_closed && catalog_closed {
+            Ok(())
+        } else {
+            Err(UNKNOWN)
+        }
+    }
+    fn actor(
+        &self,
+    ) -> Result<std::sync::RwLockReadGuard<'_, Option<Arc<CatalogActor>>>, &'static str> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
+        let owned = self.actor.read().map_err(|_| UNAVAILABLE)?;
+        if self.closing.load(Ordering::Acquire) || owned.is_none() {
+            return Err(UNAVAILABLE);
+        }
+        Ok(owned)
+    }
+    pub(crate) fn with_catalog<T>(
+        &self,
+        operation: impl FnOnce(&CatalogActor) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let owned = self.actor()?;
+        operation(owned.as_deref().ok_or(UNAVAILABLE)?)
+    }
+    pub(crate) fn body_storage(&self) -> Result<bool, &'static str> {
+        self.with_catalog(|actor| {
+            actor
+                .model_runtime_setup_state()
+                .map(|state| state.body_storage)
+                .map_err(|_| UNAVAILABLE)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn runtime_enabled(&self) -> Result<bool, &'static str> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
+        self.with_catalog(|actor| {
+            let state = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
+            Ok(state.runtime_enabled && state.body_storage)
+        })
+    }
+    fn decision(&self, window: &WebviewWindow, text: ConsentText) -> Result<bool, &'static str> {
+        if self.closing.load(Ordering::Acquire) || !allowed_main(window) {
+            return Err(REFUSED);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        native_consent::request_dialog(
+            window,
+            text,
+            allowed_main,
+            Box::new(move |decision| {
+                let _ = tx.send(decision);
+            }),
+        );
+        // Runs only on spawn_blocking, never the native UI thread. A late or
+        // lost decision cannot trigger a new action after the owner closes.
+        let deadline = Instant::now() + Duration::from_secs(80);
+        loop {
+            if self.closing.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(UNAVAILABLE);
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(NativeDecision::Approved)
+                    if !self.closing.load(Ordering::Acquire) && allowed_main(window) =>
+                {
+                    return Ok(true);
+                }
+                Ok(NativeDecision::Denied) => return Ok(false),
+                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Err(UNAVAILABLE),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+    fn enable(&self, window: &WebviewWindow, expected: u64) -> Result<Value, &'static str> {
+        safe_revision(expected)?;
+        let _session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let before = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
+        if before.revision != expected || before.runtime_enabled {
+            return Err(REFUSED);
+        }
+        if !self.decision(window, ConsentText::enable(before.body_storage, expected))? {
+            return Ok(
+                json!({"status":"denied","revision":before.revision,"transcriptBody":before.body_storage}),
+            );
+        }
+        let after = actor.enable_model_runtime(expected).map_err(|_| UNKNOWN)?;
+        if after.revision != expected || !after.runtime_enabled || !after.body_storage {
+            return Err(UNKNOWN);
+        }
+        Ok(json!({"status":"enabled", "revision":after.revision, "transcriptBody":true}))
+    }
+    fn profiles(&self) -> Result<Value, &'static str> {
+        let session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let state = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
+        // Do not open/create the provider metadata DB as a side effect of
+        // ordinary startup or a disabled settings read.
+        if !state.runtime_enabled {
+            return Ok(
+                json!({"runtimeEnabled":false, "transcriptBody":state.body_storage,
+                "catalogRevision":null, "profiles":[], "activeProfileId":null, "activeProfileRevision":null}),
+            );
+        }
+        if !state.body_storage {
+            return Err(UNAVAILABLE);
+        }
+        let snapshot = actor.provider_snapshot().map_err(|_| UNAVAILABLE)?;
+        safe_revision(snapshot.revision)?;
+        let active = session.worker.as_ref().map(|worker| worker.summary());
+        let active_version = active.map(|s| s.version);
+        let mut profiles = Vec::with_capacity(snapshot.profiles.len());
+        let mut found_active = false;
+        for row in snapshot.profiles {
+            safe_revision(row.version.revision)?;
+            let credential_status = if let Some(active) = active.filter(|s| {
+                s.version.id().get() == row.version.id
+                    && s.version.revision() == row.version.revision
+            }) {
+                if row.state != ProfileState::Enabled || active.model.as_str() != row.model {
+                    return Err(UNKNOWN);
+                }
+                found_active = true;
+                match active.credential_status {
+                    CredentialStatus::Anonymous => "anonymous",
+                    CredentialStatus::Missing => "missing",
+                    CredentialStatus::Ready => "ready",
+                }
+            } else {
+                "missing"
+            };
+            profiles.push(json!({"id":row.version.id.to_string(), "revision":row.version.revision,
+                "model":row.model, "mode":mode_name(row.mode), "state":state_name(row.state), "credentialStatus":credential_status}));
+        }
+        if active_version.is_some() && !found_active {
+            return Err(UNKNOWN);
+        }
+        Ok(
+            json!({"runtimeEnabled":true, "transcriptBody":true, "catalogRevision":snapshot.revision,
+            "profiles":profiles, "activeProfileId":active_version.map(|v|v.id().get().to_string()),
+            "activeProfileRevision":active_version.map(|v|v.revision())}),
+        )
+    }
+    fn guard_change(
+        actor: &CatalogActor,
+        session: &Session,
+        expected: u64,
+    ) -> Result<(), &'static str> {
+        safe_revision(expected)?;
+        if session.uncertain
+            || !actor
+                .model_runtime_setup_state()
+                .map_err(|_| UNAVAILABLE)?
+                .runtime_enabled
+        {
+            return Err(REFUSED);
+        }
+        let snapshot = actor.provider_snapshot().map_err(|_| UNAVAILABLE)?;
+        if snapshot.revision != expected {
+            return Err(REFUSED);
+        }
+        let catalog = actor.snapshot().map_err(|_| UNAVAILABLE)?;
+        // Local queued work does not represent a model execution. Do not
+        // replace any owned running/uncertain/stopping execution.
+        if catalog
+            .runs
+            .iter()
+            .any(|run| matches!(run.phase, "dispatch-uncertain" | "running" | "stopping"))
+        {
+            return Err(REFUSED);
+        }
+        Ok(())
+    }
+    fn stop_worker(session: &mut Session) -> Result<(), &'static str> {
+        if let Some(worker) = session.worker.take()
+            && worker.shutdown().is_err()
+        {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        Ok(())
+    }
+    fn activate(
+        actor: &Arc<CatalogActor>,
+        session: &mut Session,
+        expected: u64,
+        version: ProviderVersion,
+        credential: ActivationCredential,
+    ) -> Result<Value, &'static str> {
+        // Worker currently admits a 30-second overall bound. Do not silently
+        // use the provider's longer default or loosen tested shutdown bounds.
+        let timeouts = Timeouts {
+            connect: Duration::from_secs(10),
+            idle: Duration::from_secs(20),
+            overall: Duration::from_secs(30),
+        };
+        let worker = match activate_current_profile_worker(
+            actor.clone(),
+            expected,
+            version,
+            credential,
+            timeouts,
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                if matches!(
+                    error,
+                    ActivationError::Store(StoreError::OutcomeUnknown)
+                        | ActivationError::BindingMismatch
+                        | ActivationError::Worker(_)
+                ) {
+                    session.uncertain = true;
+                }
+                return Err(UNKNOWN);
+            }
+        };
+        let active = worker.profile_version();
+        let revision = worker.catalog_revision();
+        if revision != expected.checked_add(1).ok_or(UNKNOWN)?
+            || active.id().get() != version.id
+            || active.revision() != version.revision.checked_add(1).ok_or(UNKNOWN)?
+            || revision > MAX_REVISION
+            || active.revision() > MAX_REVISION
+        {
+            worker.shutdown().map_err(|_| UNKNOWN)?;
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        session.worker = Some(worker);
+        Ok(json!({"status":"activated", "catalogRevision":revision,
+            "profileId":active.id().get().to_string(), "profileRevision":active.revision()}))
+    }
+    fn create(
+        &self,
+        window: &WebviewWindow,
+        expected: u64,
+        endpoint: String,
+        model: String,
+        mode: ProfileMode,
+        credential: ActivationCredential,
+    ) -> Result<Value, &'static str> {
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        safe_revision(expected.checked_add(3).ok_or(REFUSED)?)?;
+        Self::guard_change(actor, &session, expected)?;
+        let draft = setup_draft(&endpoint, &model, mode, credential)?;
+        let text = ConsentText::setup(draft.display(), false).ok_or(REFUSED)?;
+        if !self.decision(window, text)? {
+            return Ok(json!({"status":"denied"}));
+        }
+        Self::guard_change(actor, &session, expected)?;
+        // Validate both durable grammar and credential before replacing the
+        // old worker. Consume the exact draft only after actual approval.
+        let approved = draft.into_parts_after_native_approval();
+        let view = approved.display();
+        let metadata = ApprovedProviderMetadata::confirmed_by_host(
+            view.canonical_destination(),
+            view.model(),
+            mode,
+        )
+        .map_err(|_| REFUSED)?;
+        let (_, credential) = approved.into_activation_parts();
+        Self::stop_worker(&mut session)?;
+        let created = actor
+            .create_provider_profile(expected, metadata)
+            .map_err(|error| {
+                if matches!(error, StoreError::OutcomeUnknown) {
+                    session.uncertain = true;
+                }
+                UNKNOWN
+            })?;
+        if created.catalog_revision != expected.checked_add(1).ok_or(UNKNOWN)?
+            || created.version.revision != 1
+            || created.state != ProfileState::Disabled
+        {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        let enabled = actor
+            .set_provider_profile_state(
+                created.catalog_revision,
+                created.version,
+                ProfileState::Enabled,
+            )
+            .map_err(|error| {
+                if matches!(error, StoreError::OutcomeUnknown) {
+                    session.uncertain = true;
+                }
+                UNKNOWN
+            })?;
+        if enabled.catalog_revision != expected.checked_add(2).ok_or(UNKNOWN)?
+            || enabled.version.id != created.version.id
+            || enabled.version.revision != 2
+            || enabled.state != ProfileState::Enabled
+        {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        Self::activate(
+            actor,
+            &mut session,
+            enabled.catalog_revision,
+            enabled.version,
+            credential,
+        )
+    }
+    fn activate_existing(
+        &self,
+        window: &WebviewWindow,
+        expected: u64,
+        version: ProviderVersion,
+        credential: ActivationCredential,
+    ) -> Result<Value, &'static str> {
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        safe_revision(expected.checked_add(1).ok_or(REFUSED)?)?;
+        safe_revision(version.revision.checked_add(1).ok_or(REFUSED)?)?;
+        Self::guard_change(actor, &session, expected)?;
+        let metadata = actor
+            .enabled_provider_metadata(expected, version)
+            .map_err(|_| REFUSED)?;
+        let draft = setup_draft(
+            metadata.destination(),
+            metadata.model(),
+            metadata.mode(),
+            credential,
+        )?;
+        let text = ConsentText::setup(draft.display(), true).ok_or(REFUSED)?;
+        if !self.decision(window, text)? {
+            return Ok(json!({"status":"denied"}));
+        }
+        Self::guard_change(actor, &session, expected)?;
+        let (_, credential) = draft
+            .into_parts_after_native_approval()
+            .into_activation_parts();
+        Self::stop_worker(&mut session)?;
+        Self::activate(actor, &mut session, expected, version, credential)
+    }
+    fn send(&self, window: &WebviewWindow, payload: SendPayload) -> Result<Value, &'static str> {
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        if session.uncertain
+            || !actor
+                .model_runtime_setup_state()
+                .map_err(|_| UNAVAILABLE)?
+                .runtime_enabled
+        {
+            return Err(REFUSED);
+        }
+        let (workspace, epoch) = scope(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+        )?;
+        let user = request_id(&payload.user_message_id)?;
+        let request_scope = TranscriptScope { workspace, epoch };
+        if actor
+            .read_model_for_user(request_scope, user, payload.expected_revision)
+            .map_err(|_| REFUSED)?
+            .is_some()
+        {
+            return Err(REFUSED);
+        }
+        let version = provider_version(&payload.profile_id, payload.profile_revision)?;
+        let worker = session.worker.as_ref().ok_or(REFUSED)?;
+        let profile = worker.profile_version();
+        if profile.id().get() != version.id || profile.revision() != version.revision {
+            return Err(REFUSED);
+        }
+        let handle = worker.handle();
+        let prompt = handle
+            .preview_consent(request_scope, user, payload.expected_revision, profile)
+            .map_err(|_| REFUSED)?;
+        let display = prompt.display();
+        let profile_id = display.profile.id().get().to_string();
+        let text = ConsentText::from_display(
+            ConsentDisplay {
+                workspace_id: display.scope.workspace.get(),
+                workspace_epoch: display.scope.epoch.get(),
+                user_message_id: display.user_message.get(),
+                revision: display.revision,
+                profile_id: &profile_id,
+                profile_revision: display.profile.revision(),
+                scheme: &display.scheme,
+                host: &display.host,
+                port: display.port,
+                path: &display.path,
+                model: &display.model,
+                message_count: display.message_count,
+                content_bytes: display.content_bytes,
+            },
+            DestinationPolicy::HttpsOnly,
+        );
+        let decision = text
+            .ok_or(REFUSED)
+            .and_then(|text| self.decision(window, text));
+        if !matches!(decision, Ok(true)) {
+            handle.dismiss_consent(prompt).map_err(|_| UNKNOWN)?;
+            return decision.map(|_| json!({"status":"denied"}));
+        }
+        let ticket = match handle.approve_consent_by_host(prompt) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                if admission_not_attempted(actor, request_scope, user, error) {
+                    return Ok(json!({"status":"not-attempted"}));
+                }
+                session.uncertain = true;
+                return Err(UNKNOWN);
+            }
+        };
+        let admitted = ticket.admission;
+        if admitted.key.workspace != workspace
+            || admitted.key.epoch != epoch
+            || admitted.user_message != user
+            || payload.expected_revision.checked_add(1) != Some(admitted.revision)
+            || admitted.revision > MAX_REVISION
+        {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        // Actual durable actor readback via read_model_run_status, not a fake
+        // response. Dropping the completion ticket does not permit resending.
+        Ok(
+            json!({"status":"admitted", "runId":admitted.key.run.get().to_string(),
+            "userMessageId":user.get().to_string(), "revision":admitted.revision}),
+        )
+    }
+    fn status(&self, payload: StatusPayload) -> Result<Value, &'static str> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
+        let (workspace, epoch) = scope(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+        )?;
+        let user = request_id(&payload.user_message_id)?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let snapshot = actor.snapshot().map_err(|_| UNAVAILABLE)?;
+        if snapshot.revision != payload.expected_revision
+            || snapshot.selected_workspace_id.as_deref() != Some(payload.workspace_id.as_str())
+            || !snapshot.workspaces.iter().any(|w| {
+                w.id == payload.workspace_id && w.workspace_epoch == payload.workspace_epoch
+            })
+        {
+            return Err(REFUSED);
+        }
+        let Some(read) = actor
+            .read_model_for_user(
+                TranscriptScope { workspace, epoch },
+                user,
+                payload.expected_revision,
+            )
+            .map_err(|_| UNAVAILABLE)?
+        else {
+            return Ok(Value::Null);
+        };
+        let b = &read.binding;
+        if read.revision != payload.expected_revision
+            || b.key.workspace != workspace
+            || b.key.epoch != epoch
+            || b.user_message != user
+            || read.run.key != b.key
+        {
+            return Err(UNKNOWN);
+        }
+        safe_revision(b.selection.profile_revision)?;
+        Ok(
+            json!({"workspaceId":payload.workspace_id,"workspaceEpoch":payload.workspace_epoch,"userMessageId":payload.user_message_id,
+            "runId":b.key.run.get().to_string(),"revision":read.revision,"phase":phase_name(read.run.phase),
+            "cancelRequested":read.run.cancel_requested,"termination":read.termination.map(termination_name),
+            "resultMessageId":read.run.result_id.map(|id|id.get().to_string()),"profileId":b.selection.profile_id.to_string(),"profileRevision":b.selection.profile_revision}),
+        )
+    }
+    fn cancel(&self, payload: CancelPayload) -> Result<Value, &'static str> {
+        let session = self.lock()?;
+        let (workspace, epoch) = scope(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+        )?;
+        let run = id(&payload.run_id).and_then(RunId::new).ok_or(REFUSED)?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let snapshot = actor.snapshot().map_err(|_| UNAVAILABLE)?;
+        if snapshot.revision != payload.expected_revision
+            || snapshot.selected_workspace_id.as_deref() != Some(payload.workspace_id.as_str())
+            || !snapshot.workspaces.iter().any(|w| {
+                w.id == payload.workspace_id && w.workspace_epoch == payload.workspace_epoch
+            })
+        {
+            return Err(REFUSED);
+        }
+        let worker = session.worker.as_ref().ok_or(REFUSED)?;
+        let receipt = worker
+            .handle()
+            .cancel(
+                RunKey {
+                    workspace,
+                    epoch,
+                    run,
+                },
+                payload.expected_revision,
+            )
+            .map_err(|_| UNKNOWN)?;
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || payload.expected_revision.checked_add(1) != Some(receipt.revision)
+            || receipt.revision > MAX_REVISION
+        {
+            return Err(UNKNOWN);
+        }
+        Ok(json!({"status":"requested","revision":receipt.revision}))
+    }
+}
+fn safe_revision(value: u64) -> Result<(), &'static str> {
+    if value > MAX_REVISION {
+        Err(REFUSED)
+    } else {
+        Ok(())
+    }
+}
+fn request_id(value: &str) -> Result<RequestId, &'static str> {
+    id(value).and_then(RequestId::new).ok_or(REFUSED)
+}
+fn provider_version(value: &str, revision: u64) -> Result<ProviderVersion, &'static str> {
+    safe_revision(revision)?;
+    if revision == 0 {
+        return Err(REFUSED);
+    }
+    Ok(ProviderVersion {
+        id: id(value).ok_or(REFUSED)?,
+        revision,
+    })
+}
+fn mode_name(mode: ProfileMode) -> &'static str {
+    match mode {
+        ProfileMode::Anonymous => "anonymous",
+        ProfileMode::BearerRequired => "bearer-required",
+    }
+}
+fn state_name(state: ProfileState) -> &'static str {
+    match state {
+        ProfileState::Enabled => "enabled",
+        ProfileState::Disabled => "disabled",
+        ProfileState::Removed => "removed",
+    }
+}
+fn phase_name(phase: RunPhase) -> &'static str {
+    match phase {
+        RunPhase::Queued => "queued",
+        RunPhase::DispatchUncertain => "dispatch-uncertain",
+        RunPhase::Running => "running",
+        RunPhase::Stopping => "stopping",
+        RunPhase::Closed => "closed",
+    }
+}
+fn termination_name(reason: ModelEndReason) -> &'static str {
+    match reason {
+        ModelEndReason::NotAttempted => "not-attempted",
+        ModelEndReason::RemoteOutcomeUnknown => "remote-outcome-unknown",
+    }
+}
+fn setup_draft(
+    endpoint: &str,
+    model: &str,
+    mode: ProfileMode,
+    credential: ActivationCredential,
+) -> Result<ProfileSetupDraft, &'static str> {
+    let mode = match mode {
+        ProfileMode::Anonymous => AuthenticationMode::Anonymous,
+        ProfileMode::BearerRequired => AuthenticationMode::BearerRequired,
+    };
+    ProfileSetupDraft::https_with_credential(endpoint, model, mode, credential).map_err(|_| REFUSED)
+}
+/// Only acknowledged pre-admission refusals, or positive durable readback,
+/// prove this exact request was not attempted. A missing worker ACK can
+/// still commit later; never use absence in that case to allow replay.
+fn admission_not_attempted(
+    actor: &CatalogActor,
+    scope: TranscriptScope,
+    user: RequestId,
+    error: WorkerError,
+) -> bool {
+    match error {
+        WorkerError::Busy
+        | WorkerError::QueueFull
+        | WorkerError::WrongWorker
+        | WorkerError::ConsentInactive
+        | WorkerError::Closed
+        | WorkerError::Store(StoreError::RevisionConflict | StoreError::InvalidInput) => true,
+        WorkerError::Runtime(RuntimeError::Ended {
+            reason: ModelEndReason::NotAttempted,
+            receipt,
+            ..
+        }) if receipt.disposition == Disposition::Committed && receipt.intent.is_none() => actor
+            .snapshot()
+            .ok()
+            .and_then(|snapshot| {
+                actor
+                    .read_model_for_user(scope, user, snapshot.revision)
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|read| {
+                read.termination == Some(ModelEndReason::NotAttempted)
+                    && read.run.phase == RunPhase::Closed
+                    && read.run.result_id.is_none()
+            }),
+        WorkerError::Runtime(
+            RuntimeError::BindingMismatch
+            | RuntimeError::ContextBound
+            | RuntimeError::CredentialMissing
+            | RuntimeError::Registry(_)
+            | RuntimeError::Store(StoreError::RevisionConflict | StoreError::InvalidInput),
+        ) => {
+            // A BindingMismatch can also follow malformed positive receipt;
+            // prove actual absence against the exact current durable scope.
+            actor.snapshot().ok().is_some_and(|snapshot| {
+                matches!(
+                    actor.read_model_for_user(scope, user, snapshot.revision),
+                    Ok(None)
+                )
+            })
+        }
+        _ => false,
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnablePayload {
+    expected_revision: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    Anonymous,
+    BearerRequired,
+}
+impl From<Mode> for ProfileMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Anonymous => Self::Anonymous,
+            Mode::BearerRequired => Self::BearerRequired,
+        }
+    }
+}
+struct CredentialInput(ActivationCredential);
+impl<'de> Deserialize<'de> for CredentialInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<String>::deserialize(deserializer)
+            .map(|key| Self(ActivationCredential::from_native_input(key)))
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreatePayload {
+    expected_catalog_revision: u64,
+    endpoint: String,
+    model: String,
+    mode: Mode,
+    credential: CredentialInput,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivatePayload {
+    expected_catalog_revision: u64,
+    profile_id: String,
+    profile_revision: u64,
+    credential: CredentialInput,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendPayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    user_message_id: String,
+    expected_revision: u64,
+    profile_id: String,
+    profile_revision: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StatusPayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    user_message_id: String,
+    expected_revision: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CancelPayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    run_id: String,
+    expected_revision: u64,
+}
+fn parse_value<T: serde::de::DeserializeOwned>(
+    value: &Value,
+    keys: &[&str],
+) -> Result<T, &'static str> {
+    let object = value.as_object().ok_or(REFUSED)?;
+    if object.len() != keys.len() || keys.iter().any(|key| !object.contains_key(*key)) {
+        return Err(REFUSED);
+    }
+    T::deserialize(value).map_err(|_| REFUSED)
+}
+fn parse<T: serde::de::DeserializeOwned>(
+    request: &Request<'_>,
+    keys: &[&str],
+) -> Result<T, &'static str> {
+    let InvokeBody::Json(value) = request.body() else {
+        return Err(REFUSED);
+    };
+    parse_value(value, keys)
+}
+fn model_host(
+    window: &WebviewWindow,
+    host: &State<'_, NativeHost>,
+) -> Result<Arc<ModelHost>, &'static str> {
+    if !allowed_main(window) {
+        return Err(REFUSED);
+    }
+    Ok(host.model.clone())
+}
+#[tauri::command]
+pub(crate) async fn get_provider_profiles(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let _: Empty = parse(&request, &[])?;
+    tauri::async_runtime::spawn_blocking(move || owner.profiles())
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(crate) async fn enable_model_runtime(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: EnablePayload = parse(&request, &["expectedRevision"])?;
+    tauri::async_runtime::spawn_blocking(move || owner.enable(&window, payload.expected_revision))
+        .await
+        .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn create_provider_profile(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: CreatePayload = parse(
+        &request,
+        &[
+            "expectedCatalogRevision",
+            "endpoint",
+            "model",
+            "mode",
+            "credential",
+        ],
+    )?;
+    let credential = payload.credential.0;
+    tauri::async_runtime::spawn_blocking(move || {
+        owner.create(
+            &window,
+            payload.expected_catalog_revision,
+            payload.endpoint,
+            payload.model,
+            payload.mode.into(),
+            credential,
+        )
+    })
+    .await
+    .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn activate_provider_profile(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: ActivatePayload = parse(
+        &request,
+        &[
+            "expectedCatalogRevision",
+            "profileId",
+            "profileRevision",
+            "credential",
+        ],
+    )?;
+    let credential = payload.credential.0;
+    let version = provider_version(&payload.profile_id, payload.profile_revision)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        owner.activate_existing(
+            &window,
+            payload.expected_catalog_revision,
+            version,
+            credential,
+        )
+    })
+    .await
+    .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn send_model_message(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: SendPayload = parse(
+        &request,
+        &[
+            "workspaceId",
+            "workspaceEpoch",
+            "userMessageId",
+            "expectedRevision",
+            "profileId",
+            "profileRevision",
+        ],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.send(&window, payload))
+        .await
+        .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn read_model_run_status(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: StatusPayload = parse(
+        &request,
+        &[
+            "workspaceId",
+            "workspaceEpoch",
+            "userMessageId",
+            "expectedRevision",
+        ],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.status(payload))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(crate) async fn cancel_model_run(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: CancelPayload = parse(
+        &request,
+        &["workspaceId", "workspaceEpoch", "runId", "expectedRevision"],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.cancel(payload))
+        .await
+        .map_err(|_| UNKNOWN)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixh_host::{HostError, HostProfile};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "pixh-model-setup-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn ordinary_startup_and_disabled_profile_read_do_not_activate_or_create_metadata() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let host = NativeHost::open(&app).unwrap();
+        let old = host.clone();
+        let wire = host.snapshot_wire().unwrap();
+        assert_eq!(wire["capabilities"]["runtime"], false);
+        assert_eq!(wire["capabilities"]["modelSetup"], true);
+        let disabled = host.model.profiles().unwrap();
+        assert_eq!(
+            disabled,
+            json!({"runtimeEnabled":false,"transcriptBody":false,
+            "catalogRevision":null,"profiles":[],"activeProfileId":null,"activeProfileRevision":null})
+        );
+        assert!(!host.model.runtime_enabled().unwrap());
+        assert!(matches!(HostProfile::open(&app), Err(HostError::Occupied)));
+        host.model.shutdown().unwrap();
+        assert!(old.snapshot().is_err());
+        assert!(old.model.profiles().is_err());
+        let profile = HostProfile::open(&app).unwrap();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            assert!(
+                !profile
+                    .root()
+                    .join(format!("provider-profiles-v1.sqlite3{suffix}"))
+                    .exists()
+            );
+        }
+        drop(profile);
+        let reopened = NativeHost::open(&app).unwrap();
+        assert_eq!(reopened.model.profiles().unwrap(), disabled);
+        reopened.model.shutdown().unwrap();
+    }
+    #[test]
+    fn acknowledged_pre_admission_refusal_is_distinct_from_unknown() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        host.append_user_message("1", "1", 2, "synthetic local message")
+            .unwrap();
+        let page = host.read_transcript("1", "1", 3, 0, 10).unwrap();
+        let owned = host.model.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        let (workspace, epoch) = scope("1", "1", 3).unwrap();
+        let scope = TranscriptScope { workspace, epoch };
+        let user = request_id(&page.entries[0].id).unwrap();
+        // Real durable actor readback proves this returned rejection did not
+        // admit a model; even the same absence cannot prove a lost mailbox ACK.
+        assert!(admission_not_attempted(
+            actor,
+            scope,
+            user,
+            WorkerError::Runtime(RuntimeError::BindingMismatch)
+        ));
+        assert!(admission_not_attempted(
+            actor,
+            scope,
+            user,
+            WorkerError::ConsentInactive
+        ));
+        assert!(!admission_not_attempted(
+            actor,
+            scope,
+            user,
+            WorkerError::OutcomeUnknown
+        ));
+        assert!(!admission_not_attempted(
+            actor,
+            scope,
+            RequestId::new(999).unwrap(),
+            WorkerError::Runtime(RuntimeError::BindingMismatch)
+        ));
+        assert_eq!(actor.snapshot().unwrap().revision, 3);
+        drop(owned);
+        host.model.shutdown().unwrap();
+    }
+    #[test]
+    fn strict_payload_requires_every_key_and_rejects_renderer_approval() {
+        let keys = [
+            "expectedCatalogRevision",
+            "endpoint",
+            "model",
+            "mode",
+            "credential",
+        ];
+        let value = json!({"expectedCatalogRevision":0,"endpoint":"https://example.com/v1/chat/completions",
+            "model":"fixture-model","mode":"anonymous","credential":null});
+        assert!(parse_value::<CreatePayload>(&value, &keys).is_ok());
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove("credential");
+        assert!(parse_value::<CreatePayload>(&missing, &keys).is_err());
+        let mut excess = value;
+        excess["approved"] = true.into();
+        assert!(parse_value::<CreatePayload>(&excess, &keys).is_err());
+        assert!(parse_value::<Empty>(&json!({"approved":true}), &[]).is_err());
+        assert!(provider_version("01", 1).is_err());
+        assert!(provider_version("1", 0).is_err());
+        assert!(provider_version("1", MAX_REVISION + 1).is_err());
+        assert!(
+            setup_draft(
+                "https://example.com/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::BearerRequired,
+                ActivationCredential::from_native_input(None)
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                "https://example.com/v1/chat/completions",
+                "fixture@model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None)
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                "http://127.0.0.1/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None)
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                "https://user:password@example.com/",
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None)
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                "https://example.com/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None)
+            )
+            .is_ok()
+        );
+    }
+}

@@ -88,6 +88,11 @@ jobs:
         run: |
           python -c 'import sys,hashlib,sqlite3; assert sys.version_info >= (3,11) and hasattr(hashlib, "file_digest")'
           python -m unittest discover -s release -p 'test_private*.py'
+      - name: Compile and test exact native model product
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+        run: python release/private_product_build.py --platform "$PIXH_TARGET_PLATFORM"
       - name: Resolve authoritative current private matrix job identity
         if: startsWith(github.ref, 'refs/heads/release-candidate/')
         id: private_job_context
@@ -108,7 +113,7 @@ jobs:
             set -- --system-install
           fi
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "$@"
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --model-runtime-product "$@"
           else
-            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch "$@"
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --model-runtime-product "$@"
           fi

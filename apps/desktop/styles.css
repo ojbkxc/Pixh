@@ -1152,3 +1152,39 @@ button:disabled {
     flex: 1 1 auto;
   }
 }
+
+
+/* Native provider settings and model actions share the existing workbench theme. */
+#provider-controls form {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 16px;
+}
+#provider-controls input,
+#provider-controls select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#provider-controls button {
+  justify-self: start;
+  max-width: 100%;
+}
+#provider-list,
+#model-status {
+  overflow-wrap: anywhere;
+}
+#transcript-form .composer-row {
+  flex-wrap: wrap;
+}
+#transcript-form .composer-row button {
+  max-width: 100%;
+  white-space: normal;
+}
+#model-status {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0;
+}

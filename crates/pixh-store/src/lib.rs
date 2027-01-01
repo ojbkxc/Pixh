@@ -1115,6 +1115,176 @@ fn transact(
         }
     }
 }
+// The original private catalog bytes stay local to the existing leased
+// application profile. This name is never used as an active SQLite store.
+#[cfg(feature = "provider-profile-metadata")]
+const PRE_RUNTIME_BACKUP: &str = "catalog-v2.pre-runtime-backup.sqlite3";
+
+#[cfg(feature = "provider-profile-metadata")]
+fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(StoreError::UnsafeStore)?;
+    for suffix in ["-journal", "-wal", "-shm"] {
+        match fs::symlink_metadata(path.with_file_name(format!("{name}{suffix}"))) {
+            Ok(_) => return Err(StoreError::UnsafeStore),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "provider-profile-metadata")]
+fn private_database_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
+    use std::io::Read;
+    check_file(path, false)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    let path_meta = fs::symlink_metadata(path)?;
+    if !opened.is_file() || opened.len() != path_meta.len() || opened.len() > MAX_DB_BYTES {
+        return Err(StoreError::UnsafeStore);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.dev() != path_meta.dev()
+            || opened.ino() != path_meta.ino()
+            || opened.nlink() != 1
+            || opened.mode() & 0o077 != 0
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if opened.file_attributes() & 0x400 != 0 {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DB_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 != opened.len() {
+        return Err(StoreError::UnsafeStore);
+    }
+    check_file(path, false)?;
+    Ok(bytes)
+}
+
+/// The sole catalog owner's IMMEDIATE transaction is held and has not
+/// changed any pages. No WAL or rollback journal is admitted for raw-copy
+/// backup. Existing exact verified backups can follow known rollback;
+/// mismatching files/links are never adopted, removed or overwritten.
+#[cfg(feature = "provider-profile-metadata")]
+fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(), StoreError> {
+    use std::io::Write;
+    let root_meta = fs::symlink_metadata(root)?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Err(StoreError::UnsafeStore);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if root_meta.mode() & 0o077 != 0 {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if root_meta.file_attributes() & 0x400 != 0 {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    let source = root.join(DB);
+    let backup = root.join(PRE_RUNTIME_BACKUP);
+    no_backup_sidecars(&source)?;
+    no_backup_sidecars(&backup)?;
+    let bytes = private_database_bytes(&source)?;
+    let backup_exists = check_file(&backup, true)?;
+    // A pre-existing Windows file could be a hard link to the source.
+    // Stable Rust's file metadata here cannot prove the link count. Do
+    // not adopt such a backup, even when it currently matches the source.
+    #[cfg(windows)]
+    if backup_exists {
+        return Err(StoreError::UnsafeStore);
+    }
+    if !backup_exists {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        let mut output = options.open(&backup)?;
+        output.write_all(&bytes)?;
+        output.sync_all()?;
+        drop(output);
+    }
+    if private_database_bytes(&backup)? != bytes {
+        return Err(StoreError::UnsafeStore);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(&backup)?.mode() & 0o777 != 0o600 {
+            return Err(StoreError::UnsafeStore);
+        }
+    }
+    let mut sync_options = OpenOptions::new();
+    sync_options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        sync_options.custom_flags(0x0020_0000);
+    }
+    let sync_file = sync_options.open(&backup)?;
+    if !sync_file.metadata()?.is_file() {
+        return Err(StoreError::UnsafeStore);
+    }
+    sync_file.sync_all()?;
+    drop(sync_file);
+    #[cfg(unix)]
+    fs::File::open(root)?.sync_all()?;
+    let backup_conn = Connection::open_with_flags(
+        &backup,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    backup_conn.pragma_update(None, "trusted_schema", "OFF")?;
+    let app: i64 = backup_conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if app != APP_ID || schema_version(&backup_conn)? != VERSION {
+        return Err(StoreError::CorruptState);
+    }
+    verify_schema(&backup_conn, VERSION)?;
+    check_health(&backup_conn)?;
+    let (copied, copied_head) = reconstruct(&backup_conn)?;
+    if &copied != state || copied_head != head {
+        return Err(StoreError::CorruptState);
+    }
+    drop(backup_conn);
+    no_backup_sidecars(&backup)?;
+    no_backup_sidecars(&source)?;
+    if private_database_bytes(&backup)? != bytes || private_database_bytes(&source)? != bytes {
+        return Err(StoreError::UnsafeStore);
+    }
+    Ok(())
+}
+
 struct CatalogStore {
     conn: Connection,
     state: Catalog,
@@ -1198,6 +1368,93 @@ impl CatalogStore {
             }
         }
     }
+    /// Native consent already collected by the host; no second actor/lease.
+    /// A v2 catalog receives a verified private backup before any migration.
+    #[cfg(feature = "provider-profile-metadata")]
+    fn enable_body_runtime(&mut self, expected: u64) -> Result<(), StoreError> {
+        self.available()?;
+        if self.head.revision != expected || self.state.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        if self.state.desks.values().any(|desk| {
+            desk.workspace
+                .list()
+                .any(|run| run.phase != RunPhase::Closed)
+        }) {
+            return Err(StoreError::Unavailable);
+        }
+        let result = (|| -> Result<(), Fault> {
+            let root = self.profile.root();
+            reject_legacy(root)
+                .and_then(|_| check_file(&root.join(DB), false))
+                .and_then(|_| check_sidecars(root))
+                .map_err(Fault::poison)?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(Fault::poison)?;
+            let staged = (|| -> Result<bool, StoreError> {
+                let version = schema_version(&tx)?;
+                verify_schema(&tx, version)?;
+                check_health(&tx)?;
+                let (before, head) = reconstruct(&tx)?;
+                if before != self.state || head != self.head {
+                    return Err(StoreError::CorruptState);
+                }
+                if version == VERSION {
+                    verified_runtime_backup(root, &before, head)?;
+                    stage_body_migration(&tx)?;
+                    let (after, after_head) = reconstruct(&tx)?;
+                    if after != before || after_head != head || schema_version(&tx)? != BODY_VERSION
+                    {
+                        return Err(StoreError::CorruptState);
+                    }
+                    Ok(true)
+                } else if has_body_schema(version) {
+                    Ok(false)
+                } else {
+                    Err(StoreError::UnsupportedSchema)
+                }
+            })();
+            match staged {
+                Ok(true) => {
+                    tx.commit()
+                        .map_err(|_| Fault::poison(StoreError::OutcomeUnknown))?;
+                    let verify = (|| -> Result<(), StoreError> {
+                        verify_schema(&self.conn, BODY_VERSION)?;
+                        if schema_version(&self.conn)? != BODY_VERSION {
+                            return Err(StoreError::CorruptState);
+                        }
+                        check_health(&self.conn)?;
+                        let (after, head) = reconstruct(&self.conn)?;
+                        if after != self.state || head != self.head {
+                            return Err(StoreError::CorruptState);
+                        }
+                        check_file(&root.join(DB), false)?;
+                        no_backup_sidecars(&root.join(DB))?;
+                        Ok(())
+                    })();
+                    verify.map_err(|_| Fault::poison(StoreError::OutcomeUnknown))
+                }
+                Ok(false) => {
+                    tx.rollback().map_err(Fault::poison)?;
+                    Ok(())
+                }
+                Err(error) => {
+                    tx.rollback()
+                        .map_err(|_| Fault::poison(StoreError::OutcomeUnknown))?;
+                    Err(Fault::rolled_back(error))
+                }
+            }
+        })();
+        match result {
+            Ok(()) => Ok(()),
+            Err(fault) => {
+                self.poisoned |= fault.poison;
+                Err(fault.error)
+            }
+        }
+    }
     fn into_profile(self) -> HostProfile {
         let Self { conn, profile, .. } = self;
         drop(conn);
@@ -1224,6 +1481,8 @@ mod team;
 pub use pixh_team as team_domain;
 pub use team::{TeamAction, TeamCommit};
 mod service;
+#[cfg(feature = "provider-profile-metadata")]
+pub use service::ModelRuntimeSetupState;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
     SnapshotRun, SnapshotWorkspace,

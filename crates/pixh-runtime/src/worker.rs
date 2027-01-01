@@ -31,6 +31,17 @@ const CONSENT_TTL: Duration = Duration::from_secs(90);
 // explicitly review longer wall limits and shutdown policy.
 const MAX_WORKER_WALL: Duration = Duration::from_secs(30);
 
+pub(crate) fn validate_worker_timeouts(timeouts: Timeouts) -> Result<(), WorkerError> {
+    if timeouts.connect.is_zero()
+        || timeouts.connect > timeouts.idle
+        || timeouts.idle > timeouts.overall
+        || timeouts.overall > MAX_WORKER_WALL
+    {
+        return Err(WorkerError::InvalidTimeout);
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum WorkerError {
     Runtime(RuntimeError),
@@ -295,6 +306,41 @@ impl NativeRuntimeHandle {
     }
 }
 
+/// A positively acknowledged persistent generation on the *same* actor.
+#[cfg(feature = "native-profile-activation")]
+pub(crate) struct PersistedGeneration {
+    pub(crate) catalog_revision: u64,
+    pub(crate) version: pixh_store::ProviderVersion,
+}
+
+enum WorkerGeneration {
+    Fixture,
+    #[cfg(feature = "native-profile-activation")]
+    Persisted(PersistedGeneration),
+}
+impl WorkerGeneration {
+    fn verify_current(&self, actor: &CatalogActor) -> Result<(), WorkerError> {
+        match self {
+            Self::Fixture => {
+                let _ = actor;
+                Ok(())
+            }
+            #[cfg(feature = "native-profile-activation")]
+            Self::Persisted(generation) => actor
+                .enabled_provider_metadata(generation.catalog_revision, generation.version)
+                .map(|_| ())
+                .map_err(WorkerError::Store),
+        }
+    }
+    fn requires_native_consent(&self) -> bool {
+        match self {
+            Self::Fixture => false,
+            #[cfg(feature = "native-profile-activation")]
+            Self::Persisted(_) => true,
+        }
+    }
+}
+
 /// Thread owner. Call shutdown off the UI thread; success means actual thread
 /// join, not provider remote cancellation or durable acknowledgement.
 pub struct NativeRuntimeWorker {
@@ -311,7 +357,29 @@ impl NativeRuntimeWorker {
         registry: ProviderRegistry,
         timeouts: Timeouts,
     ) -> Result<Self, WorkerError> {
-        Self::start_inner(actor, registry, timeouts, CONSENT_TTL)
+        Self::start_inner(
+            actor,
+            registry,
+            timeouts,
+            CONSENT_TTL,
+            WorkerGeneration::Fixture,
+        )
+    }
+
+    #[cfg(feature = "native-profile-activation")]
+    pub(crate) fn start_persisted(
+        actor: Arc<CatalogActor>,
+        registry: ProviderRegistry,
+        timeouts: Timeouts,
+        generation: PersistedGeneration,
+    ) -> Result<Self, WorkerError> {
+        Self::start_inner(
+            actor,
+            registry,
+            timeouts,
+            CONSENT_TTL,
+            WorkerGeneration::Persisted(generation),
+        )
     }
 
     fn start_inner(
@@ -319,6 +387,7 @@ impl NativeRuntimeWorker {
         registry: ProviderRegistry,
         timeouts: Timeouts,
         consent_ttl: Duration,
+        generation: WorkerGeneration,
     ) -> Result<Self, WorkerError> {
         if !actor
             .snapshot()
@@ -328,9 +397,8 @@ impl NativeRuntimeWorker {
         {
             return Err(WorkerError::RuntimeDisabled);
         }
-        if timeouts.overall > MAX_WORKER_WALL {
-            return Err(WorkerError::InvalidTimeout);
-        }
+        validate_worker_timeouts(timeouts)?;
+        generation.verify_current(&actor)?;
         let (sender, receiver) = mpsc::channel(MAILBOX);
         let (stop, stop_rx) = watch::channel(false);
         let identity = Arc::new(());
@@ -363,7 +431,10 @@ impl NativeRuntimeWorker {
                         worker_identity,
                         receiver,
                         stop_rx,
-                        consent_ttl,
+                        WorkerPolicy {
+                            consent_ttl,
+                            generation,
+                        },
                     )
                     .await;
                 });
@@ -421,6 +492,10 @@ fn close_queue(receiver: &mut mpsc::Receiver<Message>) {
     }
 }
 
+struct WorkerPolicy {
+    consent_ttl: Duration,
+    generation: WorkerGeneration,
+}
 async fn run_worker(
     actor: Arc<CatalogActor>,
     registry: ProviderRegistry,
@@ -428,8 +503,12 @@ async fn run_worker(
     identity: Arc<()>,
     mut receiver: mpsc::Receiver<Message>,
     mut stop: watch::Receiver<bool>,
-    consent_ttl: Duration,
+    policy: WorkerPolicy,
 ) {
+    let WorkerPolicy {
+        consent_ttl,
+        generation,
+    } = policy;
     let mut pending: Option<PendingConsent> = None;
     loop {
         if *stop.borrow() {
@@ -448,7 +527,7 @@ async fn run_worker(
         let owner = RuntimeOwner::new(&actor, &registry, &transport);
         let (run, user, reply) = match message {
             Message::Profiles(reply) => {
-                let _ = reply.send(Ok(registry.list()));
+                let _ = reply.send(generation.verify_current(&actor).map(|_| registry.list()));
                 continue;
             }
             Message::Cancel(_, _, reply) => {
@@ -463,6 +542,10 @@ async fn run_worker(
                 if *stop.borrow() {
                     let _ = reply.send(Err(WorkerError::Closed));
                     break;
+                }
+                if let Err(error) = generation.verify_current(&actor) {
+                    let _ = reply.send(Err(error));
+                    continue;
                 }
                 let (context_sha256, challenge) = match owner.prepare_consent(draft) {
                     Ok(value) => value,
@@ -534,6 +617,10 @@ async fn run_worker(
                         continue;
                     }
                 };
+                if let Err(error) = generation.verify_current(&actor) {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
                 let user = approved.draft.user_message;
                 let run = match owner.admit_consent(
                     approved.draft,
@@ -557,6 +644,12 @@ async fn run_worker(
                 }
                 if !Arc::ptr_eq(&identity, &approved.identity) {
                     let _ = reply.send(Err(WorkerError::WrongWorker));
+                    continue;
+                }
+                // Persisted profiles require a real scoped native prompt.
+                // The legacy trusted fixture marker has no such authority.
+                if generation.requires_native_consent() {
+                    let _ = reply.send(Err(WorkerError::ConsentInactive));
                     continue;
                 }
                 // Legacy trusted fixture API does not bypass a live native
@@ -603,6 +696,13 @@ async fn run_worker(
             let _ = completion_tx.send(Err(run.abandon_before_dispatch()));
             break;
         }
+        if generation.verify_current(&actor).is_err() {
+            // Positive local ownership still proves this exact admitted
+            // request was never polled. Settle that fact, not a remote
+            // effect or a second admission.
+            let _ = completion_tx.send(Err(run.abandon_before_dispatch()));
+            continue;
+        }
         let cancel = run.cancel_handle();
         let execution = run.execute();
         tokio::pin!(execution);
@@ -629,7 +729,7 @@ async fn run_worker(
                         Some(Message::Start(_,reply) | Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
-                        Some(Message::Profiles(reply))=>{let _=reply.send(Ok(registry.list()));}
+                        Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(&actor).map(|_| registry.list()));}
                         Some(Message::Cancel(target,revision,reply))=>{
                             let result=if target==key{
                                 cancel.cancel(revision).map_err(WorkerError::Runtime)
@@ -1006,6 +1106,7 @@ mod tests {
                 overall: Duration::from_secs(10),
             },
             Duration::from_secs(1),
+            WorkerGeneration::Fixture,
         )
         .unwrap();
         let handle = worker.handle();

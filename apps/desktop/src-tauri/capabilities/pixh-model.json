@@ -1,0 +1,14 @@
+{
+  "identifier": "pixh-model",
+  "description": "Explicit native model setup, consent, scoped readback and cancellation.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-provider-profiles",
+    "allow-enable-model-runtime",
+    "allow-create-provider-profile",
+    "allow-activate-provider-profile",
+    "allow-send-model-message",
+    "allow-read-model-run-status",
+    "allow-cancel-model-run"
+  ]
+}

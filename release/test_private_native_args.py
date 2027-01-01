@@ -106,6 +106,7 @@ class NativeCandidateArgumentTests(unittest.TestCase):
                             b"--platform",
                             platform.encode("ascii"),
                             b"--normal-launch",
+                            b"--model-runtime-product",
                         ]
                         if is_candidate:
                             expected.append(b"--system-install")

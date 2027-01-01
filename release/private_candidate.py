@@ -247,8 +247,10 @@ def main():
     parser.add_argument("--platform", required=True, choices=POLICY)
     parser.add_argument("--normal-launch", action="store_true")
     parser.add_argument("--system-install", action="store_true", help="explicit isolated hosted-runner install gate")
+    parser.add_argument("--model-runtime-product", action="store_true", help="require exact same-job native model feature build receipt")
     args = parser.parse_args()
     require(not args.system_install or args.normal_launch, "system-install-requires-normal-launch")
+    require(not args.model_runtime_product or args.normal_launch, "product-requires-normal-launch")
     platform = args.platform
     host_os, arch, triple, bundle = POLICY[platform]
     source = os.environ["GITHUB_SHA"]
@@ -271,6 +273,10 @@ def main():
     native = target / "release" / ("pixh.exe" if host_os == "Windows" else "pixh")
     before = file_digest(native)
     assert_arch(native, platform)
+    product = None
+    if args.model_runtime_product:
+        from private_product_build import verify_product_build
+        product = verify_product_build(platform, native, source, tree, before)
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
     # Bundle only the normal release executable, not the dedicated smoke feature binary.
@@ -326,7 +332,8 @@ def main():
         normal = {"normalBinaryExecution":False}
         if args.normal_launch:
             from private_normal_launch import verify_normal_launch
-            normal = verify_normal_launch(payload, platform, work, ident, before)
+            normal = verify_normal_launch(payload, platform, work, ident, before,
+                                          product_runtime=args.model_runtime_product)
         candidate_receipt = {"status":"verified-unsigned-candidate-byte-inspection","candidate":record,
                              "nativeSha256":before[1],"sourceTree":tree,
                              "runId":os.environ["GITHUB_RUN_ID"],"runAttempt":os.environ["GITHUB_RUN_ATTEMPT"],
@@ -334,6 +341,9 @@ def main():
                              "signatureStatus":"not-verified","actualSystemInstallation":False,
                              **normal,"functionalSmokeScope":"separate-feature-workflow-gate",
                              "publication":"disabled"}
+        if product is not None:
+            require(product["nativeSha256"] == before[1], "product-package-native-binding")
+            candidate_receipt["nativeProductBuild"] = product
         print(json.dumps(candidate_receipt, separators=(",", ":")))
         if args.system_install:
             from private_system_install import verify_system_install

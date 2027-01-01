@@ -12,7 +12,7 @@ use pixh_store::{
 use serde::Serialize;
 use std::{fs, io, path::Path, sync::Arc};
 
-const MAX_REVISION: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_REVISION: u64 = 9_007_199_254_740_991;
 const DEFAULT_TITLE: &str = "本地工作区";
 
 #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
@@ -27,13 +27,15 @@ pub(crate) struct AppendMessageReceipt {
 
 #[derive(Clone)]
 pub(crate) struct NativeHost {
-    #[cfg(not(feature = "native-smoke"))]
+    #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
     catalog: Arc<CatalogActor>,
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) model: Arc<crate::model_host::ModelHost>,
     #[cfg(feature = "native-smoke")]
     catalog: Arc<std::sync::Mutex<Option<CatalogActor>>>,
 }
 
-fn id(text: &str) -> Option<u64> {
+pub(crate) fn id(text: &str) -> Option<u64> {
     if text.is_empty() || text.len() > 20 || text.starts_with('0') {
         return None;
     }
@@ -41,7 +43,7 @@ fn id(text: &str) -> Option<u64> {
     (number > 0 && number.to_string() == text).then_some(number)
 }
 
-fn scope(
+pub(crate) fn scope(
     workspace: &str,
     epoch: &str,
     revision: u64,
@@ -107,8 +109,10 @@ impl NativeHost {
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(Self {
-            #[cfg(not(feature = "native-smoke"))]
+            #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
             catalog: Arc::new(catalog),
+            #[cfg(feature = "native-model-runtime")]
+            model: Arc::new(crate::model_host::ModelHost::new(Arc::new(catalog))),
             #[cfg(feature = "native-smoke")]
             catalog: Arc::new(std::sync::Mutex::new(Some(catalog))),
         })
@@ -123,9 +127,13 @@ impl NativeHost {
         &self,
         action: impl FnOnce(&CatalogActor) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        #[cfg(not(feature = "native-smoke"))]
+        #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
         {
             action(&self.catalog)
+        }
+        #[cfg(feature = "native-model-runtime")]
+        {
+            self.model.with_catalog(action)
         }
         #[cfg(feature = "native-smoke")]
         {
@@ -161,6 +169,13 @@ impl NativeHost {
         #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
         if capabilities
             .insert("transcript".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
+            .insert("modelSetup".to_owned(), serde_json::Value::Bool(true))
             .is_some()
         {
             return Err("native snapshot capability collision");
@@ -222,11 +237,27 @@ impl NativeHost {
         revision: u64,
         text: &str,
     ) -> Result<AppendMessageReceipt, &'static str> {
-        if text.len() > MAX_TRANSCRIPT_TEXT_BYTES || text.trim().is_empty() || text.contains('\0') {
+        #[cfg(feature = "native-model-runtime")]
+        let body = self.model.body_storage()?;
+        #[cfg(feature = "native-model-runtime")]
+        let limit = if body {
+            pixh_store::MAX_USER_BODY_BYTES
+        } else {
+            MAX_TRANSCRIPT_TEXT_BYTES
+        };
+        #[cfg(not(feature = "native-model-runtime"))]
+        let limit = MAX_TRANSCRIPT_TEXT_BYTES;
+        if text.len() > limit || text.trim().is_empty() || text.contains('\0') {
             return Err("native message text refused");
         }
         let scope = self.selected_transcript_scope(workspace, epoch, revision)?;
         let receipt = self.with_catalog(|catalog| {
+            #[cfg(feature = "native-model-runtime")]
+            if body {
+                return catalog
+                    .append_user_message_body_local(revision, scope, text)
+                    .map_err(|_| "native message not confirmed; refresh state");
+            }
             catalog
                 .append_user_message_local(revision, scope, text)
                 .map_err(|_| "native message not confirmed; refresh state")
@@ -362,7 +393,9 @@ impl NativeHost {
     fn shutdown(self) {
         #[cfg(feature = "native-smoke")]
         self.shutdown_smoke().unwrap();
-        #[cfg(not(feature = "native-smoke"))]
+        #[cfg(feature = "native-model-runtime")]
+        self.model.shutdown().unwrap();
+        #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
         {
             let catalog = match Arc::try_unwrap(self.catalog) {
                 Ok(catalog) => catalog,
@@ -599,6 +632,14 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("transcript");
+        #[cfg(feature = "native-model-runtime")]
+        {
+            assert_eq!(wire["capabilities"]["modelSetup"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelSetup");
+        }
         assert_eq!(restored, serde_json::to_value(initial).unwrap());
         assert!(host.create_workspace("   ", 2).is_err());
         assert!(host.create_workspace(&"😀".repeat(129), 2).is_err());
@@ -779,8 +820,19 @@ mod tests {
             long_receipt.request_id.get().to_string()
         );
         assert_eq!(page.entries[1].text, long_text);
+        #[cfg(not(feature = "native-model-runtime"))]
         assert_eq!(
             host.append_user_message("1", "1", 4, &long_text),
+            Err("native message text refused")
+        );
+        #[cfg(feature = "native-model-runtime")]
+        assert_eq!(
+            host.append_user_message(
+                "1",
+                "1",
+                4,
+                &"x".repeat(pixh_store::MAX_USER_BODY_BYTES + 1)
+            ),
             Err("native message text refused")
         );
         assert_eq!(host.snapshot().unwrap(), upgraded);
@@ -811,6 +863,19 @@ mod tests {
         assert_eq!(reopened.read_transcript("1", "1", 4, 0, 10).unwrap(), page);
         reopened.shutdown();
         assert_eq!(catalog_bytes(&path), team_bytes);
+        #[cfg(feature = "native-model-runtime")]
+        {
+            let host = NativeHost::open(&path).unwrap();
+            assert!(!host.snapshot().unwrap().capabilities.runtime);
+            let receipt = host.append_user_message("1", "1", 4, &long_text).unwrap();
+            assert_eq!(receipt.revision, 5);
+            assert_eq!(
+                host.read_transcript("1", "1", 5, 0, 10).unwrap().entries[2].text,
+                long_text
+            );
+            assert!(!host.snapshot().unwrap().capabilities.runtime);
+            host.shutdown();
+        }
     }
 
     #[cfg(all(feature = "native-smoke", not(feature = "native-transcript-smoke")))]

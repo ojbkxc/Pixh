@@ -28,6 +28,7 @@ native-transcript-smoke = ["native-smoke"]
 native-team-catalog-smoke = ["dep:pixh-team"]
 native-team-webview-smoke = ["dep:pixh-team"]
 native-runtime-smoke = ["dep:pixh-provider", "dep:pixh-runtime"]
+native-model-runtime = ["native-os-consent", "dep:pixh-provider", "dep:pixh-runtime", "pixh-runtime/native-profile-activation", "pixh-store/provider-profile-metadata"]
 native-os-consent = ["dep:windows", "dep:gtk", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:block2"]
 
 [[test]]

@@ -3,7 +3,28 @@ fn main() {
     let transcript_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TRANSCRIPT_SMOKE").is_some();
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
     let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
+    let model_runtime = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_RUNTIME").is_some();
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
+    if model_runtime {
+        assert!(
+            !smoke
+                && !transcript_smoke
+                && !runtime_smoke
+                && !team_webview_smoke
+                && std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_none(),
+            "native-model-runtime must not be combined with private smoke features"
+        );
+        assert_eq!(
+            overlay.trim(),
+            include_str!("tauri.model-runtime-overlay.json").trim(),
+            "native-model-runtime requires the exact product feature overlay"
+        );
+    } else {
+        assert!(
+            !overlay.contains("pixh-model"),
+            "model runtime capability requires native-model-runtime"
+        );
+    }
     if team_webview_smoke {
         assert!(
             !smoke && !transcript_smoke && !runtime_smoke,
@@ -49,11 +70,29 @@ fn main() {
             "smoke overlay is invalid without the native-smoke feature"
         );
     }
+    println!("cargo:rerun-if-changed=tauri.model-runtime-overlay.json");
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.transcript-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.runtime-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-catalog-smoke-overlay.json");
-    let commands: &'static [&'static str] = if team_webview_smoke {
+    let commands: &'static [&'static str] = if model_runtime {
+        &[
+            "get_snapshot",
+            "queue_run",
+            "request_cancel",
+            "create_workspace",
+            "select_workspace",
+            "read_transcript",
+            "append_user_message",
+            "get_provider_profiles",
+            "enable_model_runtime",
+            "create_provider_profile",
+            "activate_provider_profile",
+            "send_model_message",
+            "read_model_run_status",
+            "cancel_model_run",
+        ]
+    } else if team_webview_smoke {
         &[
             "get_snapshot",
             "get_team_catalog_capabilities",

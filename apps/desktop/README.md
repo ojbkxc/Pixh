@@ -14,3 +14,15 @@ Native queue command: `queue_run {workspaceId,workspaceEpoch,expectedRevision}` 
 Multi-workspace control is capability-gated independently: `capabilities.workspaces === true`, with absent capability disabled. `create_workspace {title,expectedRevision}` allocates workspace and epoch through native actor; `select_workspace {workspaceId,workspaceEpoch,expectedRevision}` must target a current retained non-selected scope. Renderer never invents identity/capacity or sends no-op selection. The original bridge mutation/readback mechanism requires newer revision and actual new workspace/title or exact selected workspace+epoch, preserving a typed draft until confirmed. Unknown outcomes never retry automatically.
 
 Native transcript: optional `capabilities.transcript` must be true, selected workspace/epoch and pinned global revision required. The new 工作区对话 view leaves old browser notes intact and never sends model requests. `read_transcript` loads bounded pages; `append_user_message` commits exact text up to 2000 UTF-8 bytes and returns native receipt. The composer clears only after an exact authoritative row matches that receipt. Acknowledge-unknown writes remain held and are never automatically retried; explicit manual reconciliation clears the draft. No assistant write route is exposed in UI. Browser local storage not used for transcript drafts or data.
+
+## Normal model workbench (feature-gated, first product candidate)
+
+The native model entry point must be compiled explicitly with the exact product capability overlay, not a private smoke overlay:
+
+```sh
+TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.model-runtime-overlay.json)" cargo build --locked -p pixh-desktop --release --features native-model-runtime,tauri/custom-protocol
+```
+
+Ordinary startup does not grant model execution, migrate storage, or create provider metadata. Enable model runtime through the local native consent flow, then configure the complete canonical HTTPS Chat Completions endpoint, model ID and optional bearer key. A key remains volatile and must be entered again after restart; the renderer never reads it back. Browser notes stay separate. The original v2 record limit is unchanged, while explicitly migrated body storage allows larger messages even when the runtime is disabled. A real send is admitted only after a durable user row and an affirmative native confirmation. A final reply is shown from verified stored assistant data; this first implementation does not stream partial tokens into the UI. Cancel requests and an uncertain remote outcome are not represented as a successful reply and are never silently resubmitted. A crash with unresolved remote admission blocks new model execution until trusted reconciliation is available; existing status remains read-only.
+
+The published unsigned v1.0.1 packages do not contain this product feature. Native CI must compile and exercise the product-enabled normal binary on each platform. Local loopback and synthetic bridge tests do not establish external provider or actual OS-dialog acceptance.

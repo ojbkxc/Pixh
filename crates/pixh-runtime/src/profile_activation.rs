@@ -1,6 +1,6 @@
-//! Explicit native-only in-memory activation while the original metadata
-//! lease is exclusively borrowed. No UI, persistent secret, model call,
-//! worker startup or cross-lease registry transfer.
+//! Explicit native-only in-memory activation from exact durable metadata.
+//! Borrowed service activation and actor-owned worker activation retain their
+//! original profile lease. No UI, persistent secret or automatic model call.
 use pixh_provider::{
     profile::{AuthenticationMode, CredentialStatus},
     registry::{
@@ -9,7 +9,20 @@ use pixh_provider::{
     },
     transport::{Endpoint, Failure},
 };
-use pixh_store::{ProfileMode, ProfileState, ProviderCatalog, ProviderVersion, StoreError};
+use pixh_store::{
+    ApprovedProviderMetadata, ProfileMode, ProfileState, ProviderCatalog, ProviderCommit,
+    ProviderVersion, StoreError,
+};
+#[cfg(feature = "native-worker")]
+use {
+    crate::worker::{
+        NativeRuntimeHandle, NativeRuntimeWorker, PersistedGeneration, WorkerError,
+        validate_worker_timeouts,
+    },
+    pixh_provider::transport::Timeouts,
+    pixh_store::CatalogActor,
+    std::sync::Arc,
+};
 
 #[derive(Debug)]
 pub enum ActivationError {
@@ -17,6 +30,8 @@ pub enum ActivationError {
     Registry(RegistryError),
     Endpoint(Failure),
     BindingMismatch,
+    #[cfg(feature = "native-worker")]
+    Worker(WorkerError),
 }
 impl std::fmt::Display for ActivationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,6 +40,8 @@ impl std::fmt::Display for ActivationError {
             Self::Registry(_) => "provider activation refused",
             Self::Endpoint(_) => "provider destination refused",
             Self::BindingMismatch => "provider activation binding mismatch",
+            #[cfg(feature = "native-worker")]
+            Self::Worker(_) => "native provider worker unavailable",
         })
     }
 }
@@ -42,8 +59,8 @@ impl From<RegistryError> for ActivationError {
 /// Owns one volatile, immutable registry generation from an exact durable
 /// configuration. Native catalog lease remains held for its lifetime; no
 /// public registry-transfer or raw key/URL accessor. Dropping it drops secret
-/// custody. Future actor-worker bridge must preserve the actual same lease,
-/// never detach this registry and reopen an unchecked profile.
+/// custody. The distinct actor-owned bridge below never detaches this
+/// borrowed service registry or reopens an unchecked profile.
 pub struct NativeProfileActivation<'a, 'catalog> {
     _catalog: &'a mut ProviderCatalog<'catalog>,
     registry: ProviderRegistry,
@@ -78,6 +95,25 @@ pub fn activate_current_profile<'a, 'catalog>(
         return Err(StoreError::RevisionConflict.into());
     }
     let metadata = catalog.enabled_metadata(version)?;
+    let (registry, summary) = prepare_registry(&metadata, version, credential)?;
+    let new_version = summary.version;
+    let receipt = catalog.record_activation(expected_catalog_revision, version)?;
+    verify_receipt(expected_catalog_revision, new_version, receipt)?;
+    let current = catalog.enabled_metadata(receipt.version)?;
+    verify_metadata(&metadata, &current)?;
+    Ok(NativeProfileActivation {
+        _catalog: catalog,
+        registry,
+        version: new_version,
+        catalog_revision: receipt.catalog_revision,
+    })
+}
+
+fn prepare_registry(
+    metadata: &ApprovedProviderMetadata,
+    version: ProviderVersion,
+    credential: ActivationCredential,
+) -> Result<(ProviderRegistry, ProfileSummary), ActivationError> {
     let mode = match metadata.mode() {
         ProfileMode::Anonymous => AuthenticationMode::Anonymous,
         ProfileMode::BearerRequired => AuthenticationMode::BearerRequired,
@@ -108,28 +144,106 @@ pub fn activate_current_profile<'a, 'catalog>(
     {
         return Err(ActivationError::BindingMismatch);
     }
-    let receipt = catalog.record_activation(expected_catalog_revision, version)?;
+    Ok((registry, summary))
+}
+
+fn verify_receipt(
+    expected_catalog_revision: u64,
+    version: ProfileVersion,
+    receipt: ProviderCommit,
+) -> Result<(), ActivationError> {
     if receipt.catalog_revision
         != expected_catalog_revision
             .checked_add(1)
             .ok_or(StoreError::Bound)?
-        || receipt.version.id != new_version.id().get()
-        || receipt.version.revision != new_version.revision()
+        || receipt.version.id != version.id().get()
+        || receipt.version.revision != version.revision()
         || receipt.state != ProfileState::Enabled
     {
         return Err(ActivationError::BindingMismatch);
     }
-    let current = catalog.enabled_metadata(receipt.version)?;
-    if current.destination() != metadata.destination()
-        || current.model() != metadata.model()
-        || current.mode() != metadata.mode()
+    Ok(())
+}
+
+fn verify_metadata(
+    expected: &ApprovedProviderMetadata,
+    current: &ApprovedProviderMetadata,
+) -> Result<(), ActivationError> {
+    if current.destination() != expected.destination()
+        || current.model() != expected.model()
+        || current.mode() != expected.mode()
     {
         return Err(ActivationError::BindingMismatch);
     }
-    Ok(NativeProfileActivation {
-        _catalog: catalog,
+    Ok(())
+}
+
+/// The normal native host retains one instance for the same CatalogActor.
+/// No registry/key escape, no boot replay, and no renderer approval token.
+#[cfg(feature = "native-worker")]
+pub struct ActivatedProfileWorker {
+    worker: NativeRuntimeWorker,
+    summary: ProfileSummary,
+    catalog_revision: u64,
+}
+#[cfg(feature = "native-worker")]
+impl ActivatedProfileWorker {
+    pub fn summary(&self) -> &ProfileSummary {
+        &self.summary
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog_revision
+    }
+    pub fn profile_version(&self) -> ProfileVersion {
+        self.summary.version
+    }
+    pub fn handle(&self) -> NativeRuntimeHandle {
+        self.worker.handle()
+    }
+    pub fn shutdown(self) -> Result<(), WorkerError> {
+        self.worker.shutdown()
+    }
+}
+
+/// Trusted native setup only after actual user approval of the exact
+/// configured profile and credential. The host serializes setup changes,
+/// joins a previous worker before replacement, and never replaces an
+/// active/unresolved run. No metadata/key is loaded automatically.
+#[cfg(feature = "native-worker")]
+pub fn activate_current_profile_worker(
+    actor: Arc<CatalogActor>,
+    expected_catalog_revision: u64,
+    version: ProviderVersion,
+    credential: ActivationCredential,
+    timeouts: Timeouts,
+) -> Result<ActivatedProfileWorker, ActivationError> {
+    if !actor.snapshot()?.capabilities.runtime {
+        return Err(ActivationError::Worker(WorkerError::RuntimeDisabled));
+    }
+    validate_worker_timeouts(timeouts).map_err(ActivationError::Worker)?;
+    // The actor retains the original HostProfile lease. Both metadata
+    // reads are exact revision/state operations on that same sole writer.
+    let metadata = actor.enabled_provider_metadata(expected_catalog_revision, version)?;
+    let (registry, summary) = prepare_registry(&metadata, version, credential)?;
+    let receipt = actor.activate_provider_profile(expected_catalog_revision, version)?;
+    verify_receipt(expected_catalog_revision, summary.version, receipt)?;
+    let current = actor.enabled_provider_metadata(receipt.catalog_revision, receipt.version)?;
+    verify_metadata(&metadata, &current)?;
+    // A lost activation acknowledgement or worker startup failure never
+    // causes an activation retry or a recovered key; reconcile metadata.
+    let worker = NativeRuntimeWorker::start_persisted(
+        actor,
         registry,
-        version: new_version,
+        timeouts,
+        PersistedGeneration {
+            catalog_revision: receipt.catalog_revision,
+            version: receipt.version,
+        },
+    )
+    .map_err(ActivationError::Worker)?;
+    Ok(ActivatedProfileWorker {
+        worker,
+        summary,
         catalog_revision: receipt.catalog_revision,
     })
 }
@@ -140,7 +254,7 @@ mod tests {
     use pixh_host::HostProfile;
     use pixh_provider::profile::CredentialError;
     use pixh_provider::registry::{Operation, execution::ExecutionErrorKind};
-    use pixh_store::{ApprovedProviderMetadata, HostAuthority, HostCapabilities, HostService};
+    use pixh_store::{HostAuthority, HostCapabilities, HostService};
     use std::{
         fs,
         net::TcpListener,

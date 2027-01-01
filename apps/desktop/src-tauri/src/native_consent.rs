@@ -1,7 +1,7 @@
-//! Native-only consent dialog adapter. This module is compiled by a dedicated
-//! feature-gated test target, not linked into ordinary startup or renderer IPC.
-//! The caller must hold the real pending worker prompt and revalidate it after
-//! the decision. A decision is not a transferable authorization token.
+//! Native-only consent dialog adapter. Compiled by dedicated policy tests and
+//! the explicit native-model-runtime product feature. No ordinary default
+//! activation. The native caller retains the exact pending operation and
+//! revalidates it after the decision; no renderer authorization token.
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
@@ -10,8 +10,6 @@ use std::{
     },
 };
 use tauri::WebviewWindow;
-
-const TITLE: &str = "Pixh - Confirm provider request";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeDecision {
@@ -23,6 +21,7 @@ pub(crate) enum NativeDecision {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DestinationPolicy {
     HttpsOnly,
+    #[cfg(test)]
     SyntheticLoopback,
 }
 
@@ -44,7 +43,37 @@ pub(crate) struct ConsentDisplay<'a> {
     pub(crate) content_bytes: usize,
 }
 
-pub(crate) struct ConsentText(String);
+#[derive(Clone, Copy)]
+enum ConsentKind {
+    Send,
+    #[cfg(feature = "native-model-runtime")]
+    Setup,
+    #[cfg(feature = "native-model-runtime")]
+    Enable,
+}
+
+pub(crate) struct ConsentText(String, ConsentKind);
+impl ConsentKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Send => "Pixh - Confirm provider request",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Setup => "Pixh - Confirm provider configuration",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Enable => "Pixh - Enable model runtime",
+        }
+    }
+    #[cfg(not(windows))]
+    fn affirmative(self) -> &'static str {
+        match self {
+            Self::Send => "Send once",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Setup => "Confirm setup",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Enable => "Enable for this session",
+        }
+    }
+}
 
 fn ascii_token(value: &str, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
     !value.is_empty()
@@ -54,6 +83,37 @@ fn ascii_token(value: &str, max: usize, allowed: impl Fn(u8) -> bool) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || allowed(byte))
 }
 
+fn valid_path(path: &str) -> bool {
+    path.starts_with('/')
+        && ascii_token(path, 512, |b| {
+            matches!(
+                b,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'%'
+                    | b':'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            )
+        })
+}
+fn valid_model(model: &str) -> bool {
+    ascii_token(model, 128, |b| {
+        matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+')
+    })
+}
 fn canonical_host(host: &str) -> Option<(String, bool)> {
     let literal = if host.starts_with('[') && host.ends_with(']') {
         host.get(1..host.len() - 1)?
@@ -93,39 +153,19 @@ impl ConsentText {
         policy: DestinationPolicy,
     ) -> Option<Self> {
         let (host, literal_loopback) = canonical_host(view.host)?;
-        let scheme_allowed = view.scheme == "https"
-            || (view.scheme == "http"
-                && policy == DestinationPolicy::SyntheticLoopback
-                && literal_loopback);
+        let scheme_allowed = match policy {
+            DestinationPolicy::HttpsOnly => view.scheme == "https",
+            #[cfg(test)]
+            DestinationPolicy::SyntheticLoopback => {
+                view.scheme == "https" || (view.scheme == "http" && literal_loopback)
+            }
+        };
+        #[cfg(not(test))]
+        let _ = literal_loopback;
         if !scheme_allowed
             || view.port == 0
-            || !view.path.starts_with('/')
-            || !ascii_token(view.path, 512, |b| {
-                matches!(
-                    b,
-                    b'/' | b'-'
-                        | b'_'
-                        | b'.'
-                        | b'~'
-                        | b'%'
-                        | b':'
-                        | b'@'
-                        | b'!'
-                        | b'$'
-                        | b'&'
-                        | b'\''
-                        | b'('
-                        | b')'
-                        | b'*'
-                        | b'+'
-                        | b','
-                        | b';'
-                        | b'='
-                )
-            })
-            || !ascii_token(view.model, 128, |b| {
-                matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'+')
-            })
+            || !valid_path(view.path)
+            || !valid_model(view.model)
             || !ascii_token(view.profile_id, 128, |b| matches!(b, b'-' | b'_' | b'.'))
             || view.workspace_id == 0
             || view.workspace_epoch == 0
@@ -136,22 +176,76 @@ impl ConsentText {
         {
             return None;
         }
-        Some(Self(format!(
-            "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\nThis may use provider quota. No automatic resend.",
-            view.scheme,
-            host,
-            view.port,
-            view.path,
-            view.model,
-            view.profile_id,
-            view.profile_revision,
-            view.workspace_id,
-            view.workspace_epoch,
-            view.user_message_id,
-            view.revision,
-            view.message_count,
-            view.content_bytes,
-        )))
+        Some(Self(
+            format!(
+                "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\nThis may use provider quota. No automatic resend.",
+                view.scheme,
+                host,
+                view.port,
+                view.path,
+                view.model,
+                view.profile_id,
+                view.profile_revision,
+                view.workspace_id,
+                view.workspace_epoch,
+                view.user_message_id,
+                view.revision,
+                view.message_count,
+                view.content_bytes,
+            ),
+            ConsentKind::Send,
+        ))
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn setup(
+        destination: pixh_provider::registry::ProfileSetupDisplay<'_>,
+        activate_existing: bool,
+    ) -> Option<Self> {
+        // HTTPS is the only production provider policy; whole canonical
+        // destination, no hidden URL fields, no key or renderer-supplied
+        // consent text. Existing profile metadata uses the same check.
+        let (host, _) = canonical_host(destination.host())?;
+        let model = destination.model();
+        if destination.scheme() != "https" || !valid_path(destination.path()) || !valid_model(model)
+        {
+            return None;
+        }
+        let port = destination.port();
+        if port == 0 {
+            return None;
+        }
+        let operation = if activate_existing {
+            "Activate this saved provider configuration?"
+        } else {
+            "Save and activate this provider configuration?"
+        };
+        let auth =
+            if destination.mode() == pixh_provider::profile::AuthenticationMode::BearerRequired {
+                "Bearer credential in memory only; not saved."
+            } else {
+                "Anonymous; no credential."
+            };
+        Some(Self(
+            format!(
+                "{operation}\n\nDestination: https://{host}:{port}{}\nModel: {model}\nAuthentication: {auth}\n\nNo model request will be sent by setup. A separate native approval is required before sending conversation context.",
+                destination.path()
+            ),
+            ConsentKind::Setup,
+        ))
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn enable(body_storage: bool, revision: u64) -> Self {
+        let migration = if body_storage {
+            "The database already supports long messages; no upgrade is required."
+        } else {
+            "Pixh will verify a private backup and explicitly upgrade the local catalog to support long messages."
+        };
+        Self(
+            format!(
+                "Enable model configuration for this Pixh session?\n\nCatalog revision: {revision}\n{migration}\nExisting conversations remain local. This does not send a model request or grant future external requests. Enabling must be repeated after restart."
+            ),
+            ConsentKind::Enable,
+        )
     }
 }
 
@@ -186,7 +280,8 @@ fn parent_ready(window: &WebviewWindow, validate_parent: ParentValidator) -> boo
 // to the owning native task/channel, not block or invoke the model itself.
 // Revalidate window and pending prompt (scope, revision, profile, expiry,
 // context digest) on receipt; any failure or dropped receipt is denial.
-// This adapter is not called by ordinary startup or any IPC command.
+// Only the trusted feature-only model owner invokes this adapter after
+// validating a local IPC request; no IPC directly returns native approval.
 pub(crate) fn request_dialog(
     window: &WebviewWindow,
     text: ConsentText,
@@ -255,7 +350,7 @@ fn show_platform(parent: &WebviewWindow, text: ConsentText, sink: DecisionSink) 
         return;
     }
     let body: Vec<u16> = text.0.encode_utf16().chain([0]).collect();
-    let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = text.1.title().encode_utf16().chain([0]).collect();
     // SAFETY: the live Tauri parent yielded a HWND on this UI thread;
     // both immutable UTF-16 strings are NUL-terminated and live for the call.
     let reply = unsafe {
@@ -296,10 +391,10 @@ fn show_platform(parent: &WebviewWindow, text: ConsentText, sink: DecisionSink) 
     }
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str(TITLE));
+    alert.setMessageText(&NSString::from_str(text.1.title()));
     alert.setInformativeText(&NSString::from_str(&text.0));
     let cancel = alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    let send = alert.addButtonWithTitle(&NSString::from_str("Send once"));
+    let send = alert.addButtonWithTitle(&NSString::from_str(text.1.affirmative()));
     cancel.setKeyEquivalent(&NSString::from_str("\r"));
     send.setKeyEquivalent(&NSString::from_str(""));
     // Keep the NSAlert alive through the asynchronous sheet completion.
@@ -325,9 +420,9 @@ fn show_platform(parent: &WebviewWindow, text: ConsentText, sink: DecisionSink) 
         ButtonsType::None,
         &text.0,
     );
-    dialog.set_title(TITLE);
+    dialog.set_title(text.1.title());
     dialog.add_button("Cancel", ResponseType::Cancel);
-    dialog.add_button("Send once", ResponseType::Accept);
+    dialog.add_button(text.1.affirmative(), ResponseType::Accept);
     dialog.set_default_response(ResponseType::Cancel);
     let resolution = sink.clone();
     dialog.connect_response(move |dialog, response| {
@@ -457,6 +552,46 @@ mod tests {
         assert_eq!(recv.recv().unwrap(), NativeDecision::Denied);
         assert!(recv.try_recv().is_err());
     }
+    #[cfg(feature = "native-model-runtime")]
+    #[test]
+    fn setup_and_enable_are_distinct_local_prompts() {
+        use pixh_provider::{profile::AuthenticationMode, registry::ProfileSetupDraft};
+        let draft = ProfileSetupDraft::https(
+            "https://example.com/v1/chat/completions",
+            "fixture-model",
+            AuthenticationMode::BearerRequired,
+            Some("synthetic-fixture".into()),
+        )
+        .unwrap();
+        let setup = ConsentText::setup(draft.display(), false).unwrap();
+        assert_eq!(setup.1.title(), "Pixh - Confirm provider configuration");
+        assert!(
+            setup
+                .0
+                .contains("https://example.com:443/v1/chat/completions")
+        );
+        assert!(setup.0.contains("memory only"));
+        assert!(!setup.0.contains("synthetic-fixture"));
+        assert!(setup.0.contains("No model request"));
+        for raw in [
+            "http://127.0.0.1/test",
+            "https://u:p@example.com/a",
+            "https://example.com/a?x=y",
+            "https://example.com/a#b",
+        ] {
+            assert!(
+                ProfileSetupDraft::https(raw, "fixture-model", AuthenticationMode::Anonymous, None)
+                    .is_err()
+            );
+        }
+        let enable = ConsentText::enable(false, 8);
+        assert_eq!(enable.1.title(), "Pixh - Enable model runtime");
+        assert!(enable.0.contains("private backup"));
+        assert!(enable.0.contains("Catalog revision: 8"));
+        assert!(!enable.0.contains("Destination:"));
+        assert!(ConsentText::enable(true, 8).0.contains("no upgrade"));
+    }
+
     #[test]
     fn native_adapter_type_boundary_is_compiled_but_not_invoked() {
         let _request: fn(&WebviewWindow, ConsentText, ParentValidator, Completion) = request_dialog;

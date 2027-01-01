@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod host;
+#[cfg(feature = "native-model-runtime")]
+mod model_host;
+#[cfg(feature = "native-model-runtime")]
+mod native_consent;
 mod native_origin;
 #[cfg(feature = "native-smoke")]
 mod rehearsal_custody;
@@ -183,6 +187,25 @@ const BRIDGE: &str = r#"(() => {
     Object.defineProperty(window, 'pixhHost', {value: bridge, writable: false, configurable: false});
 })();"#;
 
+#[cfg(feature = "native-model-runtime")]
+fn model_bridge() -> String {
+    const TAIL: &str = "command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;";
+    let replacement = r#"command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] :
+                command === 'get_provider_profiles' ? [] :
+                command === 'enable_model_runtime' ? ['expectedRevision'] :
+                command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential'] :
+                command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
+                command === 'send_model_message' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision','profileId','profileRevision'] :
+                command === 'read_model_run_status' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision'] :
+                command === 'cancel_model_run' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] : null;"#;
+    assert_eq!(
+        BRIDGE.matches(TAIL).count(),
+        1,
+        "model bridge anchor changed"
+    );
+    BRIDGE.replace(TAIL, replacement)
+}
+
 #[cfg(feature = "native-smoke")]
 fn main() {
     smoke::run();
@@ -203,33 +226,71 @@ fn main() {
     }) {
         std::process::exit(2);
     }
-    let result = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
-            get_snapshot,
-            queue_run,
-            request_cancel,
-            create_workspace,
-            select_workspace,
-            read_transcript,
-            append_user_message
-        ])
-        .setup(|app| {
-            let app_root = app.path().app_local_data_dir()?;
-            let host = NativeHost::open(&app_root)?;
-            // The lock lives in managed state for the life of the application.
-            // No default window exists before this point.
-            app.manage(host);
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Pixh")
-                .inner_size(1200.0, 800.0)
-                .min_inner_size(320.0, 480.0)
-                .use_https_scheme(false)
-                .on_navigation(local_asset_url)
-                .initialization_script(BRIDGE)
-                .build()?;
+    let builder = tauri::Builder::default();
+    #[cfg(feature = "native-model-runtime")]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_snapshot,
+        queue_run,
+        request_cancel,
+        create_workspace,
+        select_workspace,
+        read_transcript,
+        append_user_message,
+        model_host::get_provider_profiles,
+        model_host::enable_model_runtime,
+        model_host::create_provider_profile,
+        model_host::activate_provider_profile,
+        model_host::send_model_message,
+        model_host::read_model_run_status,
+        model_host::cancel_model_run
+    ]);
+    #[cfg(not(feature = "native-model-runtime"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        get_snapshot,
+        queue_run,
+        request_cancel,
+        create_workspace,
+        select_workspace,
+        read_transcript,
+        append_user_message
+    ]);
+    let builder = builder.setup(|app| {
+        let app_root = app.path().app_local_data_dir()?;
+        let host = NativeHost::open(&app_root)?;
+        // The lock lives in managed state for the life of the application.
+        // No default window exists before this point.
+        app.manage(host);
+        #[cfg(feature = "native-model-runtime")]
+        let script = model_bridge();
+        #[cfg(not(feature = "native-model-runtime"))]
+        let script = BRIDGE;
+        WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title("Pixh")
+            .inner_size(1200.0, 800.0)
+            .min_inner_size(320.0, 480.0)
+            .use_https_scheme(false)
+            .on_navigation(local_asset_url)
+            .initialization_script(script)
+            .build()?;
+        Ok(())
+    });
+    #[cfg(not(feature = "native-model-runtime"))]
+    let result = builder.run(tauri::generate_context!());
+    #[cfg(feature = "native-model-runtime")]
+    let result = match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            let owner = app.state::<NativeHost>().model.clone();
+            let status = app.run_return(|_, _| {});
+            // Run-loop has ended; no UI thread is held during worker/actor join.
+            let closed = owner.shutdown();
+            if status != 0 || closed.is_err() {
+                eprintln!("Pixh model runtime shutdown not confirmed");
+                std::process::exit(1);
+            }
             Ok(())
-        })
-        .run(tauri::generate_context!());
+        }
+        Err(error) => Err(error),
+    };
     if result.is_err() {
         eprintln!("Pixh could not start");
         std::process::exit(1);

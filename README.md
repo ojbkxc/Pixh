@@ -28,6 +28,10 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 ## Development / 开发状态
 
+**The published v1.0.1 installer does not yet provide ordinary provider configuration and real model chat.** Installation and launch were verified separately from model execution. Do not treat the release as a fully functional AI agent workbench.
+
+**已发布的 v1.0.1 安装包尚未提供正式模型供应商配置及真实模型对话。** 安装启动与模型执行是独立的验收项目，不能把该版本当作完整可用的 AI Agent 工作台。
+
 The source includes the Rust execution-state and durable SQLite storage core, a guarded native Tauri workspace boundary, the original GPT-style workbench, team execution primitives, provider transport and plugin contracts. Model and team workflows are being integrated and verified. A compiled or privately inspected candidate alone does not establish a public, installed, signed or notarized release.
 
 源码已包含 Rust 执行状态及 SQLite 持久化核心、原生 Tauri 工作区边界、原创 GPT 风格工作台、团队执行基础、模型传输和插件契约。模型与团队完整工作流仍在集成和验证。编译或私有安装包字节检查通过，并不等于正式发布、真实安装、签名或公证完成。

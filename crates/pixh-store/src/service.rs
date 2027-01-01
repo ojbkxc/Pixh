@@ -17,6 +17,14 @@ impl Default for HostCapabilities {
         }
     }
 }
+/// Native session state. Body storage is durable; runtime permission is not.
+#[cfg(feature = "provider-profile-metadata")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelRuntimeSetupState {
+    pub revision: u64,
+    pub body_storage: bool,
+    pub runtime_enabled: bool,
+}
 /// Non-cloneable, non-serializable process-local capability. No predictable
 /// secret, raw token or custom cryptography in this trust boundary.
 pub struct HostAuthority {
@@ -167,6 +175,59 @@ impl HostService {
     ) -> Result<crate::ProviderCatalog<'_>, StoreError> {
         self.verify_authority(auth)?;
         crate::provider_profiles::ProviderCatalog::open(&mut self.store)
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    fn model_runtime_setup_state(
+        &self,
+        auth: &HostAuthority,
+    ) -> Result<ModelRuntimeSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        let version = schema_version(&self.store.conn)?;
+        verify_schema(&self.store.conn, version)?;
+        if metadata(&self.store.conn)? != self.store.head
+            || self.store.state.revision != self.store.head.revision
+        {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(ModelRuntimeSetupState {
+            revision: self.store.state.revision,
+            body_storage: has_body_schema(version),
+            runtime_enabled: self.capabilities.runtime,
+        })
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    fn enable_model_runtime(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<ModelRuntimeSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.enable_body_runtime(expected)?;
+        self.capabilities.runtime = true;
+        Ok(ModelRuntimeSetupState {
+            revision: self.store.state.revision,
+            body_storage: true,
+            runtime_enabled: true,
+        })
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    fn actor_provider_profiles(
+        &mut self,
+        auth: &HostAuthority,
+    ) -> Result<ProviderCatalog<'_>, StoreError> {
+        // The actor's ordinary startup never opens a provider metadata DB.
+        self.model_runtime_authority(auth)?;
+        self.open_provider_profiles(auth)
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    fn actor_enabled_provider_metadata(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
+        self.model_runtime_authority(auth)?;
+        ProviderCatalog::read_existing_enabled(&self.store, expected, version)
     }
     fn teams(&self) -> Result<(), StoreError> {
         if !self.capabilities.teams {
@@ -481,6 +542,37 @@ const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
     Snapshot(SyncSender<Result<HostSnapshot, StoreError>>),
+    #[cfg(feature = "provider-profile-metadata")]
+    RuntimeSetup(SyncSender<Result<ModelRuntimeSetupState, StoreError>>),
+    #[cfg(feature = "provider-profile-metadata")]
+    EnableModelRuntime(u64, SyncSender<Result<ModelRuntimeSetupState, StoreError>>),
+    #[cfg(feature = "provider-profile-metadata")]
+    ProviderSnapshot(SyncSender<Result<ProviderSnapshot, StoreError>>),
+    #[cfg(feature = "provider-profile-metadata")]
+    ProviderCreate(
+        u64,
+        ApprovedProviderMetadata,
+        SyncSender<Result<ProviderCommit, StoreError>>,
+    ),
+    #[cfg(feature = "provider-profile-metadata")]
+    ProviderState(
+        u64,
+        ProviderVersion,
+        ProfileState,
+        SyncSender<Result<ProviderCommit, StoreError>>,
+    ),
+    #[cfg(feature = "provider-profile-metadata")]
+    ProviderActivate(
+        u64,
+        ProviderVersion,
+        SyncSender<Result<ProviderCommit, StoreError>>,
+    ),
+    #[cfg(feature = "provider-profile-metadata")]
+    ProviderMetadata(
+        u64,
+        ProviderVersion,
+        SyncSender<Result<ApprovedProviderMetadata, StoreError>>,
+    ),
     Create(
         u64,
         WorkspaceId,
@@ -616,6 +708,54 @@ impl CatalogActor {
                                 Message::Snapshot(reply) => {
                                     let _ = reply.send(service.snapshot(&auth));
                                 }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::RuntimeSetup(reply) => {
+                                    let _ = reply.send(service.model_runtime_setup_state(&auth));
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::EnableModelRuntime(expected, reply) => {
+                                    let _ =
+                                        reply.send(service.enable_model_runtime(&auth, expected));
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::ProviderSnapshot(reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .actor_provider_profiles(&auth)
+                                            .and_then(|mut p| p.snapshot()),
+                                    );
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::ProviderCreate(expected, metadata, reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .actor_provider_profiles(&auth)
+                                            .and_then(|mut p| p.create(expected, metadata)),
+                                    );
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::ProviderState(expected, version, next, reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .actor_provider_profiles(&auth)
+                                            .and_then(|mut p| p.set_state(expected, version, next)),
+                                    );
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::ProviderActivate(expected, version, reply) => {
+                                    let _ = reply.send(
+                                        service.actor_provider_profiles(&auth).and_then(|mut p| {
+                                            p.record_activation(expected, version)
+                                        }),
+                                    );
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::ProviderMetadata(expected, version, reply) => {
+                                    let _ =
+                                        reply.send(service.actor_enabled_provider_metadata(
+                                            &auth, expected, version,
+                                        ));
+                                }
                                 Message::Create(rev, id, epoch, title, capacity, reply) => {
                                     let _ =
                                         reply.send(service.create_workspace(
@@ -696,6 +836,78 @@ impl CatalogActor {
     pub fn snapshot(&self) -> Result<HostSnapshot, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::Snapshot(tx))?;
+        receive(rx)
+    }
+    /// Reads durable body-schema support without granting session runtime permission.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn model_runtime_setup_state(&self) -> Result<ModelRuntimeSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::RuntimeSetup(tx))?;
+        receive(rx)
+    }
+    /// Native trusted action only after actual user consent. Exact global CAS;
+    /// no automatic migration, provider activation, credential or network call.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn enable_model_runtime(
+        &self,
+        expected_global_revision: u64,
+    ) -> Result<ModelRuntimeSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::EnableModelRuntime(expected_global_revision, tx))?;
+        receive(rx)
+    }
+    /// Explicit native provider setup only. Never call at ordinary startup.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn provider_snapshot(&self) -> Result<ProviderSnapshot, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProviderSnapshot(tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn create_provider_profile(
+        &self,
+        expected: u64,
+        metadata: ApprovedProviderMetadata,
+    ) -> Result<ProviderCommit, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProviderCreate(expected, metadata, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn set_provider_profile_state(
+        &self,
+        expected: u64,
+        version: ProviderVersion,
+        next: ProfileState,
+    ) -> Result<ProviderCommit, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProviderState(expected, version, next, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn activate_provider_profile(
+        &self,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProviderCommit, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProviderActivate(expected, version, tx))?;
+        receive(rx)
+    }
+    /// Native-only exact version readback. Destination must never be logged
+    /// or marshalled to renderer; no credential is present.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn enabled_provider_metadata(
+        &self,
+        expected_catalog_revision: u64,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProviderMetadata(
+            expected_catalog_revision,
+            version,
+            tx,
+        ))?;
         receive(rx)
     }
     /// Read authoritative team catalog only for selected scope, exact

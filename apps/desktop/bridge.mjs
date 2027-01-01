@@ -12,13 +12,13 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean"))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean"))invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{})}};
 }
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
 export function workspaceTitle(value){
@@ -33,8 +33,9 @@ export function queueAllowed(s){return s?.capabilities?.teams===true&&s.workspac
 export function cancellationAllowed(s,r){return s.capabilities.teams===true&&!r.cancelRequested&&r.phase==="queued"&&s.runs.some(item=>item.id===r.id&&item.workspaceId===r.workspaceId&&item.workspaceEpoch===r.workspaceEpoch&&item.phase===r.phase&&item.cancelRequested===r.cancelRequested)}
 const utf8=new TextEncoder();
 export const transcriptTextBytes=value=>utf8.encode(value).length;
-export function transcriptText(value){
-  if(typeof value!=="string"||!value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,"")||value.includes("\0")||/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)||transcriptTextBytes(value)>2000)throw Error("invalid transcript text");
+export function transcriptText(value,body=false,role="user"){
+  const max=body?(role==="assistant"?256*1024:64*1024):2000;
+  if(typeof value!=="string"||!value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,"")||value.includes("\0")||/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)||transcriptTextBytes(value)>max)throw Error("invalid transcript text");
   return value;
 }
 export function transcriptScope(s){
@@ -42,7 +43,7 @@ export function transcriptScope(s){
   return s.workspaces.find(w=>w.id===s.selectedWorkspaceId)??null;
 }
 const validRevision=x=>Number.isSafeInteger(x)&&x>=0;
-export function validateTranscriptPage(page,s,after,limit,prior=[]){
+export function validateTranscriptPage(page,s,after,limit,prior=[],body=false){
   const scope=transcriptScope(s);
   if(!scope||!validRevision(after)||after>s.revision||!Number.isInteger(limit)||limit<1||limit>100||
     !record(page)||page.workspaceId!==scope.id||page.workspaceEpoch!==scope.workspaceEpoch||page.revision!==s.revision||
@@ -50,7 +51,7 @@ export function validateTranscriptPage(page,s,after,limit,prior=[]){
   const ids=new Set(),users=new Set(),replied=new Set();let last=0;
   function check(e){
     if(!record(e)||!validId(e.id)||ids.has(e.id)||!validRevision(e.revision)||e.revision<=last||e.revision>s.revision)throw Error("invalid transcript entry");
-    transcriptText(e.text);
+    transcriptText(e.text,body,e.role);
     if(e.role==="user"&&e.replyTo===null)users.add(e.id);
     else if(e.role==="assistant"&&validId(e.replyTo)&&users.has(e.replyTo)&&!replied.has(e.replyTo))replied.add(e.replyTo);
     else throw Error("invalid transcript role or reply");
@@ -59,7 +60,11 @@ export function validateTranscriptPage(page,s,after,limit,prior=[]){
   }
   for(const e of prior)check(e);
   const entries=page.entries.map(check);
-  if(page.nextAfterRevision!==null&&(entries.length!==limit||page.nextAfterRevision!==last||last<=after))throw Error("invalid transcript cursor");
+  const bytes=entries.reduce((total,e)=>total+transcriptTextBytes(e.text),0);
+  if(body&&bytes>1024*1024)throw Error("invalid transcript page budget");
+  // A body page may be short only because another maximum-size reply could
+  // exceed the 1 MiB native page budget; an empty/nonadvancing page is invalid.
+  if(page.nextAfterRevision!==null&&((entries.length!==limit&&(!body||bytes<=1024*1024-256*1024))||page.nextAfterRevision!==last||last<=after))throw Error("invalid transcript cursor");
   return {workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,revision:s.revision,entries,nextAfterRevision:page.nextAfterRevision};
 }
 export function validateTranscriptReceipt(receipt,s){
@@ -170,6 +175,84 @@ export function validateTeamReceipt(receipt,scope,previous,edit){
   if(!matched?.())teamError();
   return {requestId:receipt.requestId,disposition:receipt.disposition,snapshot:next};
 }
+const modelError=()=>{throw Error("invalid native model response")};
+const exact=(value,keys)=>record(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));
+const positiveRevision=x=>validRevision(x)&&x>0;
+const modelName=x=>typeof x==="string"&&/^[A-Za-z0-9._:/-]{1,128}$/.test(x);
+const profileMode=x=>["anonymous","bearer-required"].includes(x);
+export function validateProviderProfiles(value){
+  if(!exact(value,["runtimeEnabled","transcriptBody","catalogRevision","profiles","activeProfileId","activeProfileRevision"])||
+    typeof value.runtimeEnabled!=="boolean"||typeof value.transcriptBody!=="boolean"||!Array.isArray(value.profiles)||value.profiles.length>1024)modelError();
+  if(!value.runtimeEnabled){
+    if(value.catalogRevision!==null||value.profiles.length||value.activeProfileId!==null||value.activeProfileRevision!==null)modelError();
+  }else if(!validRevision(value.catalogRevision)||!value.transcriptBody)modelError();
+  const ids=new Set();
+  const profiles=value.profiles.map(p=>{
+    if(!exact(p,["id","revision","model","mode","state","credentialStatus"])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
+      !["enabled","disabled","removed"].includes(p.state)||!["anonymous","missing","ready"].includes(p.credentialStatus))modelError();
+    ids.add(p.id);return {...p};
+  });
+  if(value.activeProfileId===null){if(value.activeProfileRevision!==null)modelError()}
+  else if(!validId(value.activeProfileId)||!positiveRevision(value.activeProfileRevision)||
+    !profiles.some(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"))modelError();
+  for(const p of profiles){
+    const active=p.id===value.activeProfileId&&p.revision===value.activeProfileRevision;
+    const expected=active?(p.mode==="anonymous"?"anonymous":"ready"):"missing";
+    if(p.credentialStatus!==expected)modelError();
+  }
+  return {runtimeEnabled:value.runtimeEnabled,transcriptBody:value.transcriptBody,catalogRevision:value.catalogRevision,profiles,
+    activeProfileId:value.activeProfileId,activeProfileRevision:value.activeProfileRevision};
+}
+export function activeModelProfile(value){
+  return value?.runtimeEnabled===true?value.profiles.find(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"&&
+    (p.mode==="anonymous"?p.credentialStatus==="anonymous":p.credentialStatus==="ready"))??null:null;
+}
+function credentialInput(mode,value){
+  if(mode==="anonymous"){if(value!==null)modelError();return null}
+  if(typeof value!=="string"||!/^[!-~]{1,8192}$/.test(value))modelError();
+  return value;
+}
+function providerEndpoint(value){
+  if(typeof value!=="string"||value.length>4096)modelError();
+  let parsed;try{parsed=new URL(value)}catch{modelError()}
+  if(parsed.protocol!=="https:"||parsed.username||parsed.password||value.includes("?")||value.includes("#")||parsed.pathname==="/"||value!==parsed.href)modelError();
+  return value;
+}
+function enableReceipt(value,s){
+  if(!exact(value,["status","revision","transcriptBody"])||!["enabled","denied"].includes(value.status)||!validRevision(value.revision)||value.revision<s.revision||typeof value.transcriptBody!=="boolean"||
+     (value.status==="enabled"&&!value.transcriptBody)||(value.status==="denied"&&value.revision!==s.revision))modelError();
+  return {...value};
+}
+function activationReceipt(value,known,profile=null){
+  if(exact(value,["status"])&&value.status==="denied")return {status:"denied"};
+  if(!exact(value,["status","catalogRevision","profileId","profileRevision"])||value.status!=="activated"||!validRevision(value.catalogRevision)||value.catalogRevision!==known.catalogRevision+(profile?1:3)||
+    !validId(value.profileId)||!positiveRevision(value.profileRevision)||(profile?(profile.id!==value.profileId||profile.revision+1!==value.profileRevision):
+      (value.profileRevision!==3||known.profiles.some(p=>p.id===value.profileId))))modelError();
+  return {...value};
+}
+function modelScope(s,requiresRuntime=true){
+  s=validateSnapshot(s);const scope=transcriptScope(s);
+  if(!scope||(requiresRuntime&&!s.capabilities.runtime)||s.capabilities.modelSetup!==true)modelError();
+  return {workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision};
+}
+export function validateModelStatus(value,s,userMessageId){
+  const scope=modelScope(s,false);
+  if(!validId(userMessageId))modelError();
+  if(value===null)return null;
+  if(!exact(value,["workspaceId","workspaceEpoch","userMessageId","runId","revision","phase","cancelRequested","termination","resultMessageId","profileId","profileRevision"])||
+    value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.userMessageId!==userMessageId||!validId(value.runId)||value.revision!==scope.expectedRevision||
+    !["dispatch-uncertain","closed"].includes(value.phase)||typeof value.cancelRequested!=="boolean"||![null,"not-attempted","remote-outcome-unknown"].includes(value.termination)||
+    !(value.resultMessageId===null||validId(value.resultMessageId))||!validId(value.profileId)||!positiveRevision(value.profileRevision))modelError();
+  if(value.phase==="dispatch-uncertain"?(value.termination!==null||value.resultMessageId!==null):
+    ((value.termination===null)===(value.resultMessageId===null)||(value.resultMessageId!==null&&value.cancelRequested)))modelError();
+  return {...value};
+}
+function admissionReceipt(value,s,userMessageId){
+  if(exact(value,["status"])&&["denied","not-attempted"].includes(value.status))return {status:value.status};
+  if(!exact(value,["status","runId","userMessageId","revision"])||value.status!=="admitted"||!validId(value.runId)||value.userMessageId!==userMessageId||value.revision!==s.revision+1)modelError();
+  return {...value};
+}
+
 /** Construct adapter only for a genuine injected native bridge. Never substitute a local fake. */
 export function createBridge(host){
   if(!host||typeof host.invoke!=="function")return null;
@@ -196,17 +279,49 @@ export function createBridge(host){
       validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope);
       return validateTeamReceipt(await invoke("edit_team_catalog",{scope,edit:payload}),scope,known,payload);
     },
-    async readTranscript(s,after=0,limit=100,prior=[]){
+    async readTranscript(s,after=0,limit=100,prior=[],body=false){
       s=validateSnapshot(s);const scope=transcriptScope(s);
       if(!scope||!validRevision(after)||after>s.revision||!Number.isInteger(limit)||limit<1||limit>100||(prior.at(-1)?.revision??0)!==after)throw Error("transcript page unavailable");
       const page=await invoke("read_transcript",{workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision,afterRevision:after,limit});
-      return validateTranscriptPage(page,s,after,limit,prior);
+      return validateTranscriptPage(page,s,after,limit,prior,body);
     },
-    async appendUserMessage(s,text){
+    async appendUserMessage(s,text,body=false){
       s=validateSnapshot(s);const scope=transcriptScope(s);
       if(!scope)throw Error("transcript append unavailable");
-      const receipt=await invoke("append_user_message",{workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision,text:transcriptText(text)});
+      const receipt=await invoke("append_user_message",{workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision,text:transcriptText(text,body)});
       return validateTranscriptReceipt(receipt,s);
+    },
+    async providerProfiles(s){s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();return validateProviderProfiles(await invoke("get_provider_profiles",{}))},
+    async enableModelRuntime(s){
+      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
+      return enableReceipt(await invoke("enable_model_runtime",{expectedRevision:s.revision}),s);
+    },
+    async createProviderProfile(known,endpoint,model,mode,credential){
+      known=validateProviderProfiles(known);
+      if(!known.runtimeEnabled||!modelName(model)||!profileMode(mode))modelError();
+      return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint:providerEndpoint(endpoint),model,mode,credential:credentialInput(mode,credential)}),known);
+    },
+    async activateProviderProfile(known,profileId,profileRevision,credential){
+      known=validateProviderProfiles(known);
+      const profile=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision&&p.state==="enabled");
+      if(!known.runtimeEnabled||!profile)modelError();
+      return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential:credentialInput(profile.mode,credential)}),known,profile);
+    },
+    async sendModelMessage(s,userMessageId,known){
+      s=validateSnapshot(s);const scope=modelScope(s),profile=activeModelProfile(validateProviderProfiles(known));
+      if(!validId(userMessageId)||!profile)modelError();
+      return admissionReceipt(await invoke("send_model_message",{...scope,userMessageId,profileId:profile.id,profileRevision:profile.revision}),s,userMessageId);
+    },
+    async readModelRunStatus(s,userMessageId){
+      const scope=modelScope(s,false);if(!validId(userMessageId))modelError();
+      return validateModelStatus(await invoke("read_model_run_status",{...scope,userMessageId}),s,userMessageId);
+    },
+    async cancelModelRun(s,status){
+      const scope=modelScope(s);status=validateModelStatus(status,s,status?.userMessageId);
+      if(!status||status.phase!=="dispatch-uncertain"||status.cancelRequested)modelError();
+      const value=await invoke("cancel_model_run",{...scope,runId:status.runId});
+      if(!exact(value,["status","revision"])||value.status!=="requested"||value.revision!==scope.expectedRevision+1)modelError();
+      return {...value};
     },
     async createWorkspace(s,value){
       s=validateSnapshot(s);

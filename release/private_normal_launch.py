@@ -418,7 +418,28 @@ def remove_owned_profile(root, platform, observed):
     require(not root.exists() and not root.is_symlink(),"profile-cleanup")
 
 
-def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False):
+def verify_product_startup_disabled(root):
+    # Fresh ordinary startup must not create provider metadata or migrate the
+    # journal before user opt-in. This checks durable side effects, not an
+    # inferred in-memory runtime flag or proof of external model execution.
+    profile = root / "profile-v1"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = profile / ("provider-profiles-v1.sqlite3" + suffix)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("product-startup-provider-metadata")
+    db = profile / "catalog-v2.sqlite3"
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True)) as conn:
+        require(conn.execute("PRAGMA application_id").fetchone() == (0x50495848,)
+                and conn.execute("PRAGMA user_version").fetchone() == (2,),
+                "product-startup-catalog-migrated")
+
+
+def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False,
+                         product_runtime=False):
     require(same_repository(os.environ.get("GITHUB_REPOSITORY")) and os.environ.get("CI")=="true","not-pixh-ci")
     require(file_digest(native)==expected_digest,"normal-binary-digest")
     expected_title=identity.get("product")
@@ -441,10 +462,14 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
             require(wm.poll() is None,"linux-window-manager")
         launch_once(native,platform,work,env,expected_title)
         first=profile_identity(root)
+        if product_runtime:
+            verify_product_startup_disabled(root)
         observed_root=cleanup_identity(root,platform)
         require(observed_root[:2]==first[:2],"profile-cleanup-identity")
         launch_once(native,platform,work,env,expected_title)
         require(profile_identity(root)==first,"profile-not-reopened-exactly")
+        if product_runtime:
+            verify_product_startup_disabled(root)
         require(file_digest(native)==expected_digest,"normal-binary-modified")
         clean=True
     finally:
@@ -457,6 +482,9 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
         if clean and observed_root is not None:
             remove_owned_profile(root,platform,observed_root)
     require(clean,"normal-launch-failed")
-    return {"normalBinaryExecution":True,"normalWindowObserved":True,"normalExitVerified":True,
-            "profileReopenVerified":True,"profileRemoved":True,"systemInstallationPerformed":False,
-            "scope":"system-installed-normal-executable" if installed else "private-extracted-normal-executable"}
+    proof = {"normalBinaryExecution":True,"normalWindowObserved":True,"normalExitVerified":True,
+             "profileReopenVerified":True,"profileRemoved":True,"systemInstallationPerformed":False,
+             "scope":"system-installed-normal-executable" if installed else "private-extracted-normal-executable"}
+    if product_runtime:
+        proof.update(productStartupNoMigration=True, productStartupNoProviderMetadata=True)
+    return proof

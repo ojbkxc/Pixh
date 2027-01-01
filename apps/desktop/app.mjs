@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -21,6 +21,7 @@ const key = "pixh.local-workspace.v1";
 
 let state = createWorkspace();
 let view = "chat";
+let viewTouched = false;
 let readable = true;
 let searchQuery = "";
 const bridge = createBridge(window.pixhHost ?? window.__TAURI__?.core);
@@ -30,7 +31,14 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
-let transcriptView, teamCatalogView;
+let transcriptView, teamCatalogView, providerView;
+let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
+async function readProviders(s=snapshot){
+  if(!s?.capabilities?.modelSetup){providers=null;return providers}
+  try{providers=await bridge.providerProfiles(s)}
+  catch{providers=null}
+  return providers;
+}
 
 const notify = (message) => {
   $("notice").textContent = message;
@@ -162,7 +170,15 @@ function trapNav(e) {
   }
 }
 
+function updateNavigationLabels(){
+  const native=snapshot?.capabilities?.modelSetup===true;
+  const local=document.querySelector('[data-view="chat"]'),chat=document.querySelector('[data-view="native-chat"]');
+  if(local)local.textContent=native?"本地笔记":"对话";
+  if(chat)chat.textContent=native?"对话":"工作区对话";
+  $("heading").textContent={chat:native?"本地笔记":"对话","native-chat":native?"对话":"工作区对话",team:"团队任务",settings:"设置"}[view];
+}
 function show(next, focus = true) {
+  if(focus)viewTouched=true;
   view = next;
   for (const b of document.querySelectorAll("[data-view]")) {
     if (b.getAttribute("data-view") === next) b.setAttribute("aria-current", "page");
@@ -171,10 +187,12 @@ function show(next, focus = true) {
   for (const p of document.querySelectorAll("[data-panel]")) {
     p.hidden = p.id !== next;
   }
-  $("heading").textContent = { chat: "对话", "native-chat": "工作区对话", team: "团队任务", settings: "设置" }[next];
+  updateNavigationLabels();
   closeNav(false);
   transcriptView?.update();
   teamCatalogView?.update();
+  providerView?.update();
+  if(next==="settings"&&bridge&&providers===undefined&&!bridgeBusy)providerView?.refresh();
   if (focus) $("main").focus();
 }
 
@@ -317,8 +335,10 @@ function render() {
 }
 
 function renderNative(){
+  updateNavigationLabels();
   transcriptView?.update();
   teamCatalogView?.update();
+  providerView?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
@@ -385,16 +405,130 @@ function mutateNative(kind,id){
   const r=snapshot.runs.find(x=>x.id===id);
   if(kind==="cancel"&&r&&cancellationAllowed(snapshot,r))return nativeOperation(()=>bridge.cancel(snapshot,id),{mutation:true,label:"取消"});
 }
-function refreshNative(){return nativeOperation(()=>bridge.snapshot())}
+async function refreshNative(initial=false){
+  await nativeOperation(()=>bridge.snapshot());
+  // The actual model-enabled workbench is the primary conversation, while
+  // preserving browser-only notes and never stealing an in-progress draft.
+  if(initial===true&&!viewTouched&&view==="chat"&&!$("prompt").value&&!$("history-search").value&&snapshot?.capabilities?.modelSetup===true){
+    show("native-chat",false);
+    await transcriptView?.refresh();
+  }
+}
+
+/** Actual native provider configuration. Browser-local state/export never
+ * receives endpoint or credential values. Password inputs are cleared before
+ * the native invocation and no secret is read back or logged. */
+function createProviderView(){
+  const refresh=$("provider-refresh"),enable=$("provider-enable"),controls=$("provider-controls"),
+    create=$("provider-create"),activate=$("provider-activate"),choice=$("provider-choice"),
+    endpoint=$("provider-endpoint"),model=$("provider-model"),mode=$("provider-mode"),
+    keyInput=$("provider-key"),activateKey=$("provider-activate-key");
+  let message="",rendered;
+  const selected=()=>providers?.profiles.find(p=>p.id===choice.value&&p.state==="enabled");
+  const locked=()=>bridgeBusy||bridgeUncertain||!providers?.runtimeEnabled||transcriptView?.hasActiveModel();
+  function keys(){
+    const disabled=locked(),profile=selected();
+    keyInput.disabled=disabled||mode.value==="anonymous";
+    keyInput.required=mode.value==="bearer-required";
+    if(mode.value==="anonymous"||!providers?.runtimeEnabled)keyInput.value="";
+    activateKey.disabled=disabled||!profile||profile.mode==="anonymous";
+    activateKey.required=profile?.mode==="bearer-required";
+    if(!profile||profile.mode==="anonymous"||!providers?.runtimeEnabled)activateKey.value="";
+  }
+  function update(){
+    refresh.disabled=!bridge||bridgeBusy||!!transcriptView?.hasActiveModel();
+    enable.hidden=!providers||providers.runtimeEnabled;
+    enable.disabled=bridgeBusy||bridgeUncertain||!snapshot||!!transcriptView?.hasActiveModel();
+    controls.hidden=!providers?.runtimeEnabled;
+    $("provider-status").textContent=bridgeBusy?"等待原生服务…":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":message||(!bridge?"尚未连接原生服务。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生服务未提供模型配置。":providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):"启用需要原生确认；不会自动发送模型请求。");
+    if(rendered!==providers){
+      const previous=choice.value;
+      const list=$("provider-list");list.replaceChildren();choice.replaceChildren();
+      const empty=el("option","请选择模型配置");empty.value="";choice.append(empty);
+      for(const p of providers?.profiles??[]){
+        if(p.state==="removed")continue;
+        const active=p.id===providers.activeProfileId&&p.revision===providers.activeProfileRevision;
+        list.append(el("li",p.model+" · #"+p.id+" / v"+p.revision+" · "+(active?"当前配置":p.state==="enabled"?"可启用":"已停用")+" · "+({anonymous:"无需密钥",ready:"已提供密钥",missing:"未提供密钥"}[p.credentialStatus])));
+        if(p.state==="enabled"){const o=el("option",p.model+" · #"+p.id);o.value=p.id;choice.append(o)}
+      }
+      choice.value=providers?.profiles.some(p=>p.id===previous&&p.state==="enabled")?previous:providers?.activeProfileId??"";
+      rendered=providers;
+    }
+    for(const field of [endpoint,model,mode,choice,$("provider-create-submit")])field.disabled=locked();
+    $("provider-activate-submit").disabled=locked()||!selected();
+    keys();
+  }
+  async function refreshStatus(){
+    if(!bridge||bridgeBusy||transcriptView?.hasActiveModel())return;
+    message="";
+    return nativeOperation(async()=>{const next=await bridge.snapshot();await readProviders(next);return next});
+  }
+  async function verifyActivation(receipt){
+    const actual=await readProviders(),next=await bridge.snapshot();
+    if(!actual)throw Error("provider readback unavailable");
+    if(receipt.status==="denied"){message="未批准模型配置，未发送请求。";return next}
+    const active=activeModelProfile(actual);
+    if(!active||actual.catalogRevision!==receipt.catalogRevision||active.id!==receipt.profileId||active.revision!==receipt.profileRevision)throw Error("provider receipt mismatch");
+    message="模型配置已启用，发送前仍需原生确认。";return next;
+  }
+  refresh.onclick=refreshStatus;
+  enable.onclick=()=>{
+    if(!snapshot||!providers||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||transcriptView?.hasActiveModel())return;
+    const before=snapshot,priorBody=providers.transcriptBody;message="";
+    return nativeOperation(async()=>{
+      const result=await bridge.enableModelRuntime(before);
+      const actual=await readProviders(),next=await bridge.snapshot();
+      if(!actual||actual.transcriptBody!==result.transcriptBody||next.revision<result.revision||
+        (result.status==="enabled"&&(!actual.runtimeEnabled||!next.capabilities.runtime))||
+        (result.status==="denied"&&(actual.runtimeEnabled||next.capabilities.runtime||result.transcriptBody!==priorBody)))throw Error("runtime enable readback mismatch");
+      message=result.status==="enabled"?"原生模型服务已启用。":"未批准启用模型服务。";return next;
+    },{mutation:true,label:"启用模型服务"});
+  };
+  mode.onchange=keys;
+  choice.onchange=()=>{activateKey.value="";update()};
+  create.onsubmit=e=>{
+    e.preventDefault();if(locked())return;
+    const known=providers,url=endpoint.value,modelId=model.value,auth=mode.value;
+    let credential=auth==="anonymous"?null:keyInput.value;
+    keyInput.value="";message="";
+    return nativeOperation(async()=>{
+      // Invoke once; clear the transient string reference before awaiting.
+      const pending=bridge.createProviderProfile(known,url,modelId,auth,credential);
+      credential=null;
+      const receipt=await pending;
+      const next=await verifyActivation(receipt);
+      if(receipt.status==="activated"){endpoint.value="";model.value=""}
+      return next;
+    },{mutation:true,label:"创建模型配置"});
+  };
+  activate.onsubmit=e=>{
+    e.preventDefault();const profile=selected();if(locked()||!profile)return;
+    const known=providers;let credential=profile.mode==="anonymous"?null:activateKey.value;
+    activateKey.value="";message="";
+    return nativeOperation(async()=>{
+      const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential);
+      credential=null;
+      return verifyActivation(await pending);
+    },{mutation:true,label:"启用模型配置"});
+  };
+  return {update,refresh:refreshStatus};
+}
 
 /** Authoritative native records; drafts stay in memory and are never migrated
  * into or read from the existing browser local-note store. */
 function createTranscriptView(){
-  const panel=$("native-chat"),input=$("transcript-input"),refresh=$("transcript-refresh"),more=$("transcript-more"),save=$("transcript-save"),reconcile=$("transcript-reconcile");
-  const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null;
+  const panel=$("native-chat"),input=$("transcript-input"),refresh=$("transcript-refresh"),more=$("transcript-more"),save=$("transcript-save"),reconcile=$("transcript-reconcile"),
+    send=$("model-send"),cancelModel=$("model-cancel"),checkModelButton=$("model-check"),
+    openModelSettings=$("model-open-settings"),openWorkspaces=$("model-open-workspaces");
+  const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null,modelTimer=null;
+  // Actual owned runtime cannot exist without body storage. This fallback
+  // permits durable reply readback when profile metadata is busy/unavailable,
+  // but never grants a profile or send permission.
+  const body=(s=snapshot)=>providers?.transcriptBody===true||(s?.capabilities?.modelSetup===true&&s.capabilities.runtime===true);
+  const waiting=m=>!!m&&["requesting","admitted","unknown","verifying"].includes(m.state);
   const keyOf=scope=>scope?scope.id+":"+scope.workspaceEpoch:null;
   const currentScope=()=>transcriptScope(snapshot);
-  const draft=key=>{if(!states.has(key))states.set(key,{text:"",pending:null});return states.get(key)};
+  const draft=key=>{if(!states.has(key))states.set(key,{text:"",pending:null,model:null,recoveryUnknown:false});return states.get(key)};
   const currentLoaded=()=>loaded&&loaded.key===shownKey&&loaded.revision===snapshot?.revision;
   function acceptPage(s,scope,prior,page){
     const key=keyOf(scope),entries=[...prior,...page.entries];
@@ -425,13 +559,28 @@ function createTranscriptView(){
     else if(box.pending)status=box.pending.receipt?"原生提交回执已取得，记录尚待核验。仅可读取，不会重发。":"保存结果未确认。请读取原生记录并人工核对，不会重发。";
     else if(!fresh)status="原生记录尚未读取或版本已变更，请读取当前记录。";
     else if(!tail)status="仍有后续记录，请加载到末尾后保存。";
-    else status=loaded.entries.length?"原生记录已核验。不会调用模型。":"此工作区尚无原生记录。";
+    else status=loaded.entries.length?
+      (snapshot.capabilities.modelSetup===true&&body()?"原生记录已核验。发送模型需原生确认。":"原生记录已核验。不会调用模型。"):
+      "此工作区尚无原生记录。";
     $("transcript-status").textContent=status;
-    const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending;
+    const modelState=box?.model,profile=activeModelProfile(providers);
+    const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending&&!box.recoveryUnknown&&!waiting(modelState)&&
+      !(snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&providers===null);
     input.disabled=!canEdit;
     if(input.value!==(box?.text??""))input.value=box?.text??"";
-    $("transcript-count").textContent=transcriptTextBytes(input.value)+" / 2000 UTF-8 字节 · Ctrl / ⌘ + Enter";
-    try{transcriptText(input.value);save.disabled=!canEdit}catch{save.disabled=true}
+    $("transcript-count").textContent=transcriptTextBytes(input.value)+" / "+(body()?65536:2000)+" UTF-8 字节 · Ctrl / ⌘ + Enter "+(profile&&snapshot?.capabilities.runtime?"发送":"保存");
+    try{transcriptText(input.value,body());save.disabled=!canEdit}catch{save.disabled=true}
+    send.hidden=!profile||!snapshot?.capabilities.runtime;
+    send.disabled=save.disabled||send.hidden;
+    const text=modelState?({requesting:"等待原生发送确认…",admitted:!snapshot?.capabilities.runtime?"发现未结算的模型任务；当前模型服务未启用，远端结果不确定。仅可核对，不会重发。":modelState.cancelRequested?"已请求取消，正在核对。远端结果尚不确定。":"已提交模型，等待真实回复…",unknown:"模型操作结果尚未确认。请核对状态，不要重复发送。",verifying:"模型已结束，正在核验原生回复…",completed:"已核验原生模型回复。",denied:"消息已保存；未批准发送。","not-attempted":"消息已保存；模型请求未尝试。","remote-outcome-unknown":"本地模型任务已结束；远端结果不确定。未生成虚构回复。"}[modelState.state]??""):
+      box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":"未启用模型；可仅保存原生记录。";
+    $("model-status").textContent=text;
+    openModelSettings.hidden=snapshot?.capabilities?.modelSetup!==true||!!profile;
+    openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||!!scope;
+    checkModelButton.hidden=!waiting(modelState)||modelState?.state==="requesting";
+    checkModelButton.disabled=bridgeBusy||!scope;
+    cancelModel.hidden=!(snapshot?.capabilities.runtime===true&&modelState?.status?.phase==="dispatch-uncertain"&&!modelState.status.cancelRequested&&!modelState.cancelRequested&&!modelState.cancelUnknown&&modelState.status.revision===snapshot?.revision);
+    cancelModel.disabled=bridgeBusy||bridgeUncertain||cancelModel.hidden;
     refresh.disabled=!bridge||bridgeBusy;
     more.hidden=!fresh||loaded.next===null;
     more.disabled=bridgeBusy||loaded?.entries.length>=10000;
@@ -441,7 +590,7 @@ function createTranscriptView(){
       const entries=$("transcript-entries");entries.replaceChildren();
       for(const e of loaded?.entries??[]){
         const item=el("article",e.text,"message"+(e.role==="assistant"?" assistant-entry":""));
-        appendMessageMeta(item,e.role==="user"?"我的原生记录 · 未调用模型":"原生已确认回复",e.text);
+        appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text);
         entries.append(item);
       }
       rendered=loaded;
@@ -449,35 +598,134 @@ function createTranscriptView(){
     if(active&&!bridgeBusy&&focusIntent){
       const last=$(focusIntent);if(document.activeElement===document.body||panel.contains(document.activeElement)){(last&&!last.disabled&&!last.hidden?last:refresh).focus()}focusIntent=null;
     }
+    scheduleModelCheck();
+  }
+  function scheduleModelCheck(){
+    if(modelTimer!==null){clearTimeout(modelTimer);modelTimer=null}
+    const scope=currentScope(),m=scope?draft(keyOf(scope)).model:null;
+    if(view!=="native-chat"||bridgeBusy||!waiting(m)||m.state==="requesting"||m.polls>=120)return;
+    modelTimer=setTimeout(()=>{modelTimer=null;void checkModel(true)},1000);
+  }
+  function matchModel(m,status){
+    if(status.userMessageId!==m.userMessageId||status.profileId!==m.profileId||status.profileRevision!==m.profileRevision||(m.runId&&m.runId!==status.runId))throw Error("model binding mismatch");
+  }
+  async function readModel(fresh,scope,m){
+    const status=await bridge.readModelRunStatus(fresh,m.userMessageId);
+    if(status===null){m.status=null;m.state="unknown";return}
+    matchModel(m,status);m.status=status;m.runId=status.runId;
+    if(status.phase==="dispatch-uncertain"){m.state="admitted";return}
+    m.state="verifying";
+    const known=loaded?.key===keyOf(scope)?loaded.entries:[];
+    const find=entries=>entries.find(e=>e.id===status.resultMessageId);
+    let result=find(known);
+    // Advance the authoritative scoped transcript even on a failed/cancelled
+    // model outcome; this unlocks ordinary editing at the actual current revision.
+    if(loaded?.revision!==fresh.revision||loaded?.key!==keyOf(scope)||(!status.termination&&!result)){
+      const after=known.at(-1)?.revision??0;
+      if(known.length>=10000)throw Error("model transcript history bound");
+      const page=await bridge.readTranscript(fresh,after,Math.min(100,10000-known.length),known,body(fresh));
+      acceptPage(fresh,scope,known,page);
+      result=find(loaded.entries);
+    }
+    if(status.termination!==null){m.state=status.termination;await readProviders(fresh);return}
+    if(!result&&loaded.next===null)throw Error("model reply missing");
+    if(result){
+      if(result.role!=="assistant"||result.replyTo!==m.userMessageId||result.revision>fresh.revision)throw Error("model reply mismatch");
+      m.state="completed";await readProviders(fresh);
+    }
+  }
+  async function restoreModelFromTail(fresh,scope,box){
+    if(box.model||!fresh.capabilities.modelSetup||!body(fresh)||loaded?.next!==null)return;
+    box.recoveryUnknown=false;
+    const last=loaded.entries.filter(e=>e.role==="user").at(-1);
+    if(!last)return;
+    try{
+      const status=await bridge.readModelRunStatus(fresh,last.id);
+      if(status){
+        box.model={userMessageId:last.id,profileId:status.profileId,profileRevision:status.profileRevision,runId:status.runId,state:"admitted",status,polls:0,cancelRequested:false,cancelUnknown:false};
+        await readModel(fresh,scope,box.model);
+      }
+    }catch{if(box.model){box.model.status=null;box.model.state="unknown"}else box.recoveryUnknown=true}
+  }
+  function checkModel(automatic=false){
+    const s=snapshot,scope=currentScope(),box=scope?draft(keyOf(scope)):null,m=box?.model;
+    if(!s||!scope||!waiting(m)||m.state==="requesting"||bridgeBusy)return;
+    if(!automatic)m.polls=0;
+    m.polls++;
+    return nativeOperation(async()=>{
+      const fresh=await bridge.snapshot(),nextScope=transcriptScope(fresh);
+      if(keyOf(nextScope)!==keyOf(scope))throw Error("model scope changed");
+      try{await readModel(fresh,nextScope,m)}
+      catch{m.status=null;m.state="unknown"}
+      return fresh;
+    });
   }
   refresh.onclick=()=>nativeOperation(async()=>{
-    const fresh=await bridge.snapshot(),scope=transcriptScope(fresh);
-    if(scope){const page=await bridge.readTranscript(fresh);acceptPage(fresh,scope,[],page)}
+    const fresh=await bridge.snapshot(),scope=transcriptScope(fresh),box=scope?draft(keyOf(scope)):null;
+    // Provider metadata is unavailable during unresolved model admission.
+    // Do not erase a confirmed active selection or block transcript/status reads.
+    if(!waiting(box?.model))await readProviders(fresh);
+    if(scope){
+      const page=await bridge.readTranscript(fresh,0,100,[],body(fresh));acceptPage(fresh,scope,[],page);
+      if(box.model&&waiting(box.model)){try{await readModel(fresh,scope,box.model)}catch{box.model.status=null;box.model.state="unknown"}}
+      else await restoreModelFromTail(fresh,scope,box);
+    }
     return fresh;
   });
   more.onclick=()=>{const s=snapshot,scope=currentScope(),known=loaded;if(!scope||!currentLoaded()||known.next===null||bridgeBusy||known.entries.length>=10000)return;
-    return nativeOperation(async()=>{const page=await bridge.readTranscript(s,known.next,Math.min(100,10000-known.entries.length),known.entries);acceptPage(s,scope,known.entries,page);return s});
+    return nativeOperation(async()=>{const page=await bridge.readTranscript(s,known.next,Math.min(100,10000-known.entries.length),known.entries,body(s));acceptPage(s,scope,known.entries,page);await restoreModelFromTail(s,scope,draft(keyOf(scope)));return s});
   };
   input.oninput=()=>{if(shownKey&&!input.disabled){draft(shownKey).text=input.value;update()}};
-  $("transcript-form").onsubmit=e=>{
-    e.preventDefault();const s=snapshot,scope=currentScope(),known=loaded;
-    if(!scope||!currentLoaded()||known.next!==null||bridgeBusy||bridgeUncertain||save.disabled)return;
-    const box=draft(keyOf(scope));if(box.pending)return;
-    let text;try{text=transcriptText(box.text)}catch{return}
+  function submit(toModel){
+    const s=snapshot,scope=currentScope(),known=loaded,selected=providers,profile=activeModelProfile(selected);
+    if(!scope||!currentLoaded()||known.next!==null||bridgeBusy||bridgeUncertain||save.disabled||(toModel&&(!profile||send.disabled)))return;
+    const box=draft(keyOf(scope));if(box.pending||waiting(box.model))return;
+    let text;try{text=transcriptText(box.text,body())}catch{return}
     return nativeOperation(async()=>{
       box.pending={text,receipt:null};
-      const receipt=await bridge.appendUserMessage(s,text);box.pending.receipt=receipt;
+      const receipt=await bridge.appendUserMessage(s,text,body());box.pending.receipt=receipt;
       const fresh=await bridge.snapshot(),nextScope=transcriptScope(fresh);
       if(keyOf(nextScope)!==keyOf(scope)||fresh.revision<receipt.revision)throw Error("transcript scope or revision changed");
       const prior=known.entries,after=prior.at(-1)?.revision??0;
-      const page=await bridge.readTranscript(fresh,after,100,prior);
+      const page=await bridge.readTranscript(fresh,after,100,prior,body());
       acceptPage(fresh,scope,prior,page);
-      return fresh;
-    },{mutation:true,label:"保存原生记录"});
+      if(!toModel)return fresh;
+      // Never send until this exact new user row has been read back.
+      if(box.pending||loaded.next!==null||!loaded.entries.some(e=>e.id===receipt.messageId&&e.revision===receipt.revision&&e.role==="user"&&e.replyTo===null&&e.text===text))throw Error("user record unconfirmed");
+      const m={userMessageId:receipt.messageId,profileId:profile.id,profileRevision:profile.revision,runId:null,state:"requesting",status:null,polls:0,cancelRequested:false,cancelUnknown:false};
+      box.model=m;
+      try{
+        const result=await bridge.sendModelMessage(fresh,receipt.messageId,selected);
+        if(result.status==="admitted"){m.runId=result.runId;m.state="admitted"}
+        else m.state=result.status;
+        const actual=await bridge.snapshot();
+        if(keyOf(transcriptScope(actual))!==keyOf(scope)||(result.status==="admitted"&&actual.revision<result.revision))throw Error("model admission unconfirmed");
+        return actual;
+      }catch{m.status=null;m.state="unknown";throw Error("model outcome unconfirmed")}
+    },{mutation:true,label:toModel?"发送模型消息":"保存原生记录"});
+  }
+  $("transcript-form").onsubmit=e=>{e.preventDefault();return submit(false)};
+  send.onclick=()=>submit(true);
+  openModelSettings.onclick=()=>show("settings");
+  openWorkspaces.onclick=()=>show("team");
+  checkModelButton.onclick=()=>checkModel(false);
+  cancelModel.onclick=()=>{
+    const s=snapshot,scope=currentScope(),m=scope?draft(keyOf(scope)).model:null;
+    if(!s||!m?.status||cancelModel.disabled||bridgeBusy||bridgeUncertain)return;
+    const status=m.status;
+    return nativeOperation(async()=>{
+      try{
+        const receipt=await bridge.cancelModelRun(s,status);
+        m.cancelRequested=true;m.status=null;
+        const fresh=await bridge.snapshot();
+        if(keyOf(transcriptScope(fresh))!==keyOf(scope)||fresh.revision<receipt.revision)throw Error("cancel receipt unconfirmed");
+        return fresh;
+      }catch{m.cancelUnknown=true;m.status=null;m.state="unknown";throw Error("cancel outcome unconfirmed")}
+    },{mutation:true,label:"请求停止模型"});
   };
-  input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();$("transcript-form").requestSubmit()}};
+  input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(!send.hidden&&!send.disabled)send.click();else $("transcript-form").requestSubmit()}};
   reconcile.onclick=()=>{const scope=currentScope();if(!scope||!currentLoaded()||loaded.next!==null||bridgeBusy)return;const box=draft(keyOf(scope));if(!box.pending)return;box.pending=null;box.text="";update();notify("已人工清除待确认草稿，未重发。")};
-  return {update};
+  return {update,refresh:()=>refresh.onclick(),hasActiveModel:()=>[...states.values()].some(box=>waiting(box.model)||box.recoveryUnknown)};
 }
 
 /** Separate durable catalog UI. Never creates browser-local task records or
@@ -707,6 +955,7 @@ $("export").onclick = () => {
 
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
+providerView=createProviderView();
 render();
 show(view, false);
-if (bridge) refreshNative();
+if (bridge) refreshNative(true);

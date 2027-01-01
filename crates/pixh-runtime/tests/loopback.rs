@@ -937,3 +937,391 @@ fn native_consent_foreign_prompt_cannot_consume_matching_numeric_scope() {
     Arc::try_unwrap(actor_a).ok().unwrap().shutdown().unwrap();
     Arc::try_unwrap(actor_b).ok().unwrap().shutdown().unwrap();
 }
+
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+#[test]
+fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
+    use pixh_provider::registry::ActivationCredential;
+    use pixh_runtime::{
+        profile_activation::{ActivationError, activate_current_profile_worker},
+        worker::WorkerError,
+    };
+    use pixh_store::{ApprovedProviderMetadata, ProfileMode, ProfileState, StoreError};
+    use std::sync::Arc;
+
+    let scratch = Scratch::new();
+    // This is the real ordinary v2 path, not the pre-admitted body fixture.
+    // Native-only calls below stand for the isolated test harness's explicit
+    // decisions. They do not claim an actual user-facing OS dialog.
+    let owned_profile = scratch.profile();
+    let profile_root = owned_profile.root().to_path_buf();
+    let actor = Arc::new(CatalogActor::open(owned_profile, HostCapabilities::default()).unwrap());
+    actor
+        .create_workspace(0, scope().workspace, scope().epoch, "Fixture", 1)
+        .unwrap();
+    let user = actor
+        .append_user_message_local(1, scope(), "fixed user question")
+        .unwrap()
+        .request_id;
+    let mut revision = 2;
+    if actor.snapshot().unwrap().selected_workspace_id.as_deref() != Some("1") {
+        revision = actor
+            .select_workspace(revision, Some(scope().workspace))
+            .unwrap();
+    }
+    let listen = listener();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listen.local_addr().unwrap()
+    );
+    let metadata = || {
+        ApprovedProviderMetadata::confirmed_by_host(
+            &endpoint,
+            "fixture-model",
+            ProfileMode::Anonymous,
+        )
+        .unwrap()
+    };
+
+    let setup = actor.model_runtime_setup_state().unwrap();
+    assert_eq!(setup.revision, revision);
+    assert!(!setup.body_storage && !setup.runtime_enabled);
+    assert!(matches!(
+        actor.provider_snapshot(),
+        Err(StoreError::CapabilitiesDisabled)
+    ));
+    assert!(matches!(
+        actor.create_provider_profile(0, metadata()),
+        Err(StoreError::CapabilitiesDisabled)
+    ));
+    assert!(matches!(
+        actor.enable_model_runtime(revision - 1),
+        Err(StoreError::RevisionConflict)
+    ));
+    let backup = profile_root.join("catalog-v2.pre-runtime-backup.sqlite3");
+    let v2_bytes = fs::read(profile_root.join("catalog-v2.sqlite3")).unwrap();
+    assert!(!backup.exists());
+    assert_eq!(actor.model_runtime_setup_state().unwrap(), setup);
+    no_request(&listen);
+
+    let admitted = actor.enable_model_runtime(revision).unwrap();
+    assert!(admitted.body_storage && admitted.runtime_enabled);
+    assert_eq!(admitted.revision, revision);
+    assert_eq!(fs::read(&backup).unwrap(), v2_bytes);
+    assert!(actor.snapshot().unwrap().capabilities.runtime);
+    assert!(HostProfile::open(&scratch.0).is_err());
+    let old_user = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: revision,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(old_user.entries.len(), 1);
+    assert_eq!(old_user.entries[0].id, user.get().to_string());
+    assert_eq!(old_user.entries[0].text, "fixed user question");
+    no_request(&listen);
+
+    let created = actor.create_provider_profile(0, metadata()).unwrap();
+    assert_eq!(created.state, ProfileState::Disabled);
+    assert!(matches!(
+        activate_current_profile_worker(
+            actor.clone(),
+            created.catalog_revision,
+            created.version,
+            ActivationCredential::from_native_input(None),
+            worker_timeouts()
+        ),
+        Err(ActivationError::Store(_))
+    ));
+    assert_eq!(
+        actor.provider_snapshot().unwrap().revision,
+        created.catalog_revision
+    );
+    let enabled = actor
+        .set_provider_profile_state(
+            created.catalog_revision,
+            created.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        activate_current_profile_worker(
+            actor.clone(),
+            created.catalog_revision,
+            enabled.version,
+            ActivationCredential::from_native_input(None),
+            worker_timeouts()
+        ),
+        Err(ActivationError::Store(StoreError::RevisionConflict))
+    ));
+    assert!(matches!(
+        activate_current_profile_worker(
+            actor.clone(),
+            enabled.catalog_revision,
+            enabled.version,
+            ActivationCredential::from_native_input(None),
+            Timeouts {
+                connect: Duration::ZERO,
+                ..worker_timeouts()
+            }
+        ),
+        Err(ActivationError::Worker(WorkerError::InvalidTimeout))
+    ));
+    assert_eq!(
+        actor.provider_snapshot().unwrap().revision,
+        enabled.catalog_revision
+    );
+    no_request(&listen);
+    let worker = activate_current_profile_worker(
+        actor.clone(),
+        enabled.catalog_revision,
+        enabled.version,
+        ActivationCredential::from_native_input(None),
+        worker_timeouts(),
+    )
+    .unwrap();
+    assert_eq!(worker.catalog_revision(), enabled.catalog_revision + 1);
+    assert_eq!(worker.profile_version().id().get(), enabled.version.id);
+    assert_eq!(
+        worker.profile_version().revision(),
+        enabled.version.revision + 1
+    );
+    assert_eq!(
+        worker.summary().credential_status,
+        pixh_provider::profile::CredentialStatus::Anonymous
+    );
+    assert_eq!(worker.summary().model.as_str(), "fixture-model");
+    assert!(HostProfile::open(&scratch.0).is_err());
+    let handle = worker.handle();
+    let context = actor.read_model_context(scope(), user, revision).unwrap();
+    let legacy = handle.confirmed_by_host(
+        scope(),
+        user,
+        revision,
+        context.sha256,
+        worker.profile_version(),
+    );
+    assert!(matches!(
+        handle.start_run(legacy),
+        Err(WorkerError::ConsentInactive)
+    ));
+    let stale = handle
+        .preview_consent(scope(), user, revision, worker.profile_version())
+        .unwrap();
+    assert_eq!(stale.display().model, "fixture-model");
+    // A real metadata CAS while a prompt is open must invalidate it even
+    // though transcript revision and profile's numeric version are unchanged.
+    let other = actor
+        .create_provider_profile(worker.catalog_revision(), metadata())
+        .unwrap();
+    assert!(matches!(
+        handle.approve_consent_by_host(stale),
+        Err(WorkerError::Store(_))
+    ));
+    assert!(matches!(
+        handle.preview_consent(scope(), user, revision, worker.profile_version()),
+        Err(WorkerError::Store(_))
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
+    assert!(
+        actor
+            .read_model_for_user(scope(), user, revision)
+            .unwrap()
+            .is_none()
+    );
+    no_request(&listen);
+    let current = pixh_store::ProviderVersion {
+        id: worker.profile_version().id().get(),
+        revision: worker.profile_version().revision(),
+    };
+    worker.shutdown().unwrap();
+    assert!(matches!(handle.profiles(), Err(WorkerError::Closed)));
+
+    // Fresh explicit approval advances a generation on the original actor.
+    let worker = activate_current_profile_worker(
+        actor.clone(),
+        other.catalog_revision,
+        current,
+        ActivationCredential::from_native_input(None),
+        worker_timeouts(),
+    )
+    .unwrap();
+    assert_eq!(worker.profile_version().revision(), current.revision + 1);
+    let handle = worker.handle();
+    let prompt = handle
+        .preview_consent(scope(), user, revision, worker.profile_version())
+        .unwrap();
+    assert_eq!(prompt.display().scheme, "http");
+    assert_eq!(prompt.display().host, "127.0.0.1");
+    assert_eq!(prompt.display().port, listen.local_addr().unwrap().port());
+    assert_eq!(prompt.display().path, "/v1/chat/completions");
+    no_request(&listen);
+    // Dismiss a real pending worker prompt before any HTTP effect or run.
+    handle.dismiss_consent(prompt).unwrap();
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
+    assert!(
+        actor
+            .read_model_for_user(scope(), user, revision)
+            .unwrap()
+            .is_none()
+    );
+    no_request(&listen);
+    let prompt = handle
+        .preview_consent(scope(), user, revision, worker.profile_version())
+        .unwrap();
+    let task = serve_once(&listen, |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"configured "},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"exact reply 🙂"},"finish_reason":"stop"}]})
+        );
+        // Multiple actual TCP writes, including split UTF-8/SSE bytes; the
+        // receiver may of course coalesce network reads.
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+        for part in body.as_bytes().chunks(7) {
+            socket.write_all(part).unwrap();
+        }
+    });
+    let ticket = handle.approve_consent_by_host(prompt).unwrap();
+    let key = ticket.admission.key;
+    let completed = ticket.wait(Duration::from_secs(20)).unwrap();
+    assert_eq!(completed.key, key);
+    assert_eq!(completed.receipt.revision, revision + 2);
+    task.join().unwrap();
+    no_request(&listen);
+    let status = actor
+        .read_model_for_user(scope(), user, revision + 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.binding.selection.profile_id,
+        worker.profile_version().id().get()
+    );
+    assert_eq!(
+        status.binding.selection.profile_revision,
+        worker.profile_version().revision()
+    );
+    assert_eq!(status.run.phase, RunPhase::Closed);
+    assert!(status.run.result_id.is_some());
+    let first_page = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: revision + 2,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(first_page.entries.len(), 2);
+    assert_eq!(
+        first_page.entries[1].id,
+        completed.receipt.request_id.get().to_string()
+    );
+    assert_eq!(
+        first_page.entries[1].reply_to.as_deref(),
+        Some(first_page.entries[0].id.as_str())
+    );
+    assert_eq!(first_page.entries[1].text, "configured exact reply 🙂");
+
+    let follow = actor
+        .append_user_message_local(revision + 2, scope(), "cancel this question")
+        .unwrap();
+    let prompt = handle
+        .preview_consent(
+            scope(),
+            follow.request_id,
+            follow.revision,
+            worker.profile_version(),
+        )
+        .unwrap();
+    assert_eq!(prompt.display().message_count, 3);
+    let (seen_tx, seen_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(
+            read_post(&mut socket),
+            json!({"model":"fixture-model","messages":[
+            {"role":"user","content":"fixed user question"},
+            {"role":"assistant","content":"configured exact reply 🙂"},
+            {"role":"user","content":"cancel this question"}
+        ],"stream":true,"n":1})
+        );
+        // Keep this exact request outstanding until actual native cancellation.
+        seen_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    });
+    let ticket = handle.approve_consent_by_host(prompt).unwrap();
+    let admission = ticket.admission;
+    assert_eq!(admission.revision, follow.revision + 1);
+    seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let cancel = handle.cancel(admission.key, admission.revision).unwrap();
+    assert_eq!(cancel.revision, admission.revision + 1);
+    release_tx.send(()).unwrap();
+    let final_revision = cancel.revision + 1;
+    assert!(matches!(
+        ticket.wait(Duration::from_secs(20)),
+        Err(WorkerError::Runtime(RuntimeError::Ended {
+            reason: ModelEndReason::RemoteOutcomeUnknown, receipt, ..
+        })) if receipt.revision == final_revision
+    ));
+    task.join().unwrap();
+    no_request(&listen);
+    let canceled = actor
+        .read_model_for_user(scope(), follow.request_id, final_revision)
+        .unwrap()
+        .unwrap();
+    assert!(canceled.run.cancel_requested);
+    assert_eq!(canceled.run.phase, RunPhase::Closed);
+    assert_eq!(
+        canceled.termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    assert!(canceled.run.result_id.is_none());
+    let persisted_catalog = actor.provider_snapshot().unwrap();
+    worker.shutdown().unwrap();
+    assert!(matches!(handle.profiles(), Err(WorkerError::Closed)));
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+
+    // A subsequent ordinary startup reads the same body journal but does not
+    // silently regrant runtime or create/activate a provider worker.
+    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    let setup = reopened.model_runtime_setup_state().unwrap();
+    assert_eq!(setup.revision, final_revision);
+    assert!(setup.body_storage && !setup.runtime_enabled);
+    assert!(matches!(
+        reopened.provider_snapshot(),
+        Err(StoreError::CapabilitiesDisabled)
+    ));
+    no_request(&listen);
+    let page = reopened
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: final_revision,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), 3);
+    assert_eq!(page.entries[..2], first_page.entries[..]);
+    assert_eq!(page.entries[2].id, follow.request_id.get().to_string());
+    assert_eq!(page.entries[2].text, "cancel this question");
+    assert!(page.entries[2].reply_to.is_none());
+    assert_eq!(
+        reopened
+            .read_model_for_user(scope(), follow.request_id, final_revision)
+            .unwrap()
+            .unwrap(),
+        canceled
+    );
+    let admitted = reopened.enable_model_runtime(final_revision).unwrap();
+    assert!(admitted.runtime_enabled && admitted.body_storage);
+    assert_eq!(reopened.provider_snapshot().unwrap(), persisted_catalog);
+    assert_eq!(fs::read(&backup).unwrap(), v2_bytes);
+    // Anonymous test fixture never received any key; no implicit activation
+    // or replay is allowed. Explicit runtime grant alone performs no HTTP.
+    no_request(&listen);
+    reopened.shutdown().unwrap();
+}

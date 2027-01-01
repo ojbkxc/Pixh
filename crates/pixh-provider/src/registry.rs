@@ -665,3 +665,8 @@ mod tests {
 }
 
 pub mod execution;
+
+#[cfg(feature = "persisted-activation")]
+mod setup;
+#[cfg(feature = "persisted-activation")]
+pub use setup::{ConfirmedProfileSetup, ProfileSetupDisplay, ProfileSetupDraft, SetupError};

@@ -482,7 +482,48 @@ impl<'a> ProviderCatalog<'a> {
         &mut self,
         version: ProviderVersion,
     ) -> Result<ApprovedProviderMetadata, StoreError> {
-        let state = self.current()?;
+        Self::enabled_metadata_from(self.current()?, version)
+    }
+    /// Existing metadata only, never allocate a namespace while a durable
+    /// admission is unresolved. The worker rechecks its exact activation
+    /// immediately before the first provider poll; all mutations still use
+    /// open(), which retains the unresolved-history refusal.
+    pub(super) fn read_existing_enabled(
+        owner: &CatalogStore,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
+        owner.available()?;
+        let root = owner.profile.root();
+        if !check_paths(root)? {
+            return Err(StoreError::Unavailable);
+        }
+        let conn = Connection::open_with_flags(
+            root.join(NAME),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        checked_schema(&conn)?;
+        let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        if !journal.eq_ignore_ascii_case("delete") {
+            return Err(StoreError::UnsupportedSchema);
+        }
+        check_health(&conn)?;
+        // read_state verifies every historical binding, row and digest.
+        let state = read_state(&conn, &owner.state)?;
+        if !check_paths(root)? {
+            return Err(StoreError::UnsafeStore);
+        }
+        if state.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        Self::enabled_metadata_from(state, version)
+    }
+    fn enabled_metadata_from(
+        state: State,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
         let row = state
             .rows
             .into_iter()
@@ -741,6 +782,336 @@ mod tests {
         )
         .unwrap()
     }
+    fn catalog_paths(scratch: &Scratch) -> (PathBuf, PathBuf) {
+        let root = scratch.app().join("profile-v1");
+        (root.join(DB), root.join(PRE_RUNTIME_BACKUP))
+    }
+    fn write_private_fixture(path: &Path, bytes: &[u8]) {
+        use std::io::Write;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(path).unwrap();
+        output.write_all(bytes).unwrap();
+        output.sync_all().unwrap();
+    }
+
+    #[test]
+    fn runtime_setup_same_lease_backup_metadata_cas_and_restart() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let (source, backup) = catalog_paths(&scratch);
+        assert_eq!(
+            actor.model_runtime_setup_state().unwrap(),
+            ModelRuntimeSetupState {
+                revision: 0,
+                body_storage: false,
+                runtime_enabled: false
+            }
+        );
+        assert!(matches!(
+            actor.provider_snapshot(),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        assert!(!scratch.db().exists());
+        assert!(!backup.exists());
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        actor
+            .create_workspace(0, scope.workspace, scope.epoch, "Fixture", 1)
+            .unwrap();
+        actor
+            .append_user_message_local(1, scope, "synthetic local text")
+            .unwrap();
+        let before = fs::read(&source).unwrap();
+        assert!(matches!(
+            actor.enable_model_runtime(1),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(!backup.exists());
+        assert_eq!(
+            actor.enable_model_runtime(2).unwrap(),
+            ModelRuntimeSetupState {
+                revision: 2,
+                body_storage: true,
+                runtime_enabled: true
+            }
+        );
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        assert_ne!(fs::read(&source).unwrap(), before);
+        assert!(matches!(
+            HostProfile::open(&scratch.app()),
+            Err(pixh_host::HostError::Occupied)
+        ));
+        let long = "x".repeat(MAX_USER_BODY_BYTES);
+        let receipt = actor
+            .append_user_message_body_local(2, scope, &long)
+            .unwrap();
+        assert_eq!(receipt.revision, 3);
+        assert!(!scratch.db().exists());
+        assert_eq!(actor.provider_snapshot().unwrap().revision, 0);
+        let created = actor.create_provider_profile(0, draft()).unwrap();
+        assert_eq!(created.state, ProfileState::Disabled);
+        assert!(matches!(
+            actor.enabled_provider_metadata(1, created.version),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            actor.create_provider_profile(0, draft()),
+            Err(StoreError::RevisionConflict)
+        ));
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let activated = actor.activate_provider_profile(2, enabled.version).unwrap();
+        assert!(matches!(
+            actor.enabled_provider_metadata(2, activated.version),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.enabled_provider_metadata(3, enabled.version),
+            Err(StoreError::RevisionConflict)
+        ));
+        let metadata = actor
+            .enabled_provider_metadata(3, activated.version)
+            .unwrap();
+        assert_eq!(
+            metadata.destination(),
+            "https://example.org/v1/chat/completions"
+        );
+        assert_eq!(metadata.model(), "fixture/model");
+        assert_eq!(metadata.mode(), ProfileMode::BearerRequired);
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(
+            actor.model_runtime_setup_state().unwrap(),
+            ModelRuntimeSetupState {
+                revision: 3,
+                body_storage: true,
+                runtime_enabled: false
+            }
+        );
+        assert!(matches!(
+            actor.provider_snapshot(),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let page = actor
+            .read_transcript(TranscriptRead {
+                scope,
+                expected_revision: 3,
+                after_revision: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(page.entries[0].text, "synthetic local text");
+        assert_eq!(page.entries[1].text, long);
+        assert!(actor.enable_model_runtime(3).unwrap().runtime_enabled);
+        assert_eq!(actor.provider_snapshot().unwrap().revision, 3);
+        assert_eq!(
+            actor
+                .enabled_provider_metadata(3, activated.version)
+                .unwrap()
+                .model(),
+            "fixture/model"
+        );
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        actor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn runtime_setup_refuses_pending_run_and_reuses_only_exact_backup() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let (source, backup) = catalog_paths(&scratch);
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        actor
+            .create_workspace(0, scope.workspace, scope.epoch, "Fixture", 1)
+            .unwrap();
+        let queued = actor.queue_local(scope.workspace, scope.epoch, 1).unwrap();
+        assert!(matches!(
+            actor.enable_model_runtime(queued.revision),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(!backup.exists());
+        let key = RunKey {
+            workspace: scope.workspace,
+            epoch: scope.epoch,
+            run: RunId::new(queued.runs[0].id.parse().unwrap()).unwrap(),
+        };
+        let closed = actor.cancel_queued_local(key, queued.revision).unwrap();
+        let before = fs::read(&source).unwrap();
+        #[cfg(unix)]
+        write_private_fixture(&backup, &before);
+        // On Windows a new backup is required: stable handle link-count
+        // proof for an existing backup is not yet available.
+        assert_eq!(
+            actor
+                .enable_model_runtime(closed.revision)
+                .unwrap()
+                .revision,
+            closed.revision
+        );
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        actor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn exact_existing_activation_read_during_unresolved_admission_is_read_only() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor.enable_model_runtime(0).unwrap();
+        assert!(matches!(
+            actor.enabled_provider_metadata(0, ProviderVersion { id: 1, revision: 1 }),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(!scratch.db().exists());
+        let created = actor.create_provider_profile(0, draft()).unwrap();
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let activated = actor.activate_provider_profile(2, enabled.version).unwrap();
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        actor
+            .create_workspace(0, scope.workspace, scope.epoch, "Fixture", 1)
+            .unwrap();
+        let user = actor
+            .append_user_message_body_local(1, scope, "synthetic text")
+            .unwrap()
+            .request_id;
+        let selection = ModelSelection {
+            profile_id: activated.version.id,
+            profile_revision: activated.version.revision,
+            model: "fixture/model".into(),
+            context_sha256: actor.read_model_context(scope, user, 2).unwrap().sha256,
+        };
+        let admission = actor
+            .admit_model_run(2, scope, user, selection.clone())
+            .unwrap();
+        let Some(Intent::Launch { key, fence }) = admission.intent else {
+            panic!("fixture admission missing")
+        };
+        let before = fs::read(scratch.db()).unwrap();
+        assert_eq!(
+            actor
+                .enabled_provider_metadata(3, activated.version)
+                .unwrap()
+                .model(),
+            "fixture/model"
+        );
+        assert!(matches!(
+            actor.enabled_provider_metadata(2, activated.version),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.enabled_provider_metadata(3, enabled.version),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.create_provider_profile(3, draft()),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(matches!(
+            actor.set_provider_profile_state(3, activated.version, ProfileState::Disabled),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(matches!(
+            actor.activate_provider_profile(3, activated.version),
+            Err(StoreError::Unavailable)
+        ));
+        assert_eq!(fs::read(scratch.db()).unwrap(), before);
+        assert_eq!(
+            actor.model_runtime_setup_state().unwrap().revision,
+            admission.revision
+        );
+        let cancelled = actor
+            .cancel_model_admission(admission.revision, key)
+            .unwrap();
+        actor
+            .record_model_end(
+                cancelled.revision,
+                key,
+                fence,
+                user,
+                &selection,
+                ModelEndReason::NotAttempted,
+            )
+            .unwrap();
+        actor.shutdown().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_existing_backup_on_windows_refused_without_link_count_proof() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let (source, backup) = catalog_paths(&scratch);
+        let before = fs::read(&source).unwrap();
+        write_private_fixture(&backup, &before);
+        assert!(matches!(
+            actor.enable_model_runtime(0),
+            Err(StoreError::UnsafeStore)
+        ));
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        actor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn runtime_setup_unsafe_backup_preserved_and_no_migration() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let (source, backup) = catalog_paths(&scratch);
+        let before = fs::read(&source).unwrap();
+        write_private_fixture(&backup, b"not the original catalog");
+        assert!(matches!(
+            actor.enable_model_runtime(0),
+            Err(StoreError::UnsafeStore)
+        ));
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), b"not the original catalog");
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert!(!actor.model_runtime_setup_state().unwrap().body_storage);
+        actor.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_setup_backup_link_refused_without_touching_target() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let (source, backup) = catalog_paths(&scratch);
+        let before = fs::read(source).unwrap();
+        let sentinel = scratch.0.join("sentinel");
+        write_private_fixture(&sentinel, b"untouched");
+        std::os::unix::fs::symlink(&sentinel, &backup).unwrap();
+        assert!(matches!(
+            actor.enable_model_runtime(0),
+            Err(StoreError::UnsafeStore)
+        ));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        assert_eq!(fs::read(backup.parent().unwrap().join(DB)).unwrap(), before);
+        assert!(
+            fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        actor.shutdown().unwrap();
+    }
+
     #[test]
     fn explicit_opt_in_exclusive_lease_cas_tombstone_and_exact_reopen() {
         let scratch = Scratch::new();
