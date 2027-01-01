@@ -60,6 +60,8 @@ cargo test --locked --workspace
 node --test apps/desktop/*.test.mjs release/*.test.mjs
 ```
 
+[开发版对话操作指南](apps/desktop/README.md#对话操作开发版) · [Workbench shortcuts and conversation tools](apps/desktop/README.md)
+
 See [architecture](docs/architecture.md) for the boundaries and next acceptance steps.
 
 The built-in request-governance console ("破甲控制台") is documented in [docs/purge-console.md](docs/purge-console.md): why it is built into the trusted runtime instead of a plugin, what it can rewrite, and how native consent still binds the governed request.

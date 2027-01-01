@@ -4,6 +4,20 @@ The workbench is implemented locally without frontend dependencies. Its transpar
 
 Serve the directory through a local HTTP origin or embed it in a host that supports ES modules. `node --test apps/desktop/*.test.mjs` tests the local state. The static UI uses localStorage, which is **not** interchangeable with the Rust native database. It labels every saved message as a local note and never sends HTTP requests, executes tasks or pretends to receive assistant replies. Local browser storage cannot be used for secrets.
 
+## 对话操作（开发版）
+
+| 想做什么 | 操作 |
+| --- | --- |
+| 找到本地对话 | 按 `Ctrl/⌘ + K` 搜索标题或正文。用 ↑ 和 ↓ 选择结果，按 Enter 打开。直接在搜索框里按 Enter 会打开首条结果。 |
+| 整理本地对话 | 在历史列表点 ☆ 置顶，再点 ★ 取消置顶。点 ✎ 修改标题，按 Enter 保存，Esc 取消。 |
+| 从某条记录继续 | 在本地消息下方点「分支」。新对话包含截至该条的记录，之后的改动互不影响。 |
+| 查找当前对话 | 按 `Ctrl/⌘ + F`。Enter 跳到下一条，Shift + Enter 返回上一条，Esc 关闭。每条匹配消息计一次。原生对话只查已加载的记录。 |
+| 引用消息 | 选中一条消息中的文字后点「引用」，或直接点「引用」插入整条消息。引用只写入当前输入框，仍需手动保存或发送。 |
+
+切换本地对话会保留各自的草稿和光标位置。草稿只保存在本次窗口的内存中，刷新或关闭前请先保存。置顶、重命名和分支只影响本地记录。原生工作区的消息不会随本地记录一起导出。
+
+## Native integration
+
 Implemented read-only native snapshot/cancellation adapter (window.pixhHost.invoke('get_snapshot', {}), window.pixhHost.invoke('request_cancel', {workspaceId,workspaceEpoch,runId,expectedRevision})). IDs use canonical unsigned 64-bit decimal strings; workspace epoch and revision must match the durable scope. Validate snapshot before use; cancel only allowed for queued/running entries when teams capability is true, no automatic retries. Host capabilities are displayed separately from local manual tasks. Native host integration boundary: the host must supply an authenticated, scoped service adapter for conversation listing/loading, message submission, streamed assistant response, task CRUD, cancellation, and settings. Do not expose raw API keys to the UI. Never mark message/agent action successful before a real host acknowledgement. Pending and uncertain actions must remain distinguishable, and retry must not repeat a potentially admitted write. Treat text and task metadata as untrusted display text; no innerHTML injection. Host must validate identities/authority independently. This local prototype is not a released native application.
 
 
