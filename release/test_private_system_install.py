@@ -94,6 +94,8 @@ class InstalledProductStartupTests(unittest.TestCase):
                 "normalExitVerified","profileReopenVerified","profileRemoved")}}
         self.product={"productStartupNoMigration":True,"productStartupNoProviderMetadata":True}
         self.installed={**self.extracted,"scope":"system-installed-normal-executable"}
+        self.installed_product={**self.installed,**self.product,
+                                "nativeBytes":self.expected[0],"nativeSha256":self.expected[1]}
 
     def test_installed_normal_launch_requires_exact_binary_and_product_flags(self):
         for enabled in (False,True):
@@ -103,7 +105,8 @@ class InstalledProductStartupTests(unittest.TestCase):
                      patch.object(system,"verify_notice_readback",return_value=self.notices), \
                      patch.object(system,"verify_normal_launch",return_value=proof) as launch:
                     self.assertEqual(system.installed_proof(self.native,self.root,"linux-x64",
-                        self.root,IDENTITY,self.expected,None,product_runtime=enabled),(self.notices,proof))
+                        self.root,IDENTITY,self.expected,None,product_runtime=enabled),
+                        (self.notices,self.installed_product if enabled else proof))
                     arch.assert_called_once_with(self.native,"linux-x64")
                     launch.assert_called_once_with(self.native,"linux-x64",self.root,IDENTITY,
                         self.expected,installed=True,product_runtime=enabled)
@@ -133,6 +136,16 @@ class InstalledProductStartupTests(unittest.TestCase):
                     IDENTITY,self.expected,None,product_runtime=1)
             launch.assert_not_called()
 
+        def mutated_after_launch(*args,**kwargs):
+            self.native.write_bytes(b"changed after launch")
+            return {**self.installed,**self.product}
+        with patch.object(system,"assert_arch"), \
+             patch.object(system,"verify_notice_readback",return_value=self.notices), \
+             patch.object(system,"verify_normal_launch",side_effect=mutated_after_launch):
+            with self.assertRaisesRegex(ValueError,"installed-native-byte-changed"):
+                system.installed_proof(self.native,self.root,"linux-x64",self.root,
+                    IDENTITY,self.expected,None,product_runtime=True)
+
     def prepared(self,platform,index=0):
         work=self.root/(platform+str(index));work.mkdir()
         asset=work/"synthetic-installer";asset.write_bytes(b"synthetic package fixture")
@@ -146,7 +159,7 @@ class InstalledProductStartupTests(unittest.TestCase):
                 ("macos-x64","install_mac"),("macos-arm64","install_mac")):
             with self.subTest(platform=platform):
                 work,asset,record,extracted=self.prepared(platform)
-                with patch.object(system,adapter,return_value=(self.notices,{**self.installed,**self.product})) as install:
+                with patch.object(system,adapter,return_value=(self.notices,self.installed_product)) as install:
                     receipt=system._install_after_verified_guard(asset,record,IDENTITY,platform,
                         work,self.expected,None,extracted,{**self.extracted,**self.product},product_runtime=True)
                     self.assertIs(install.call_args.kwargs["product_runtime"],True)
@@ -154,6 +167,8 @@ class InstalledProductStartupTests(unittest.TestCase):
                     self.assertEqual(receipt["assetSha256"],record["sha256"])
                     self.assertTrue(receipt["normalLaunch"]["productStartupNoMigration"])
                     self.assertTrue(receipt["normalLaunch"]["productStartupNoProviderMetadata"])
+                    self.assertEqual(receipt["normalLaunch"]["nativeSha256"],self.expected[1])
+                    self.assertEqual(receipt["normalLaunch"]["nativeBytes"],self.expected[0])
         work,asset,record,extracted=self.prepared("linux-x64",1)
         with patch.object(system,"install_deb",return_value=(self.notices,self.installed)) as install:
             receipt=system._install_after_verified_guard(asset,record,IDENTITY,"linux-x64",work,
@@ -184,6 +199,13 @@ class InstalledProductStartupTests(unittest.TestCase):
                 system._install_after_verified_guard(asset,record,IDENTITY,"linux-x64",work,
                     self.expected,None,extracted,{**self.extracted,**self.product},product_runtime=True)
 
+        work,asset,record,extracted=self.prepared("linux-x64",100)
+        with patch.object(system,"install_deb",return_value=(self.notices,
+                {**self.installed_product,"nativeSha256":"a"*64})):
+            with self.assertRaisesRegex(ValueError,"system-install-product-native-binding"):
+                system._install_after_verified_guard(asset,record,IDENTITY,"linux-x64",work,
+                    self.expected,None,extracted,{**self.extracted,**self.product},product_runtime=True)
+
     def test_candidate_passes_only_validated_product_intent(self):
         source=(Path(__file__).parent/"private_candidate.py").read_text(encoding="utf-8")
         tree=ast.parse(source)
@@ -196,6 +218,10 @@ class InstalledProductStartupTests(unittest.TestCase):
         self.assertIn("product = verify_product_build(platform, native, source, tree, before)",source)
         self.assertLess(source.index('candidate_receipt["nativeProductBuild"] = product'),
                         source.index("installed = verify_system_install("))
+        self.assertLess(source.index("installed = verify_system_install("),
+                        source.index('launch["nativeProductBuild"] = product'))
+        self.assertIn('(launch.get("nativeBytes"),launch.get("nativeSha256"))==before',source)
+
         adapters=ast.parse((Path(__file__).parent/"private_system_install.py").read_text(encoding="utf-8"))
         for adapter in ("install_deb","install_windows","install_mac"):
             function=next(node for node in adapters.body if isinstance(node,ast.FunctionDef) and node.name==adapter)

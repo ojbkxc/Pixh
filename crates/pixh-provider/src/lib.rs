@@ -50,11 +50,8 @@ pub struct Usage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallDelta {
+    // Only an index is needed to refuse unsupported tools; never expose arguments.
     pub index: u32,
-    pub id: Option<String>,
-    pub kind: Option<String>,
-    pub name: Option<String>,
-    pub arguments: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,20 +59,31 @@ pub struct Delta {
     pub index: u32,
     pub role: Option<String>,
     pub content: Option<String>,
-    pub refusal: Option<String>,
-    pub reasoning: Option<String>,
+    /// A nonblank structured refusal was observed; raw text is discarded.
+    pub refusal: bool,
+    /// Recognized reasoning metadata was observed; raw text is discarded.
+    pub reasoning: bool,
     pub tools: Vec<ToolCallDelta>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ContentFilter,
+    ToolCalls,
+    FunctionCall,
+    Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Delta(Delta),
-    Finish { index: u32, reason: String },
+    Finish { index: u32, reason: FinishReason },
     Usage(Usage),
     Done,
 }
 
-#[derive(Debug)]
 pub struct Decoder {
     state: State,
     line: Vec<u8>,
@@ -85,6 +93,15 @@ pub struct Decoder {
     skip_lf: bool,
     choices: BTreeMap<u32, bool>,
     usage_seen: bool,
+}
+
+// Raw SSE buffers may contain reasoning, refusals or provider metadata.
+impl std::fmt::Debug for Decoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Decoder")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Decoder {
@@ -271,16 +288,22 @@ impl Decoder {
             let delta = parse_delta(index, choice.get("delta").ok_or(DecodeError::InvalidChunk)?)?;
             if delta.role.is_some()
                 || delta.content.is_some()
-                || delta.refusal.is_some()
-                || delta.reasoning.is_some()
+                || delta.refusal
+                || delta.reasoning
                 || !delta.tools.is_empty()
             {
                 events.push(Event::Delta(delta));
             }
-            if let Some(reason) = optional_string(choice, "finish_reason")? {
-                if reason.is_empty() {
-                    return Err(DecodeError::InvalidChunk);
-                }
+            if let Some(reason) = optional_str(choice, "finish_reason")? {
+                let reason = match reason {
+                    "" => return Err(DecodeError::InvalidChunk),
+                    "stop" => FinishReason::Stop,
+                    "length" => FinishReason::Length,
+                    "content_filter" => FinishReason::ContentFilter,
+                    "tool_calls" => FinishReason::ToolCalls,
+                    "function_call" => FinishReason::FunctionCall,
+                    _ => FinishReason::Other,
+                };
                 updates[slot].1 = true;
                 events.push(Event::Finish { index, reason });
             }
@@ -322,12 +345,16 @@ fn count_at(value: &Value, field: &str) -> Result<u64, DecodeError> {
         .ok_or(DecodeError::InvalidChunk)
 }
 
-fn optional_string(value: &Value, field: &str) -> Result<Option<String>, DecodeError> {
+fn optional_str<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>, DecodeError> {
     match value.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(Value::String(text)) => Ok(Some(text)),
         _ => Err(DecodeError::InvalidChunk),
     }
+}
+
+fn optional_string(value: &Value, field: &str) -> Result<Option<String>, DecodeError> {
+    Ok(optional_str(value, field)?.map(str::to_owned))
 }
 
 fn parse_delta(index: u32, value: &Value) -> Result<Delta, DecodeError> {
@@ -355,21 +382,23 @@ fn parse_delta(index: u32, value: &Value) -> Result<Delta, DecodeError> {
             if !function.is_null() && !function.is_object() {
                 return Err(DecodeError::InvalidChunk);
             }
-            tools.push(ToolCallDelta {
-                index,
-                id: optional_string(tool, "id")?,
-                kind: optional_string(tool, "type")?,
-                name: optional_string(function, "name")?,
-                arguments: optional_string(function, "arguments")?,
-            });
+            // Validate known field types without retaining identifiers or arguments.
+            optional_str(tool, "id")?;
+            optional_str(tool, "type")?;
+            optional_str(function, "name")?;
+            optional_str(function, "arguments")?;
+            tools.push(ToolCallDelta { index });
         }
     }
+    // Both known aliases are validated even when the other is present.
+    let reasoning_content = optional_str(value, "reasoning_content")?;
+    let reasoning = optional_str(value, "reasoning")?;
     Ok(Delta {
         index,
         role: optional_string(value, "role")?,
         content: optional_string(value, "content")?,
-        refusal: optional_string(value, "refusal")?,
-        reasoning: optional_string(value, "reasoning_content")?,
+        refusal: optional_str(value, "refusal")?.is_some_and(|s| !s.trim().is_empty()),
+        reasoning: reasoning_content.is_some() || reasoning.is_some(),
         tools,
     })
 }
@@ -408,13 +437,13 @@ mod tests {
             matches!(&expected[0], Event::Delta(delta) if delta.content.as_deref()==Some("你好🙂") && delta.role.as_deref()==Some("assistant"))
         );
         assert!(
-            matches!(&expected[1], Event::Delta(delta) if delta.tools[0].arguments.as_deref()==Some("{"))
+            matches!(&expected[1], Event::Delta(delta) if delta.tools.as_slice() == [ToolCallDelta { index: 0 }])
         );
         assert_eq!(
             expected[2],
             Event::Finish {
                 index: 0,
-                reason: "tool_calls".into()
+                reason: FinishReason::ToolCalls
             }
         );
         assert_eq!(
@@ -434,6 +463,47 @@ mod tests {
         let (mut d, actual) = all_chunks(bytes.chunks(1));
         assert_eq!(actual, expected);
         assert_eq!(d.eof(), Ok(()));
+    }
+
+    #[test]
+    fn optional_metadata_is_validated_and_never_returned_raw() {
+        let bytes = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"private reason\",\"content\":\"你好\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"another private reason\",\"refusal\":\"private refusal\"},\"finish_reason\":\"private finish\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ).as_bytes();
+        let (mut d, events) = all_chunks(bytes.chunks(1));
+        assert_eq!(d.eof(), Ok(()));
+        assert!(
+            matches!(&events[0], Event::Delta(delta) if delta.reasoning && !delta.refusal && delta.content.as_deref() == Some("你好"))
+        );
+        assert!(
+            matches!(&events[1], Event::Delta(delta) if delta.reasoning && delta.refusal && delta.content.is_none())
+        );
+        assert_eq!(
+            events[2],
+            Event::Finish {
+                index: 0,
+                reason: FinishReason::Other
+            }
+        );
+        assert!(!format!("{events:?}").contains("private "));
+        let mut partial = Decoder::new();
+        partial.feed(b"data: private unfinished", |_| {}).unwrap();
+        assert!(!format!("{partial:?}").contains("private"));
+        for record in [
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":7}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"valid","reasoning":{}}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"refusal":[]}}]}"#,
+        ] {
+            let mut d = Decoder::new();
+            assert_eq!(
+                d.feed(format!("data: {record}\n\n").as_bytes(), |_| panic!(
+                    "invalid metadata emitted"
+                )),
+                Err(DecodeError::InvalidChunk)
+            );
+        }
     }
 
     #[test]

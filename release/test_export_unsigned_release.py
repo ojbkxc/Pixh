@@ -1,9 +1,11 @@
+import copy
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import export_unsigned_release as exporter
 
@@ -37,6 +39,164 @@ def make_receipt(target, asset_bytes, commit=COMMIT, **overrides):
     }
     receipt.update(overrides)
     return receipt
+
+
+PRODUCT_CONTEXT = {
+    "sourceCommit": COMMIT, "sourceTree": "b"*40, "runId": "123",
+    "runAttempt": "1", "overlaySha256": "c"*64,
+}
+
+
+def product_receipts(target, payload):
+    context = {k: PRODUCT_CONTEXT[k] for k in ("sourceCommit","sourceTree","runId","runAttempt")}
+    context["target"] = target
+    product = exporter.build_record(context, PRODUCT_CONTEXT["overlaySha256"],
+                                    "d"*64, (123,"e"*64))
+    flags = {k:True for k in exporter.PRODUCT_FLAGS}
+    candidate = make_receipt(target,payload,**flags,sourceTree=PRODUCT_CONTEXT["sourceTree"],
+        runId=PRODUCT_CONTEXT["runId"],runAttempt=PRODUCT_CONTEXT["runAttempt"],
+        nativeSha256="e"*64,nativeProductBuild=product,scope="private-extracted-normal-executable",
+        actualSystemInstallation=False,systemInstallationPerformed=False,
+        functionalSmokeScope="separate-feature-workflow-gate",
+        noticeResources={"projectLicenseVerified":True,"inventorySha256":"f"*64,
+                         "licenseComplianceVerified":False})
+    system={"status":"disposable-runner-system-install-and-remove-verified",
+        "scope":"user-app-copy" if target.startswith("macos-") else "native-package-install",
+        "sourceCommit":COMMIT,"target":target,"assetSha256":candidate["candidate"]["sha256"],
+        "noticeInventorySha256":"f"*64,
+        "normalLaunch":{"scope":"system-installed-normal-executable",
+            "systemInstallationPerformed":False,**{k:True for k in exporter.NORMAL_FLAGS},**flags,
+            "nativeSha256":"e"*64,"nativeBytes":123,"nativeProductBuild":copy.deepcopy(product)},
+        "systemInstallationPerformed":True,"signatureStatus":"not-verified",
+        "uninstallScope":"native-package-removed-installer-may-retain-preference" if target=="windows-x64" else "owned-package-or-app-removed",
+        "licenseComplianceVerified":False,"gatekeeperOrSmartScreenVerified":False,
+        "publication":"disabled"}
+    return candidate,system
+
+
+class ProductReleaseProofTests(unittest.TestCase):
+    def test_trusted_context_is_independent_of_receipt_and_requires_exact_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);overlay=root/exporter.OVERLAY;overlay.parent.mkdir(parents=True)
+            overlay.write_text(json.dumps(exporter.EXPECTED_OVERLAY),encoding="utf-8")
+            env={"CI":"true","GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
+                 "GITHUB_REPOSITORY":"ojbkxc/Pixh","GITHUB_SHA":COMMIT,
+                 "GITHUB_RUN_ID":"123","GITHUB_RUN_ATTEMPT":"1"}
+            responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b""]
+            with patch.object(exporter.os,"environ",env),patch.object(exporter,"command",side_effect=responses):
+                actual=exporter.trusted_product_context(root)
+                self.assertEqual(actual,{**PRODUCT_CONTEXT,
+                    "overlaySha256":hashlib.sha256(overlay.read_bytes()).hexdigest()})
+            for changed in ({"RUNNER_ENVIRONMENT":"self-hosted"},{"GITHUB_SHA":"b"*40},
+                            {"GITHUB_RUN_ATTEMPT":"0"},{"GITHUB_REPOSITORY":"other/project"}):
+                with patch.object(exporter.os,"environ",{**env,**changed}), \
+                     patch.object(exporter,"command",side_effect=responses):
+                    with self.assertRaises(ValueError):exporter.trusted_product_context(root)
+
+    def test_all_target_product_and_installed_proof_binding(self):
+        identity=exporter.load_identity()
+        for target in identity["targets"]:
+            candidate,system=product_receipts(target,b"synthetic payload")
+            self.assertEqual(exporter.validate_product_installed(identity,candidate,system,target,PRODUCT_CONTEXT),
+                             (candidate["candidate"]["asset"],candidate["candidate"]["bytes"],candidate["candidate"]["sha256"]))
+
+    def test_negative_build_source_native_and_install_mismatches(self):
+        identity=exporter.load_identity()
+        target="windows-x64"
+        candidate,system=product_receipts(target,b"synthetic payload")
+        cases=[
+            (("candidate","sourceCommit"),"b"*40),
+            (("nativeProductBuild","sourceCommit"),"b"*40),
+            (("nativeProductBuild","sourceTree"),"a"*40),
+            (("nativeProductBuild","runId"),"124"),
+            (("nativeProductBuild","runAttempt"),"2"),
+            (("nativeProductBuild","target"),"linux-x64"),
+            (("nativeProductBuild","features"),"tauri/custom-protocol"),
+            (("nativeProductBuild","overlaySha256"),"a"*64),
+            (("nativeProductBuild","nativeSha256"),"a"*64),
+            (("nativeSha256",),"a"*64),
+            (("sourceTree",),"a"*40),
+            (("nativeProductBuild","nativeBytes"),True),
+            (("nativeProductBuild","baselineNativeSha256"),"e"*64),
+            (("productStartupNoMigration",),False),
+            (("productStartupNoProviderMetadata",),False),
+            (("runAttempt",),"2"),
+            (("signatureStatus",),"verified"),
+            (("publication",),"enabled"),
+        ]
+        def changed(obj,path,value):
+            obj=copy.deepcopy(obj)
+            target=obj
+            for key in path[:-1]:target=target[key]
+            target[path[-1]]=value
+            return obj
+        for path,value in cases:
+            with self.subTest(candidate=path),self.assertRaises(ValueError):
+                exporter.validate_product_installed(identity,changed(candidate,path,value),system,target,PRODUCT_CONTEXT)
+        for path,value in [
+            (("assetSha256",),"a"*64),
+            (("sourceCommit",),"b"*40),
+            (("target",),"linux-x64"),
+            (("noticeInventorySha256",),"a"*64),
+            (("systemInstallationPerformed",),False),
+            (("uninstallScope",),"anything"),
+            (("signatureStatus",),"verified"),
+            (("licenseComplianceVerified",),True),
+            (("publication",),"enabled"),
+            (("normalLaunch","productStartupNoMigration"),False),
+            (("normalLaunch","productStartupNoProviderMetadata"),False),
+            (("normalLaunch","nativeSha256"),"a"*64),
+            (("normalLaunch","nativeBytes"),124),
+            (("normalLaunch","nativeProductBuild","runAttempt"),"2"),
+        ]:
+            with self.subTest(system=path),self.assertRaises(ValueError):
+                exporter.validate_product_installed(identity,candidate,changed(system,path,value),target,PRODUCT_CONTEXT)
+        for key in ("productStartupNoMigration","nativeProductBuild"):
+            bad=copy.deepcopy(system);del bad["normalLaunch"][key]
+            with self.assertRaises(ValueError):
+                exporter.validate_product_installed(identity,candidate,bad,target,PRODUCT_CONTEXT)
+
+    def test_stage_finalize_strict_pair_and_no_legacy_fallthrough(self):
+        target="windows-x64";payload=b"synthetic fixture payload"
+        candidate,system=product_receipts(target,payload)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);target_dir=root/"target";bundle=target_dir/"release/bundle/nsis";bundle.mkdir(parents=True)
+            (bundle/"fixture.exe").write_bytes(payload)
+            log=root/"receipt.log"
+            def write(*records):log.write_text("\n".join(json.dumps(r) for r in records)+"\n")
+            unavailable={"status":"same-job-private-install-pair-unavailable","stagingAuthorized":False}
+            for i,records in enumerate(((candidate,), (candidate,unavailable),
+                                        (candidate,system,system),(candidate,candidate,system))):
+                write(*records)
+                with self.assertRaises(ValueError):
+                    exporter.stage_asset(target,log,root/f"a{i}",root/f"r{i}",target_dir=target_dir,
+                                         product_context=PRODUCT_CONTEXT)
+                self.assertFalse((root/f"a{i}").exists())
+            write(candidate,system,unavailable)
+            with self.assertRaisesRegex(ValueError,"release-product-proof-required"):
+                exporter.stage_asset(target,log,root/"legacy",root/"legacy-r",target_dir=target_dir)
+            assets=root/"assets";receipts=root/"receipts"
+            exporter.stage_asset(target,log,assets,receipts,target_dir=target_dir,product_context=PRODUCT_CONTEXT)
+            staged_path=receipts/f"{target}.receipt.json"
+            staged=json.loads(staged_path.read_text())
+            self.assertEqual(staged,{"scope":exporter.PRODUCT_RECEIPT_SCOPE,
+                             "candidateReceipt":candidate,"systemReceipt":system})
+            result=exporter.finalize_release("v1.0.1",COMMIT,assets,receipts,root/"final",
+                                             product_context=PRODUCT_CONTEXT)
+            self.assertEqual(result["newAssets"],[candidate["candidate"]["asset"]])
+            self.assertIn("本次新增资产通过隔离 GitHub",Path(result["notesPath"]).read_text())
+            with self.assertRaises(ValueError):
+                exporter.finalize_release("v1.0.1",COMMIT,assets,receipts,root/"legacy-final")
+            for i,change in enumerate(("missing-system","wrong-native","wrong-run")):
+                altered=copy.deepcopy(staged)
+                if change=="missing-system":del altered["systemReceipt"]
+                elif change=="wrong-native":altered["systemReceipt"]["normalLaunch"]["nativeSha256"]="a"*64
+                else:altered["candidateReceipt"]["nativeProductBuild"]["runId"]="124"
+                staged_path.write_text(json.dumps(altered))
+                with self.assertRaises(ValueError):
+                    exporter.finalize_release("v1.0.1",COMMIT,assets,receipts,root/f"bad{i}",
+                                             product_context=PRODUCT_CONTEXT)
+                self.assertFalse((root/f"bad{i}").exists())
 
 
 class UnsignedReleaseExporterTests(unittest.TestCase):

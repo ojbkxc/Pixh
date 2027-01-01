@@ -144,7 +144,8 @@ def require_product_proof(proof, product_runtime):
 def installed_proof(native, resource_root, platform, work, identity, expected, plan, *, product_runtime=False):
     require(type(product_runtime) is bool,"system-install-product-proof")
     ordinary(native,stat.S_ISREG)
-    require(file_digest(native)==expected,"installed-native-byte-mismatch")
+    observed_native=file_digest(native)
+    require(observed_native==expected,"installed-native-byte-mismatch")
     assert_arch(native,platform)
     notices=verify_notice_readback(resource_root,plan,POLICY[platform][0].lower())
     proof=verify_normal_launch(native,platform,work,identity,expected,installed=True,
@@ -152,6 +153,12 @@ def installed_proof(native, resource_root, platform, work, identity, expected, p
     require(proof.get("normalExitVerified") is True and proof.get("profileRemoved") is True,
             "installed-normal-launch-incomplete")
     require_product_proof(proof,product_runtime)
+    if product_runtime:
+        # Bind the bytes independently observed at the installed path, not
+        # a digest copied from the candidate or an optional feature marker.
+        after=file_digest(native)
+        require(after==observed_native,"installed-native-byte-changed")
+        proof={**proof,"nativeBytes":after[0],"nativeSha256":after[1]}
     return notices,proof
 
 def install_deb(candidate, platform, work, identity, expected, plan, *, product_runtime=False):
@@ -339,6 +346,10 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
     require(file_digest(candidate)==(record["bytes"],record["sha256"]),"install-candidate-changed")
     notices,launch=result
     require_product_proof(launch,product_runtime)
+    if product_runtime:
+        require(type(launch.get("nativeBytes")) is int and
+                (launch.get("nativeBytes"),launch.get("nativeSha256"))==expected,
+                "system-install-product-native-binding")
     return {"status":"disposable-runner-system-install-and-remove-verified",
             "scope":"user-app-copy" if platform.startswith("macos-") else "native-package-install",
             "sourceCommit":record["sourceCommit"],"target":platform,"assetSha256":record["sha256"],

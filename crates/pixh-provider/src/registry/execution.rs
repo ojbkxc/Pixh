@@ -5,7 +5,7 @@
 //! separate: this module cannot reconstruct durable transcript state.
 use super::{Approval, ModelId, Operation, ProfileVersion, ProviderRegistry, RegistryError};
 use crate::{
-    Event,
+    Event, FinishReason,
     profile::ProfileError,
     transport::{Cancellation, Delivery, Failure, Transport, request_bytes},
 };
@@ -20,6 +20,10 @@ pub enum ReplyError {
     UnexpectedChoice,
     UnexpectedRole,
     UnsupportedContent,
+    Refused,
+    Filtered,
+    Incomplete,
+    UnsupportedFinish,
     InvalidText,
     BodyTooLarge,
     InvalidFinish,
@@ -254,6 +258,8 @@ struct Collector {
     body: String,
     finished: bool,
     done: bool,
+    refusal: bool,
+    non_success: Option<ReplyError>,
 }
 impl Collector {
     fn accept(&mut self, event: Event) -> Result<(), ReplyError> {
@@ -275,11 +281,13 @@ impl Collector {
                 {
                     return Err(ReplyError::UnexpectedRole);
                 }
-                // This first durable adapter is assistant-text only. Never
-                // silently discard an unsupported response or execute tools.
-                if delta.refusal.is_some() || delta.reasoning.is_some() || !delta.tools.is_empty() {
+                // Known reasoning metadata is shape-checked and discarded by
+                // the decoder. A structured refusal is not an assistant reply.
+                // Preserve validation through the real finish, Done and EOF.
+                if !delta.tools.is_empty() {
                     return Err(ReplyError::UnsupportedContent);
                 }
+                self.refusal |= delta.refusal;
                 if let Some(text) = delta.content {
                     if text.contains('\0') {
                         return Err(ReplyError::InvalidText);
@@ -294,9 +302,19 @@ impl Collector {
                 if index != 0 {
                     return Err(ReplyError::UnexpectedChoice);
                 }
-                if self.finished || reason != "stop" {
+                if self.finished {
                     return Err(ReplyError::InvalidFinish);
                 }
+                self.non_success = match reason {
+                    FinishReason::Stop if self.refusal => Some(ReplyError::Refused),
+                    FinishReason::Stop => None,
+                    FinishReason::Length => Some(ReplyError::Incomplete),
+                    FinishReason::ContentFilter => Some(ReplyError::Filtered),
+                    FinishReason::ToolCalls | FinishReason::FunctionCall => {
+                        Some(ReplyError::UnsupportedContent)
+                    }
+                    FinishReason::Other => Some(ReplyError::UnsupportedFinish),
+                };
                 self.finished = true;
             }
             Event::Usage(_) => {
@@ -307,7 +325,7 @@ impl Collector {
                 if !self.finished {
                     return Err(ReplyError::InvalidTerminal);
                 }
-                if self.body.trim().is_empty() {
+                if self.non_success.is_none() && self.body.trim().is_empty() {
                     return Err(ReplyError::InvalidText);
                 }
                 self.done = true;
@@ -318,6 +336,9 @@ impl Collector {
     fn complete(self) -> Result<String, ReplyError> {
         if !self.finished || !self.done {
             return Err(ReplyError::InvalidTerminal);
+        }
+        if let Some(error) = self.non_success {
+            return Err(error);
         }
         Ok(self.body)
     }
@@ -736,8 +757,8 @@ mod tests {
             index,
             role: Some("assistant".into()),
             content: Some(text.into()),
-            refusal: None,
-            reasoning: None,
+            refusal: false,
+            reasoning: false,
             tools: Vec::new(),
         })
     }
@@ -775,36 +796,18 @@ mod tests {
             Err(ReplyError::UnexpectedRole)
         );
         assert_eq!(c.accept(delta(0, "nul\0")), Err(ReplyError::InvalidText));
-        let Event::Delta(mut refusal) = delta(0, "ignored") else {
+        let Event::Delta(mut reasoning) = delta(0, "") else {
             unreachable!()
         };
-        refusal.refusal = Some("refused".into());
-        assert_eq!(
-            c.accept(Event::Delta(refusal)),
-            Err(ReplyError::UnsupportedContent)
-        );
-        let Event::Delta(mut reasoning) = delta(0, "ignored") else {
-            unreachable!()
-        };
-        reasoning.reasoning = Some("unsupported".into());
-        assert_eq!(
-            c.accept(Event::Delta(reasoning)),
-            Err(ReplyError::UnsupportedContent)
-        );
+        reasoning.reasoning = true;
+        c.accept(Event::Delta(reasoning)).unwrap();
         c.accept(delta(0, &"x".repeat(MAX_ASSISTANT_BODY_BYTES)))
             .unwrap();
         assert_eq!(c.accept(delta(0, "x")), Err(ReplyError::BodyTooLarge));
-        assert_eq!(
-            c.accept(Event::Finish {
-                index: 0,
-                reason: "length".into()
-            }),
-            Err(ReplyError::InvalidFinish)
-        );
         assert_eq!(c.accept(Event::Done), Err(ReplyError::InvalidTerminal));
         c.accept(Event::Finish {
             index: 0,
-            reason: "stop".into(),
+            reason: FinishReason::Stop,
         })
         .unwrap();
         c.accept(Event::Done).unwrap();
@@ -814,7 +817,7 @@ mod tests {
         blank
             .accept(Event::Finish {
                 index: 0,
-                reason: "stop".into(),
+                reason: FinishReason::Stop,
             })
             .unwrap();
         assert_eq!(blank.accept(Event::Done), Err(ReplyError::InvalidText));
@@ -827,8 +830,10 @@ mod tests {
     #[tokio::test]
     async fn actual_loopback_terminal_evidence_binds_exact_context_and_request() {
         let body = concat!(
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"synthetic hidden\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \",\"reasoning_content\":null,\"refusal\":\"\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"世界\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
             "data: [DONE]\n\n"
         );
         let (endpoint, task) = serve(move |mut socket| {
@@ -876,7 +881,47 @@ mod tests {
             ),
             (
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
-                Some(ReplyError::InvalidFinish),
+                Some(ReplyError::Incomplete),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"synthetic refusal\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                Some(ReplyError::Refused),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+                Some(ReplyError::Filtered),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                Some(ReplyError::UnsupportedContent),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"unknown-private-metadata\"}]}\n\ndata: [DONE]\n\n",
+                Some(ReplyError::UnsupportedFinish),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"synthetic hidden\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                Some(ReplyError::InvalidText),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"synthetic\"}}]}}]}\n\n",
+                Some(ReplyError::UnsupportedContent),
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{}},\"finish_reason\":\"function_call\"}]}\n\ndata: [DONE]\n\n",
+                None,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"audio\":{}}}]}\n\n",
+                None,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"synthetic\"},\"finish_reason\":\"stop\"}]}\n\n",
+                None,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\ntrailing",
+                None,
             ),
         ] {
             let (endpoint, task) = serve(move |mut socket| {

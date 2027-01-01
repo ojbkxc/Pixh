@@ -7,7 +7,9 @@ Never signs, uploads, or overwrites an existing installer asset. Candidate
 metadata is not approval to publish or evidence of OS system installation.
 """
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -19,13 +21,19 @@ RELEASE_DIR = Path(__file__).resolve().parent
 if str(RELEASE_DIR) not in sys.path:
     sys.path.insert(0, str(RELEASE_DIR))
 
-from private_candidate import ROOT, file_digest, require  # noqa: E402
-from target_policy import POLICY, RUNNERS, ARTIFACT_EXTENSIONS  # noqa: E402
+from private_candidate import ROOT, LIMIT, command, file_digest, require  # noqa: E402
+from target_policy import POLICY, RUNNERS, ARTIFACT_EXTENSIONS
+from repo_identity import same_repository
+from private_product_build import FEATURES, OVERLAY, EXPECTED_OVERLAY, build_record
+from staging_install_preflight import SYSTEM_FIELDS  # noqa: E402
 
 SEMVER_PATTERN = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
 TAG_PATTERN = re.compile(r"^v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
 COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+PRODUCT_RECEIPT_SCOPE = "same-workflow-product-installed-receipts-not-attestation"
+PRODUCT_FLAGS = ("productStartupNoMigration", "productStartupNoProviderMetadata")
+POSITIVE_PATTERN = re.compile(r"^[1-9][0-9]*$")
 NORMAL_FLAGS = (
     "normalBinaryExecution",
     "normalWindowObserved",
@@ -123,9 +131,12 @@ def build_matrix(selection, root=ROOT):
     return rows
 
 
-def extract_candidate_receipt(receipt_path):
+def extract_receipt_records(receipt_path, statuses):
+    # Select exactly one of each requested record from the same completed
+    # candidate invocation. Private job-lookup/unavailable messages are not
+    # authenticated install evidence and cannot satisfy either status.
     raw = Path(receipt_path).read_text(encoding="utf-8")
-    matches = []
+    matches = {status: [] for status in statuses}
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped.startswith("{"):
@@ -134,10 +145,23 @@ def extract_candidate_receipt(receipt_path):
             obj = json.loads(stripped)
         except ValueError:
             continue
-        if isinstance(obj, dict) and obj.get("status") == "verified-unsigned-candidate-byte-inspection":
-            matches.append(obj)
-    require(len(matches) == 1, "release-candidate-receipt-missing-or-ambiguous")
-    return matches[0]
+        if isinstance(obj, dict) and isinstance(obj.get("status"), str) and obj["status"] in matches:
+            matches[obj["status"]].append(obj)
+    require(len(matches[statuses[0]]) == 1, "release-candidate-receipt-missing-or-ambiguous")
+    if len(statuses) > 1:
+        require(len(matches[statuses[1]]) == 1, "release-system-receipt-missing-or-ambiguous")
+    return tuple(matches[status][0] for status in statuses)
+
+
+def extract_candidate_receipt(receipt_path):
+    return extract_receipt_records(receipt_path,
+        ("verified-unsigned-candidate-byte-inspection",))[0]
+
+
+def extract_product_receipts(receipt_path):
+    return extract_receipt_records(receipt_path,
+        ("verified-unsigned-candidate-byte-inspection",
+         "disposable-runner-system-install-and-remove-verified"))
 
 
 def validate_receipt(identity, receipt, platform, expected_commit=None):
@@ -182,6 +206,112 @@ def validate_receipt(identity, receipt, platform, expected_commit=None):
     return expected_asset, size, sha256
 
 
+def trusted_product_context(root=ROOT):
+    """Facts from this trusted release workflow checkout, not receipt JSON."""
+    require(os.environ.get("CI") == "true"
+            and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and same_repository(os.environ.get("GITHUB_REPOSITORY")),
+            "release-product-hosted-context")
+    source = os.environ.get("GITHUB_SHA", "")
+    run_id, attempt = (os.environ.get(key, "") for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+    tree = command("git", "rev-parse", "HEAD^{tree}", cwd=root).decode().strip()
+    require(COMMIT_PATTERN.fullmatch(source) and COMMIT_PATTERN.fullmatch(tree)
+            and command("git", "rev-parse", "HEAD", cwd=root).decode().strip() == source
+            and not command("git", "status", "--porcelain", "--untracked-files=no", cwd=root)
+            and POSITIVE_PATTERN.fullmatch(run_id) and POSITIVE_PATTERN.fullmatch(attempt),
+            "release-product-source-context")
+    overlay = Path(root) / OVERLAY
+    size, sha = file_digest(overlay)
+    require(size <= 4096, "release-product-overlay-size")
+    raw = overlay.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == sha and json.loads(raw) == EXPECTED_OVERLAY,
+            "release-product-overlay")
+    return {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
+            "runAttempt": attempt, "overlaySha256": sha}
+
+
+def validate_product_installed(identity, receipt, system, platform, context):
+    """Validate same-invocation receipt consistency against workflow facts.
+    Neither this JSON pair nor a missing private job lookup is authentication,
+    signature verification, legal compliance, or publication authorization.
+    """
+    require(type(receipt) is dict and type(system) is dict
+            and type(context) is dict and set(context) == {
+                "sourceCommit","sourceTree","runId","runAttempt","overlaySha256"}
+            and all(isinstance(value,str) for value in context.values())
+            and COMMIT_PATTERN.fullmatch(context["sourceCommit"])
+            and COMMIT_PATTERN.fullmatch(context["sourceTree"])
+            and POSITIVE_PATTERN.fullmatch(context["runId"])
+            and POSITIVE_PATTERN.fullmatch(context["runAttempt"])
+            and SHA256_PATTERN.fullmatch(context["overlaySha256"]),
+            "release-product-context")
+    expected_asset, expected_bytes, expected_sha = validate_receipt(
+        identity, receipt, platform, expected_commit=context["sourceCommit"])
+    require(receipt.get("scope") == "private-extracted-normal-executable"
+            and receipt.get("actualSystemInstallation") is False
+            and receipt.get("systemInstallationPerformed") is False
+            and receipt.get("functionalSmokeScope") == "separate-feature-workflow-gate"
+            and all(receipt.get(k) is True for k in PRODUCT_FLAGS)
+            and all(receipt.get(k) == context[k] for k in ("sourceTree","runId","runAttempt")),
+            "release-product-extracted-proof")
+    native = receipt.get("nativeProductBuild")
+    require(type(native) is dict and type(native.get("schemaVersion")) is int
+            and type(native.get("nativeBytes")) is int
+            and 0 < native["nativeBytes"] <= LIMIT
+            and isinstance(receipt.get("nativeSha256"), str)
+            and SHA256_PATTERN.fullmatch(receipt["nativeSha256"]),
+            "release-product-build-shape")
+    job_context = {k: context[k] for k in ("sourceCommit","sourceTree","runId","runAttempt")}
+    job_context["target"] = platform
+    expected_build = build_record(job_context, context["overlaySha256"],
+                                  native.get("baselineNativeSha256"),
+                                  (native["nativeBytes"], receipt["nativeSha256"]))
+    require(native == expected_build and native["features"] == FEATURES,
+            "release-product-build-binding")
+    notice = receipt["noticeResources"]
+    inventory = notice.get("inventorySha256")
+    require(isinstance(inventory,str) and SHA256_PATTERN.fullmatch(inventory)
+            and notice.get("licenseComplianceVerified") is False,
+            "release-product-notice-binding")
+    require(type(system) is dict and set(system) == SYSTEM_FIELDS
+            and system.get("status") == "disposable-runner-system-install-and-remove-verified"
+            and system.get("sourceCommit") == context["sourceCommit"]
+            and system.get("target") == platform
+            and system.get("assetSha256") == expected_sha
+            and system.get("noticeInventorySha256") == inventory,
+            "release-product-system-binding")
+    install_scope = "user-app-copy" if platform.startswith("macos-") else "native-package-install"
+    uninstall_scope = ("native-package-removed-installer-may-retain-preference"
+                       if platform == "windows-x64" else "owned-package-or-app-removed")
+    require(system.get("scope") == install_scope
+            and system.get("uninstallScope") == uninstall_scope
+            and system.get("systemInstallationPerformed") is True
+            and system.get("signatureStatus") == "not-verified"
+            and system.get("licenseComplianceVerified") is False
+            and system.get("gatekeeperOrSmartScreenVerified") is False
+            and system.get("publication") == "disabled",
+            "release-product-system-policy")
+    normal = system.get("normalLaunch")
+    require(type(normal) is dict
+            and normal.get("scope") == "system-installed-normal-executable"
+            and normal.get("systemInstallationPerformed") is False
+            and all(normal.get(k) is True for k in NORMAL_FLAGS + PRODUCT_FLAGS)
+            and type(normal.get("nativeBytes")) is int
+            and normal["nativeBytes"] == native["nativeBytes"]
+            and normal.get("nativeSha256") == native["nativeSha256"]
+            and normal.get("nativeProductBuild") == expected_build,
+            "release-product-installed-proof")
+    return expected_asset, expected_bytes, expected_sha
+
+
+def require_legacy_receipt(receipt):
+    # Future product receipts cannot accidentally fall through the legacy
+    # candidate-only exporter if a workflow forgets its strict option.
+    require(not any(k in receipt for k in ("nativeProductBuild",*PRODUCT_FLAGS)),
+            "release-product-proof-required")
+
+
 def default_target_dir(root=ROOT):
     out = subprocess.run(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
@@ -193,12 +323,22 @@ def default_target_dir(root=ROOT):
     return Path(json.loads(out)["target_directory"])
 
 
-def stage_asset(platform, receipt_path, out_dir, receipt_out, target_dir=None, root=ROOT):
+def stage_asset(platform, receipt_path, out_dir, receipt_out, target_dir=None, root=ROOT,
+                *, product_context=None):
     identity = load_identity(root)
-    expected_asset, expected_bytes, expected_sha = validate_receipt(
-        identity, extract_candidate_receipt(receipt_path), platform
-    )
-    receipt = extract_candidate_receipt(receipt_path)
+    if product_context is None:
+        receipt = extract_candidate_receipt(receipt_path)
+        require_legacy_receipt(receipt)
+        expected_asset, expected_bytes, expected_sha = validate_receipt(identity, receipt, platform)
+        staged_receipt = receipt
+    else:
+        receipt, system = extract_product_receipts(receipt_path)
+        expected_asset, expected_bytes, expected_sha = validate_product_installed(
+            identity, receipt, system, platform, product_context)
+        # Preserve both original logical receipts; this wrapper is not an
+        # authenticated private job pair or authorization to publish.
+        staged_receipt = {"scope":PRODUCT_RECEIPT_SCOPE,
+                          "candidateReceipt":receipt,"systemReceipt":system}
     _, _, _, bundle = POLICY[platform]
     extension = identity["artifactExtensions"][platform]
     if target_dir is None:
@@ -225,7 +365,7 @@ def stage_asset(platform, receipt_path, out_dir, receipt_out, target_dir=None, r
     receipt_dest = receipt_out / f"{platform}.receipt.json"
     require(not receipt_dest.exists() and not receipt_dest.is_symlink(), "release-staged-receipt-exists")
     receipt_dest.write_text(
-        json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n",
+        json.dumps(staged_receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -254,7 +394,7 @@ def parse_existing_sums(path, identity):
     return sums
 
 
-def render_release_notes(identity, tag, commit, all_sums):
+def render_release_notes(identity, tag, commit, all_sums, *, product_installed=False):
     allowed = {canonical_asset_name(identity, t): t for t in identity["targets"]}
     present_targets = {allowed[name] for name in all_sums if name in allowed}
     missing_targets = [t for t in identity["targets"] if t not in present_targets]
@@ -265,7 +405,9 @@ def render_release_notes(identity, tag, commit, all_sums):
         f"- 源码提交：`{commit}`",
         "- 签名状态：**未签名构建** — 未经过独立 Authenticode、Apple 签名或公证验证。",
         "- 安装提示：Windows SmartScreen 或 macOS Gatekeeper 可能拒绝未签名的安装包。校验和仅用于验证下载文件一致性，不证明发布者身份或安全性，不应仅因校验和一致而绕过系统安全提示。",
-        "- 验收边界：此离线导出记录只核对候选文件，不代表已完成系统安装验收、签名或授权公开发布。",
+        ("- 验收边界：本次新增资产通过隔离 GitHub 托管运行器的同字节安装、普通启动、退出及清理验收；不代表真实用户设备、供应商请求、签名或授权公开发布。"
+         if product_installed else
+         "- 验收边界：此离线导出记录只核对候选文件，不代表已完成系统安装验收、签名或授权公开发布。"),
         "- 自动更新：未启用（后续如需更新签名，可通过免费 Tauri Updater Ed25519 密钥单独接入）。",
         "",
         "## 安装包与校验和",
@@ -316,10 +458,14 @@ def finalize_release(
     existing_sums=None,
     existing_assets_json=None,
     root=ROOT,
+    *,
+    product_context=None,
 ):
     info = check_tag(tag, root)
     identity = load_identity(root)
     require(isinstance(commit, str) and COMMIT_PATTERN.fullmatch(commit) is not None, "release-invalid-commit")
+    if product_context is not None:
+        require(product_context.get("sourceCommit") == commit, "release-product-finalize-source")
     assets_dir = Path(assets_dir)
     receipts_dir = Path(receipts_dir)
     out_dir = Path(out_dir)
@@ -337,9 +483,16 @@ def finalize_release(
         receipt_path = receipts_dir / f"{target}.receipt.json"
         require(receipt_path.is_file() and not receipt_path.is_symlink(), "release-receipt-missing")
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        expected_asset, expected_bytes, expected_sha = validate_receipt(
-            identity, receipt, target, expected_commit=commit
-        )
+        if product_context is None:
+            require_legacy_receipt(receipt)
+            expected_asset, expected_bytes, expected_sha = validate_receipt(
+                identity, receipt, target, expected_commit=commit)
+        else:
+            require(type(receipt) is dict and set(receipt) == {"scope","candidateReceipt","systemReceipt"}
+                    and receipt.get("scope") == PRODUCT_RECEIPT_SCOPE,
+                    "release-product-staged-pair")
+            expected_asset, expected_bytes, expected_sha = validate_product_installed(
+                identity, receipt["candidateReceipt"], receipt["systemReceipt"], target, product_context)
         require(entry.name == expected_asset, "release-asset-name-mismatch")
         require(file_digest(entry) == (expected_bytes, expected_sha), "release-asset-digest-mismatch")
         new_sums[entry.name] = expected_sha
@@ -364,7 +517,8 @@ def finalize_release(
     sums_path = out_dir / "SHA256SUMS.txt"
     notes_path = out_dir / "RELEASE_NOTES.md"
     sums_text = "".join(f"{merged[name]}  {name}\n" for name in sorted(merged))
-    notes_text = render_release_notes(identity, info["tag"], commit, merged)
+    notes_text = render_release_notes(identity, info["tag"], commit, merged,
+                                      product_installed=product_context is not None)
     sums_path.write_text(sums_text, encoding="utf-8", newline="\n")
     notes_path.write_text(notes_text, encoding="utf-8", newline="\n")
     return {
@@ -393,6 +547,7 @@ def main(argv=None):
     p_stage.add_argument("--out-dir", required=True)
     p_stage.add_argument("--receipt-out", required=True)
     p_stage.add_argument("--target-dir")
+    p_stage.add_argument("--require-product-installed", action="store_true")
 
     p_fin = sub.add_parser("finalize")
     p_fin.add_argument("--tag", required=True)
@@ -402,6 +557,7 @@ def main(argv=None):
     p_fin.add_argument("--out-dir", required=True)
     p_fin.add_argument("--existing-sums")
     p_fin.add_argument("--existing-assets-json")
+    p_fin.add_argument("--require-product-installed", action="store_true")
 
     args = parser.parse_args(argv)
     if args.cmd == "check-tag":
@@ -410,7 +566,8 @@ def main(argv=None):
         result = build_matrix(args.selection)
     elif args.cmd == "stage-asset":
         target_dir = Path(args.target_dir) if args.target_dir else None
-        result = stage_asset(args.platform, args.receipt, args.out_dir, args.receipt_out, target_dir)
+        result = stage_asset(args.platform, args.receipt, args.out_dir, args.receipt_out, target_dir,
+                             product_context=trusted_product_context() if args.require_product_installed else None)
     else:
         result = finalize_release(
             args.tag,
@@ -420,6 +577,7 @@ def main(argv=None):
             args.out_dir,
             existing_sums=args.existing_sums,
             existing_assets_json=args.existing_assets_json,
+            product_context=trusted_product_context() if args.require_product_installed else None,
         )
     print(json.dumps(result, separators=(",", ":")))
 

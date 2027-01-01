@@ -664,6 +664,29 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                     sleep.assert_called_once_with(0.2)
                 self.assertFalse(root.exists())
 
+    def test_windows_cleanup_preferences_uuid_unlink_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            parent=root/"EBWebView"/"Default"
+            parent.mkdir(parents=True)
+            leaf=parent/"Preferences4bb2d939-ac7d-4559-9c20-2e98926399c5.tmp"
+            leaf.write_bytes(b"temporary")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                if attempt.call_count==1:
+                    leaf.unlink()
+                    err=self.vanished(leaf)
+                    onerror(os.unlink,str(leaf),(type(err),err,None))
+                    self.fail("callback must trigger bounded retry")
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
     def test_windows_cleanup_uuid_temp_forbidden_siblings_and_non_temp_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"
@@ -676,6 +699,13 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 root/"foreign"/"Default"/"Cache"/(uuid+".tmp"),
                 root/"EBWebView"/(uuid+".tmp"),
                 root/"EBWebView"/"Default"/"arbitrary.tmp",
+                root/"EBWebView"/"Default"/"Preferences",
+                root/"EBWebView"/"Default"/"Preferences.tmp",
+                root/"EBWebView"/"Default"/("Preferences-"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("Other"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("Preferences"+uuid+".tmp-wal"),
+                root/"EBWebView"/"Default"/"Cache"/("Preferences"+uuid+".tmp"),
+                root/"EBWebView"/"Profile 1"/("Preferences"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/"Cache"/"arbitrary.tmp",
                 root/"EBWebView"/"Default"/"Cache"/(uuid+".sqlite"),
                 root/"EBWebView"/"Default"/"Network"/(uuid+".tmp-wal"),

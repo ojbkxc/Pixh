@@ -197,8 +197,16 @@ def _canonical_descendant(root, path, filename):
                and re.fullmatch(
                    r"sdch dictionaries[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
                    folded[-1]) is not None)
+    # WebView2 also atomically replaces Default/Preferences through this
+    # exact prefixed UUID temporary basename (hosted Windows WinError 2).
+    # The durable Preferences file, other prefixes and all other directories
+    # remain refused; only the existing absent-leaf identity checks can retry.
+    preferences_temp=(len(folded)==3 and folded[:2]==("ebwebview","default")
+                      and re.fullmatch(
+                          r"preferences[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+                          folded[-1]) is not None)
     snapshot=(folded==("ebwebview","default","cache","no_vary_search","snapshot-new.baf"))
-    return child if uuid_temp or sdch_temp or snapshot else None
+    return child if uuid_temp or sdch_temp or preferences_temp or snapshot else None
 
 
 def _existing_cleanup_parents(root, child, observed):

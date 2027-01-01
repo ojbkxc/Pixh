@@ -352,6 +352,14 @@ def main():
             from private_system_install import verify_system_install
             installed = verify_system_install(candidate, record, ident, platform, work, before,
                                               notice_plan, payload, normal, product_runtime=product is not None)
+            if product is not None:
+                # Same invocation: only after the installed path was actually
+                # hashed and its ordinary product startup proof passed.
+                launch = installed["normalLaunch"]
+                require(type(launch.get("nativeBytes")) is int and
+                        (launch.get("nativeBytes"),launch.get("nativeSha256"))==before,
+                        "product-installed-native-binding")
+                launch["nativeProductBuild"] = product
             print(json.dumps(installed, separators=(",", ":")))
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,

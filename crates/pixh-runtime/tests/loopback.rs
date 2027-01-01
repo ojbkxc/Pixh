@@ -540,6 +540,177 @@ async fn incomplete_actual_stream_never_creates_reply_or_retries() {
     actor.shutdown().unwrap();
 }
 
+// The provider may stream optional hidden reasoning/usage alongside ordinary
+// assistant text. Only the latter is admitted to the durable transcript.
+#[tokio::test]
+async fn reasoning_metadata_and_usage_preserve_multilingual_reply_once() {
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let listen = listener();
+    let (registry, p) = profile(&listen);
+    let transport = transport();
+    let expected = "你好，世界！ مرحبا 🌍\nこんにちは";
+    let chunks = [
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":null,
+            "reasoning_content":"private synthetic reasoning"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"reasoning":"another hidden fragment",
+            "content":"你好，世界！ "},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"مرحبا 🌍\nこんにちは",
+            "reasoning_content":null},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":13,
+            "total_tokens":20}}),
+    ];
+    let body = chunks
+        .iter()
+        .map(|chunk| format!("data: {chunk}\n\n"))
+        .collect::<String>()
+        + "data: [DONE]\n\n";
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        respond(&mut socket, &body);
+    });
+    let result = {
+        let owner = RuntimeOwner::new(&actor, &registry, &transport);
+        owner
+            .admit(approved(&actor, &registry, &p, user, 2))
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+    };
+    task.join().unwrap();
+    no_request(&listen);
+    assert_eq!(result.receipt.revision, 4);
+    assert_eq!(result.user_message, user);
+    actor.shutdown().unwrap();
+
+    let actor = CatalogActor::open(scratch.profile(), caps()).unwrap();
+    assert_eq!(actor.snapshot().unwrap().revision, 4);
+    let stored = actor
+        .read_model_for_user(scope(), user, 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.run.phase, RunPhase::Closed);
+    assert_eq!(stored.termination, None);
+    assert_eq!(
+        stored.run.result_id.unwrap().get(),
+        result.receipt.request_id.get()
+    );
+    let page = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: 4,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].text, "fixed user question");
+    assert_eq!(
+        page.entries[1].id,
+        result.receipt.request_id.get().to_string()
+    );
+    assert_eq!(page.entries[1].text, expected);
+    assert!(actor.read_model_context(scope(), user, 4).is_err());
+    no_request(&listen);
+    actor.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn refused_truncated_filtered_or_tool_reply_never_persists_partial_text() {
+    use pixh_provider::registry::execution::{ExecutionErrorKind, ReplyError};
+    let cases = [
+        (
+            json!({"index":0,"delta":{"refusal":"synthetic refusal"},"finish_reason":"stop"}),
+            ReplyError::Refused,
+        ),
+        (
+            json!({"index":0,"delta":{},"finish_reason":"length"}),
+            ReplyError::Incomplete,
+        ),
+        (
+            json!({"index":0,"delta":{},"finish_reason":"content_filter"}),
+            ReplyError::Filtered,
+        ),
+        (
+            json!({"index":0,"delta":{"tool_calls":[{"index":0,"id":"fixture-call",
+                "type":"function","function":{"name":"fixture","arguments":"{}"}}]},
+                "finish_reason":"tool_calls"}),
+            ReplyError::UnsupportedContent,
+        ),
+    ];
+    for (terminal, expected_error) in cases {
+        let scratch = Scratch::new();
+        let (actor, user) = initialize(&scratch);
+        let listen = listener();
+        let (registry, p) = profile(&listen);
+        let transport = transport();
+        let partial = json!({"choices":[{"index":0,"delta":{"role":"assistant",
+            "content":"synthetic partial, never a durable reply"},"finish_reason":null}]});
+        let body = format!(
+            "data: {partial}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[terminal]})
+        );
+        let task = serve_once(&listen, move |mut socket| {
+            assert_eq!(read_post(&mut socket), fixed_request());
+            respond(&mut socket, &body);
+        });
+        {
+            let owner = RuntimeOwner::new(&actor, &registry, &transport);
+            let result = owner
+                .admit(approved(&actor, &registry, &p, user, 2))
+                .unwrap()
+                .execute()
+                .await;
+            assert!(matches!(
+                result,
+                Err(RuntimeError::Ended {
+                    reason: ModelEndReason::RemoteOutcomeUnknown,
+                    receipt,
+                    provider: Some(error),
+                }) if receipt.revision == 4
+                    && error.delivery == Delivery::MayHaveReachedProvider
+                    && error.kind == ExecutionErrorKind::Reply(expected_error)
+            ));
+            task.join().unwrap();
+            no_request(&listen);
+            assert!(matches!(
+                owner.admit(approved(&actor, &registry, &p, user, 4)),
+                Err(RuntimeError::Store(_))
+            ));
+            no_request(&listen);
+        }
+        actor.shutdown().unwrap();
+
+        let actor = CatalogActor::open(scratch.profile(), caps()).unwrap();
+        assert_eq!(actor.snapshot().unwrap().revision, 4);
+        let stored = actor
+            .read_model_for_user(scope(), user, 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.run.phase, RunPhase::Closed);
+        assert_eq!(
+            stored.termination,
+            Some(ModelEndReason::RemoteOutcomeUnknown)
+        );
+        assert!(stored.run.result_id.is_none());
+        let page = actor
+            .read_transcript(TranscriptRead {
+                scope: scope(),
+                expected_revision: 4,
+                after_revision: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, user.get().to_string());
+        assert_eq!(page.entries[0].text, "fixed user question");
+        no_request(&listen);
+        actor.shutdown().unwrap();
+    }
+}
+
 #[cfg(feature = "native-worker")]
 fn worker_timeouts() -> Timeouts {
     Timeouts {
