@@ -26,6 +26,8 @@ class Server:
         self.blobs={};self.next=100;self.writes=[];self.events=[];self.fail=None
         self.digest_delay=0;self.uploaded=None;self.clock=0;self.public_delay=0;self.list_delay=0
         self.old_id=p.OLD_RELEASE_ID;self.expected_body=p.BODY
+        self.main_sha=self.ctx["sourceCommit"];self.main_sequence=[];self.compare_override=None
+        self.verify_job_override=None;self.compare_calls=[]
     def now(self):return self.clock
     def sleep(self,s):self.clock+=s
     def out(self,v,status=200):return Response(p.canonical(v),status)
@@ -50,8 +52,27 @@ class Server:
                 "head_sha":self.ctx["sourceCommit"],"name":p.WORKFLOW,"path":p.WORKFLOW_PATH,"status":"in_progress","conclusion":None,
                 "actor":{"login":"ojbkxc","id":p.OWNER_ID},"triggering_actor":{"login":"ojbkxc","id":p.OWNER_ID},
                 "repository":{"id":p.REPO_ID,"full_name":p.REPO},"head_repository":{"id":p.REPO_ID,"full_name":p.REPO}})
+        if rel=="/actions/runs/"+self.ctx["runId"]+"/attempts/1/jobs":
+            self.t.assertTrue(auth)
+            job={"id":1234,"name":p.INITIAL_VERIFY_JOB,"run_id":int(self.ctx["runId"]),
+                 "head_sha":self.ctx["sourceCommit"],"head_branch":"main","workflow_name":p.WORKFLOW,
+                 "status":"completed","conclusion":"success",
+                 "steps":[{"name":name,"number":i+1,"status":"completed","conclusion":"success"}
+                           for i,name in enumerate(p.INITIAL_VERIFY_STEPS)]}
+            if self.verify_job_override is not None:return self.out(self.verify_job_override(job))
+            return self.out({"total_count":1,"jobs":[job]})
         if rel=="/git/ref/heads/main":
-            return self.out({"ref":"refs/heads/main","object":{"type":"commit","sha":self.ctx["sourceCommit"]}})
+            sha=self.main_sequence.pop(0) if self.main_sequence else self.main_sha
+            return self.out({"ref":"refs/heads/main","object":{"type":"commit","sha":sha}})
+        if rel.startswith("/compare/"):
+            self.t.assertTrue(auth)
+            source,head=rel.removeprefix("/compare/").split("...")
+            self.compare_calls.append((source,head));self.t.assertFalse(u.query)
+            base={"base_commit":{"sha":source},"merge_base_commit":{"sha":source},
+                  "status":"ahead","behind_by":0,"ahead_by":1,"total_commits":1,
+                  "commits":[{"sha":head}]}
+            if self.compare_override is not None:base=self.compare_override(source,head,base)
+            return self.out(base)
         if rel=="/git/commits/"+self.ctx["sourceCommit"]:
             return self.out({"sha":self.ctx["sourceCommit"],"tree":{"sha":self.ctx["sourceTree"]},
                              "committer":{"date":"2027-01-01T00:00:00Z"}})
@@ -301,6 +322,94 @@ class PublisherTests(unittest.TestCase):
                 with self.subTest(value=value),self.assertRaisesRegex(p.Refused,"DRAFT_SCOPE"):
                     backend.json("/releases","POST",value)
             open_.assert_not_called()
+
+    def test_initial_main_exact_and_later_reviewed_snapshot_descendant(self):
+        for strict in (True,False):
+            server=Server(self);server.main_sha="e"*40;logs=[]
+            backend=p.LiveBackend("synthetic-token",self.ctx,progress=logs.append,
+                now=server.now,sleep=server.sleep,allow_descendant=not strict)
+            with patch.object(backend.opener,"open",side_effect=server.open):
+                if strict:
+                    with self.assertRaisesRegex(p.Refused,"MAIN_MOVED"):backend.verify_owner_run()
+                    self.assertEqual(server.compare_calls,[])
+                else:
+                    backend.verify_owner_run()
+                    backend.preflight(public_check=False)
+                    self.assertEqual(backend.last_main_head,server.main_sha)
+                    self.assertTrue(all(c==(self.ctx["sourceCommit"],server.main_sha) for c in server.compare_calls))
+                    self.assertTrue(any(x["category"]=="SOURCE_SNAPSHOT_PROVEN" for x in logs))
+            self.assertEqual(server.writes,[])
+
+    def test_snapshot_policy_requires_exact_successful_initial_verify_job(self):
+        for change in (
+            lambda job:{"total_count":1,"jobs":[dict(job,conclusion="failure")]},
+            lambda job:{"total_count":1,"jobs":[dict(job,head_sha="e"*40)]},
+            lambda job:{"total_count":1,"jobs":[dict(job,steps=job["steps"][:-1])]},
+            lambda job:{"total_count":2,"jobs":[job]},
+            lambda job:{"total_count":2,"jobs":[job,dict(job,id=1235)]},
+        ):
+            server=Server(self);server.main_sha="e"*40;server.verify_job_override=change
+            backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None,allow_descendant=True)
+            with patch.object(backend.opener,"open",side_effect=server.open):
+                with self.assertRaises(p.Refused):backend.verify_owner_run()
+            self.assertEqual(server.writes,[]);self.assertEqual(server.compare_calls,[])
+            self.assertFalse(backend.snapshot_approved)
+
+    def test_snapshot_compare_rejects_non_descendant_or_unbound_head(self):
+        for alteration in (
+            {"status":"diverged"},{"status":"behind"},{"behind_by":1},{"ahead_by":0},
+            {"merge_base_commit":{"sha":"f"*40}},{"base_commit":{"sha":"f"*40}},
+            {"commits":[{"sha":"f"*40}]},{"total_commits":2},
+            {"ahead_by":2,"total_commits":2,"commits":[{"sha":"e"*40},{"sha":"e"*40}]},
+        ):
+            with self.subTest(alteration=alteration):
+                server=Server(self);server.main_sha="e"*40
+                server.compare_override=lambda source,head,base:dict(base,**alteration)
+                backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None,allow_descendant=True)
+                with patch.object(backend.opener,"open",side_effect=server.open):
+                    with self.assertRaisesRegex(p.Refused,"MAIN_(NOT_DESCENDANT|ANCESTRY_COMMIT_LIST)"):
+                        backend.verify_owner_run()
+                self.assertEqual(server.writes,[])
+
+    def test_snapshot_unpaginated_compare_bounded_latest_commit_and_moved_ref(self):
+        server=Server(self);server.main_sha="e"*40
+        def limited(source,head,base):
+            return dict(base,ahead_by=251,total_commits=251,
+                        commits=[{"sha":f"{i+1:040x}"} for i in range(249)]+[{"sha":head}])
+        server.compare_override=limited
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None,allow_descendant=True)
+        with patch.object(backend.opener,"open",side_effect=server.open):
+            backend.verify_owner_run()
+        self.assertEqual(backend.last_main_head,server.main_sha)
+        self.assertEqual(server.writes,[])
+        server=Server(self);server.main_sha="e"*40;server.main_sequence=["e"*40,"f"*40]
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None,allow_descendant=True)
+        with patch.object(backend.opener,"open",side_effect=server.open):
+            with self.assertRaisesRegex(p.Refused,"MAIN_MOVED_DURING_CHECK"):backend.verify_owner_run()
+        self.assertEqual(server.writes,[])
+
+    def test_snapshot_detects_backward_main_movement_within_invocation(self):
+        server=Server(self);server.main_sha="e"*40
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None,allow_descendant=True)
+        with patch.object(backend.opener,"open",side_effect=server.open):
+            backend.verify_owner_run()
+            server.main_sha=self.ctx["sourceCommit"]
+            server.compare_override=lambda source,head,base:dict(base,status="behind",behind_by=1,ahead_by=0,total_commits=0,commits=[])
+            with self.assertRaisesRegex(p.Refused,"MAIN_NOT_DESCENDANT"):backend.verify_main()
+        self.assertEqual(server.writes,[])
+
+    def test_snapshot_advanced_main_final_publish_still_exact_reviewed_source(self):
+        server=Server(self);server.main_sha="e"*40;logs=[]
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=logs.append,now=server.now,
+                              sleep=server.sleep,allow_descendant=True)
+        with patch.object(backend.opener,"open",side_effect=server.open):
+            result=p.execute(backend,self.records,self.manifest_sha)
+        self.assertTrue(result["publicationVerified"])
+        self.assertEqual(result["sourceCommit"],self.ctx["sourceCommit"])
+        self.assertEqual(server.release["target_commitish"],self.ctx["sourceCommit"])
+        self.assertEqual(server.writes.count(("PATCH","/releases/333")),1)
+        self.assertTrue(all(c==(self.ctx["sourceCommit"],server.main_sha) for c in server.compare_calls))
+        self.assertNotIn("v1.0.1",repr(server.writes))
 
     def test_no_old_release_mutation_paths(self):
         backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)

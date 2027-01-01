@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from actions_ciphertext_intake import canonical, strict_json, NoRedirect
+from actions_ciphertext_intake import canonical, strict_json, NoRedirect, exact_list
 from sign_verified_candidate import read_small, digest, MAX_ASSET
 
 REPO="ojbkxc/Pixh"
@@ -28,6 +28,10 @@ VERSION="1.0.2"
 INTENT="publish-new-v1.0.2"
 WORKFLOW="Pixh protected new release"
 WORKFLOW_PATH=".github/workflows/new-release.yml"
+INITIAL_VERIFY_JOB="Verify absent new release and exact source"
+INITIAL_VERIFY_STEPS=("Evaluate owner-only new-release trigger and exact intent",
+                      "Verify exact new tag and release absence",
+                      "Validate identity, exact source tree, and four-platform build matrix")
 OLD_RELEASE_ID=505612377
 API="https://api.github.com/repos/"+REPO
 UPLOAD="https://uploads.github.com/repos/"+REPO
@@ -154,6 +158,8 @@ def endpoint_category(method,u):
     if re.fullmatch(r"/git/tags/[0-9a-f]{40}",path):return "ANNOTATED_TAG"
     if re.fullmatch(r"/git/commits/[0-9a-f]{40}",path):return "SOURCE_COMMIT"
     if re.fullmatch(r"/actions/runs/[1-9][0-9]*",path):return "OWNER_RUN"
+    if re.fullmatch(r"/actions/runs/[1-9][0-9]*/attempts/1/jobs",path):return "INITIAL_VERIFY_JOBS"
+    if re.fullmatch(r"/compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}",path):return "MAIN_ANCESTRY_COMPARE"
     if path=="/releases/tags/"+TAG:return "NEW_RELEASE_BY_TAG"
     if path=="/releases":return "CREATE_DRAFT" if method=="POST" else "RELEASE_LIST"
     if re.fullmatch(r"/releases/assets/[1-9][0-9]*",path):return "ASSET_BY_ID"
@@ -176,12 +182,16 @@ def rate_indicators(headers):
 
 class LiveBackend:
     """Scoped GET and narrowly listed create/publish operations only."""
-    def __init__(self,token,context,progress=emit,now=time.monotonic,sleep=time.sleep,release_body=BODY):
+    def __init__(self,token,context,progress=emit,now=time.monotonic,sleep=time.sleep,release_body=BODY,
+                 allow_descendant=False):
         require(type(token) is str and 1<=len(token)<=4096 and all(33<=ord(c)<=126 for c in token),"TOKEN_SCOPE")
         self.token=token;self.context=context;self.progress=progress;self.now=now;self.sleep=sleep
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
         self.release_id=None;self.tag_object=None;self.last_write=None;self.sequence=0
         self.release_body=release_body;self.target_commitish=None
+        require(type(allow_descendant) is bool,"SNAPSHOT_POLICY")
+        self.allow_descendant=allow_descendant;self.snapshot_approved=False
+        self.last_main_head=None
 
     def log(self,category,**fields):
         self.progress({"category":category,**self.context,**fields})
@@ -260,15 +270,84 @@ class LiveBackend:
                 and r.get("private") is False and r.get("archived") is False
                 and r.get("owner",{}).get("id")==OWNER_ID and r["owner"].get("login")=="ojbkxc","REPOSITORY_IDENTITY")
 
+    def main_head(self):
+        ref=self.json("/git/ref/heads/main")
+        require(type(ref) is dict and ref.get("ref")=="refs/heads/main"
+                and ref.get("object",{}).get("type")=="commit"
+                and isinstance(ref["object"].get("sha"),str)
+                and OID.fullmatch(ref["object"]["sha"]),"MAIN_REF_IDENTITY")
+        return ref["object"]["sha"]
+
+    def verify_ancestry(self,source,head):
+        # Exact object IDs, never mutable branch names. GitHub's documented
+        # unpaginated Compare response limits commits to 250 but keeps its last
+        # commit as the latest of the entire comparison. Prove that exact head
+        # and merge base, not just a status string or an HTTP 200.
+        result=self.json("/compare/"+source+"..."+head)
+        require(type(result) is dict and result.get("base_commit",{}).get("sha")==source
+                and result.get("merge_base_commit",{}).get("sha")==source
+                and result.get("status")=="ahead" and type(result.get("behind_by")) is int
+                and result["behind_by"]==0 and type(result.get("ahead_by")) is int
+                and result["ahead_by"]>0 and type(result.get("total_commits")) is int
+                and result["total_commits"]==result["ahead_by"],"MAIN_NOT_DESCENDANT")
+        commits=result.get("commits")
+        require(type(commits) is list and len(commits)==min(250,result["total_commits"])
+                and all(type(c) is dict and isinstance(c.get("sha"),str)
+                        and OID.fullmatch(c["sha"]) for c in commits)
+                and len({c["sha"] for c in commits})==len(commits)
+                and source not in {c["sha"] for c in commits}
+                and commits[-1]["sha"]==head,"MAIN_ANCESTRY_COMMIT_LIST")
+
+    def verify_initial_snapshot_job(self):
+        # Later jobs may retain a reviewed immutable source only after the
+        # exact initial owner-only verification job succeeded in this attempt.
+        path="/actions/runs/"+self.context["runId"]+"/attempts/"+self.context["runAttempt"]+"/jobs?per_page=100"
+        try:rows=exact_list(self.json(path),"jobs")
+        except Refused:raise
+        except Exception:raise Refused("INITIAL_VERIFY_JOB_LIST") from None
+        matches=[job for job in rows if job.get("name")==INITIAL_VERIFY_JOB]
+        require(len(matches)==1,"INITIAL_VERIFY_JOB")
+        job=matches[0]
+        require(job.get("run_id")==int(self.context["runId"])
+                and job.get("head_sha")==self.context["sourceCommit"]
+                and job.get("head_branch")=="main" and job.get("workflow_name")==WORKFLOW
+                and job.get("status")=="completed" and job.get("conclusion")=="success",
+                "INITIAL_VERIFY_JOB")
+        steps=job.get("steps")
+        require(type(steps) is list and all(type(step) is dict and type(step.get("number")) is int
+                    and step["number"]>0 for step in steps)
+                and len({step["number"] for step in steps})==len(steps),"INITIAL_VERIFY_STEP_LIST")
+        numbers=[]
+        for name in INITIAL_VERIFY_STEPS:
+            match=[step for step in steps if step.get("name")==name]
+            require(len(match)==1 and match[0].get("status")=="completed"
+                    and match[0].get("conclusion")=="success","INITIAL_VERIFY_STEP")
+            numbers.append(match[0]["number"])
+        require(numbers==sorted(set(numbers)),"INITIAL_VERIFY_STEP_ORDER")
+        self.snapshot_approved=True
+
     def verify_main(self):
         self.verify_repo()
-        ref=self.json("/git/ref/heads/main")
-        require(ref.get("ref")=="refs/heads/main"
-                and ref.get("object",{}).get("type")=="commit"
-                and ref["object"].get("sha")==self.context["sourceCommit"],"MAIN_MOVED")
-        obj=self.json("/git/commits/"+self.context["sourceCommit"])
-        require(obj.get("sha")==self.context["sourceCommit"] and
-                obj.get("tree",{}).get("sha")==self.context["sourceTree"],"SOURCE_TREE")
+        source=self.context["sourceCommit"]
+        head=self.main_head()
+        if not self.allow_descendant:
+            require(head==source,"MAIN_MOVED")
+        else:
+            require(self.snapshot_approved,"INITIAL_VERIFY_JOB")
+            if head!=source:
+                self.verify_ancestry(source,head)
+            # Detect non-fast-forward branch movement between checks in this
+            # invocation too, even if both heads still contain the source.
+            if self.last_main_head not in (None,source,head):
+                self.verify_ancestry(self.last_main_head,head)
+        obj=self.json("/git/commits/"+source)
+        require(obj.get("sha")==source and obj.get("tree",{}).get("sha")==self.context["sourceTree"],
+                "SOURCE_TREE")
+        if self.allow_descendant:
+            require(self.main_head()==head,"MAIN_MOVED_DURING_CHECK")
+        if self.allow_descendant and head!=source and head!=self.last_main_head:
+            self.log("SOURCE_SNAPSHOT_PROVEN",currentMainCommit=head,ancestry="fast-forward-descendant")
+        self.last_main_head=head
         return obj
 
     def verify_owner_run(self):
@@ -283,6 +362,7 @@ class LiveBackend:
             require(run.get(k,{}).get("id")==OWNER_ID and run[k].get("login")=="ojbkxc","OWNER_ACTOR")
         for k in ("repository","head_repository"):
             require(run.get(k,{}).get("id")==REPO_ID and run[k].get("full_name")==REPO,"OWNER_REPOSITORY")
+        if self.allow_descendant:self.verify_initial_snapshot_job()
         self.verify_main()
 
     def new_tag(self,public=False,deadline=None):
@@ -561,7 +641,7 @@ def main():
                 {"PIXH_PUBLICATION_WRITE_TOKEN","GITHUB_TOKEN","PIXH_ACTIONS_READ_TOKEN","PIXH_PUBLISH_AGE_IDENTITY",
                  "PIXH_HANDOFF_AGE_IDENTITY"} for k in env),"PREFLIGHT_TOKEN_SCOPE")
             token=env.pop("GH_TOKEN","")
-            backend=LiveBackend(token,context)
+            backend=LiveBackend(token,context,allow_descendant=env["GITHUB_JOB"]!="verify")
             backend.verify_owner_run()
             # Read-only build/sign/proof workers do not spend a shared
             # anonymous IP quota repeatedly. Initial verify and final protected
@@ -595,11 +675,23 @@ def main():
         body=BODY+f"\nSource commit: `{ctx['sourceCommit']}`\n"
         body+=f"Source tree: `{ctx['sourceTree']}`\nBuild run: `{ctx['runId']}/{ctx['runAttempt']}`\n"
         body+=f"Public key fingerprint: `{verified['publicKeyFingerprint']}`\nSigned set SHA-256: `{args.signed_set_sha256}`\n"
-        result=execute(LiveBackend(token,ctx,release_body=body),records,args.signed_set_sha256)
+        result=execute(LiveBackend(token,ctx,release_body=body,allow_descendant=True),records,args.signed_set_sha256)
         print(canonical(result).decode("ascii").strip(),flush=True)
         return 0 if result["publicationVerified"] else 1
-    except Exception:
-        emit({"category":"NEW_RELEASE_PREPARATION_REFUSED","version":VERSION})
+    except Exception as error:
+        # Only fixed, local preflight refusal categories. No exception text,
+        # environment, response/body/header, path or URL from any other source.
+        allowed={"HOSTED_PREFLIGHT_SCOPE","HOSTED_PREFLIGHT_DISPATCH","PREFLIGHT_TOKEN_SCOPE",
+                 "TOKEN_SCOPE","SNAPSHOT_POLICY","OWNER_RUN","OWNER_ACTOR","OWNER_REPOSITORY",
+                 "INITIAL_VERIFY_JOB_LIST","INITIAL_VERIFY_JOB","INITIAL_VERIFY_STEP_LIST",
+                 "INITIAL_VERIFY_STEP","INITIAL_VERIFY_STEP_ORDER","REPOSITORY_IDENTITY",
+                 "MAIN_REF_IDENTITY","MAIN_MOVED","MAIN_NOT_DESCENDANT","MAIN_ANCESTRY_COMMIT_LIST",
+                 "MAIN_MOVED_DURING_CHECK","SOURCE_TREE","NEW_TAG_EXISTS","NEW_RELEASE_EXISTS",
+                 "RELEASE_LIST","RELEASE_LIST_BOUND","HTTP_REFUSED","NETWORK_REFUSED",
+                 "JSON_HTTP_STATUS","JSON_RESPONSE_SIZE","EXECUTION_CONTEXT","EXECUTION_DISPATCH",
+                 "PUBLISHER_CONTEXT"}
+        reason=str(error) if type(error) is Refused and str(error) in allowed else "UNCLASSIFIED_REFUSAL"
+        emit({"category":"NEW_RELEASE_PREPARATION_REFUSED","version":VERSION,"reason":reason})
         return 1
 
 
