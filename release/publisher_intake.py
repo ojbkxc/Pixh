@@ -104,6 +104,9 @@ def _verify_plaintext(root, manifest, envelope, context, trusted_handoffs,
     raw = read_small(manifest, MAX_INFO)
     require(hashlib.sha256(raw).hexdigest() == envelope["signedSetSha256"],
             "publisher-signed-set-hash")
+    parsed = strict_json(raw)
+    if version == "1.0.2":
+        require(raw == canonical(parsed), "publisher-signed-set-canonical")
     verified = verify_signed_intake(root=root, trusted_digests=trusted_handoffs,
         expected_source=context["sourceCommit"], signer_sha256=signer_sha256,
         public_key=public_key, key_fingerprint=key_fingerprint, verifier=verifier,
@@ -114,7 +117,7 @@ def _verify_plaintext(root, manifest, envelope, context, trusted_handoffs,
             and verified.get("osCodeSigningVerified") is False
             and verified.get("automaticUpdaterVerified") is False
             and verified.get("publicationAuthorized") is False
-            and strict_json(raw) == verified and read_small(manifest, MAX_INFO) == raw,
+            and parsed == verified and read_small(manifest, MAX_INFO) == raw,
             "publisher-final-plaintext-verification")
     return verified
 

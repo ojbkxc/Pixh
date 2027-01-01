@@ -155,7 +155,8 @@ def verify_new_notices(temp,source,verified):
     """
     from private_notice_resources import prepare_notice_resources
     with tempfile.TemporaryDirectory(prefix="pixh-publisher-notices-",dir=temp) as scratch:
-        plan=prepare_notice_resources(source,Path(scratch)/"resources","linux-x64")
+        # Verifier CLI uses the OS name, not a release target triple.
+        plan=prepare_notice_resources(source,Path(scratch)/"resources","linux")
         expected=(plan.inventory_sha256,len(plan.files),sum(row[0] for row in plan.files.values()))
         rows=verified.get("targets")
         require(type(rows) is list and len(rows)==4

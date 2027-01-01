@@ -211,7 +211,7 @@ class LiveBackend:
                     require(self.tag_object is not None and value=={"ref":"refs/tags/"+TAG,"sha":self.tag_object},"TAG_REF_SCOPE")
                 elif method=="POST" and u.path==f"/repos/{REPO}/releases":
                     require(value=={"tag_name":TAG,"target_commitish":self.context["sourceCommit"],"name":"Pixh "+TAG,
-                        "body":self.release_body,"draft":True,"prerelease":False,"make_latest":"true"},"DRAFT_SCOPE")
+                        "body":self.release_body,"draft":True,"prerelease":False,"make_latest":"false"},"DRAFT_SCOPE")
                 elif method=="PATCH" and self.release_id not in (None,OLD_RELEASE_ID) and u.path==f"/repos/{REPO}/releases/{self.release_id}":
                     require(value=={"draft":False,"make_latest":"true"},"PUBLISH_SCOPE")
                 else:raise Refused("WRITE_SCOPE")
@@ -359,7 +359,7 @@ class LiveBackend:
         self.mutation_ready();self.verify_tag();self.absent_release()
         self.log("BEFORE_CREATE_DRAFT")
         r=self.json("/releases","POST",{"tag_name":TAG,"target_commitish":self.context["sourceCommit"],
-            "name":"Pixh "+TAG,"body":self.release_body,"draft":True,"prerelease":False,"make_latest":"true"})
+            "name":"Pixh "+TAG,"body":self.release_body,"draft":True,"prerelease":False,"make_latest":"false"})
         require(type(r) is dict and type(r.get("id")) is int and r["id"]>0 and r["id"]!=OLD_RELEASE_ID
                 and r.get("tag_name")==TAG and r.get("draft") is True
                 and r.get("target_commitish") in (self.context["sourceCommit"],"main"),"NEW_DRAFT_RESPONSE")

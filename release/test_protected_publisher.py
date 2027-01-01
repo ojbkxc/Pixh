@@ -202,24 +202,28 @@ class PublisherTests(unittest.TestCase):
                 self.assertFalse((temp/"pixh-publisher-rollback").exists())
 
     def test_new_four_target_notice_receipts_match_exact_source_plan(self):
-        from types import SimpleNamespace
         import private_notice_resources as resources
+        source=Path(__file__).resolve().parent.parent
         with tempfile.TemporaryDirectory() as tmp:
             temp=Path(tmp).resolve()
-            notice_sha="7"*64
-            plan=SimpleNamespace(inventory_sha256=notice_sha,files={"LICENSE":(10,"8"*64),
-                "notice":(20,"9"*64)})
+            # Use the real tracked notice files/lock and actual verifier CLI.
+            # This catches platform argument drift, unlike a mocked plan.
+            stage=temp/"expected-source"
+            plan=resources.prepare_notice_resources(source,stage,"linux")
+            notice_result=resources.verify_notice_readback(stage,plan,"linux")
+            self.assertEqual(notice_result["inventorySha256"],plan.inventory_sha256)
+            self.assertTrue(notice_result["projectLicenseVerified"])
+            self.assertFalse(notice_result["licenseComplianceVerified"])
             targets=[]
             for target in actions.TARGETS:
                 directory=temp/"pixh-publisher-verified"/"targets"/target
                 directory.mkdir(parents=True)
                 asset_sha=hashlib.sha256(target.encode()).hexdigest()
-                candidate={"candidate":{"sha256":asset_sha},"noticeResources":{
-                    "scope":"actual-package-notice-resource-subset-not-linked-runtime-graph",
-                    "inventorySha256":notice_sha,"files":2,"bytes":30,
-                    "projectLicenseVerified":True,"licenseComplianceVerified":False}}
+                # Synthetic package receipts are bound to the exact real
+                # independently read back source notice inventory.
+                candidate={"candidate":{"sha256":asset_sha},"noticeResources":dict(notice_result)}
                 wrapper={"scope":"fixture","candidateReceipt":candidate,
-                         "systemReceipt":{"assetSha256":asset_sha,"noticeInventorySha256":notice_sha,
+                         "systemReceipt":{"assetSha256":asset_sha,"noticeInventorySha256":plan.inventory_sha256,
                                           "licenseComplianceVerified":False}}
                 path=directory/(target+".receipt.json")
                 raw=canonical(wrapper)
@@ -227,25 +231,27 @@ class PublisherTests(unittest.TestCase):
                 targets.append({"target":target,"assetSha256":asset_sha,
                                 "stageReceiptSha256":hashlib.sha256(raw).hexdigest()})
             verified={"targets":targets}
-            with patch.object(resources,"prepare_notice_resources",return_value=plan):
-                driver.verify_new_notices(temp,temp,verified)
-                row=targets[-1]
-                path=temp/"pixh-publisher-verified"/"targets"/row["target"]/(row["target"]+".receipt.json")
-                good=path.read_bytes()
-                tampered=gate.strict_json(good)
-                tampered["systemReceipt"]["noticeInventorySha256"]="0"*64
-                raw=canonical(tampered)
-                path.write_bytes(raw)
-                with self.assertRaises(ValueError):  # receipt digest changed
-                    driver.verify_new_notices(temp,temp,verified)
-                row["stageReceiptSha256"]=hashlib.sha256(raw).hexdigest()
-                with self.assertRaises(ValueError):  # even a re-bound receipt differs from source proof
-                    driver.verify_new_notices(temp,temp,verified)
-                path.write_bytes(good)
-                row["stageReceiptSha256"]=hashlib.sha256(good).hexdigest()
-                plan.inventory_sha256="0"*64
-                with self.assertRaises(ValueError):
-                    driver.verify_new_notices(temp,temp,verified)
+            driver.verify_new_notices(temp,source,verified)
+            row=targets[-1]
+            path=temp/"pixh-publisher-verified"/"targets"/row["target"]/(row["target"]+".receipt.json")
+            good=path.read_bytes()
+            tampered=gate.strict_json(good)
+            tampered["systemReceipt"]["noticeInventorySha256"]="0"*64
+            raw=canonical(tampered)
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):  # receipt digest changed
+                driver.verify_new_notices(temp,source,verified)
+            row["stageReceiptSha256"]=hashlib.sha256(raw).hexdigest()
+            with self.assertRaises(ValueError):  # even a re-bound receipt differs from source proof
+                driver.verify_new_notices(temp,source,verified)
+            tampered=gate.strict_json(good)
+            tampered["candidateReceipt"]["noticeResources"]["inventorySha256"]="0"*64
+            tampered["systemReceipt"]["noticeInventorySha256"]="0"*64
+            raw=canonical(tampered)
+            path.write_bytes(raw)
+            row["stageReceiptSha256"]=hashlib.sha256(raw).hexdigest()
+            with self.assertRaises(ValueError):  # mutually consistent receipts cannot fake actual source plan
+                driver.verify_new_notices(temp,source,verified)
 
     def test_new_mode_rejects_old_rollback_and_old_mode_rejects_new_proof(self):
         for intent,mode in (("publish-new-v1.0.2","rollback-plan"),

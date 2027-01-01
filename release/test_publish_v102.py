@@ -25,7 +25,7 @@ class Server:
         self.t=test;self.ctx=test.ctx;self.ref=False;self.tag_created=False;self.release=None;self.assets=[]
         self.blobs={};self.next=100;self.writes=[];self.events=[];self.fail=None
         self.digest_delay=0;self.uploaded=None;self.clock=0;self.public_delay=0;self.list_delay=0
-        self.old_id=p.OLD_RELEASE_ID
+        self.old_id=p.OLD_RELEASE_ID;self.expected_body=p.BODY
     def now(self):return self.clock
     def sleep(self,s):self.clock+=s
     def out(self,v,status=200):return Response(p.canonical(v),status)
@@ -79,6 +79,12 @@ class Server:
         if rel=="/releases" and method=="POST":
             value=json.loads(req.data);self.t.assertTrue(value["draft"]);self.t.assertEqual(value["tag_name"],p.TAG)
             self.t.assertTrue(self.ref);self.t.assertIsNone(self.release)
+            # GitHub REST explicitly forbids setting a draft as latest. The
+            # synthetic server rejects such a request before creating it.
+            if value.get("draft") is True and value.get("make_latest") != "false":
+                self.fault(req.full_url,422)
+            self.t.assertEqual(value,{"tag_name":p.TAG,"target_commitish":self.ctx["sourceCommit"],
+                "name":"Pixh "+p.TAG,"body":self.expected_body,"draft":True,"prerelease":False,"make_latest":"false"})
             self.release={**value,"id":333,"assets":self.assets}
             if self.fail=="draft-unknown":self.fault(req.full_url,502)
             return self.out(self.release,201)
@@ -232,7 +238,9 @@ class PublisherTests(unittest.TestCase):
         self.manifest_sha=p.sha(p.canonical(self.manifest))
         helper=SimpleNamespace(context=lambda e,m:(self.ctx,self.temp),verify_new_signed_set=verified)
         server=Server(self);real_backend=p.LiveBackend
-        def factory(token,ctx,**kw):return real_backend(token,ctx,now=server.now,sleep=server.sleep,**kw)
+        def factory(token,ctx,**kw):
+            server.expected_body=kw.get("release_body",p.BODY)
+            return real_backend(token,ctx,now=server.now,sleep=server.sleep,**kw)
         with patch.dict(os.environ,dict(env,PIXH_PUBLICATION_WRITE_TOKEN="synthetic-write"),clear=True),patch.object(sys,"argv",["publish_v102.py","--execute-publication","--signed-set-sha256",self.manifest_sha]),patch.dict(sys.modules,{"hosted_protected_publisher":helper}),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch.object(p,"LiveBackend",side_effect=factory),patch("builtins.print"):
             self.assertEqual(p.main(),0)
         self.assertEqual(server.writes[-1],("PATCH","/releases/333"))
@@ -281,6 +289,18 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(tuple(row[k] for k in ("rateRemaining","rateResetEpoch","retryAfterSeconds","retryAfterPresent")),expected)
             for forbidden in ("synthetic-token","https://","secret-","private error","private body","per_page"):
                 self.assertNotIn(forbidden,repr(row))
+
+    def test_draft_cannot_be_latest_or_publish_early(self):
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)
+        payload={"tag_name":p.TAG,"target_commitish":self.ctx["sourceCommit"],"name":"Pixh "+p.TAG,
+                 "body":p.BODY,"draft":True,"prerelease":False,"make_latest":"false"}
+        with patch.object(backend.opener,"open") as open_:
+            for value in ({**payload,"make_latest":"true"},{**payload,"make_latest":"legacy"},
+                          {**payload,"draft":False},{**payload,"tag_name":"v1.0.1"},
+                          {k:v for k,v in payload.items() if k!="make_latest"}):
+                with self.subTest(value=value),self.assertRaisesRegex(p.Refused,"DRAFT_SCOPE"):
+                    backend.json("/releases","POST",value)
+            open_.assert_not_called()
 
     def test_no_old_release_mutation_paths(self):
         backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)

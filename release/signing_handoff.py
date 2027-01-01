@@ -266,7 +266,12 @@ def main():
                     verifier=args.verifier, verifier_sha256=args.verifier_sha256)
             else:
                 result = verify_unsigned_intake(**common)
-        print(json.dumps(result, sort_keys=True))
+        if args.mode == "verify-signed" and args.version == "1.0.2":
+            # New release proofs bind the exact bytes, not merely an equal
+            # JSON object. Bypass text newline conversion and emit one LF.
+            sys.stdout.buffer.write(canonical(result))
+        else:
+            print(json.dumps(result, sort_keys=True))
     except Exception:
         print("Private signing handoff verification failed.", file=sys.stderr)
         return 1
