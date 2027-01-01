@@ -81,6 +81,8 @@ impl NativeHost {
         fs::create_dir_all(parent)
             .map_err(|_| io::Error::other("application data parent unavailable"))?;
         let profile = HostProfile::open(app_root).map_err(|e| io::Error::other(e.to_string()))?;
+        #[cfg(feature = "native-model-runtime")]
+        let purge_path = profile.root().join("purge.json");
         let catalog = CatalogActor::open(
             profile,
             HostCapabilities {
@@ -112,7 +114,10 @@ impl NativeHost {
             #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
             catalog: Arc::new(catalog),
             #[cfg(feature = "native-model-runtime")]
-            model: Arc::new(crate::model_host::ModelHost::new(Arc::new(catalog))),
+            model: Arc::new(crate::model_host::ModelHost::new(
+                Arc::new(catalog),
+                purge_path,
+            )),
             #[cfg(feature = "native-smoke")]
             catalog: Arc::new(std::sync::Mutex::new(Some(catalog))),
         })

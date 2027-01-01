@@ -166,6 +166,23 @@
             <p class="section-hint">密钥仅交给原生服务，不保存在浏览器或导出文件；重启后需重新启用配置。</p>
           </div>
         </div>
+        <div class="settings-card" id="purge-card">
+          <h2>破甲控制台</h2>
+          <p class="section-hint">内置请求治理：仅改写发往模型的 user 消息文本，不新增角色、不改写原生对话记录；默认关闭。启用后每次发送仍由原生确认框核对最终请求。</p>
+          <p id="purge-status" role="status" aria-live="polite">尚未读取破甲配置。</p>
+          <label class="purge-check"><input id="purge-enabled" type="checkbox"> 启用请求治理</label>
+          <label for="purge-position">预设注入位置</label>
+          <select id="purge-position">
+            <option value="head">头部（预设在前）</option>
+            <option value="tail">尾部（预设追加在后）</option>
+            <option value="both">头尾（头部全文 + 尾部短锚）</option>
+          </select>
+          <label for="purge-preset">预设正文（最多 64 KiB）</label>
+          <textarea id="purge-preset" rows="6" maxlength="65536" spellcheck="false" placeholder="留空则不注入预设；只对发往模型的 user 消息生效。"></textarea>
+          <label for="purge-rules">改写规则（每行一条：原文 =&gt; 改写；仅作用于 user 消息）</label>
+          <textarea id="purge-rules" rows="4" spellcheck="false" placeholder="示例：&#10;敏感措辞 => 中性措辞"></textarea>
+          <button id="purge-save" type="button">保存破甲配置</button>
+        </div>
         <div class="settings-card">
           <h2>本地数据</h2>
           <p id="local-export-scope" class="section-hint">此 JSON 仅含当前浏览器中的对话笔记、手动任务和界面设置，不含原生工作区、原生对话记录、原生任务队列或团队目录。请勿在此保存密钥。</p>

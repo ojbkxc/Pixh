@@ -711,6 +711,24 @@ select {
   padding: 8px 16px;
 }
 
+#purge-card textarea {
+  margin-bottom: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+#purge-card .purge-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+#purge-card .purge-check input {
+  width: auto;
+  min-height: 0;
+}
+
 .mobile {
   display: none;
 }

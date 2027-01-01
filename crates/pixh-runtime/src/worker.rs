@@ -12,10 +12,12 @@ use pixh_provider::{
     },
     transport::{Timeouts, Transport},
 };
-use pixh_store::{CatalogActor, CommitReceipt, RequestId, StoreError, TranscriptScope};
+use pixh_store::{
+    CatalogActor, CommitReceipt, RequestId, StoreError, TranscriptScope, purge::PurgeSettings,
+};
 use std::{
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc as sync,
     },
@@ -363,6 +365,7 @@ impl NativeRuntimeWorker {
             timeouts,
             CONSENT_TTL,
             WorkerGeneration::Fixture,
+            None,
         )
     }
 
@@ -379,6 +382,25 @@ impl NativeRuntimeWorker {
             timeouts,
             CONSENT_TTL,
             WorkerGeneration::Persisted(generation),
+            None,
+        )
+    }
+
+    #[cfg(feature = "native-profile-activation")]
+    pub(crate) fn start_persisted_with_purge(
+        actor: Arc<CatalogActor>,
+        registry: ProviderRegistry,
+        timeouts: Timeouts,
+        generation: PersistedGeneration,
+        purge: Arc<RwLock<PurgeSettings>>,
+    ) -> Result<Self, WorkerError> {
+        Self::start_inner(
+            actor,
+            registry,
+            timeouts,
+            CONSENT_TTL,
+            WorkerGeneration::Persisted(generation),
+            Some(purge),
         )
     }
 
@@ -388,6 +410,7 @@ impl NativeRuntimeWorker {
         timeouts: Timeouts,
         consent_ttl: Duration,
         generation: WorkerGeneration,
+        purge: Option<Arc<RwLock<PurgeSettings>>>,
     ) -> Result<Self, WorkerError> {
         if !actor
             .snapshot()
@@ -434,6 +457,7 @@ impl NativeRuntimeWorker {
                         WorkerPolicy {
                             consent_ttl,
                             generation,
+                            purge,
                         },
                     )
                     .await;
@@ -495,6 +519,7 @@ fn close_queue(receiver: &mut mpsc::Receiver<Message>) {
 struct WorkerPolicy {
     consent_ttl: Duration,
     generation: WorkerGeneration,
+    purge: Option<Arc<RwLock<PurgeSettings>>>,
 }
 async fn run_worker(
     actor: Arc<CatalogActor>,
@@ -508,6 +533,7 @@ async fn run_worker(
     let WorkerPolicy {
         consent_ttl,
         generation,
+        purge,
     } = policy;
     let mut pending: Option<PendingConsent> = None;
     loop {
@@ -524,7 +550,10 @@ async fn run_worker(
             },
             message=receiver.recv()=>match message{Some(message)=>message,None=>break},
         };
-        let owner = RuntimeOwner::new(&actor, &registry, &transport);
+        let governed = purge
+            .as_ref()
+            .and_then(|settings| settings.read().ok().map(|guard| (*guard).clone()));
+        let owner = RuntimeOwner::new(&actor, &registry, &transport).with_purge(governed);
         let (run, user, reply) = match message {
             Message::Profiles(reply) => {
                 let _ = reply.send(generation.verify_current(&actor).map(|_| registry.list()));

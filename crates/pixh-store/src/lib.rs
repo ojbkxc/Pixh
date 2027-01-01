@@ -1471,6 +1471,7 @@ pub use provider_profiles::{
 };
 mod model;
 pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, ModelSelection};
+pub mod purge;
 mod transcript;
 pub use transcript::{
     MAX_REPLY_BODY_BYTES, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_PAGE_TEXT_BYTES,

@@ -275,6 +275,23 @@ function admissionReceipt(value,s,userMessageId){
   return {...value};
 }
 
+const purgePositions=["head","tail","both"];
+export function validatePurgeSettings(value){
+  if(!record(value)||Object.keys(value).length!==4||
+    typeof value.enabled!=="boolean"||typeof value.presetText!=="string"||
+    typeof value.presetPosition!=="string"||!purgePositions.includes(value.presetPosition)||
+    !Array.isArray(value.rewriteRules)||value.rewriteRules.length>64)modelError();
+  if(utf8.encode(value.presetText).length>65536||value.presetText.includes("\0"))modelError();
+  const rewriteRules=value.rewriteRules.map(rule=>{
+    if(!record(rule)||Object.keys(rule).length!==3||typeof rule.from!=="string"||
+      typeof rule.to!=="string"||typeof rule.enabled!=="boolean"||
+      rule.from.includes("\0")||rule.to.includes("\0")||
+      utf8.encode(rule.from).length>2048||utf8.encode(rule.to).length>2048)modelError();
+    return {from:rule.from.trim(),to:rule.to,enabled:rule.enabled};
+  }).filter(rule=>rule.from.length>0);
+  return {enabled:value.enabled,presetText:value.presetText,presetPosition:value.presetPosition,rewriteRules};
+}
+
 /** Construct adapter only for a genuine injected native bridge. Never substitute a local fake. */
 export function createBridge(host){
   if(!host||typeof host.invoke!=="function")return null;
@@ -314,6 +331,16 @@ export function createBridge(host){
       return validateTranscriptReceipt(receipt,s);
     },
     async providerProfiles(s){s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();return validateProviderProfiles(await invoke("get_provider_profiles",{}))},
+    async getPurgeSettings(){
+      const value=await invoke("get_purge_settings",{});
+      if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
+      return validatePurgeSettings(value.settings);
+    },
+    async setPurgeSettings(settings){
+      const normalized=validatePurgeSettings(settings),value=await invoke("set_purge_settings",{settings:normalized});
+      if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
+      return validatePurgeSettings(value.settings);
+    },
     async enableModelRuntime(s){
       s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
       return enableReceipt(await invoke("enable_model_runtime",{expectedRevision:s.revision}),s);

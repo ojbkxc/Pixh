@@ -1,6 +1,23 @@
-import test from "node:test";import assert from "node:assert/strict";import {createBridge,validateSnapshot,cancellationAllowed,queueAllowed,workspaceManagementAllowed,workspaceTitle,selectAllowed} from "./bridge.mjs";
+import test from "node:test";import assert from "node:assert/strict";import {createBridge,validateSnapshot,cancellationAllowed,queueAllowed,workspaceManagementAllowed,workspaceTitle,selectAllowed,validatePurgeSettings} from "./bridge.mjs";
 const s={schema:1,revision:3,workspaces:[{id:"1",workspaceEpoch:"7",title:"Research"}],selectedWorkspaceId:"1",runs:[{id:"2",workspaceId:"1",workspaceEpoch:"7",phase:"queued",cancelRequested:false,resultState:"none"}],capabilities:{runtime:false,teams:true}};
 test("validated native readback accepts exact state and rejects cross-workspace runs and malformed revision",()=>{assert.deepEqual(validateSnapshot(s),s);assert.throws(()=>validateSnapshot({...s,revision:-1}));assert.throws(()=>validateSnapshot({...s,runs:[{...s.runs[0],workspaceId:"other"}]}));assert.throws(()=>validateSnapshot({...s,runs:[{...s.runs[0],workspaceEpoch:"6"}]}));assert.throws(()=>validateSnapshot({...s,workspaces:[{...s.workspaces[0],id:"01"}]}));assert.throws(()=>validateSnapshot({...s,workspaces:[{...s.workspaces[0],workspaceEpoch:"0"}]}));assert.equal(createBridge(null),null)});
+test("purge settings validate, trim empty rules, and round-trip through the native bridge",async()=>{
+  const settings={enabled:true,presetText:"PRESET",presetPosition:"both",rewriteRules:[{from:"  old  ",to:"new",enabled:true},{from:"   ",to:"dropped",enabled:true}]};
+  const normalized=validatePurgeSettings(settings);
+  assert.deepEqual(normalized,{enabled:true,presetText:"PRESET",presetPosition:"both",rewriteRules:[{from:"old",to:"new",enabled:true}]});
+  for(const bad of [
+    {...normalized,enabled:"true"},
+    {...normalized,presetPosition:"middle"},
+    {...normalized,presetText:"x".repeat(65537)},
+    {...normalized,rewriteRules:[{from:"a",to:"b",enabled:true,extra:1}]},
+    {...normalized,extra:true},
+  ])assert.throws(()=>validatePurgeSettings(bad));
+  const calls=[];
+  const bridge=createBridge({invoke:async(command,payload)=>{calls.push([command,payload]);return {settings:normalized}}});
+  assert.deepEqual(await bridge.getPurgeSettings(),normalized);
+  assert.deepEqual(await bridge.setPurgeSettings(settings),normalized);
+  assert.deepEqual(calls,[["get_purge_settings",{}],["set_purge_settings",{settings:normalized}]]);
+});
 test("cancel requires admitted state and exact revision, then reads real snapshot",async()=>{let calls=[];const final={...s,revision:4,runs:[{...s.runs[0],cancelRequested:true,phase:"closed"}]};const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return c==="get_snapshot"?final:undefined}});assert.deepEqual(await b.cancel(s,"2"),final);assert.deepEqual(calls,[["request_cancel",{workspaceId:"1",workspaceEpoch:"7",runId:"2",expectedRevision:3}],["get_snapshot",{}]]);calls=[];await assert.rejects(b.cancel(final,"2"));assert.equal(calls.length,0);assert.equal(cancellationAllowed(s,{...s.runs[0],phase:"dispatch-uncertain"}),false)});
 test("uncertain mutation has no automatic retry and no invented success",async()=>{let calls=0;const b=createBridge({invoke:async()=>{calls++;throw Error("offline")}});await assert.rejects(b.cancel(s,"2"));assert.equal(calls,1)});
 

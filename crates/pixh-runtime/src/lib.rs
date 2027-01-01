@@ -18,6 +18,7 @@ use pixh_provider::{
 use pixh_store::{
     CatalogActor, CommitReceipt, Disposition, MAX_TRANSCRIPT_PAGE, ModelBinding, ModelEndReason,
     ModelReadback, ModelSelection, RequestId, StoreError, TranscriptRead, TranscriptScope,
+    purge::{self, PurgeSettings},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -136,6 +137,7 @@ pub struct RuntimeOwner<'a> {
     actor: &'a CatalogActor,
     registry: &'a ProviderRegistry,
     transport: &'a Transport,
+    purge: Option<PurgeSettings>,
 }
 impl<'a> RuntimeOwner<'a> {
     pub fn new(
@@ -147,7 +149,16 @@ impl<'a> RuntimeOwner<'a> {
             actor,
             registry,
             transport,
+            purge: None,
         }
+    }
+
+    /// Apply the built-in request governance settings to the exact message
+    /// list that will be shown to native consent and later dispatched. The
+    /// transcript context hash still binds the durable, unmodified history.
+    pub fn with_purge(mut self, purge: Option<PurgeSettings>) -> Self {
+        self.purge = purge;
+        self
     }
 
     fn messages(
@@ -201,6 +212,10 @@ impl<'a> RuntimeOwner<'a> {
         }
         if tail != Some((user_message.get().to_string(), "user")) {
             return Err(RuntimeError::BindingMismatch);
+        }
+        if let Some(settings) = &self.purge {
+            purge::govern_messages(&mut messages, settings)
+                .map_err(|_| RuntimeError::ContextBound)?;
         }
         Ok(messages)
     }

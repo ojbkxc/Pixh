@@ -15,19 +15,21 @@ use pixh_provider::{
 use pixh_runtime::{
     RuntimeError,
     profile_activation::{
-        ActivatedProfileWorker, ActivationError, activate_current_profile_worker,
+        ActivatedProfileWorker, ActivationError, activate_current_profile_worker_with_purge,
     },
     worker::WorkerError,
 };
 use pixh_store::{
     ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
     PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderVersion, RequestId, StoreError,
-    TranscriptScope,
+    TranscriptScope, purge::PurgeSettings,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -43,6 +45,7 @@ use tauri::{
 const REFUSED: &str = "native model request refused";
 const UNKNOWN: &str = "native model outcome unknown; refresh state";
 const UNAVAILABLE: &str = "native model runtime unavailable";
+const MAX_PURGE_FILE_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
 struct Session {
@@ -59,13 +62,18 @@ pub(crate) struct ModelHost {
     actor: RwLock<Option<Arc<CatalogActor>>>,
     session: Mutex<Session>,
     closing: AtomicBool,
+    purge: Arc<RwLock<PurgeSettings>>,
+    purge_path: PathBuf,
 }
 impl ModelHost {
-    pub(crate) fn new(actor: Arc<CatalogActor>) -> Self {
+    pub(crate) fn new(actor: Arc<CatalogActor>, purge_path: PathBuf) -> Self {
+        let purge = load_purge(&purge_path);
         Self {
             actor: RwLock::new(Some(actor)),
             session: Mutex::new(Session::default()),
             closing: AtomicBool::new(false),
+            purge: Arc::new(RwLock::new(purge)),
+            purge_path,
         }
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Session>, &'static str> {
@@ -246,6 +254,19 @@ impl ModelHost {
             "activeProfileRevision":active_version.map(|v|v.revision())}),
         )
     }
+
+    fn get_purge(&self) -> Result<Value, &'static str> {
+        let settings = self.purge.read().map_err(|_| UNAVAILABLE)?.clone();
+        Ok(json!({"settings": settings}))
+    }
+
+    fn set_purge(&self, settings: PurgeSettings) -> Result<Value, &'static str> {
+        let settings = settings.normalized().map_err(|_| REFUSED)?;
+        let mut current = self.purge.write().map_err(|_| UNAVAILABLE)?;
+        save_purge(&self.purge_path, &settings).map_err(|_| UNAVAILABLE)?;
+        *current = settings.clone();
+        Ok(json!({"settings": settings}))
+    }
     fn guard_change(
         actor: &CatalogActor,
         session: &Session,
@@ -291,6 +312,7 @@ impl ModelHost {
         expected: u64,
         version: ProviderVersion,
         credential: ActivationCredential,
+        purge: Arc<RwLock<PurgeSettings>>,
     ) -> Result<Value, &'static str> {
         // Worker currently admits a 30-second overall bound. Do not silently
         // use the provider's longer default or loosen tested shutdown bounds.
@@ -299,12 +321,13 @@ impl ModelHost {
             idle: Duration::from_secs(20),
             overall: Duration::from_secs(30),
         };
-        let worker = match activate_current_profile_worker(
+        let worker = match activate_current_profile_worker_with_purge(
             actor.clone(),
             expected,
             version,
             credential,
             timeouts,
+            purge,
         ) {
             Ok(worker) => worker,
             Err(error) => {
@@ -408,6 +431,7 @@ impl ModelHost {
             enabled.catalog_revision,
             enabled.version,
             credential,
+            self.purge.clone(),
         )
     }
     fn activate_existing(
@@ -441,7 +465,14 @@ impl ModelHost {
             .into_parts_after_native_approval()
             .into_activation_parts();
         Self::stop_worker(&mut session)?;
-        Self::activate(actor, &mut session, expected, version, credential)
+        Self::activate(
+            actor,
+            &mut session,
+            expected,
+            version,
+            credential,
+            self.purge.clone(),
+        )
     }
     fn send(&self, window: &WebviewWindow, payload: SendPayload) -> Result<Value, &'static str> {
         let mut session = self.lock()?;
@@ -876,6 +907,29 @@ fn setup_draft(
     };
     ProfileSetupDraft::https_with_credential(endpoint, model, mode, credential).map_err(|_| REFUSED)
 }
+
+fn load_purge(path: &Path) -> PurgeSettings {
+    let Ok(meta) = fs::metadata(path) else {
+        return PurgeSettings::default();
+    };
+    if !meta.is_file() || meta.len() > MAX_PURGE_FILE_BYTES as u64 {
+        return PurgeSettings::default();
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<PurgeSettings>(&text).ok())
+        .and_then(|settings| settings.normalized().ok())
+        .unwrap_or_default()
+}
+
+fn save_purge(path: &Path, settings: &PurgeSettings) -> Result<(), &'static str> {
+    let bytes = serde_json::to_vec_pretty(settings).map_err(|_| UNAVAILABLE)?;
+    if bytes.len() > MAX_PURGE_FILE_BYTES {
+        return Err(REFUSED);
+    }
+    fs::write(path, bytes).map_err(|_| UNAVAILABLE)?;
+    Ok(())
+}
 /// Only acknowledged pre-admission refusals, or positive durable readback,
 /// prove this exact request was not attempted. A missing worker ACK can
 /// still commit later; never use absence in that case to allow replay.
@@ -1017,6 +1071,11 @@ struct CancelPayload {
     run_id: String,
     expected_revision: u64,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PurgePayload {
+    settings: PurgeSettings,
+}
 fn parse_value<T: serde::de::DeserializeOwned>(
     value: &Value,
     keys: &[&str],
@@ -1056,6 +1115,30 @@ pub(crate) async fn get_provider_profiles(
     tauri::async_runtime::spawn_blocking(move || owner.profiles())
         .await
         .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(crate) async fn get_purge_settings(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let _: Empty = parse(&request, &[])?;
+    tauri::async_runtime::spawn_blocking(move || owner.get_purge())
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(crate) async fn set_purge_settings(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: PurgePayload = parse(&request, &["settings"])?;
+    tauri::async_runtime::spawn_blocking(move || owner.set_purge(payload.settings))
+        .await
+        .map_err(|_| UNKNOWN)?
 }
 #[tauri::command]
 pub(crate) async fn enable_model_runtime(

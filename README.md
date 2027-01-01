@@ -43,6 +43,8 @@ node --test apps/desktop/*.test.mjs release/*.test.mjs
 
 See [architecture](docs/architecture.md) for the boundaries and next acceptance steps.
 
+The built-in request-governance console ("破甲控制台") is documented in [docs/purge-console.md](docs/purge-console.md): why it is built into the trusted runtime instead of a plugin, what it can rewrite, and how native consent still binds the governed request.
+
 ## License / 许可证
 
 Pixh's original source is licensed under the [MIT License](LICENSE). Third-party dependencies and incorporated third-party material retain their respective licenses and notices. The [source-lock notice inventory](third-party-notices/rust/manifest.json) includes build-only and target-specific dependencies; it does not establish the actual shipped dependency graph or legal compliance.

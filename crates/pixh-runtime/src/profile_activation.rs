@@ -20,8 +20,8 @@ use {
         validate_worker_timeouts,
     },
     pixh_provider::transport::Timeouts,
-    pixh_store::CatalogActor,
-    std::sync::Arc,
+    pixh_store::{CatalogActor, purge::PurgeSettings},
+    std::sync::{Arc, RwLock},
 };
 
 #[derive(Debug)]
@@ -217,6 +217,44 @@ pub fn activate_current_profile_worker(
     credential: ActivationCredential,
     timeouts: Timeouts,
 ) -> Result<ActivatedProfileWorker, ActivationError> {
+    activate_current_profile_worker_inner(
+        actor,
+        expected_catalog_revision,
+        version,
+        credential,
+        timeouts,
+        None,
+    )
+}
+
+#[cfg(feature = "native-worker")]
+pub fn activate_current_profile_worker_with_purge(
+    actor: Arc<CatalogActor>,
+    expected_catalog_revision: u64,
+    version: ProviderVersion,
+    credential: ActivationCredential,
+    timeouts: Timeouts,
+    purge: Arc<RwLock<PurgeSettings>>,
+) -> Result<ActivatedProfileWorker, ActivationError> {
+    activate_current_profile_worker_inner(
+        actor,
+        expected_catalog_revision,
+        version,
+        credential,
+        timeouts,
+        Some(purge),
+    )
+}
+
+#[cfg(feature = "native-worker")]
+fn activate_current_profile_worker_inner(
+    actor: Arc<CatalogActor>,
+    expected_catalog_revision: u64,
+    version: ProviderVersion,
+    credential: ActivationCredential,
+    timeouts: Timeouts,
+    purge: Option<Arc<RwLock<PurgeSettings>>>,
+) -> Result<ActivatedProfileWorker, ActivationError> {
     if !actor.snapshot()?.capabilities.runtime {
         return Err(ActivationError::Worker(WorkerError::RuntimeDisabled));
     }
@@ -231,15 +269,16 @@ pub fn activate_current_profile_worker(
     verify_metadata(&metadata, &current)?;
     // A lost activation acknowledgement or worker startup failure never
     // causes an activation retry or a recovered key; reconcile metadata.
-    let worker = NativeRuntimeWorker::start_persisted(
-        actor,
-        registry,
-        timeouts,
-        PersistedGeneration {
-            catalog_revision: receipt.catalog_revision,
-            version: receipt.version,
-        },
-    )
+    let generation = PersistedGeneration {
+        catalog_revision: receipt.catalog_revision,
+        version: receipt.version,
+    };
+    let worker = match purge {
+        Some(purge) => NativeRuntimeWorker::start_persisted_with_purge(
+            actor, registry, timeouts, generation, purge,
+        ),
+        None => NativeRuntimeWorker::start_persisted(actor, registry, timeouts, generation),
+    }
     .map_err(ActivationError::Worker)?;
     Ok(ActivatedProfileWorker {
         worker,

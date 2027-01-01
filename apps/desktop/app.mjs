@@ -31,7 +31,7 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
-let transcriptView, teamCatalogView, providerView;
+let transcriptView, teamCatalogView, providerView, purgeView;
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -192,7 +192,9 @@ function show(next, focus = true) {
   transcriptView?.update();
   teamCatalogView?.update();
   providerView?.update();
+  purgeView?.update();
   if(next==="settings"&&bridge&&providers===undefined&&!bridgeBusy)providerView?.refresh();
+  if(next==="settings"&&bridge&&!bridgeBusy)purgeView?.refresh();
   if (focus) $("main").focus();
 }
 
@@ -339,6 +341,7 @@ function renderNative(){
   transcriptView?.update();
   teamCatalogView?.update();
   providerView?.update();
+  purgeView?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
@@ -513,6 +516,56 @@ function createProviderView(){
     },{mutation:true,label:"启用模型配置"});
   };
   return {update,refresh:refreshStatus};
+}
+
+/** Built-in request governance settings. This only changes the outbound
+ * request copy at dispatch time; durable transcript rows and local notes stay
+ * untouched. Native consent still reviews the exact resulting request. */
+function createPurgeView(){
+  const enabled=$("purge-enabled"),position=$("purge-position"),preset=$("purge-preset"),
+    rules=$("purge-rules"),save=$("purge-save"),status=$("purge-status");
+  let loaded=null,message="",busy=false;
+  const available=()=>!!bridge&&snapshot?.capabilities?.modelSetup===true;
+  const rulesText=list=>(list??[]).map(rule=>rule.from+" => "+rule.to).join("\n");
+  function parseRules(text){
+    const out=[];
+    for(const raw of text.split(/\r?\n/)){
+      const line=raw.trim();if(!line)continue;
+      const at=line.indexOf("=>");if(at<0)throw Error("改写规则格式应为：原文 => 改写");
+      const from=line.slice(0,at).trim(),to=line.slice(at+2).trim();
+      if(!from)throw Error("改写规则的原文不能为空");
+      out.push({from,to,enabled:true});
+    }
+    return out;
+  }
+  function show(next){
+    enabled.checked=next.enabled;position.value=next.presetPosition;
+    preset.value=next.presetText;rules.value=rulesText(next.rewriteRules);
+  }
+  function update(){
+    const disabled=!available()||busy||bridgeBusy||bridgeUncertain;
+    for(const field of [enabled,position,preset,rules,save])field.disabled=disabled;
+    status.textContent=busy?"正在同步破甲配置…":message||(!bridge?"尚未连接原生服务。":!available()?"当前原生服务未提供模型配置，破甲控制台不可用。":loaded?"已读取破甲配置。启用后仅影响之后发起的模型请求。":"尚未读取破甲配置。");
+  }
+  async function refresh(){
+    if(!available()){loaded=null;update();return}
+    busy=true;message="";update();
+    try{const next=await bridge.getPurgeSettings();loaded=next;show(next)}
+    catch{loaded=null;message="破甲配置读取失败，未改变已有设置。"}
+    finally{busy=false;update()}
+  }
+  save.onclick=async()=>{
+    if(!available()||busy||bridgeBusy||bridgeUncertain)return;
+    let list;
+    try{list=parseRules(rules.value)}catch(error){message=error.message;update();return}
+    busy=true;message="";update();
+    try{
+      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText:preset.value,presetPosition:position.value,rewriteRules:list});
+      loaded=next;show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
+    }catch{message="破甲配置保存失败或结果未确认，请重新读取核对。"}
+    finally{busy=false;update()}
+  };
+  return {update,refresh};
 }
 
 /** Authoritative native records; drafts stay in memory and are never migrated
@@ -1039,6 +1092,7 @@ $("export").onclick = () => {
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();
+purgeView=createPurgeView();
 render();
 show(view, false);
 if (bridge) refreshNative(true);

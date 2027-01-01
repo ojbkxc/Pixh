@@ -192,6 +192,8 @@ fn model_bridge() -> String {
     const TAIL: &str = "command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;";
     let replacement = r#"command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] :
                 command === 'get_provider_profiles' ? [] :
+                command === 'get_purge_settings' ? [] :
+                command === 'set_purge_settings' ? ['settings'] :
                 command === 'enable_model_runtime' ? ['expectedRevision'] :
                 command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential'] :
                 command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
@@ -239,6 +241,8 @@ fn main() {
         read_transcript,
         append_user_message,
         model_host::get_provider_profiles,
+        model_host::get_purge_settings,
+        model_host::set_purge_settings,
         model_host::enable_model_runtime,
         model_host::create_provider_profile,
         model_host::activate_provider_profile,
