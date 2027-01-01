@@ -3761,10 +3761,36 @@ mod tests {
         let backup = scratch.0.join("profile-v1").join(PRE_TEAM_V2_BACKUP);
         fs::write(&backup, b"foreign backup").unwrap();
         let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
-        assert!(actor.enable_team_catalog(4).is_err());
-        assert!(!actor.team_catalog_setup_state().unwrap().team_storage);
+        let before = actor.snapshot().unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(4),
+            Err(StoreError::UnsafeStore)
+        ));
+        // Unsafe backup custody poisons this owner even after a rollback.
+        // No further readback or retry is authorized until a fresh lease.
+        assert!(matches!(
+            actor.team_catalog_setup_state(),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(matches!(actor.snapshot(), Err(StoreError::Unavailable)));
+        assert!(matches!(
+            actor.enable_team_catalog(4),
+            Err(StoreError::Unavailable)
+        ));
         actor.shutdown().unwrap();
         assert_eq!(fs::read(&backup).unwrap(), b"foreign backup");
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(actor.snapshot().unwrap(), before);
+        assert_eq!(
+            actor.team_catalog_setup_state().unwrap(),
+            TeamCatalogSetupState {
+                revision: 4,
+                body_storage: false,
+                team_storage: false,
+                team_enabled: false,
+            }
+        );
+        actor.shutdown().unwrap();
         let store = scratch.store();
         assert_eq!(schema_version(&store.conn).unwrap(), VERSION);
         assert_eq!(store.head.revision, 4);
