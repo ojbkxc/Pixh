@@ -1,0 +1,72 @@
+name: Pixh private Linux product UI denial
+on:
+  push:
+    branches: ['ui-denial-audit/linux-*']
+permissions:
+  contents: read
+jobs:
+  ui_denial:
+    if: github.repository == 'ojbkxc/Pixh' && github.repository_id == '1519224815'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PIXH_PRODUCT_UI_AUDIT_INTENT: verify-product-ui-setup-denied-send
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact direct-child scratch scope before host changes
+        shell: bash
+        run: python release/private_product_ui_denial_linux.py --preflight
+      - name: Install Linux native and accessible UI dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool at-spi2-core gir1.2-atspi-2.0 python3-gi iproute2 x11-utils libglib2.0-bin
+      - name: Verify exact architecture and offline acceptance contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          python -m unittest discover -s release -p 'test_private*.py'
+          PYTHONPATH=release /usr/bin/python3 -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi; from private_product_ui_denial_linux import verify_atspi_api; verify_atspi_api(Atspi)'
+      - name: Compile normal baseline
+        shell: bash
+        run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Build and test actual model product
+        shell: bash
+        run: python release/private_product_build.py --platform linux-x64
+      - name: Verify exact product package native install and removal
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1
+          log="$RUNNER_TEMP/pixh-linux-ui-denial-candidate.jsonl"
+          test ! -e "$log" && test ! -L "$log"
+          set -o noclobber
+          xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform linux-x64 --normal-launch --model-runtime-product --system-install > "$log"
+          cat "$log"
+      - name: Actual native settings and denied send in empty private network namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          python release/private_product_ui_denial_linux.py --preflight
+          uid="$(id -u)"
+          gid="$(id -g)"
+          test "$uid" -ne 0
+          ns="$(readlink /proc/self/ns/net)"
+          # Only this dedicated hosted job enters a new, empty network namespace.
+          # No root UI, network configuration/firewall, inherited access tokens or user profile.
+          sudo /usr/bin/unshare --net -- /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- /usr/bin/env -i \
+            "PATH=$PATH" "HOME=$HOME" "USER=$USER" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+            "GITHUB_ACTIONS=$GITHUB_ACTIONS" "CI=$CI" "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "RUNNER_OS=$RUNNER_OS" "RUNNER_ARCH=$RUNNER_ARCH" \
+            "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME" "GITHUB_JOB=$GITHUB_JOB" \
+            "GITHUB_WORKFLOW=$GITHUB_WORKFLOW" "GITHUB_REF=$GITHUB_REF" "GITHUB_WORKFLOW_SHA=$GITHUB_WORKFLOW_SHA" "GITHUB_SHA=$GITHUB_SHA" \
+            "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" "RUNNER_TEMP=$RUNNER_TEMP" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "PIXH_PRODUCT_UI_AUDIT_INTENT=$PIXH_PRODUCT_UI_AUDIT_INTENT" "PIXH_PRODUCT_UI_PARENT_NETNS=$ns" \
+            /usr/bin/xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24 -nolisten tcp" /usr/bin/dbus-run-session -- \
+            /usr/bin/python3 release/private_product_ui_denial_linux.py
