@@ -687,6 +687,29 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 sleep.assert_called_once_with(0.2)
             self.assertFalse(root.exists())
 
+    def test_windows_cleanup_local_state_uuid_unlink_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            parent=root/"EBWebView"
+            parent.mkdir(parents=True)
+            leaf=parent/"Local State7776a50f-9af4-49a9-83ea-4ac41dc5975e.tmp"
+            leaf.write_bytes(b"temporary")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                if attempt.call_count==1:
+                    leaf.unlink()
+                    err=self.vanished(leaf)
+                    onerror(os.unlink,str(leaf),(type(err),err,None))
+                    self.fail("callback must trigger bounded retry")
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
     def test_windows_cleanup_uuid_temp_forbidden_siblings_and_non_temp_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"
@@ -700,6 +723,15 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 root/"EBWebView"/(uuid+".tmp"),
                 root/"EBWebView"/"Default"/"arbitrary.tmp",
                 root/"EBWebView"/"Default"/"Preferences",
+                root/"EBWebView"/"Local State",
+                root/"EBWebView"/"Local State.tmp",
+                root/"EBWebView"/("Local State-"+uuid+".tmp"),
+                root/"EBWebView"/("Local State"+uuid+".tmp-wal"),
+                root/"EBWebView"/("Other State"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("Local State"+uuid+".tmp"),
+                root/"foreign"/("Local State"+uuid+".tmp"),
+                root/("Local State"+uuid+".tmp"),
+                root/"EBWebView"/"Local Statenot-a-uuid.tmp",
                 root/"EBWebView"/"Default"/"Preferences.tmp",
                 root/"EBWebView"/"Default"/("Preferences-"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/("Other"+uuid+".tmp"),

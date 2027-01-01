@@ -10,8 +10,9 @@ on:
         type: choice
         options:
           - verify-only
+          - verify-replacement-v1.0.1
       source_commit:
-        description: 'Required exact 40-hex commit SHA matching the selected workflow ref and existing tag'
+        description: 'Required exact 40-hex commit SHA of selected workflow ref'
         required: true
         type: string
       tag:
@@ -29,6 +30,32 @@ on:
           - linux-x64
           - macos-x64
           - macos-arm64
+
+      old_tag_object:
+        description: 'Annotated old v1.0.1 tag object SHA; replacement only'
+        required: false
+        type: string
+        default: ''
+      old_commit:
+        description: 'Old v1.0.1 peeled commit SHA; replacement only'
+        required: false
+        type: string
+        default: ''
+      old_release_id:
+        description: 'Existing v1.0.1 release numeric ID; replacement only'
+        required: false
+        type: string
+        default: ''
+      backup_manifest_sha256:
+        description: 'Approved old backup manifest SHA256 (external evidence); replacement only'
+        required: false
+        type: string
+        default: ''
+      backup_archive_sha256:
+        description: 'Approved old backup archive SHA256 (external evidence); replacement only'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -48,6 +75,7 @@ jobs:
       commit: ${{ steps.meta.outputs.commit }}
       matrix: ${{ steps.meta.outputs.matrix }}
       tag_object: ${{ steps.meta.outputs.tag_object }}
+      intent: ${{ steps.guard.outputs.intent }}
     steps:
       - name: Evaluate release trigger and intent
         id: guard
@@ -56,13 +84,35 @@ jobs:
           RELEASE_INTENT: ${{ github.event.inputs.intent || '' }}
           EXPECTED_COMMIT: ${{ github.event.inputs.source_commit || '' }}
           RELEASE_TAG: ${{ github.event.inputs.tag || '' }}
+          TARGET_SELECTION: ${{ inputs.targets }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          test "$RELEASE_INTENT" = verify-only
           [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           test "$EXPECTED_COMMIT" = "$GITHUB_SHA"
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          case "$RELEASE_INTENT" in
+            verify-only)
+              test -z "$OLD_TAG_OBJECT$OLD_COMMIT$OLD_RELEASE_ID$BACKUP_MANIFEST$BACKUP_ARCHIVE"
+              ;;
+            verify-replacement-v1.0.1)
+              test "$RELEASE_TAG" = v1.0.1
+              test "$TARGET_SELECTION" = all
+              [[ "$OLD_TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]]
+              [[ "$OLD_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+              [[ "$OLD_RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+              [[ "$BACKUP_MANIFEST" =~ ^[0-9a-f]{64}$ ]]
+              [[ "$BACKUP_ARCHIVE" =~ ^[0-9a-f]{64}$ ]]
+              test "$EXPECTED_COMMIT" != "$OLD_COMMIT"
+              ;;
+            *) exit 1 ;;
+          esac
+          printf 'intent=%s\n' "$RELEASE_INTENT" >> "$GITHUB_OUTPUT"
           printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           printf 'commit=%s\n' "$EXPECTED_COMMIT" >> "$GITHUB_OUTPUT"
       - name: Checkout exact reviewed source
@@ -83,13 +133,29 @@ jobs:
           RELEASE_TAG: ${{ steps.guard.outputs.tag }}
           TARGET_SELECTION: ${{ github.event.inputs.targets || 'all' }}
           EXPECTED_COMMIT: ${{ steps.guard.outputs.commit }}
+          RELEASE_INTENT: ${{ steps.guard.outputs.intent }}
           GH_TOKEN: ${{ github.token }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
         run: |
           set -euo pipefail
           HEAD_COMMIT="$(git rev-parse HEAD)"
           test "$EXPECTED_COMMIT" = "$HEAD_COMMIT"
           test "$GITHUB_SHA" = "$HEAD_COMMIT"
-          TAG_OBJECT="$(python3 release/release_verify_only.py --verify-tag "$RELEASE_TAG" --commit "$HEAD_COMMIT")"
+          if [ "$RELEASE_INTENT" = verify-replacement-v1.0.1 ]; then
+            python3 release/replacement_preflight.py --source-commit "$EXPECTED_COMMIT" \
+              --old-tag-object "$OLD_TAG_OBJECT" \
+              --old-commit "$OLD_COMMIT" \
+              --old-release-id "$OLD_RELEASE_ID" \
+              --backup-manifest-sha256 "$BACKUP_MANIFEST" \
+              --backup-archive-sha256 "$BACKUP_ARCHIVE"
+            TAG_OBJECT="$OLD_TAG_OBJECT"
+          else
+            TAG_OBJECT="$(python3 release/release_verify_only.py --verify-tag "$RELEASE_TAG" --commit "$HEAD_COMMIT")"
+          fi
           [[ "$TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]]
           printf 'tag_object=%s\n' "$TAG_OBJECT" >> "$GITHUB_OUTPUT"
           INFO_JSON="$(python3 release/export_unsigned_release.py check-tag --tag "$RELEASE_TAG")"
@@ -128,6 +194,25 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify replacement reservation before native work
+        if: needs.verify.outputs.intent == 'verify-replacement-v1.0.1'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          python release/replacement_preflight.py --source-commit "$EXPECTED_COMMIT" \
+            --old-tag-object "$OLD_TAG_OBJECT" \
+            --old-commit "$OLD_COMMIT" \
+            --old-release-id "$OLD_RELEASE_ID" \
+            --backup-manifest-sha256 "$BACKUP_MANIFEST" \
+            --backup-archive-sha256 "$BACKUP_ARCHIVE"
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |
@@ -186,11 +271,30 @@ jobs:
             --receipt "$RECEIPT_FILE" --require-product-installed \
             --out-dir "$RUNNER_TEMP/staged-assets" \
             --receipt-out "$RUNNER_TEMP/staged-receipts"
-      - name: Recheck exact remote tag and absence of release
+      - name: Recheck exact release reservation after native work
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
           TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
-        run: python release/release_verify_only.py --verify-tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --tag-object "$TAG_OBJECT"
+          RELEASE_INTENT: ${{ needs.verify.outputs.intent }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_INTENT" = verify-replacement-v1.0.1 ]; then
+            test "$TAG_OBJECT" = "$OLD_TAG_OBJECT"
+            python release/replacement_preflight.py --source-commit "$EXPECTED_COMMIT" \
+              --old-tag-object "$OLD_TAG_OBJECT" \
+              --old-commit "$OLD_COMMIT" \
+              --old-release-id "$OLD_RELEASE_ID" \
+              --backup-manifest-sha256 "$BACKUP_MANIFEST" \
+              --backup-archive-sha256 "$BACKUP_ARCHIVE"
+          else
+            python release/release_verify_only.py --verify-tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --tag-object "$TAG_OBJECT"
+          fi

@@ -29,6 +29,8 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", source)
         self.assertEqual(source.count("release/release_verify_only.py --verify-tag"), 2)
         self.assertIn('--tag-object "$TAG_OBJECT"', source)
+        self.assertEqual(source.count("release/replacement_preflight.py --source-commit"), 3)
+        self.assertIn('test "$TARGET_SELECTION" = all', source)
 
     def test_product_install_and_strict_local_receipts_preserved(self):
         source = WORKFLOW.read_text(encoding="utf-8")
@@ -63,7 +65,9 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
                 env.pop("BASH_ENV", None)
                 env.update(GITHUB_EVENT_NAME=event, GITHUB_SHA=C,
                            GITHUB_OUTPUT=str(out_file), RELEASE_INTENT=intent,
-                           EXPECTED_COMMIT=expected, RELEASE_TAG=tag)
+                           EXPECTED_COMMIT=expected, RELEASE_TAG=tag,
+                           OLD_TAG_OBJECT="", OLD_COMMIT="", OLD_RELEASE_ID="",
+                           BACKUP_MANIFEST="", BACKUP_ARCHIVE="", TARGET_SELECTION="all")
                 with self.subTest(event=event, intent=intent, expected=expected, tag=tag):
                     result = subprocess.run(
                         [shutil.which("bash"), "--noprofile", "--norc", "-c", script],
@@ -71,7 +75,32 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, allowed)
                     if allowed:
                         self.assertEqual(out_file.read_text().splitlines(),
-                                         [f"tag={TAG}", f"commit={C}"])
+                                         ["intent=verify-only", f"tag={TAG}", f"commit={C}"])
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "POSIX Bash required")
+    def test_replacement_requires_four_targets_exact_source_and_exclusive_inputs(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        section = source.split("- name: Evaluate release trigger and intent", 1)[1]
+        script = section.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
+        script = "\n".join(line[10:] for line in script.splitlines() if line.startswith("          "))
+        base = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=C,
+                    EXPECTED_COMMIT=C, RELEASE_INTENT="verify-replacement-v1.0.1",
+                    RELEASE_TAG="v1.0.1", TARGET_SELECTION="all", OLD_TAG_OBJECT=T,
+                    OLD_COMMIT=T, OLD_RELEASE_ID="505612377",
+                    BACKUP_MANIFEST="d" * 64, BACKUP_ARCHIVE="e" * 64)
+        cases = ({}, {"TARGET_SELECTION": "windows-x64"}, {"RELEASE_TAG": TAG},
+                 {"OLD_COMMIT": C}, {"OLD_TAG_OBJECT": ""},
+                 {"OLD_RELEASE_ID": "0"}, {"BACKUP_MANIFEST": ""},
+                 {"BACKUP_ARCHIVE": ""}, {"RELEASE_INTENT": "verify-only"})
+        for mutations in cases:
+            with tempfile.TemporaryDirectory() as tmp, self.subTest(mutations=mutations):
+                env = os.environ.copy()
+                env.pop("BASH_ENV", None)
+                env.update(base | mutations | {"GITHUB_OUTPUT": str(Path(tmp) / "output")})
+                result = subprocess.run(
+                    [shutil.which("bash"), "--noprofile", "--norc", "-c", script],
+                    env=env, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, not mutations)
 
 
 class TagProofTests(unittest.TestCase):
