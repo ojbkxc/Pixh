@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,deleteConversation,filterConversations,appendLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
+import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,deleteConversation,filterConversations,appendLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
 let seq=0;const id=()=>String(++seq);
 test("conversation history contains only actual local notes; never synthetic assistant replies",()=>{let s=appendLocalNote(createWorkspace(),"  real input  ",id,()=> "2026-12-31T00:00:00Z");const first=s.active;assert.equal(s.conversations[0].title,"real input");assert.equal(s.conversations[0].messages[0].kind,"local-note");s=addConversation(s,id);s=selectConversation(s,first);assert.equal(s.conversations.find(c=>c.id===first).messages[0].text,"real input");assert.doesNotThrow(()=>validateWorkspace(s));assert.throws(()=>selectConversation(s,"invalid"));assert.throws(()=>appendLocalNote(s," ",id));});
 test("team tasks support manual status, no agent execution",()=>{let s=addTask(createWorkspace(),"Audit","Sam",id);s=setTaskStatus(s,s.tasks[0].id,"doing");assert.equal(s.tasks[0].status,"doing");assert.throws(()=>setTaskStatus(s,s.tasks[0].id,"executed"));assert.throws(()=>setTaskStatus(s,"unknown","done"));});
@@ -7,6 +7,33 @@ test("filterConversations matches titles and message bodies case-insensitively",
 test("deleteConversation updates active selection and rejects unknown ids",()=>{let s=appendLocalNote(createWorkspace(),"First",id);const first=s.active;s=addConversation(s,id);s=appendLocalNote(s,"Second",id);const second=s.active;assert.equal(s.active,second);assert.throws(()=>deleteConversation(s,"unknown"));s=deleteConversation(s,second);assert.equal(s.conversations.length,1);assert.equal(s.active,first);s=deleteConversation(s,first);assert.equal(s.conversations.length,0);assert.equal(s.active,null);assert.doesNotThrow(()=>validateWorkspace(s));});
 test("deleteTask removes matching task and rejects unknown ids",()=>{let s=addTask(createWorkspace(),"First","Alice",id);const firstId=s.tasks[0].id;s=addTask(s,"Second","",id);const secondId=s.tasks[1].id;assert.throws(()=>deleteTask(s,"unknown"));s=deleteTask(s,firstId);assert.equal(s.tasks.length,1);assert.equal(s.tasks[0].id,secondId);assert.doesNotThrow(()=>validateWorkspace(s));s=deleteTask(s,secondId);assert.equal(s.tasks.length,0);assert.doesNotThrow(()=>validateWorkspace(s));});
 test("renameConversation trims title and rejects unknown id or invalid length",()=>{let s=appendLocalNote(createWorkspace(),"Initial",id);const cid=s.active;s=renameConversation(s,cid,"  Updated title  ");assert.equal(s.conversations[0].title,"Updated title");assert.doesNotThrow(()=>validateWorkspace(s));assert.throws(()=>renameConversation(s,"unknown","Valid"));assert.throws(()=>renameConversation(s,cid,"   "));assert.throws(()=>renameConversation(s,cid,"x".repeat(81)));});
+
+test("fork copies only the selected prefix and survives source deletion", () => {
+  let s = createWorkspace();
+  for (const text of ["first", "second", "later"]) s = appendLocalNote(s, text, id);
+  s = renameConversation(s, s.active, "🌿".repeat(40));
+  const before = structuredClone(s);
+  const [source] = s.conversations;
+  const forked = forkConversation(s, source.messages[1].id, id);
+  const [branch] = forked.conversations;
+  assert.equal(forked.active, branch.id);
+  assert.equal(branch.title, "分支 · " + "🌿".repeat(36));
+  assert.deepEqual(branch.messages.map(({id, ...m}) => m),
+    source.messages.slice(0, 2).map(({id, ...m}) => m));
+  validateWorkspace(forked); // All conversation and message IDs must be unique.
+  const continued = appendLocalNote(deleteConversation(forked, source.id), "new", id);
+  assert.deepEqual(continued.conversations[0].messages.map(m => m.text), ["first", "second", "new"]);
+  assert.deepEqual(s, before);
+});
+
+test("fork rejects stale or missing branch points without allocating IDs", () => {
+  const s = appendLocalNote(createWorkspace(), "first", id);
+  const other = addConversation(s, id);
+  const never = () => assert.fail("unexpected allocation");
+  assert.throws(() => forkConversation(createWorkspace(), "unknown", never), /unknown branch point/);
+  assert.throws(() => forkConversation(s, "missing", never), /unknown branch point/);
+  assert.throws(() => forkConversation(other, s.conversations[0].messages[0].id, never), /unknown branch point/);
+});
 
 test("a custom title survives the first note and invalid renames leave history untouched", () => {
   const empty = addConversation(createWorkspace(), id);

@@ -7,6 +7,7 @@ import {
   addConversation,
   selectConversation,
   renameConversation,
+  forkConversation,
   deleteConversation,
   filterConversations,
   appendLocalNote,
@@ -340,9 +341,24 @@ function render() {
   $("chat").dataset.empty = isEmpty ? "true" : "false";
 
   if (!isEmpty) {
-    for (const m of conversation.messages) {
+    for (const [index, m] of conversation.messages.entries()) {
       const item = el("article", m.text, "message");
       appendMessageMeta(item, "我的记录 · 未发送给模型", m.text);
+      const fork = el("button", "分支", "copy-btn");
+      fork.type = "button";
+      fork.title = "复制到这条消息为止的记录，建立独立对话";
+      fork.setAttribute("aria-label", "从第 " + (index + 1) + " 条消息创建分支");
+      fork.onclick = () => {
+        if (!switchConversation(forkConversation(state, m.id))) return;
+        // The search may only match a later message in the original.
+        if (searchQuery) {
+          $("history-search").value = "";
+          $("history-search").dispatchEvent(new Event("input"));
+        }
+        $("prompt").focus();
+        messages.lastElementChild?.scrollIntoView({block: "nearest"});
+      };
+      item.querySelector(".message-meta").append(fork);
       messages.append(item);
     }
   }

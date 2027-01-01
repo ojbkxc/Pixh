@@ -35,3 +35,17 @@ export function deleteTask(s,key){if(!s.tasks.some(t=>t.id===key))throw Error("u
 export function changeTheme(s,theme){if(!["system","light","dark"].includes(theme))throw Error("invalid theme");return {...s,theme};}
 export function readLocal(storage,key){const raw=storage.getItem(key);return raw===null?createWorkspace():validateWorkspace(JSON.parse(raw))}
 export function writeLocal(storage,key,state){validateWorkspace(state);storage.setItem(key,JSON.stringify(state));return state;}
+
+// Local branches own their history. No references to the original messages
+// survive deletion or editing of the source conversation.
+export function forkConversation(s, messageId, makeId = id) {
+  const source = s.conversations.find(c => c.id === s.active);
+  const end = source?.messages.findIndex(m => m.id === messageId) ?? -1;
+  if (end < 0) throw Error("unknown branch point");
+  const branch = {
+    id: makeId(),
+    title: "分支 · " + Array.from(source.title).slice(0, 36).join(""),
+    messages: source.messages.slice(0, end + 1).map(m => ({...m, id: makeId()})),
+  };
+  return {...s, active: branch.id, conversations: [branch, ...s.conversations]};
+}

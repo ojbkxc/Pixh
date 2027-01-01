@@ -117,6 +117,45 @@ try{
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
   }
+  // Branch a local note on a narrow screen. A rejected write must leave the
+  // draft and history intact, and a committed branch must survive a reload.
+  {
+    const page = await browser.newPage({viewport: {width: 320, height: 680}});
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    const texts = () => page.locator("#messages article").evaluateAll(items =>
+      items.map(item => item.firstChild.textContent));
+    for (const text of ["原记录", "分支起点", "仅原对话"]) {
+      await prompt.fill(text);
+      await prompt.press("Enter");
+    }
+    await prompt.fill("留在原对话的草稿");
+    const fork = page.getByRole("button", {name: "从第 2 条消息创建分支"});
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function () {
+        Storage.prototype.setItem = original;
+        throw new DOMException("fixture", "QuotaExceededError");
+      };
+    });
+    await fork.click();
+    assert.equal(await page.locator(".history-row").count(), 1);
+    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    await fork.press("Enter");
+    assert.equal(await prompt.inputValue(), "");
+    assert.deepEqual(await texts(), ["原记录", "分支起点"]);
+    await prompt.fill("仅分支");
+    await prompt.press("Enter");
+    await page.locator("#open-nav").click();
+    await page.getByRole("button", {name:"打开对话 原记录", exact:true}).click();
+    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    assert.deepEqual(await texts(), ["原记录", "分支起点", "仅原对话"]);
+    await page.locator("#open-nav").click();
+    await page.getByRole("button", {name:"打开对话 分支 · 原记录", exact:true}).click();
+    await page.reload();
+    assert.deepEqual(await texts(), ["原记录", "分支起点", "仅分支"]);
+    await page.close();
+  }
   // Exercise a long, unbroken note at the minimum supported desktop size.
   {
     const page = await browser.newPage({viewport: {width: 320, height: 480}});
