@@ -194,6 +194,64 @@ try{
     }
     await page.close();
   }
+  // A quotation only edits its own composer. No additional read or write is
+  // made to the synthetic native bridge, even on an oversized draft.
+  {
+    const page = await browser.newPage({viewport: {width: 1024, height: 768}});
+    await page.addInitScript(() => {
+      window.calls = [];
+      window.pixhHost = {invoke: async command => {
+        window.calls.push(command);
+        if (command === "get_snapshot") return {
+          schema: 1, revision: 5, workspaces: [{id:"1", workspaceEpoch:"7", title:"测试"}],
+          selectedWorkspaceId:"1", runs:[], capabilities:{runtime:false, teams:true, transcript:true},
+        };
+        if (command === "read_transcript") return {
+          workspaceId:"1", workspaceEpoch:"7", revision:5, nextAfterRevision:null,
+          entries:[
+            {id:"3", revision:2, role:"user", replyTo:null, text:"提问"},
+            {id:"4", revision:4, role:"assistant", replyTo:"3", text:"原生回复\n第二行"},
+          ],
+        };
+        throw Error("unexpected command");
+      }};
+    });
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    await prompt.fill("开头片段结尾");
+    await prompt.press("Enter");
+    await prompt.fill("左右");
+    await prompt.evaluate(el => { el.setSelectionRange(0, 1); el.blur(); });
+    await page.locator("#messages article").evaluate(el =>
+      getSelection().setBaseAndExtent(el.firstChild, 2, el.firstChild, 4));
+    const quote = page.locator("#messages .quote-btn");
+    await quote.click();
+    assert.equal(await prompt.inputValue(), "左\n\n> 片段\n\n右");
+    assert.equal(await prompt.evaluate(el => el.selectionStart), (await prompt.inputValue()).length - 1);
+    const full = "x".repeat(20000);
+    await prompt.fill(full);
+    await quote.click();
+    assert.equal(await prompt.inputValue(), full);
+    assert.equal(await page.locator("#messages article").count(), 1);
+    await page.locator('[data-view="native-chat"]').click();
+    await page.locator("#transcript-refresh").click();
+    const native = page.locator("#transcript-input");
+    const nativeQuote = page.locator(".assistant-entry .quote-btn");
+    await nativeQuote.waitFor();
+    const calls = await page.evaluate(() => window.calls);
+    await nativeQuote.click();
+    assert.equal(await native.inputValue(), "> 原生回复\n> 第二行\n\n");
+    assert.equal(await native.evaluate(el => el === document.activeElement), true);
+    assert.ok(!await page.evaluate(() => JSON.stringify(localStorage).includes("原生回复")));
+    const long = "🦀".repeat(499);
+    await native.fill(long);
+    await nativeQuote.click();
+    assert.equal(await native.inputValue(), long);
+    assert.equal(await prompt.inputValue(), full);
+    assert.deepEqual(await page.evaluate(() => window.calls), calls);
+    await page.close();
+    console.log("PIXH quote and draft isolation PASS");
+  }
   // Browser-only synthetic IPC fixture: proves UI gating; not native or provider evidence.
   const context=await browser.newContext({viewport:{width:390,height:844}});
   await context.addInitScript(()=>{

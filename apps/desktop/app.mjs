@@ -128,7 +128,26 @@ function copyMessageText(text, button) {
     });
 }
 
-function appendMessageMeta(article, label, text) {
+function insertQuote(input, text, nativeBody) {
+  // Preserve selected draft text, and keep the caret after the quoted block.
+  const offset = input.selectionEnd;
+  const before = input.value.slice(0, offset);
+  const after = input.value.slice(offset);
+  const spacing = !before || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const block = spacing + "> " + text.replace(/\r\n?|\n/g, "\n> ") + "\n\n";
+  const next = before + block + after;
+  if (nativeBody !== undefined) {
+    try { transcriptText(next, nativeBody); }
+    catch { return notify("引用后超出工作区消息限制，请缩短草稿或选择较短的片段。"); }
+  } else if (next.length > input.maxLength) {
+    return notify("引用后超出字数上限，请缩短草稿或选择较短的片段。");
+  }
+  input.focus();
+  input.setRangeText(block, offset, offset, "end");
+  input.dispatchEvent(new Event("input", {bubbles: true}));
+}
+
+function appendMessageMeta(article, label, text, onQuote) {
   // Keep article.firstChild as the raw message text node and keep <small> text
   // exact so native transcript observers match without DOM drift.
   const meta = el("div", undefined, "message-meta");
@@ -136,7 +155,20 @@ function appendMessageMeta(article, label, text) {
   copy.type = "button";
   copy.setAttribute("aria-label", "复制消息");
   copy.onclick = () => copyMessageText(text, copy);
-  meta.append(el("small", label), copy);
+  const quote = el("button", "引用", "copy-btn quote-btn");
+  quote.type = "button";
+  quote.title = "引用选中的文字或整条消息到输入框";
+  // Keep a mouse selection intact until the click reads it.
+  quote.onmousedown = event => event.preventDefault();
+  quote.onclick = () => {
+    if (!article.isConnected) return;
+    const selection = window.getSelection();
+    const node = article.firstChild;
+    const selectedHere = selection && !selection.isCollapsed &&
+      selection.anchorNode === node && selection.focusNode === node;
+    onQuote(selectedHere ? selection.toString() : text);
+  };
+  meta.append(el("small", label), copy, quote);
   article.append(meta);
 }
 
@@ -343,7 +375,9 @@ function render() {
   if (!isEmpty) {
     for (const [index, m] of conversation.messages.entries()) {
       const item = el("article", m.text, "message");
-      appendMessageMeta(item, "我的记录 · 未发送给模型", m.text);
+      appendMessageMeta(item, "我的记录 · 未发送给模型", m.text, text => {
+        if (view === "chat") insertQuote($("prompt"), text);
+      });
       const fork = el("button", "分支", "copy-btn");
       fork.type = "button";
       fork.title = "复制到这条消息为止的记录，建立独立对话";
@@ -808,7 +842,10 @@ function createTranscriptView(){
       entries.replaceChildren();
       for(const e of loaded?.entries??[]){
         const item=el("article",e.text,"message"+(e.role==="assistant"?" assistant-entry":""));
-        appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text);
+        appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text,text=>{
+          if(view!=="native-chat"||input.disabled||!currentLoaded()||shownKey!==key)return;
+          insertQuote(input,text,body());
+        });
         entries.append(item);
       }
       if (follow) entries.scrollTop = entries.scrollHeight;

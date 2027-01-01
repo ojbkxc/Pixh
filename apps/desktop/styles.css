@@ -498,12 +498,15 @@ section {
 }
 .message-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-top: 7px;
   color: var(--muted);
 }
+.message-meta small { margin-right: auto; }
+#native-chat:has(#transcript-input:disabled) .message-meta .quote-btn { display: none; }
 .message-meta small, .copy-btn { font-size: 0.75rem; }
 .copy-btn { min-height: 28px; padding: 2px 8px; border: 0; flex: none; }
 
@@ -889,6 +892,9 @@ details[open] summary svg { transform: rotate(180deg); }
   .icon-btn, .send-btn, .history-action { width: 48px; }
   .purge-check { min-height: 48px; }
   .history-action { margin-right: 0; }
+  .message-meta { gap: 4px; justify-content: flex-end; }
+  .message-meta small { flex-basis: 100%; }
+  .message-meta .copy-btn { min-width: 48px; }
   .search-wrap kbd, #new-key { display: none; }
   .composer-row { gap: 6px; }
   .mode { margin-left: 0; }
