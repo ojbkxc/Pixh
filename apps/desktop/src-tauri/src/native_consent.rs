@@ -669,6 +669,69 @@ mod tests {
         assert!(!recovery.0.contains("Destination:"));
     }
 
+    #[cfg(feature = "native-model-runtime")]
+    #[test]
+    fn provider_state_change_is_local_and_discloses_session_retirement() {
+        use pixh_store::{ProfileMode, ProfileState, ProviderSummary, ProviderVersion};
+
+        let mut row = ProviderSummary {
+            version: ProviderVersion { id: 7, revision: 3 },
+            state: ProfileState::Enabled,
+            mode: ProfileMode::BearerRequired,
+            model: "fixture-model".into(),
+        };
+        let disable = ConsentText::provider_state(&row, ProfileState::Disabled, 11, true).unwrap();
+        assert_eq!(disable.1.title(), "Pixh - Change provider configuration");
+        #[cfg(not(windows))]
+        assert_eq!(disable.1.affirmative(), "Confirm change");
+        assert_eq!(
+            disable.0,
+            concat!(
+                "Change this saved provider configuration?\n\n",
+                "Profile: 7 / revision 3\nModel: fixture-model\n",
+                "Provider catalog revision: 11\nState: enabled -> disabled\n\n",
+                "This only changes local configuration state, not activation.\n",
+                "The current model session will be stopped and its in-memory credential forgotten. Activate a configuration explicitly again to send.\n",
+                "No model request will be sent."
+            )
+        );
+        let removal = ConsentText::provider_state(&row, ProfileState::Removed, 11, true).unwrap();
+        assert!(removal.0.contains("State: enabled -> removed"));
+        assert!(removal.0.contains("Removal is irreversible"));
+        assert!(removal.0.contains("saved destination is cleared"));
+        assert!(removal.0.contains("historic records and backups are not erased"));
+        assert!(removal.0.contains("in-memory credential forgotten"));
+        assert!(removal.0.contains("No model request will be sent."));
+        assert!(ConsentText::provider_state(&row, ProfileState::Enabled, 11, true).is_none());
+
+        row.state = ProfileState::Disabled;
+        let enable = ConsentText::provider_state(&row, ProfileState::Enabled, 12, false).unwrap();
+        assert!(enable.0.contains("State: disabled -> enabled"));
+        assert!(enable.0.contains("not activation"));
+        assert!(enable.0.contains("There is no active model session."));
+        assert!(enable.0.contains("No model request will be sent."));
+        // The public summary has no endpoint or credential value. Only the
+        // actual state/scope/model and consequences belong in this prompt.
+        for body in [&disable.0, &removal.0, &enable.0] {
+            assert!(!body.contains("Destination:"));
+            assert!(!body.contains("https://"));
+            assert!(!body.contains("Authorization:"));
+            assert!(!body.contains("Bearer "));
+        }
+
+        row.state = ProfileState::Removed;
+        assert!(ConsentText::provider_state(&row, ProfileState::Enabled, 12, false).is_none());
+        row.state = ProfileState::Enabled;
+        row.model = "fixture\nApprove".into();
+        assert!(ConsentText::provider_state(&row, ProfileState::Disabled, 12, false).is_none());
+        row.model = "fixture-model".into();
+        row.version.id = 0;
+        assert!(ConsentText::provider_state(&row, ProfileState::Disabled, 12, false).is_none());
+        row.version.id = 7;
+        row.version.revision = 0;
+        assert!(ConsentText::provider_state(&row, ProfileState::Disabled, 12, false).is_none());
+    }
+
     #[test]
     fn native_adapter_type_boundary_is_compiled_but_not_invoked() {
         let _request: fn(&WebviewWindow, ConsentText, ParentValidator, Completion) = request_dialog;
