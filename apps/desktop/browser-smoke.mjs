@@ -838,7 +838,7 @@ try{
   }
   // True capability, actual UI against a synthetic native protocol only.
   // Worker may finish before renderer readback; never repeat a mutation.
-  for(const [width,lost] of [[1280,false],[390,false],[320,true]]){
+  for(const [width,lost,disconnect] of [[1280,false,false],[390,false,false],[320,true,false],[390,false,true]]){
     const context=await browser.newContext({viewport:{width,height:850}});
     await context.addInitScript(()=>{
       const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team workspace"}],selectedWorkspaceId:"1",runs:[],
@@ -846,7 +846,7 @@ try{
       const calls=[],member={id:"4",kind:"agent-seat",name:"Planner",roleLabel:"Plan",configRevision:3},
         task={id:"5",kind:"planned-execution",title:"Plan task",description:"Prepare plan",assignee:"4",assignmentRevision:6,dependencies:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:"execution-prerequisites-met",blockedBy:[]},
         binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
-      let row=null;
+      let row=null,connected=true;
       window.__action={calls,deny:true,lost:false};
       const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
       const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
@@ -855,7 +855,8 @@ try{
         if(c==="get_snapshot")return structuredClone(s);
         if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
         if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,
-          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:connected?"anonymous":"missing"}],activeProfileId:connected?"10":null,activeProfileRevision:connected?3:null};
+        if(c==="forget_provider_credential"){if(!connected||p.expectedCatalogRevision!==3||p.profileId!=="10"||p.profileRevision!==3)throw Error();connected=false;return {status:"disconnected",catalogRevision:3,profileId:"10",profileRevision:3}}
         if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
         if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:true,bodyStorage:true,teamStorage:true,runtimeEnabled:true};
         if(c==="get_team_execution_setup")return {revision:s.revision,teamEnabled:true,executionStorage:true,executionSetupEnabled:true,runtimeEnabled:true,teamExecution:false};
@@ -887,6 +888,20 @@ try{
     if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
     await page.locator("#catalog-refresh").click();
     await page.locator("#team-action-read-5").click();
+    if(disconnect){
+      await page.locator("#team-action-send-5").waitFor();
+      if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"设置",exact:true}).click();
+      await page.locator("#provider-disconnect").click();await page.getByText("当前模型连接已断开。会话密钥已清除，配置仍保留。",{exact:true}).waitFor();
+      if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+      await page.getByText("当前模型连接已变更，请刷新运行状态并重新核验。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-send-5").count(),0);
+      await page.locator("#team-action-read-5").click();
+      await page.getByText("无运行记录。请核对模型服务、成员绑定和依赖。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-send-5").count(),0);
+      const writes=await page.evaluate(()=>window.__action.calls.filter(({c})=>["forget_provider_credential","send_team_task"].includes(c)));
+      assert.deepEqual(writes.map(({c})=>c),["forget_provider_credential"]);
+      assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH Team cached eligibility invalidated by same-revision disconnect PASS");continue;
+    }
     await page.locator("#team-action-send-5").click();
     await page.getByText("未批准本次操作。",{exact:true}).waitFor();
     await page.evaluate(lost=>{window.__action.deny=false;window.__action.lost=lost},lost);
@@ -951,5 +966,68 @@ try{
     assert.deepEqual(writes.map(({c})=>c),["reconcile_prior_team","reconcile_prior_team"]);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic prior Team recovery PASS (not real dispatch)");
+  }
+  // Explicit local model transport: synthetic native API only; browser
+  // never calls an endpoint, and legacy builds keep their previous form.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:844}});
+    await context.addInitScript(()=>{
+      const snap={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Local workspace"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true}};
+      const calls=[],metadata={runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:2,
+        profiles:[{id:"11",revision:2,model:"ineligible-old",mode:"anonymous",state:"enabled",credentialStatus:"missing",transport:"unavailable"}],activeProfileId:null,activeProfileRevision:null};
+      window.__localTransport={calls,deny:true};
+      const setActive=p=>{metadata.activeProfileId=p.id;metadata.activeProfileRevision=p.revision;p.credentialStatus="anonymous"};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(snap);
+        if(c==="get_provider_profiles")return structuredClone(metadata);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:8,entries:[],nextAfterRevision:null};
+        if(c==="create_provider_profile"){
+          if(p.expectedCatalogRevision!==2||p.endpoint!=="http://127.0.0.1:11434/v1/chat/completions"||p.model!=="fixture-model"||p.mode!=="anonymous"||p.credential!==null||p.transport!=="local-loopback-anonymous"||Object.keys(p).length!==6)throw Error("unexpected local request");
+          if(window.__localTransport.deny)return {status:"denied"};
+          const row={id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous",transport:"local-loopback-anonymous"};
+          metadata.profiles.push(row);metadata.catalogRevision=5;setActive(row);
+          return {status:"activated",catalogRevision:5,profileId:"10",profileRevision:3};
+        }
+        if(c==="forget_provider_credential"){
+          if(p.expectedCatalogRevision!==5||p.profileId!=="10"||p.profileRevision!==3)throw Error();
+          metadata.profiles.find(x=>x.id==="10").credentialStatus="missing";metadata.activeProfileId=null;metadata.activeProfileRevision=null;
+          return {status:"disconnected",catalogRevision:5,profileId:"10",profileRevision:3};
+        }
+        if(c==="activate_provider_profile"){
+          if(p.expectedCatalogRevision!==5||p.profileId!=="10"||p.profileRevision!==3||p.credential!==null||p.transport!=="local-loopback-anonymous"||Object.keys(p).length!==5)throw Error();
+          const row=metadata.profiles.find(x=>x.id==="10");row.revision=4;metadata.catalogRevision=6;setActive(row);
+          return {status:"activated",catalogRevision:6,profileId:"10",profileRevision:4};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"设置",exact:true}).click();
+    assert.equal(await page.locator("#provider-choice option[value='11']").count(),0);
+    await page.locator("#provider-endpoint").fill("https://fixture.invalid/v1");await page.locator("#provider-key").fill("synthetic-not-a-real-key");
+    await page.locator("#provider-transport").selectOption("local-loopback-anonymous");
+    assert.equal(await page.locator("#provider-endpoint").inputValue(),"");assert.equal(await page.locator("#provider-key").inputValue(),"");
+    assert.equal(await page.locator("#provider-key").isVisible(),false);assert.equal(await page.locator("#provider-mode").inputValue(),"anonymous");
+    await page.locator("#provider-endpoint").fill("http://localhost:11434/v1");await page.locator("#provider-model").fill("fixture-model");
+    await page.locator("#provider-create-submit").click();await page.getByText("请输入完整本机 HTTP 地址：127.0.0.1 或 [::1]，非默认显式端口及接口路径。不使用 localhost、密钥、查询参数和片段。",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__localTransport.calls.filter(({c})=>c==="create_provider_profile").length),0);
+    await page.locator("#provider-endpoint").fill("http://127.0.0.1:11434/v1/chat/completions");await page.locator("#provider-create-submit").click();
+    await page.getByText("未批准模型配置，未发送请求。",{exact:true}).waitFor();
+    await page.evaluate(()=>window.__localTransport.deny=false);await page.locator("#provider-create-submit").click();
+    await page.getByText("模型配置已启用，发送前仍需原生确认。",{exact:true}).waitFor();
+    await page.getByText("fixture-model · #10 / v3 · 当前配置 · 本机 HTTP（无需密钥）",{exact:true}).waitFor();
+    assert.equal(await page.locator("#provider-activate-key").isVisible(),false);
+    await page.locator("#provider-disconnect").click();await page.getByText("当前模型连接已断开。会话密钥已清除，配置仍保留。",{exact:true}).waitFor();
+    await page.locator("#provider-choice").selectOption("10");await page.locator("#provider-activate-submit").click();
+    await page.getByText("fixture-model · #10 / v4 · 当前配置 · 本机 HTTP（无需密钥）",{exact:true}).waitFor();
+    const writes=await page.evaluate(()=>window.__localTransport.calls.filter(({c})=>["create_provider_profile","activate_provider_profile","forget_provider_credential","send_model_message"].includes(c)));
+    assert.deepEqual(writes.map(({c})=>c),["create_provider_profile","create_provider_profile","forget_provider_credential","activate_provider_profile"]);
+    assert.ok(writes.filter(x=>x.c!=="forget_provider_credential").every(({p})=>p.credential===null&&p.transport==="local-loopback-anonymous"));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic explicit local model transport PASS",width);
   }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

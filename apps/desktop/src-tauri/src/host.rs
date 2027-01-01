@@ -190,6 +190,16 @@ impl NativeHost {
         }
         #[cfg(feature = "native-model-runtime")]
         if capabilities
+            .insert(
+                "modelLocalTransport".to_owned(),
+                serde_json::Value::Bool(true),
+            )
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
             .insert("modelRecovery".to_owned(), serde_json::Value::Bool(true))
             .is_some()
         {
@@ -699,6 +709,11 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("modelSetup");
+            assert_eq!(wire["capabilities"]["modelLocalTransport"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelLocalTransport");
             assert_eq!(wire["capabilities"]["modelRecovery"], true);
             restored["capabilities"]
                 .as_object_mut()
@@ -715,6 +730,8 @@ mod tests {
                 .unwrap()
                 .remove("modelProfileLifecycle");
         }
+        #[cfg(not(feature = "native-model-runtime"))]
+        assert!(wire["capabilities"].get("modelLocalTransport").is_none());
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("modelDisconnect").is_none());
         #[cfg(not(feature = "native-model-runtime"))]

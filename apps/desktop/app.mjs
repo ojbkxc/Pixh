@@ -867,11 +867,16 @@ async function refreshNative(initial=false){
 function createProviderView(){
   const refresh=$("provider-refresh"),enable=$("provider-enable"),controls=$("provider-controls"),
     create=$("provider-create"),activate=$("provider-activate"),choice=$("provider-choice"),
-    endpoint=$("provider-endpoint"),model=$("provider-model"),mode=$("provider-mode"),
+    endpoint=$("provider-endpoint"),model=$("provider-model"),mode=$("provider-mode"),transport=$("provider-transport"),
     keyInput=$("provider-key"),activateKey=$("provider-activate-key"),disconnect=$("provider-disconnect"),openChat=$("provider-open-chat");
   let message="",rendered,renderedLifecycle=false,lifecyclePending=null,lifecycleButtons=[];
   const priorBlockers=()=>snapshot?.capabilities?.modelRecovery===true&&!snapshot.capabilities.runtime&&snapshot.runs.some(r=>r.phase!=="closed");
-  const selected=()=>providers?.profiles.find(p=>p.id===choice.value&&p.state==="enabled");
+  const localAvailable=()=>snapshot?.capabilities?.modelLocalTransport===true;
+  const chosenTransport=()=>localAvailable()?transport.value:"public-https";
+  const localChoice=()=>chosenTransport()==="local-loopback-anonymous";
+  const transportLabel=p=>({"public-https":"HTTPS 服务","local-loopback-anonymous":"本机 HTTP（无需密钥）","unavailable":"连接方式不可用"}[p.transport]??"");
+  const selectable=p=>p.state==="enabled"&&p.transport!=="unavailable";
+  const selected=()=>providers?.profiles.find(p=>p.id===choice.value&&selectable(p));
   // The native phase guard is global, not just the currently rendered model.
   // Queued local plans are not executing and do not prevent profile changes.
   const durableBusy=()=>snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))===true;
@@ -883,9 +888,16 @@ function createProviderView(){
   const locked=()=>bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||!providers.runtimeEnabled||sessionUncertain()||durableBusy()||!!transcriptView?.hasActiveModel();
   function keys(){
     const disabled=locked(),profile=selected();
-    keyInput.disabled=disabled||mode.value==="anonymous";
-    keyInput.required=mode.value==="bearer-required";
+    const local=localChoice();
+    if(local)mode.value="anonymous";
+    mode.disabled=disabled||local;
+    $("provider-mode-label").hidden=mode.hidden=local;
+    $("provider-key-label").hidden=keyInput.hidden=local;
+    keyInput.disabled=disabled||local||mode.value==="anonymous";
+    keyInput.required=!local&&mode.value==="bearer-required";
     if(mode.value==="anonymous"||!confirmed()||!providers.runtimeEnabled||sessionUncertain())keyInput.value="";
+    const localProfile=profile?.transport==="local-loopback-anonymous";
+    $("provider-activate-key-label").hidden=activateKey.hidden=localProfile;
     activateKey.disabled=disabled||!profile||profile.mode==="anonymous";
     activateKey.required=profile?.mode==="bearer-required";
     if(!profile||profile.mode==="anonymous"||!confirmed()||!providers.runtimeEnabled||sessionUncertain())activateKey.value="";
@@ -897,6 +909,12 @@ function createProviderView(){
     enable.hidden=!confirmed()||providers.runtimeEnabled;
     enable.disabled=bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||sessionUncertain()||priorBlockers()||!!transcriptView?.hasActiveModel();
     controls.hidden=!confirmed()||!providers.runtimeEnabled;
+    $("provider-transport-field").hidden=!localAvailable();
+    transport.disabled=locked()||!localAvailable();
+    if(!localAvailable())transport.value="public-https";
+    $("provider-endpoint-label").textContent=localChoice()?"完整本机 HTTP Chat Completions 地址（固定回环地址、端口和路径）":"完整 HTTPS Chat Completions 地址（不含 API Key，不自动追加路径）";
+    endpoint.placeholder=localChoice()?"http://127.0.0.1:11434/v1/chat/completions":"https://api.example.com/v1/chat/completions";
+    $("provider-local-hint").hidden=!localChoice();
     $("provider-status").textContent=bridgeBusy?"等待原生服务…":sessionUncertain()?"原生模型会话状态不确定。请重启应用并核对记录，不会自动重连或重试。":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生模型配置不可用，请读取核对。":!confirmed()?"模型配置与当前原生状态尚未核验，请读取配置。":durableBusy()?"仍有运行中或结果未确认的原生任务，结束后才能更改模型连接。":message|| (providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。"));
     if(confirmed()&&!providers.runtimeEnabled&&!bridgeBusy&&!bridgeUncertain&&!sessionUncertain()&&
       snapshot.capabilities.teamSetup===true&&(snapshot.capabilities.teamCatalog!==true||snapshot.capabilities.teamExecutionSetup===true))
@@ -912,10 +930,11 @@ function createProviderView(){
         if(p.state==="removed")continue;
         const active=p.id===providers.activeProfileId&&p.revision===providers.activeProfileRevision;
         const row=el("li",undefined,"provider-profile-row");
-        row.append(el("span",p.model+" · #"+p.id+" / v"+p.revision+" · "+(active?"当前配置":p.state==="enabled"?"可启用":"已停用")+" · "+({anonymous:"无需密钥",ready:"已提供密钥",missing:"未提供密钥"}[p.credentialStatus])));
+        row.append(el("span",p.model+" · #"+p.id+" / v"+p.revision+" · "+(active?"当前配置":p.state==="enabled"?(p.transport==="unavailable"?"不可连接":"可启用"):"已停用")+(transportLabel(p)?" · "+transportLabel(p):"")+(p.transport==="local-loopback-anonymous"?"":" · "+({anonymous:"无需密钥",ready:"已提供密钥",missing:"未提供密钥"}[p.credentialStatus]))));
         if(lifecycle){
           const actions=el("div",undefined,"provider-profile-actions");
           for(const [state,label] of [[p.state==="enabled"?"disabled":"enabled",p.state==="enabled"?"停用":"恢复可用"],["removed","移除"]]){
+            if(state==="enabled"&&p.transport==="unavailable")continue;
             const button=el("button",label+"配置");button.type="button";button.id="provider-state-"+state+"-"+p.id;
             button.setAttribute("aria-label",label+"配置 "+p.model+" · #"+p.id);
             button.onclick=()=>changeProfileState(p,state);lifecycleButtons.push(button);actions.append(button);
@@ -923,9 +942,9 @@ function createProviderView(){
           row.append(actions);
         }
         list.append(row);
-        if(p.state==="enabled"){const o=el("option",p.model+" · #"+p.id);o.value=p.id;choice.append(o)}
+        if(selectable(p)){const o=el("option",p.model+" · #"+p.id+(transportLabel(p)?" · "+transportLabel(p):""));o.value=p.id;choice.append(o)}
       }
-      choice.value=providers?.profiles.some(p=>p.id===previous&&p.state==="enabled")?previous:providers?.activeProfileId??"";
+      choice.value=providers?.profiles.some(p=>p.id===previous&&selectable(p))?previous:providers?.activeProfileId??"";
       rendered=providers;renderedLifecycle=lifecycle;
     }
     for(const button of lifecycleButtons)button.disabled=locked()||!lifecycle;
@@ -961,7 +980,7 @@ function createProviderView(){
     return actual.runtimeEnabled===known.runtimeEnabled&&actual.transcriptBody===known.transcriptBody&&actual.sessionUncertain===false&&
       actual.catalogRevision===known.catalogRevision+1&&actual.activeProfileId===null&&actual.activeProfileRevision===null&&rows.size===known.profiles.length&&
       known.profiles.every(p=>{const row=rows.get(p.id);return !!row&&Object.keys(p).every(k=>row[k]===(k==="credentialStatus"?"missing":
-        p.id===profile.id&&k==="state"?state:p.id===profile.id&&k==="revision"?p.revision+1:p[k]))});
+        p.id===profile.id&&k==="state"?state:p.id===profile.id&&k==="revision"?p.revision+1:p.id===profile.id&&k==="transport"&&state==="removed"?"unavailable":p[k]))});
   }
   function changeProfileState(profile,state){
     if(locked()||!lifecycleAvailable()||!providers.profiles.some(p=>p.id===profile.id&&p.revision===profile.revision&&p.state===profile.state))return;
@@ -981,7 +1000,7 @@ function createProviderView(){
       return next;
     },{mutation:true,label:"更改模型配置状态"});
   }
-  async function verifyActivation(receipt,known){
+  async function verifyActivation(receipt,known,expected){
     const next=await bridge.snapshot(),actual=await readProviders(next);
     if(!actual)throw Error("provider readback unavailable");
     if(receipt.status==="denied"){
@@ -991,7 +1010,7 @@ function createProviderView(){
       message="未批准模型配置，未发送请求。";return next;
     }
     const active=activeModelProfile(actual);
-    if(!active||actual.catalogRevision!==receipt.catalogRevision||active.id!==receipt.profileId||active.revision!==receipt.profileRevision){providers=null;throw Error("provider receipt mismatch")}
+    if(!active||actual.catalogRevision!==receipt.catalogRevision||active.id!==receipt.profileId||active.revision!==receipt.profileRevision||(expected&&(active.transport!==expected.transport||active.model!==expected.model||active.mode!==expected.mode))){providers=null;throw Error("provider receipt mismatch")}
     message="模型配置已启用，发送前仍需原生确认。";return next;
   }
   refresh.onclick=refreshStatus;
@@ -1014,11 +1033,17 @@ function createProviderView(){
       message=result.status==="enabled"?"原生模型服务已启用。":"未批准启用模型服务。";return next;
     },{mutation:true,label:"启用模型服务"});
   };
+  transport.onchange=()=>{
+    // No automatic inference or reuse of an address/key across transport modes.
+    endpoint.value="";keyInput.value="";mode.value=localChoice()?"anonymous":"bearer-required";
+    message="";update();
+  };
   mode.onchange=keys;
   choice.onchange=()=>{activateKey.value="";update()};
   function reportIssue(issue,password){
     const [field,hint]={
-      endpoint:[endpoint,"请输入完整的 HTTPS 地址，使用小写域名并包含接口路径，去掉账号、密码、查询参数和片段。"],
+      endpoint:[endpoint,localChoice()?"请输入完整本机 HTTP 地址：127.0.0.1 或 [::1]，非默认显式端口及接口路径。不使用 localhost、密钥、查询参数和片段。":"请输入完整的 HTTPS 地址，使用小写域名并包含接口路径，去掉账号、密码、查询参数和片段。"],
+      transport:[transport,"请选择有效的模型服务连接方式。"],
       model:[model,"模型 ID 限 1 至 128 个字符，只能使用英文字母、数字和 . _ : / -。"],
       mode:[mode,"请选择有效的认证方式。"],
       credential:[password,"请重新输入 API Key，限 1 至 8192 个可见 ASCII 字符，不含空格。"],
@@ -1029,33 +1054,33 @@ function createProviderView(){
   }
   create.onsubmit=e=>{
     e.preventDefault();if(locked())return;
-    const known=providers,url=endpoint.value,modelId=model.value,auth=mode.value;
+    const known=providers,before=snapshot,url=endpoint.value,modelId=model.value,auth=localChoice()?"anonymous":mode.value,kind=chosenTransport();
     let credential=auth==="anonymous"?null:keyInput.value;
     keyInput.value="";message="";
-    const issue=providerInputIssue(url,modelId,auth,credential);
+    const issue=providerInputIssue(url,modelId,auth,credential,kind);
     if(issue)return reportIssue(issue,keyInput);
     return nativeOperation(async()=>{
       // Invoke once; clear the transient string reference before awaiting.
       providers=null;
-      const pending=bridge.createProviderProfile(known,url,modelId,auth,credential);
+      const pending=bridge.createProviderProfile(known,url,modelId,auth,credential,...(before.capabilities.modelLocalTransport===true?[kind,before]:[]));
       credential=null;
       const receipt=await pending;
-      const next=await verifyActivation(receipt,known);
+      const next=await verifyActivation(receipt,known,before.capabilities.modelLocalTransport===true?{transport:kind,model:modelId,mode:auth}:null);
       if(receipt.status==="activated"){endpoint.value="";model.value=""}
       return next;
     },{mutation:true,label:"创建模型配置"});
   };
   activate.onsubmit=e=>{
     e.preventDefault();const profile=selected();if(locked()||!profile)return;
-    const known=providers;let credential=profile.mode==="anonymous"?null:activateKey.value;
+    const known=providers,before=snapshot;let credential=profile.mode==="anonymous"?null:activateKey.value;
     activateKey.value="";message="";
     const issue=providerCredentialIssue(profile.mode,credential);
     if(issue)return reportIssue(issue,activateKey);
     return nativeOperation(async()=>{
       providers=null;
-      const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential);
+      const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential,...(before.capabilities.modelLocalTransport===true?[before]:[]));
       credential=null;
-      return verifyActivation(await pending,known);
+      return verifyActivation(await pending,known,before.capabilities.modelLocalTransport===true?profile:null);
     },{mutation:true,label:"启用模型配置"});
   };
   disconnect.onclick=()=>{
@@ -1544,7 +1569,7 @@ function createTeamCatalogView(){
   const bindingsFresh=()=>executionFresh()&&executionSetup.executionSetupEnabled&&fresh()&&bindings?.revision===snapshot.revision&&keyOf(bindings)===shownKey;
   const profileFresh=()=>bindingsFresh()&&executionSetup.runtimeEnabled&&bindingProviders?.runtimeEnabled===true&&bindingProviders.sessionUncertain===false&&providers?.runtimeEnabled===true&&providers.sessionUncertain===false&&providers.catalogRevision===bindingProviders.catalogRevision;
   const memberTarget=()=>loaded?.members.find(m=>m.id===memberChoice.value&&m.kind==="agent-seat"),
-    profileTarget=()=>bindingProviders?.profiles.find(p=>p.id===profileChoice.value&&p.state==="enabled");
+    profileTarget=()=>bindingProviders?.profiles.find(p=>p.id===profileChoice.value&&p.state==="enabled"&&p.transport!=="unavailable");
   function sameCurrentBinding(member,profile,prior){
     return !!prior&&prior.memberRevision===member.configRevision&&prior.providerCatalogRevision===bindingProviders.catalogRevision&&
       prior.profileId===profile.id&&prior.profileRevision===profile.revision&&prior.model===profile.model;
@@ -1567,7 +1592,7 @@ function createTeamCatalogView(){
     if(!bindingPanel.hidden){
       $("team-member-profiles-status").textContent=executionUnknown?"绑定操作结果尚未核验。仅可读取，不会自动重试。":!freshBindings?"请读取当前工作区的成员绑定。":
         !freshProfiles?"已读取成员绑定。启用模型服务并读取模型配置后，可选择已启用的配置。":executionMessage||
-        (!loaded.members.some(m=>m.kind==="agent-seat")?"请先在成员目录中创建计划智能体席位。":!bindingProviders.profiles.some(p=>p.state==="enabled")?"没有已启用的模型配置，请先到模型设置中配置。":"当前工作区的绑定只记录配置，不连接模型或启动智能体。");
+        (!loaded.members.some(m=>m.kind==="agent-seat")?"请先在成员目录中创建计划智能体席位。":!bindingProviders.profiles.some(p=>p.state==="enabled"&&p.transport!=="unavailable")?"没有已启用的模型配置，请先到模型设置中配置。":"当前工作区的绑定只记录配置，不连接模型或启动智能体。");
       const signature=[loaded,bindings,bindingProviders,freshBindings,freshProfiles,shownKey];
       if(!bindingRendered?.every((v,i)=>v===signature[i])){
         const previousMember=memberChoice.value,previousProfile=profileChoice.value,list=$("team-member-profile-list");
@@ -1577,7 +1602,7 @@ function createTeamCatalogView(){
         for(const m of freshBindings?loaded.members.filter(m=>m.kind==="agent-seat"):[]){
           option(memberChoice,m.id,m.name+" · #"+m.id);
           const row=bindings.bindings.find(b=>b.memberId===m.id),item=el("li");
-          const current=freshProfiles&&row?bindingProviders.profiles.find(p=>p.id===row.profileId&&p.state==="enabled"):null;
+          const current=freshProfiles&&row?bindingProviders.profiles.find(p=>p.id===row.profileId&&p.state==="enabled"&&p.transport!=="unavailable"):null;
           const matches=current&&sameCurrentBinding(m,current,row);
           item.append(el("strong",m.name+" · #"+m.id),el("p",row?row.model+" · #"+row.profileId+" / v"+row.profileRevision+
             (matches?" · 配置已记录，启动前仍需核验":" · 历史绑定，需重新核验"):"尚未绑定模型配置"));list.append(item);
@@ -1585,10 +1610,10 @@ function createTeamCatalogView(){
         for(const row of freshBindings?bindings.bindings:[])if(!loaded.members.some(m=>m.id===row.memberId&&m.kind==="agent-seat"))
           list.append(el("li","历史绑定 · 成员 #"+row.memberId+" · "+row.model+" · 需重新核验"));
         if(!list.children.length)list.append(el("li",freshBindings?"暂无计划智能体席位。请在成员目录中创建席位。":"尚未核验当前工作区的绑定。","section-hint"));
-        for(const p of freshProfiles?bindingProviders.profiles.filter(p=>p.state==="enabled"):[])
+        for(const p of freshProfiles?bindingProviders.profiles.filter(p=>p.state==="enabled"&&p.transport!=="unavailable"):[])
           option(profileChoice,p.id,p.model+" · #"+p.id+" / v"+p.revision);
         memberChoice.value=freshBindings&&loaded.members.some(m=>m.kind==="agent-seat"&&m.id===previousMember)?previousMember:"";
-        profileChoice.value=freshProfiles&&bindingProviders.profiles.some(p=>p.state==="enabled"&&p.id===previousProfile)?previousProfile:"";
+        profileChoice.value=freshProfiles&&bindingProviders.profiles.some(p=>p.state==="enabled"&&p.transport!=="unavailable"&&p.id===previousProfile)?previousProfile:"";
         bindingRendered=signature;
       }
     }
@@ -1659,6 +1684,15 @@ function createTeamCatalogView(){
   const actionScope=()=>teamActionScope(snapshot);
   const actionAvailable=()=>!!actionScope();
   const actionFresh=()=>actionRead?.revision===snapshot?.revision&&actionRead?.key===keyOf(actionScope())&&actionRead?.taskId===actionTask;
+  // Provider activation/disconnect uses a separate catalog revision (a
+  // disconnect doesn't even advance it). Never reuse a previously proven
+  // task admission eligibility after that actual connection changed.
+  function activeEligibility(info){
+    if(!info?.eligible||!actionFresh()||!providers)return false;
+    const active=activeModelProfile(providers),e=info.eligible;
+    return !!active&&providers.catalogRevision===e.providerCatalogRevision&&
+      active.id===e.profileId&&active.revision===e.profileRevision&&active.model===e.model;
+  }
   const actionLock=()=>bridgeBusy||bridgeUncertain||actionUnknown||sessionUncertain()||setupUnknown||teamMutationUnknown||executionUnknown||!!draft();
   function exactRun(a,b){return !!a&&!!b&&a.taskId===b.taskId&&a.runId===b.runId&&a.profileId===b.profileId&&a.profileRevision===b.profileRevision&&a.model===b.model}
   function sameOutcome(a,b){return a===null?b===null:exactRun(a,b)&&a.phase===b.phase&&a.cancelRequested===b.cancelRequested&&a.termination===b.termination&&JSON.stringify(a.result)===JSON.stringify(b.result)}
@@ -1686,7 +1720,7 @@ function createTeamCatalogView(){
           }else all=false;
           if(!all)break;
         }
-        if(all)eligible={bindingRevision:binding.bindingRevision,profileId:profile.id,profileRevision:profile.revision,model:profile.model};
+        if(all)eligible={bindingRevision:binding.bindingRevision,providerCatalogRevision:binding.providerCatalogRevision,profileId:profile.id,profileRevision:profile.revision,model:profile.model};
       }
     }
     return {key:keyOf(as),revision:next.revision,taskId,row,eligible};
@@ -1716,7 +1750,7 @@ function createTeamCatalogView(){
   function mutateTask(kind,accept){
     if(actionLock()||!actionFresh())return;
     const before=snapshot,known=actionRead,old=known.row;
-    if(kind==="send"&&(!known.eligible||old!==null||durableBusy()||!fresh()))return;
+    if(kind==="send"&&(!activeEligibility(known)||old!==null||durableBusy()||!fresh()))return;
     if(kind==="cancel"&&(!old||old.phase!=="dispatch-uncertain"||old.cancelRequested||!snapshot.capabilities.runtime))return;
     if(kind==="review"&&(!old||old.phase!=="closed"||old.cancelRequested||old.result?.review!=="unreviewed"||durableBusy()||!executionFresh()||!executionSetup.executionSetupEnabled))return;
     return nativeOperation(async()=>{
@@ -1753,9 +1787,9 @@ function createTeamCatalogView(){
     read.disabled=bridgeBusy;actions.append(read);
     if(!selected)return;
     const detail=el("div",undefined,"team-action-detail");detail.setAttribute("role","status");
-    detail.append(el("p",actionUnknown?"操作结果未确认。仅可读取，重启前不再执行变更。":actionMessage||
+    detail.append(el("p",actionUnknown?"操作结果未确认。仅可读取，重启前不再执行变更。":info?.eligible&&!activeEligibility(info)?"当前模型连接已变更，请刷新运行状态并重新核验。":actionMessage||
       (!info?"状态已变更，请刷新。":row?"运行 #"+row.runId+" · "+phaseLabels[row.phase]:
-      info.eligible?"成员、模型和依赖已核验，需原生确认后运行。":"无运行记录。请核对模型服务、成员绑定和依赖。")));
+      activeEligibility(info)?"成员、模型和依赖已核验，需原生确认后运行。":"无运行记录。请核对模型服务、成员绑定和依赖。")));
     if(row){
       detail.append(el("p","模型 "+row.model+" · #"+row.profileId+" / v"+row.profileRevision+" · "+phaseLabels[row.phase]));
       if(row.cancelRequested)detail.append(el("p","已请求取消；不代表远端停止。"));
@@ -1767,7 +1801,7 @@ function createTeamCatalogView(){
       if(row.phase==="closed"&&!row.cancelRequested&&row.result?.review==="unreviewed"&&executionFresh()&&executionSetup.executionSetupEnabled){
         for(const accept of [true,false]){const control=button(accept?"接受结果":"拒绝结果","team-action-review-"+(accept?"accept-":"reject-")+t.id,()=>mutateTask("review",accept));control.disabled=actionLock()||durableBusy();actions.append(control)}
       }
-    }else if(info?.eligible){
+    }else if(activeEligibility(info)){
       const run=button("运行任务","team-action-send-"+t.id,()=>mutateTask("send"));run.disabled=actionLock()||durableBusy();actions.append(run);
     }
     content.append(detail);
@@ -1937,7 +1971,7 @@ function createTeamCatalogView(){
     $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":setupUnknown||teamMutationUnknown||executionUnknown||actionUnknown||sessionUncertain()?"原生会话未确认，请核对后重启应用。":durableBusy()?"仍有未结束的原生任务，团队目录暂为只读。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
     refresh.disabled=bridgeBusy;
     reconcile.hidden=!(d?.pending&&isFresh&&!bridgeBusy);
-    const actionSignature=[actionTask,actionRead,actionUnknown,actionMessage,actionFresh(),executionFresh(),bridgeBusy,bridgeUncertain,snapshot];
+    const actionSignature=[actionTask,actionRead,actionUnknown,actionMessage,actionFresh(),executionFresh(),bridgeBusy,bridgeUncertain,snapshot,providers];
     if(rendered!==loaded||renderedDraft!==d||renderedLocked!==isLocked||!renderedAction?.every((v,i)=>v===actionSignature[i])){
       renderBoard();renderEditor();rendered=loaded;renderedDraft=d;renderedLocked=isLocked;renderedAction=actionSignature;
     }

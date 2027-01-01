@@ -59,6 +59,7 @@ pub struct TeamMemberProfilePreview {
     pub member_name: String,
     pub model: String,
     pub destination: String,
+    pub transport: ProviderTransport,
 }
 /// Native session state. Body storage is durable; runtime permission is not.
 #[cfg(feature = "provider-profile-metadata")]
@@ -704,11 +705,16 @@ impl HostService {
         }
         let metadata =
             self.actor_enabled_provider_metadata(auth, provider_catalog_revision, profile)?;
+        let transport = metadata.transport_eligibility();
+        if transport == ProviderTransport::Unavailable {
+            return Err(StoreError::InvalidInput);
+        }
         Ok(TeamMemberProfilePreview {
             request,
             member_name: row.name.clone(),
             model: metadata.model().to_owned(),
             destination: metadata.destination().to_owned(),
+            transport,
         })
     }
     #[cfg(feature = "team-execution-product")]

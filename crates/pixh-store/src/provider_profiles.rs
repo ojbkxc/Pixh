@@ -72,12 +72,36 @@ pub struct ProviderVersion {
     pub id: u64,
     pub revision: u64,
 }
+/// Non-secret eligibility of the exact saved route, not proof of active
+/// native consent or credential custody. Old/ineligible rows fail closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderTransport {
+    PublicHttps,
+    LocalLoopbackAnonymous,
+    Unavailable,
+}
+impl ProviderTransport {
+    fn from_metadata(destination: Option<&str>, mode: ProfileMode) -> Self {
+        let Some(destination) = destination else {
+            return Self::Unavailable;
+        };
+        if Endpoint::https(destination).is_ok() {
+            Self::PublicHttps
+        } else if mode == ProfileMode::Anonymous && Endpoint::local_model_http(destination).is_ok()
+        {
+            Self::LocalLoopbackAnonymous
+        } else {
+            Self::Unavailable
+        }
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderSummary {
     pub version: ProviderVersion,
     pub state: ProfileState,
     pub mode: ProfileMode,
     pub model: String,
+    pub transport: ProviderTransport,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderCommit {
@@ -129,6 +153,11 @@ impl ApprovedProviderMetadata {
     /// Non-authorizing eligibility of exact readback for explicit local
     /// activation. Historical fixture rows with a key, alias or noncanonical
     /// route cannot be promoted to product local-mode authority.
+    /// Non-authorizing classification of actor-owned exact metadata. A
+    /// positive class only permits trusted native review, never execution.
+    pub fn transport_eligibility(&self) -> ProviderTransport {
+        ProviderTransport::from_metadata(Some(&self.destination), self.mode)
+    }
     pub fn matches_local_anonymous(&self) -> bool {
         self.mode == ProfileMode::Anonymous && Endpoint::local_model_http(&self.destination).is_ok()
     }
@@ -534,7 +563,7 @@ impl<'a> ProviderCatalog<'a> {
             profiles: state
                 .rows
                 .into_iter()
-                .filter_map(|r| r.summary.legacy())
+                .filter_map(|r| r.summary.legacy(r.destination.as_deref()))
                 .collect(),
         })
     }
@@ -1686,6 +1715,18 @@ mod tests {
         assert!(row.matches_local_anonymous());
         assert_eq!(row.destination(), url);
         assert_eq!(row.mode(), ProfileMode::Anonymous);
+        assert_eq!(
+            actor.provider_snapshot().unwrap().profiles[0].transport,
+            ProviderTransport::LocalLoopbackAnonymous
+        );
+        assert_eq!(
+            ProviderTransport::from_metadata(Some(url), ProfileMode::BearerRequired),
+            ProviderTransport::Unavailable
+        );
+        assert_eq!(
+            ProviderTransport::from_metadata(None, ProfileMode::Anonymous),
+            ProviderTransport::Unavailable
+        );
         assert!(!format!("{:?}", actor.provider_snapshot().unwrap()).contains(url));
         actor.shutdown().unwrap();
         let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();

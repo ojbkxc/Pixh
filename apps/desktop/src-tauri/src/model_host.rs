@@ -14,20 +14,21 @@ use crate::{
 use pixh_core::{RunId, RunKey, RunPhase};
 use pixh_provider::{
     profile::{AuthenticationMode, CredentialStatus},
-    registry::{ActivationCredential, ProfileSetupDraft},
+    registry::{ActivationCredential, ProfileSetupDraft, ProfileSetupTransport},
     transport::Timeouts,
 };
 use pixh_runtime::{
     RuntimeError,
     profile_activation::{
-        ActivatedProfileWorker, ActivationError, activate_current_profile_worker_with_purge,
+        ActivatedProfileWorker, ActivationError,
+        activate_current_profile_worker_for_transport_with_purge,
     },
     worker::WorkerError,
 };
 use pixh_store::{
     ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
-    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderSnapshot, ProviderVersion,
-    RequestId, StoreError, TranscriptScope, purge::PurgeSettings,
+    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderSnapshot, ProviderTransport,
+    ProviderVersion, RequestId, StoreError, TranscriptScope, purge::PurgeSettings,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -253,6 +254,14 @@ impl ModelHost {
                 if row.state != ProfileState::Enabled || active.model.as_str() != row.model {
                     return Err(UNKNOWN);
                 }
+                // The stored eligibility and exact successfully activated
+                // transport are independent of renderer input or URL suffix.
+                let worker = session.worker.as_ref().ok_or(UNKNOWN)?;
+                if worker.setup_transport().is_none()
+                    || worker.setup_transport() != setup_transport_for(row.transport)
+                {
+                    return Err(UNKNOWN);
+                }
                 found_active = true;
                 match active.credential_status {
                     CredentialStatus::Anonymous => "anonymous",
@@ -263,7 +272,8 @@ impl ModelHost {
                 "missing"
             };
             profiles.push(json!({"id":row.version.id.to_string(), "revision":row.version.revision,
-                "model":row.model, "mode":mode_name(row.mode), "state":state_name(row.state), "credentialStatus":credential_status}));
+                "model":row.model, "mode":mode_name(row.mode), "state":state_name(row.state), "credentialStatus":credential_status,
+                "transport":transport_name(row.transport)}));
         }
         if active_version.is_some() && !found_active {
             return Err(UNKNOWN);
@@ -334,6 +344,7 @@ impl ModelHost {
         version: ProviderVersion,
         credential: ActivationCredential,
         purge: Arc<RwLock<PurgeSettings>>,
+        transport: ProfileSetupTransport,
     ) -> Result<Value, &'static str> {
         // Worker currently admits a 30-second overall bound. Do not silently
         // use the provider's longer default or loosen tested shutdown bounds.
@@ -342,13 +353,14 @@ impl ModelHost {
             idle: Duration::from_secs(20),
             overall: Duration::from_secs(30),
         };
-        let worker = match activate_current_profile_worker_with_purge(
+        let worker = match activate_current_profile_worker_for_transport_with_purge(
             actor.clone(),
             expected,
             version,
             credential,
             timeouts,
             purge,
+            transport,
         ) {
             Ok(worker) => worker,
             Err(error) => {
@@ -370,6 +382,7 @@ impl ModelHost {
             || active.revision() != version.revision.checked_add(1).ok_or(UNKNOWN)?
             || revision > MAX_REVISION
             || active.revision() > MAX_REVISION
+            || worker.setup_transport() != Some(transport)
         {
             worker.shutdown().map_err(|_| UNKNOWN)?;
             session.uncertain = true;
@@ -382,18 +395,23 @@ impl ModelHost {
     fn create(
         &self,
         window: &WebviewWindow,
-        expected: u64,
-        endpoint: String,
-        model: String,
-        mode: ProfileMode,
-        credential: ActivationCredential,
+        payload: CreatePayload,
     ) -> Result<Value, &'static str> {
+        let expected = payload.expected_catalog_revision;
+        let mode: ProfileMode = payload.mode.into();
+        let transport = payload.transport.into();
         let mut session = self.lock()?;
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
         safe_revision(expected.checked_add(3).ok_or(REFUSED)?)?;
         Self::guard_change(actor, &session, expected)?;
-        let draft = setup_draft(&endpoint, &model, mode, credential)?;
+        let draft = setup_draft(
+            &payload.endpoint,
+            &payload.model,
+            mode,
+            payload.credential.0,
+            transport,
+        )?;
         let text = ConsentText::setup(draft.display(), false).ok_or(REFUSED)?;
         if !self.decision(window, text)? {
             return Ok(json!({"status":"denied"}));
@@ -403,11 +421,19 @@ impl ModelHost {
         // old worker. Consume the exact draft only after actual approval.
         let approved = draft.into_parts_after_native_approval();
         let view = approved.display();
-        let metadata = ApprovedProviderMetadata::confirmed_by_host(
-            view.canonical_destination(),
-            view.model(),
-            mode,
-        )
+        let metadata = match transport {
+            ProfileSetupTransport::PublicHttps => ApprovedProviderMetadata::confirmed_by_host(
+                view.canonical_destination(),
+                view.model(),
+                mode,
+            ),
+            ProfileSetupTransport::LocalLoopbackAnonymous => {
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                    view.canonical_destination(),
+                    view.model(),
+                )
+            }
+        }
         .map_err(|_| REFUSED)?;
         let (_, credential) = approved.into_activation_parts();
         Self::stop_worker(&mut session)?;
@@ -453,15 +479,17 @@ impl ModelHost {
             enabled.version,
             credential,
             self.purge.clone(),
+            transport,
         )
     }
     fn activate_existing(
         &self,
         window: &WebviewWindow,
-        expected: u64,
-        version: ProviderVersion,
-        credential: ActivationCredential,
+        payload: ActivatePayload,
     ) -> Result<Value, &'static str> {
+        let expected = payload.expected_catalog_revision;
+        let version = provider_version(&payload.profile_id, payload.profile_revision)?;
+        let transport = payload.transport.into();
         let mut session = self.lock()?;
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
@@ -475,13 +503,23 @@ impl ModelHost {
             metadata.destination(),
             metadata.model(),
             metadata.mode(),
-            credential,
+            payload.credential.0,
+            transport,
         )?;
         let text = ConsentText::setup(draft.display(), true).ok_or(REFUSED)?;
         if !self.decision(window, text)? {
             return Ok(json!({"status":"denied"}));
         }
         Self::guard_change(actor, &session, expected)?;
+        let current = actor
+            .enabled_provider_metadata(expected, version)
+            .map_err(|_| REFUSED)?;
+        if current.destination() != metadata.destination()
+            || current.model() != metadata.model()
+            || current.mode() != metadata.mode()
+        {
+            return Err(REFUSED);
+        }
         let (_, credential) = draft
             .into_parts_after_native_approval()
             .into_activation_parts();
@@ -493,6 +531,7 @@ impl ModelHost {
             version,
             credential,
             self.purge.clone(),
+            transport,
         )
     }
     // A disconnected provider is still saved but has no active session or
@@ -587,6 +626,8 @@ impl ModelHost {
                     row.version == version
                         && row.state == ProfileState::Enabled
                         && row.model == worker.summary().model.as_str()
+                        && worker.setup_transport().is_some()
+                        && worker.setup_transport() == setup_transport_for(row.transport)
                 })
             {
                 return Err(REFUSED);
@@ -621,6 +662,9 @@ impl ModelHost {
             .ok_or(REFUSED)?;
         row.version.revision += 1;
         row.state = next;
+        if next == ProfileState::Removed {
+            row.transport = ProviderTransport::Unavailable;
+        }
         after.revision += 1;
         let next_version = row.version;
         if !confirm(text)? {
@@ -703,30 +747,37 @@ impl ModelHost {
         if profile.id().get() != version.id || profile.revision() != version.revision {
             return Err(REFUSED);
         }
+        let policy = worker_destination_policy(worker)?;
         let handle = worker.handle();
         let prompt = handle
             .preview_consent(request_scope, user, payload.expected_revision, profile)
             .map_err(|_| REFUSED)?;
         let display = prompt.display();
         let profile_id = display.profile.id().get().to_string();
-        let text = ConsentText::from_display(
-            ConsentDisplay {
-                workspace_id: display.scope.workspace.get(),
-                workspace_epoch: display.scope.epoch.get(),
-                user_message_id: display.user_message.get(),
-                revision: display.revision,
-                profile_id: &profile_id,
-                profile_revision: display.profile.revision(),
-                scheme: &display.scheme,
-                host: &display.host,
-                port: display.port,
-                path: &display.path,
-                model: &display.model,
-                message_count: display.message_count,
-                content_bytes: display.content_bytes,
-            },
-            DestinationPolicy::HttpsOnly,
-        );
+        let text = if policy == DestinationPolicy::LocalLoopbackOnly
+            && display.credential_status != CredentialStatus::Anonymous
+        {
+            None
+        } else {
+            ConsentText::from_display(
+                ConsentDisplay {
+                    workspace_id: display.scope.workspace.get(),
+                    workspace_epoch: display.scope.epoch.get(),
+                    user_message_id: display.user_message.get(),
+                    revision: display.revision,
+                    profile_id: &profile_id,
+                    profile_revision: display.profile.revision(),
+                    scheme: &display.scheme,
+                    host: &display.host,
+                    port: display.port,
+                    path: &display.path,
+                    model: &display.model,
+                    message_count: display.message_count,
+                    content_bytes: display.content_bytes,
+                },
+                policy,
+            )
+        };
         let decision = text
             .ok_or(REFUSED)
             .and_then(|text| self.decision(window, text));
@@ -1092,12 +1143,49 @@ fn termination_name(reason: ModelEndReason) -> &'static str {
         ModelEndReason::RemoteOutcomeUnknown => "remote-outcome-unknown",
     }
 }
+fn setup_transport_for(transport: ProviderTransport) -> Option<ProfileSetupTransport> {
+    match transport {
+        ProviderTransport::PublicHttps => Some(ProfileSetupTransport::PublicHttps),
+        ProviderTransport::LocalLoopbackAnonymous => {
+            Some(ProfileSetupTransport::LocalLoopbackAnonymous)
+        }
+        ProviderTransport::Unavailable => None,
+    }
+}
+fn transport_name(transport: ProviderTransport) -> &'static str {
+    match transport {
+        ProviderTransport::PublicHttps => "public-https",
+        ProviderTransport::LocalLoopbackAnonymous => "local-loopback-anonymous",
+        ProviderTransport::Unavailable => "unavailable",
+    }
+}
+fn worker_destination_policy(
+    worker: &ActivatedProfileWorker,
+) -> Result<DestinationPolicy, &'static str> {
+    match worker.setup_transport() {
+        Some(ProfileSetupTransport::PublicHttps) => Ok(DestinationPolicy::HttpsOnly),
+        Some(ProfileSetupTransport::LocalLoopbackAnonymous)
+            if worker.summary().credential_status == CredentialStatus::Anonymous =>
+        {
+            Ok(DestinationPolicy::LocalLoopbackOnly)
+        }
+        _ => Err(REFUSED),
+    }
+}
 fn setup_draft(
     endpoint: &str,
     model: &str,
     mode: ProfileMode,
     credential: ActivationCredential,
+    transport: ProfileSetupTransport,
 ) -> Result<ProfileSetupDraft, &'static str> {
+    if transport == ProfileSetupTransport::LocalLoopbackAnonymous {
+        if mode != ProfileMode::Anonymous {
+            return Err(REFUSED);
+        }
+        return ProfileSetupDraft::local_anonymous_with_credential(endpoint, model, credential)
+            .map_err(|_| REFUSED);
+    }
     let mode = match mode {
         ProfileMode::Anonymous => AuthenticationMode::Anonymous,
         ProfileMode::BearerRequired => AuthenticationMode::BearerRequired,
@@ -1202,6 +1290,21 @@ impl From<Mode> for ProfileMode {
         }
     }
 }
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum TransportChoice {
+    #[default]
+    PublicHttps,
+    LocalLoopbackAnonymous,
+}
+impl From<TransportChoice> for ProfileSetupTransport {
+    fn from(choice: TransportChoice) -> Self {
+        match choice {
+            TransportChoice::PublicHttps => Self::PublicHttps,
+            TransportChoice::LocalLoopbackAnonymous => Self::LocalLoopbackAnonymous,
+        }
+    }
+}
 struct CredentialInput(ActivationCredential);
 impl<'de> Deserialize<'de> for CredentialInput {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1217,6 +1320,8 @@ struct CreatePayload {
     model: String,
     mode: Mode,
     credential: CredentialInput,
+    #[serde(default)]
+    transport: TransportChoice,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1225,6 +1330,8 @@ struct ActivatePayload {
     profile_id: String,
     profile_revision: u64,
     credential: CredentialInput,
+    #[serde(default)]
+    transport: TransportChoice,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1323,6 +1430,28 @@ fn parse<T: serde::de::DeserializeOwned>(
     };
     parse_value(value, keys)
 }
+// Keep old required key set exact, adding only one known optional transport
+// field. Serde denies null, unknown strings and any additional field.
+fn parse_transport_value<T: serde::de::DeserializeOwned>(
+    value: &Value,
+    keys: &[&str],
+) -> Result<T, &'static str> {
+    let object = value.as_object().ok_or(REFUSED)?;
+    let mut expected = keys.to_vec();
+    if object.contains_key("transport") {
+        expected.push("transport");
+    }
+    parse_value(value, &expected)
+}
+fn parse_transport<T: serde::de::DeserializeOwned>(
+    request: &Request<'_>,
+    keys: &[&str],
+) -> Result<T, &'static str> {
+    let InvokeBody::Json(value) = request.body() else {
+        return Err(REFUSED);
+    };
+    parse_transport_value(value, keys)
+}
 fn model_host(
     window: &WebviewWindow,
     host: &State<'_, NativeHost>,
@@ -1387,7 +1516,7 @@ pub(crate) async fn create_provider_profile(
     request: Request<'_>,
 ) -> Result<Value, &'static str> {
     let owner = model_host(&window, &host)?;
-    let payload: CreatePayload = parse(
+    let payload: CreatePayload = parse_transport(
         &request,
         &[
             "expectedCatalogRevision",
@@ -1397,19 +1526,9 @@ pub(crate) async fn create_provider_profile(
             "credential",
         ],
     )?;
-    let credential = payload.credential.0;
-    tauri::async_runtime::spawn_blocking(move || {
-        owner.create(
-            &window,
-            payload.expected_catalog_revision,
-            payload.endpoint,
-            payload.model,
-            payload.mode.into(),
-            credential,
-        )
-    })
-    .await
-    .map_err(|_| UNKNOWN)?
+    tauri::async_runtime::spawn_blocking(move || owner.create(&window, payload))
+        .await
+        .map_err(|_| UNKNOWN)?
 }
 #[tauri::command]
 pub(crate) async fn activate_provider_profile(
@@ -1418,7 +1537,7 @@ pub(crate) async fn activate_provider_profile(
     request: Request<'_>,
 ) -> Result<Value, &'static str> {
     let owner = model_host(&window, &host)?;
-    let payload: ActivatePayload = parse(
+    let payload: ActivatePayload = parse_transport(
         &request,
         &[
             "expectedCatalogRevision",
@@ -1427,18 +1546,9 @@ pub(crate) async fn activate_provider_profile(
             "credential",
         ],
     )?;
-    let credential = payload.credential.0;
-    let version = provider_version(&payload.profile_id, payload.profile_revision)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        owner.activate_existing(
-            &window,
-            payload.expected_catalog_revision,
-            version,
-            credential,
-        )
-    })
-    .await
-    .map_err(|_| UNKNOWN)?
+    tauri::async_runtime::spawn_blocking(move || owner.activate_existing(&window, payload))
+        .await
+        .map_err(|_| UNKNOWN)?
 }
 #[tauri::command]
 pub(crate) async fn forget_provider_credential(
@@ -2030,6 +2140,7 @@ mod tests {
             enabled.version,
             ActivationCredential::from_native_input(Some("fixture-not-a-real-key".into())),
             host.model.purge.clone(),
+            ProfileSetupTransport::PublicHttps,
         )
         .unwrap();
         let expected = receipt["catalogRevision"].as_u64().unwrap();
@@ -2293,6 +2404,7 @@ mod tests {
                 enabled.version,
                 ActivationCredential::from_native_input(Some("synthetic-memory-only".into())),
                 owner.purge.clone(),
+                ProfileSetupTransport::PublicHttps,
             )
             .unwrap();
         }
@@ -2565,6 +2677,27 @@ mod tests {
         let value = json!({"expectedCatalogRevision":0,"endpoint":"https://example.com/v1/chat/completions",
             "model":"fixture-model","mode":"anonymous","credential":null});
         assert!(parse_value::<CreatePayload>(&value, &keys).is_ok());
+        assert!(matches!(
+            parse_transport_value::<CreatePayload>(&value, &keys)
+                .unwrap()
+                .transport,
+            TransportChoice::PublicHttps
+        ));
+        let mut local = value.clone();
+        local["transport"] = "local-loopback-anonymous".into();
+        assert!(matches!(
+            parse_transport_value::<CreatePayload>(&local, &keys)
+                .unwrap()
+                .transport,
+            TransportChoice::LocalLoopbackAnonymous
+        ));
+        for wrong in [json!(null), json!("auto"), json!(true)] {
+            local["transport"] = wrong;
+            assert!(parse_transport_value::<CreatePayload>(&local, &keys).is_err());
+        }
+        local["transport"] = "public-https".into();
+        local["approved"] = true.into();
+        assert!(parse_transport_value::<CreatePayload>(&local, &keys).is_err());
         let mut missing = value.clone();
         missing.as_object_mut().unwrap().remove("credential");
         assert!(parse_value::<CreatePayload>(&missing, &keys).is_err());
@@ -2613,7 +2746,8 @@ mod tests {
                 "https://example.com/v1/chat/completions",
                 "fixture-model",
                 ProfileMode::BearerRequired,
-                ActivationCredential::from_native_input(None)
+                ActivationCredential::from_native_input(None),
+                ProfileSetupTransport::PublicHttps,
             )
             .is_err()
         );
@@ -2622,7 +2756,8 @@ mod tests {
                 "https://example.com/v1/chat/completions",
                 "fixture@model",
                 ProfileMode::Anonymous,
-                ActivationCredential::from_native_input(None)
+                ActivationCredential::from_native_input(None),
+                ProfileSetupTransport::PublicHttps,
             )
             .is_err()
         );
@@ -2631,7 +2766,8 @@ mod tests {
                 "http://127.0.0.1/v1/chat/completions",
                 "fixture-model",
                 ProfileMode::Anonymous,
-                ActivationCredential::from_native_input(None)
+                ActivationCredential::from_native_input(None),
+                ProfileSetupTransport::PublicHttps,
             )
             .is_err()
         );
@@ -2640,7 +2776,8 @@ mod tests {
                 "https://user:password@example.com/",
                 "fixture-model",
                 ProfileMode::Anonymous,
-                ActivationCredential::from_native_input(None)
+                ActivationCredential::from_native_input(None),
+                ProfileSetupTransport::PublicHttps,
             )
             .is_err()
         );
@@ -2649,9 +2786,141 @@ mod tests {
                 "https://example.com/v1/chat/completions",
                 "fixture-model",
                 ProfileMode::Anonymous,
-                ActivationCredential::from_native_input(None)
+                ActivationCredential::from_native_input(None),
+                ProfileSetupTransport::PublicHttps,
             )
             .is_ok()
+        );
+    }
+    #[test]
+    fn native_local_worker_marker_and_saved_transport_are_exact_without_dispatch() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let owner = &host.model;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let destination = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let owned = owner.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        let setup = actor.model_runtime_setup_state().unwrap();
+        actor.enable_model_runtime(setup.revision).unwrap();
+        let created = actor
+            .create_provider_profile(
+                0,
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                    &destination,
+                    "fixture-model",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        {
+            let mut session = owner.lock().unwrap();
+            // Test-only activation attestation, not an actual OS approval.
+            ModelHost::activate(
+                actor,
+                &mut session,
+                2,
+                enabled.version,
+                ActivationCredential::from_native_input(None),
+                owner.purge.clone(),
+                ProfileSetupTransport::LocalLoopbackAnonymous,
+            )
+            .unwrap();
+            assert_eq!(
+                worker_destination_policy(session.worker.as_ref().unwrap()).unwrap(),
+                DestinationPolicy::LocalLoopbackOnly
+            );
+        }
+        drop(owned);
+        let active = owner.profiles().unwrap();
+        assert_eq!(active["catalogRevision"], 3);
+        assert_eq!(
+            active["profiles"][0]["transport"],
+            "local-loopback-anonymous"
+        );
+        assert_eq!(active["profiles"][0]["credentialStatus"], "anonymous");
+        assert!(!active.to_string().contains(destination.as_str()));
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        let version = provider_version(
+            active["activeProfileId"].as_str().unwrap(),
+            active["activeProfileRevision"].as_u64().unwrap(),
+        )
+        .unwrap();
+        let removed = owner
+            .change_profile_state(3, version, ProfileState::Removed, |_| Ok(true))
+            .unwrap();
+        assert_eq!(removed["state"], "removed");
+        let after = owner.profiles().unwrap();
+        assert_eq!(after["profiles"][0]["transport"], "unavailable");
+        assert_eq!(after["activeProfileId"], Value::Null);
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        owner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn native_local_setup_is_explicit_anonymous_and_never_falls_back() {
+        let url = "http://127.0.0.1:11434/v1/chat/completions";
+        let local = ProfileSetupTransport::LocalLoopbackAnonymous;
+        assert!(
+            setup_draft(
+                url,
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None),
+                local
+            )
+            .is_ok()
+        );
+        assert!(
+            setup_draft(
+                url,
+                "fixture-model",
+                ProfileMode::BearerRequired,
+                ActivationCredential::from_native_input(Some("synthetic".into())),
+                local
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                url,
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(Some("synthetic".into())),
+                local
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                url,
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None),
+                ProfileSetupTransport::PublicHttps
+            )
+            .is_err()
+        );
+        assert!(
+            setup_draft(
+                "https://example.com/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+                ActivationCredential::from_native_input(None),
+                local
+            )
+            .is_err()
         );
     }
     #[cfg(feature = "native-team-execution-product")]
@@ -2739,10 +3008,90 @@ mod tests {
         assert_eq!(receipt["revision"], 4);
         assert_eq!(receipt["binding"]["model"], "fixture-model");
         assert_eq!(receipt["teamExecution"], false);
-        assert!(receipt.to_string().find("https://").is_none());
+        assert!(!receipt.to_string().contains("https://"));
         assert!(
             model
                 .bind_member_with_decision(request, |_| panic!("stale request must not prompt"))
+                .is_err()
+        );
+        let (local, revision) = {
+            let owned = model.actor().unwrap();
+            let actor = owned.as_ref().unwrap();
+            let created = actor
+                .create_provider_profile(
+                    provider_revision,
+                    ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                        "http://127.0.0.1:11434/v1/chat/completions",
+                        "local-fixture",
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let enabled = actor
+                .set_provider_profile_state(
+                    created.catalog_revision,
+                    created.version,
+                    ProfileState::Enabled,
+                )
+                .unwrap();
+            (enabled.version, enabled.catalog_revision)
+        };
+        let local_request = TeamMemberProfileRequest {
+            expected_revision: 4,
+            expected_binding_revision: Some(4),
+            provider_catalog_revision: revision,
+            profile: local,
+            ..request
+        };
+        assert_eq!(
+            model
+                .bind_member_with_decision(local_request, |_| Ok(false))
+                .unwrap()["status"],
+            "denied"
+        );
+        let receipt = model
+            .bind_member_with_decision(local_request, |_| Ok(true))
+            .unwrap();
+        assert_eq!(receipt["revision"], 5);
+        assert_eq!(receipt["binding"]["model"], "local-fixture");
+        assert!(!receipt.to_string().contains("http://"));
+        let (unavailable, revision) = {
+            let owned = model.actor().unwrap();
+            let actor = owned.as_ref().unwrap();
+            // A historical fixture row with local bearer auth is not eligible
+            // for product local review, despite its parseable HTTP endpoint.
+            let created = actor
+                .create_provider_profile(
+                    revision,
+                    ApprovedProviderMetadata::confirmed_by_host(
+                        "http://127.0.0.1:11434/v1/chat/completions",
+                        "legacy-fixture",
+                        ProfileMode::BearerRequired,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let enabled = actor
+                .set_provider_profile_state(
+                    created.catalog_revision,
+                    created.version,
+                    ProfileState::Enabled,
+                )
+                .unwrap();
+            (enabled.version, enabled.catalog_revision)
+        };
+        assert!(
+            model
+                .bind_member_with_decision(
+                    TeamMemberProfileRequest {
+                        expected_revision: 5,
+                        expected_binding_revision: Some(5),
+                        provider_catalog_revision: revision,
+                        profile: unavailable,
+                        ..request
+                    },
+                    |_| panic!("ineligible local profile must not prompt")
+                )
                 .is_err()
         );
         assert!(host.snapshot().unwrap().runs.is_empty());

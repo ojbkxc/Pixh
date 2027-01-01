@@ -293,7 +293,7 @@
         </div>
         <div class="settings-card">
           <h2>模型连接</h2>
-          <p class="section-hint">只有工作区对话可以调用模型。本地笔记和手动任务不会发送给模型。</p>
+          <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>
           <p id="provider-status" role="status" aria-live="polite">尚未读取模型服务。</p>
           <button id="provider-refresh" type="button">读取模型配置</button>
           <button id="provider-open-chat" type="button" hidden>返回当前工作区对话</button>
@@ -301,20 +301,25 @@
           <div id="provider-controls" hidden>
             <ul id="provider-list" aria-label="原生模型配置"></ul>
             <form id="provider-create">
-              <label for="provider-endpoint">完整 HTTPS Chat Completions 地址（不含 API Key，不自动追加路径）</label>
+              <div id="provider-transport-field" hidden>
+                <label for="provider-transport">模型服务类型</label>
+                <select id="provider-transport"><option value="public-https">远程 HTTPS 服务</option><option value="local-loopback-anonymous">本机 HTTP 服务（无需密钥）</option></select>
+                <p id="provider-local-hint" class="section-hint" hidden>仅连接本机 127.0.0.1 或 [::1]，必须填写显式端口和完整接口路径。不连接其他局域网地址，不自动启动服务，不使用 API Key。</p>
+              </div>
+              <label id="provider-endpoint-label" for="provider-endpoint">完整 HTTPS Chat Completions 地址（不含 API Key，不自动追加路径）</label>
               <input id="provider-endpoint" type="url" maxlength="4096" autocomplete="off" required placeholder="https://api.example.com/v1/chat/completions">
               <label for="provider-model">模型 ID</label>
               <input id="provider-model" maxlength="128" autocomplete="off" required>
-              <label for="provider-mode">认证方式</label>
+              <label id="provider-mode-label" for="provider-mode">认证方式</label>
               <select id="provider-mode"><option value="bearer-required">Bearer API Key</option><option value="anonymous">无需密钥</option></select>
-              <label for="provider-key">API Key（仅写入，不回显）</label>
+              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显）</label>
               <input id="provider-key" type="password" maxlength="8192" autocomplete="off" required>
               <button id="provider-create-submit" type="submit">确认并创建模型配置</button>
             </form>
             <form id="provider-activate">
               <label for="provider-choice">启用已有模型配置</label>
               <select id="provider-choice"></select>
-              <label for="provider-activate-key">API Key（仅写入，不回显）</label>
+              <label id="provider-activate-key-label" for="provider-activate-key">API Key（仅写入，不回显）</label>
               <input id="provider-activate-key" type="password" maxlength="8192" autocomplete="off">
               <button id="provider-activate-submit" type="submit">确认并启用</button>
             </form>

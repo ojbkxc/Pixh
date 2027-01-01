@@ -460,6 +460,7 @@ impl ModelHost {
             return Err(REFUSED);
         }
         let worker = session.worker.as_ref().ok_or(REFUSED)?;
+        let policy = super::worker_destination_policy(worker)?;
         let handle = worker.handle();
         let request = TeamConsentRequest {
             scope,
@@ -468,7 +469,7 @@ impl ModelHost {
             binding_revision: payload.binding_revision,
         };
         let prompt = handle.preview_team_consent(request).map_err(|_| REFUSED)?;
-        let text = ConsentText::team_task_send(prompt.display()).ok_or(REFUSED);
+        let text = ConsentText::team_task_send(prompt.display(), policy).ok_or(REFUSED);
         let decision = text.and_then(|text| self.decision(window, text));
         if !matches!(decision, Ok(true)) {
             handle.dismiss_team_consent(prompt).map_err(|_| UNKNOWN)?;

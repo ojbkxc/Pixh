@@ -21,6 +21,7 @@ pub(crate) enum NativeDecision {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DestinationPolicy {
     HttpsOnly,
+    LocalLoopbackOnly,
     #[cfg(test)]
     SyntheticLoopback,
 }
@@ -199,6 +200,33 @@ fn canonical_host(host: &str) -> Option<(String, bool)> {
     Some((host.to_owned(), false))
 }
 
+// Local transport policy comes from the exact activated native worker,
+// not renderer text. These checks duplicate the visible route boundary;
+// the provider keeps independent canonical admission and no-proxy HTTP.
+fn destination_policy_allows(
+    policy: DestinationPolicy,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> bool {
+    if port == 0 || !valid_path(path) {
+        return false;
+    }
+    match policy {
+        DestinationPolicy::HttpsOnly => scheme == "https",
+        DestinationPolicy::LocalLoopbackOnly => {
+            scheme == "http" && matches!(host, "127.0.0.1" | "[::1]") && port != 80 && path != "/"
+        }
+        #[cfg(test)]
+        DestinationPolicy::SyntheticLoopback => {
+            scheme == "https"
+                || (scheme == "http" && canonical_host(host).is_some_and(|(_, local)| local))
+        }
+    }
+}
+const LOCAL_TRANSPORT_NOTICE: &str = "Local service on this computer. HTTP is not encrypted. No API key is sent. The local service could forward data elsewhere.";
+
 impl ConsentText {
     // Refuse an unrepresentable destination rather than silently shorten it.
     // Values must already have been canonicalized by the trusted registry.
@@ -206,19 +234,8 @@ impl ConsentText {
         view: ConsentDisplay<'_>,
         policy: DestinationPolicy,
     ) -> Option<Self> {
-        let (host, literal_loopback) = canonical_host(view.host)?;
-        let scheme_allowed = match policy {
-            DestinationPolicy::HttpsOnly => view.scheme == "https",
-            #[cfg(test)]
-            DestinationPolicy::SyntheticLoopback => {
-                view.scheme == "https" || (view.scheme == "http" && literal_loopback)
-            }
-        };
-        #[cfg(not(test))]
-        let _ = literal_loopback;
-        if !scheme_allowed
-            || view.port == 0
-            || !valid_path(view.path)
+        let (host, _) = canonical_host(view.host)?;
+        if !destination_policy_allows(policy, view.scheme, view.host, view.port, view.path)
             || !valid_model(view.model)
             || !ascii_token(view.profile_id, 128, |b| matches!(b, b'-' | b'_' | b'.'))
             || view.workspace_id == 0
@@ -230,9 +247,14 @@ impl ConsentText {
         {
             return None;
         }
+        let notice = if policy == DestinationPolicy::LocalLoopbackOnly {
+            LOCAL_TRANSPORT_NOTICE
+        } else {
+            "This may use provider quota."
+        };
         Some(Self(
             format!(
-                "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nProtocol: OpenAI Chat Completions\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\nThis may use provider quota. No automatic resend.",
+                "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nProtocol: OpenAI Chat Completions\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\n{notice} No automatic resend.",
                 view.scheme,
                 host,
                 view.port,
@@ -255,17 +277,23 @@ impl ConsentText {
         destination: pixh_provider::registry::ProfileSetupDisplay<'_>,
         activate_existing: bool,
     ) -> Option<Self> {
-        // HTTPS is the only production provider policy; whole canonical
-        // destination, no hidden URL fields, no key or renderer-supplied
-        // consent text. Existing profile metadata uses the same check.
+        use pixh_provider::{profile::AuthenticationMode, registry::ProfileSetupTransport};
         let (host, _) = canonical_host(destination.host())?;
         let model = destination.model();
-        if destination.scheme() != "https" || !valid_path(destination.path()) || !valid_model(model)
-        {
-            return None;
-        }
         let port = destination.port();
-        if port == 0 {
+        let scheme = destination.scheme();
+        let policy = match destination.transport() {
+            ProfileSetupTransport::PublicHttps => DestinationPolicy::HttpsOnly,
+            ProfileSetupTransport::LocalLoopbackAnonymous
+                if destination.mode() == AuthenticationMode::Anonymous =>
+            {
+                DestinationPolicy::LocalLoopbackOnly
+            }
+            _ => return None,
+        };
+        if !destination_policy_allows(policy, scheme, destination.host(), port, destination.path())
+            || !valid_model(model)
+        {
             return None;
         }
         let operation = if activate_existing {
@@ -279,9 +307,14 @@ impl ConsentText {
             } else {
                 "Anonymous; no credential."
             };
+        let local_notice = if policy == DestinationPolicy::LocalLoopbackOnly {
+            format!("\n\n{LOCAL_TRANSPORT_NOTICE}")
+        } else {
+            String::new()
+        };
         Some(Self(
             format!(
-                "{operation}\n\nDestination: https://{host}:{port}{}\nProtocol: OpenAI Chat Completions\nModel: {model}\nAuthentication: {auth}\n\nNo model request will be sent by setup. A separate native approval is required before sending conversation context.",
+                "{operation}\n\nDestination: {scheme}://{host}:{port}{}\nProtocol: OpenAI Chat Completions\nModel: {model}\nAuthentication: {auth}{local_notice}\n\nNo model request will be sent by setup. A separate native approval is required before sending conversation context.",
                 destination.path()
             ),
             ConsentKind::Setup,
@@ -352,18 +385,33 @@ impl ConsentText {
     pub(crate) fn bind_team_member_profile(
         preview: &pixh_store::TeamMemberProfilePreview,
     ) -> Option<Self> {
+        use pixh_provider::transport::Endpoint;
+        use pixh_store::ProviderTransport;
+        let (admitted, notice) = match preview.transport {
+            ProviderTransport::PublicHttps => (Endpoint::https(&preview.destination), ""),
+            ProviderTransport::LocalLoopbackAnonymous => (
+                Endpoint::local_model_http(&preview.destination),
+                LOCAL_TRANSPORT_NOTICE,
+            ),
+            ProviderTransport::Unavailable => return None,
+        };
         if preview.member_name.trim().is_empty()
             || preview.member_name.encode_utf16().count() > 80
             || preview.member_name.chars().any(char::is_control)
             || !valid_model(&preview.model)
             || preview.destination.len() > 4096
-            || pixh_provider::transport::Endpoint::https(&preview.destination).is_err()
+            || admitted.is_err()
         {
             return None;
         }
+        let notice = if notice.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{notice}")
+        };
         Some(Self(
             format!(
-                "Bind this saved model configuration to a team member?\n\nMember: {} / id {} / revision {}\nProfile: {} / revision {}\nModel: {}\nDestination: {}\n\nThis only saves the exact local assignment. No credential is copied, model request sent, or agent started. Future execution requires a separate native approval.",
+                "Bind this saved model configuration to a team member?\n\nMember: {} / id {} / revision {}\nProfile: {} / revision {}\nModel: {}\nDestination: {}{notice}\n\nThis only saves the exact local assignment. No credential is copied, model request sent, or agent started. Future execution requires a separate native approval.",
                 preview.member_name,
                 preview.request.member.get(),
                 preview.request.member_revision,
@@ -379,6 +427,7 @@ impl ConsentText {
     #[cfg(feature = "native-team-execution-product")]
     pub(crate) fn team_task_send(
         view: &pixh_runtime::team_product::TeamConsentDisplay,
+        policy: DestinationPolicy,
     ) -> Option<Self> {
         let (host, _) = canonical_host(&view.host)?;
         let valid_label = |value: &str| {
@@ -386,9 +435,7 @@ impl ConsentText {
                 && value.encode_utf16().count() <= 160
                 && !value.chars().any(char::is_control)
         };
-        if view.scheme != "https"
-            || view.port == 0
-            || !valid_path(&view.path)
+        if !destination_policy_allows(policy, &view.scheme, &view.host, view.port, &view.path)
             || !valid_model(&view.model)
             || !valid_label(&view.task_title)
             || !valid_label(&view.member_name)
@@ -396,13 +443,19 @@ impl ConsentText {
         {
             return None;
         }
+        let notice = if policy == DestinationPolicy::LocalLoopbackOnly {
+            LOCAL_TRANSPORT_NOTICE
+        } else {
+            "This may use provider quota."
+        };
         Some(Self(
             format!(
-                "Send this selected team task to its assigned model once?\n\nTask: {} / id {}\nAssigned member: {} / id {}\nDestination: https://{}:{}{}\nModel: {}\nProfile: {} / revision {}\nWorkspace: {} / epoch {}\nContext: task description, member role and {} dependency records; {} content bytes\n\nOnly this exact prepared request is approved. This may use provider quota. No automatic resend or tool execution.",
+                "Send this selected team task to its assigned model once?\n\nTask: {} / id {}\nAssigned member: {} / id {}\nDestination: {}://{}:{}{}\nProtocol: OpenAI Chat Completions\nModel: {}\nProfile: {} / revision {}\nWorkspace: {} / epoch {}\nContext: task description, member role and {} dependency records; {} content bytes\n\nOnly this exact prepared request is approved. {notice} No automatic resend or tool execution.",
                 view.task_title,
                 view.request.task.get(),
                 view.member_name,
                 view.member_id.get(),
+                view.scheme,
                 host,
                 view.port,
                 view.path,
@@ -731,6 +784,7 @@ mod tests {
             state: ProfileState::Enabled,
             mode: ProfileMode::BearerRequired,
             model: "fixture-model".into(),
+            transport: pixh_store::ProviderTransport::PublicHttps,
         };
         let disable = ConsentText::provider_state(&row, ProfileState::Disabled, 11, true).unwrap();
         assert_eq!(disable.1.title(), "Pixh - Change provider configuration");
@@ -802,6 +856,169 @@ mod tests {
             assert!(prompt.0.contains(expected));
             assert!(prompt.0.contains("does not enable model runtime"));
             assert!(prompt.0.contains("or contact an external provider"));
+        }
+    }
+
+    #[cfg(feature = "native-team-execution-product")]
+    #[test]
+    fn team_binding_dialog_requires_exact_actor_transport_classification() {
+        use pixh_core::{WorkspaceEpoch, WorkspaceId};
+        use pixh_store::{
+            ProviderTransport, ProviderVersion, TeamMemberProfilePreview, TeamMemberProfileRequest,
+            team_domain::{MemberId, Scope},
+        };
+        let mut preview = TeamMemberProfilePreview {
+            request: TeamMemberProfileRequest {
+                expected_revision: 4,
+                scope: Scope {
+                    workspace: WorkspaceId::new(1).unwrap(),
+                    epoch: WorkspaceEpoch::new(1).unwrap(),
+                },
+                member: MemberId::new(1).unwrap(),
+                member_revision: 1,
+                expected_binding_revision: None,
+                provider_catalog_revision: 2,
+                profile: ProviderVersion { id: 1, revision: 2 },
+            },
+            member_name: "Fixture seat".into(),
+            model: "fixture-model".into(),
+            destination: "https://example.org/v1/chat/completions".into(),
+            transport: ProviderTransport::PublicHttps,
+        };
+        let public = ConsentText::bind_team_member_profile(&preview).unwrap().0;
+        assert!(public.contains(&preview.destination));
+        assert!(!public.contains(LOCAL_TRANSPORT_NOTICE));
+        preview.destination = "http://127.0.0.1:11434/v1/chat/completions".into();
+        assert!(ConsentText::bind_team_member_profile(&preview).is_none());
+        preview.transport = ProviderTransport::LocalLoopbackAnonymous;
+        let local = ConsentText::bind_team_member_profile(&preview).unwrap().0;
+        assert!(local.contains(LOCAL_TRANSPORT_NOTICE));
+        assert!(!local.contains("https://"));
+        assert!(local.contains("No credential is copied, model request sent"));
+        for invalid in [
+            "https://example.org/v1",
+            "http://localhost:11434/v1",
+            "http://127.0.0.2:11434/v1",
+            "http://127.0.0.1:80/v1",
+        ] {
+            preview.destination = invalid.into();
+            assert!(ConsentText::bind_team_member_profile(&preview).is_none());
+        }
+        preview.destination = "http://[::1]:11434/v1".into();
+        assert!(ConsentText::bind_team_member_profile(&preview).is_some());
+        preview.transport = ProviderTransport::Unavailable;
+        assert!(ConsentText::bind_team_member_profile(&preview).is_none());
+    }
+
+    #[cfg(feature = "native-team-execution-product")]
+    #[test]
+    fn team_execution_dialogs_are_explicit_local_or_exact_destination_consent() {
+        use pixh_core::{WorkspaceEpoch, WorkspaceId};
+        use pixh_provider::registry::{ProfileId, ProfileVersion};
+        use pixh_runtime::team_product::{TeamConsentDisplay, TeamConsentRequest};
+        use pixh_store::team_domain::{MemberId, Scope, TaskId};
+
+        for (storage, consequence) in [
+            (false, "explicitly upgrade it to v5"),
+            (true, "No schema upgrade is required"),
+        ] {
+            let setup = ConsentText::enable_team_execution(storage, 9);
+            assert_eq!(setup.1.title(), "Pixh - Enable team execution storage");
+            #[cfg(not(windows))]
+            assert_eq!(setup.1.affirmative(), "Enable local execution setup");
+            assert!(setup.0.contains("Catalog revision: 9"));
+            assert!(setup.0.contains(consequence));
+            assert!(setup.0.contains("does not activate a provider"));
+            assert!(setup.0.contains("Setup must be repeated after restart"));
+        }
+
+        let mut view = TeamConsentDisplay {
+            request: TeamConsentRequest {
+                scope: Scope {
+                    workspace: WorkspaceId::new(1).unwrap(),
+                    epoch: WorkspaceEpoch::new(2).unwrap(),
+                },
+                task: TaskId::new(3).unwrap(),
+                expected_revision: 9,
+                binding_revision: 8,
+            },
+            member_id: MemberId::new(4).unwrap(),
+            task_title: "Fixture task".into(),
+            member_name: "Fixture member".into(),
+            dependency_count: 2,
+            profile: ProfileVersion::new(ProfileId::from_raw(5).unwrap(), 6).unwrap(),
+            scheme: "https".into(),
+            host: "api.example.test".into(),
+            port: 443,
+            path: "/v1/chat/completions".into(),
+            model: "fixture-model".into(),
+            context_sha256: [1; 32],
+            request_sha256: [2; 32],
+            content_bytes: 160,
+        };
+        let public = ConsentText::team_task_send(&view, DestinationPolicy::HttpsOnly).unwrap();
+        assert_eq!(public.1.title(), "Pixh - Confirm team task request");
+        #[cfg(not(windows))]
+        assert_eq!(public.1.affirmative(), "Send task once");
+        for expected in [
+            "Task: Fixture task / id 3",
+            "Assigned member: Fixture member / id 4",
+            "Destination: https://api.example.test:443/v1/chat/completions",
+            "Model: fixture-model",
+            "Profile: 5 / revision 6",
+            "Workspace: 1 / epoch 2",
+            "2 dependency records; 160 content bytes",
+            "No automatic resend or tool execution",
+        ] {
+            assert!(public.0.contains(expected));
+        }
+        assert!(!public.0.contains(LOCAL_TRANSPORT_NOTICE));
+        assert!(ConsentText::team_task_send(&view, DestinationPolicy::LocalLoopbackOnly).is_none());
+        view.scheme = "http".into();
+        view.host = "127.0.0.1".into();
+        view.port = 11434;
+        assert!(ConsentText::team_task_send(&view, DestinationPolicy::HttpsOnly).is_none());
+        let local =
+            ConsentText::team_task_send(&view, DestinationPolicy::LocalLoopbackOnly).unwrap();
+        assert!(
+            local
+                .0
+                .contains("Destination: http://127.0.0.1:11434/v1/chat/completions")
+        );
+        assert!(local.0.contains(LOCAL_TRANSPORT_NOTICE));
+        view.host = "localhost".into();
+        assert!(ConsentText::team_task_send(&view, DestinationPolicy::LocalLoopbackOnly).is_none());
+        view.host = "127.0.0.1".into();
+        view.task_title = "Fixture\nInjected".into();
+        assert!(ConsentText::team_task_send(&view, DestinationPolicy::LocalLoopbackOnly).is_none());
+
+        for (accept, consequence) in [
+            (true, "may satisfy declared task dependencies"),
+            (false, "does not satisfy task dependencies"),
+        ] {
+            let review = ConsentText::team_result_review(3, 7, 8, 100, accept);
+            assert_eq!(review.1.title(), "Pixh - Review team task result");
+            #[cfg(not(windows))]
+            assert_eq!(review.1.affirmative(), "Confirm review");
+            assert!(review.0.contains("Task: 3\nRun: 7\nResult: 8"));
+            assert!(review.0.contains(consequence));
+            assert!(
+                review
+                    .0
+                    .contains("No model request or new result will be created")
+            );
+        }
+        for (armed, consequence) in [
+            (true, "The remote outcome is unknown"),
+            (false, "The task was never armed for dispatch"),
+        ] {
+            let prior = ConsentText::team_prior_close(3, 7, armed);
+            assert_eq!(prior.1.title(), "Pixh - End prior local team task");
+            #[cfg(not(windows))]
+            assert_eq!(prior.1.affirmative(), "End local task");
+            assert!(prior.0.contains("Task: 3\nRun: 7"));
+            assert!(prior.0.contains(consequence));
+            assert!(prior.0.contains("It will not resend this task"));
         }
     }
 
@@ -893,6 +1110,62 @@ mod tests {
         v.host = "localhost";
         v.scheme = "http";
         assert!(ConsentText::from_display(v, DestinationPolicy::SyntheticLoopback).is_none());
+    }
+    #[test]
+    fn real_local_consent_has_no_https_or_alias_fallback() {
+        for host in ["127.0.0.1", "[::1]"] {
+            let mut v = view();
+            v.host = host;
+            v.scheme = "http";
+            v.port = 11434;
+            let text = ConsentText::from_display(v, DestinationPolicy::LocalLoopbackOnly)
+                .unwrap()
+                .0;
+            assert!(text.contains(&format!("http://{host}:11434/")));
+            assert!(text.contains(LOCAL_TRANSPORT_NOTICE));
+            assert!(!text.contains("https://"));
+        }
+        for host in [
+            "localhost",
+            "127.0.0.2",
+            "127.1",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "example.test",
+        ] {
+            let mut v = view();
+            v.host = host;
+            v.scheme = "http";
+            v.port = 11434;
+            assert!(ConsentText::from_display(v, DestinationPolicy::LocalLoopbackOnly).is_none());
+        }
+        for (scheme, port, path) in [
+            ("https", 11434, "/v1"),
+            ("http", 80, "/v1"),
+            ("http", 11434, "/"),
+        ] {
+            let mut v = view();
+            v.host = "127.0.0.1";
+            v.scheme = scheme;
+            v.port = port;
+            v.path = path;
+            assert!(ConsentText::from_display(v, DestinationPolicy::LocalLoopbackOnly).is_none());
+        }
+        #[cfg(feature = "native-model-runtime")]
+        {
+            use pixh_provider::registry::{ActivationCredential, ProfileSetupDraft};
+            let draft = ProfileSetupDraft::local_anonymous_with_credential(
+                "http://127.0.0.1:11434/v1/chat/completions",
+                "fixture-model",
+                ActivationCredential::from_native_input(None),
+            )
+            .unwrap();
+            let text = ConsentText::setup(draft.display(), false).unwrap().0;
+            assert!(text.contains(LOCAL_TRANSPORT_NOTICE));
+            assert!(text.contains("Anonymous; no credential."));
+            assert!(text.contains("No model request will be sent by setup."));
+            assert!(!text.contains("https://"));
+        }
     }
     #[test]
     fn terminal_callback_cannot_be_overwritten() {

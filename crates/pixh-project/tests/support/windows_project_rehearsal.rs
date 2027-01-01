@@ -498,7 +498,9 @@ fn private_fixture_bounded_read_list_and_refusal() {
     guard();
     let (scratch, project, outside) = fixture();
     fs::write(project.join("bad.txt"), [0xff]).unwrap();
-    fs::write(project.join("nul.txt"), b"a\0b").unwrap();
+    // NUL.txt is a DOS device alias (even with an extension), not a file.
+    fs::write(project.join("embedded-nul.txt"), b"a\0b").unwrap();
+    assert!(project.join("embedded-nul.txt").is_file());
     fs::write(project.join("huge.txt"), vec![b'x'; MAX_READ + 1]).unwrap();
     fs::write(project.join(".env"), "hidden").unwrap();
     fs::write(project.join("native-hidden.txt"), "hidden attribute").unwrap();
@@ -513,11 +515,15 @@ fn private_fixture_bounded_read_list_and_refusal() {
         Ok("inside".into())
     );
     let (names, excluded) = root.list(&[]).unwrap();
-    assert_eq!(names, ["bad.txt", "huge.txt", "nested", "nul.txt"]);
+    assert_eq!(names, ["bad.txt", "embedded-nul.txt", "huge.txt", "nested"]);
     assert_eq!(excluded, 6);
     assert_eq!(root.list(&["nested"]), Ok((vec!["inside.txt".into()], 0)));
     assert_eq!(root.read(&["bad.txt"], || {}, || {}), Err(Refusal::NonText));
-    assert_eq!(root.read(&["nul.txt"], || {}, || {}), Err(Refusal::NonText));
+    assert_eq!(
+        root.read(&["embedded-nul.txt"], || {}, || {}),
+        Err(Refusal::NonText)
+    );
+    assert_eq!(root.read(&["nul.txt"], || {}, || {}), Err(Refusal::Path));
     assert_eq!(
         root.read(&["huge.txt"], || {}, || {}),
         Err(Refusal::TooLarge)
@@ -549,44 +555,74 @@ fn private_fixture_concurrent_mutation_at_read_boundaries_refused() {
     guard();
     let (scratch, project, outside) = fixture();
     let root = FixtureRoot::open(&scratch).unwrap();
-    // Another thread replaces the retained ancestor name with an actual
-    // junction at the before-data boundary. Retained metadata handles remain
-    // open. No read-data handle is opened before this check.
+    // MS-FSA FileRenameInformation and the native driver contract refuse a
+    // directory rename while any descendant handle remains open. The actual
+    // hosted runner returned Win32 ACCESS_DENIED here; do not widen sharing
+    // or close that held leaf to manufacture an ancestor mutation.
     let p = project.clone();
-    let q = outside.clone();
-    let mut junction = None;
     assert_eq!(
         root.read(
             &["nested", "inside.txt"],
             || {
-                junction = Some(
-                    std::thread::spawn(move || {
-                        fs::rename(p.join("nested"), p.join("moved")).unwrap();
-                        Junction::new(p.join("nested"), &q)
-                    })
-                    .join()
-                    .unwrap(),
-                );
+                let error =
+                    std::thread::spawn(move || fs::rename(p.join("nested"), p.join("moved")))
+                        .join()
+                        .unwrap()
+                        .expect_err("ancestor with retained descendant unexpectedly renamed");
+                assert_eq!(error.raw_os_error(), Some(5));
+                assert!(!project.join("moved").exists());
+            },
+            || {}
+        ),
+        Ok("inside".into())
+    );
+
+    // A regular leaf has no open descendants. Its attribute-only handle is
+    // retained across a real same-directory replacement; no share flags are
+    // altered. Require the mutation to succeed, then refuse before opening
+    // data on the newly substituted outside-pointing file symlink.
+    let p = project.join("nested");
+    let q = outside.join("inside.txt");
+    assert_eq!(
+        root.read(
+            &["nested", "inside.txt"],
+            || {
+                std::thread::spawn(move || {
+                    fs::rename(p.join("inside.txt"), p.join("moved.txt"))
+                        .expect("actual leaf rename required");
+                    symlink_file(&q, p.join("inside.txt"))
+                        .expect("actual outside-pointing file symlink required");
+                })
+                .join()
+                .unwrap();
             },
             || panic!("must not reach data read")
         ),
         Err(Refusal::Changed)
     );
-    drop(junction.take());
-    fs::rename(project.join("moved"), project.join("nested")).unwrap();
+    fs::remove_file(project.join("nested").join("inside.txt")).unwrap();
+    fs::rename(
+        project.join("nested").join("moved.txt"),
+        project.join("nested").join("inside.txt"),
+    )
+    .unwrap();
+    assert_eq!(
+        root.read(&["nested", "inside.txt"], || {}, || {}),
+        Ok("inside".into())
+    );
 
-    // Actual bytes are local fixture data, but a mutation between read and
-    // return causes discard. The old directory object remains held.
-    let p = project.clone();
+    // Actual bytes are local fixture data, but a successful leaf replacement
+    // between read and return must cause discard. Retain the metadata chain.
+    let p = project.join("nested");
     assert_eq!(
         root.read(
             &["nested", "inside.txt"],
             || {},
             || {
                 std::thread::spawn(move || {
-                    fs::rename(p.join("nested"), p.join("moved")).unwrap();
-                    fs::create_dir(p.join("nested")).unwrap();
-                    fs::write(p.join("nested").join("inside.txt"), "replacement").unwrap();
+                    fs::rename(p.join("inside.txt"), p.join("moved.txt"))
+                        .expect("actual leaf rename required");
+                    fs::write(p.join("inside.txt"), "replacement").unwrap();
                 })
                 .join()
                 .unwrap();

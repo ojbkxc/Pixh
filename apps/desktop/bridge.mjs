@@ -13,13 +13,13 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamExecutionActions" in s.capabilities&&typeof s.capabilities.teamExecutionActions!=="boolean")||(s.capabilities.teamExecutionActions===true&&s.capabilities.teamExecutionSetup!==true)||("teamExecutionSetup" in s.capabilities&&typeof s.capabilities.teamExecutionSetup!=="boolean")||(s.capabilities.teamExecutionSetup===true&&(s.capabilities.teamSetup!==true||s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelLocalTransport" in s.capabilities&&typeof s.capabilities.modelLocalTransport!=="boolean")||(s.capabilities.modelLocalTransport===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamExecutionActions" in s.capabilities&&typeof s.capabilities.teamExecutionActions!=="boolean")||(s.capabilities.teamExecutionActions===true&&s.capabilities.teamExecutionSetup!==true)||("teamExecutionSetup" in s.capabilities&&typeof s.capabilities.teamExecutionSetup!=="boolean")||(s.capabilities.teamExecutionSetup===true&&(s.capabilities.teamSetup!==true||s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
 }
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
 export function workspaceTitle(value){
@@ -281,7 +281,7 @@ function taskReceipt(value,s,status,keys,increment){
 function taskDenied(value,s){return exact(value,["status","revision"])&&value.status==="denied"&&value.revision===s.revision}
 const modelName=x=>typeof x==="string"&&/^[A-Za-z0-9._:/-]{1,128}$/.test(x);
 const profileMode=x=>["anonymous","bearer-required"].includes(x);
-export function validateProviderProfiles(value,requireSessionUncertain){
+export function validateProviderProfiles(value,requireSessionUncertain,requireTransport){
   const hasSession=record(value)&&Object.hasOwn(value,"sessionUncertain");
   if((requireSessionUncertain!==undefined&&hasSession!==requireSessionUncertain)||
     (hasSession&&typeof value.sessionUncertain!=="boolean")||
@@ -291,9 +291,13 @@ export function validateProviderProfiles(value,requireSessionUncertain){
     if(value.catalogRevision!==null||value.profiles.length||value.activeProfileId!==null||value.activeProfileRevision!==null)modelError();
   }else if(!validRevision(value.catalogRevision)||!value.transcriptBody)modelError();
   const ids=new Set();
+  const hasTransport=requireTransport??value.profiles.some(p=>record(p)&&Object.hasOwn(p,"transport"));
   const profiles=value.profiles.map(p=>{
-    if(!exact(p,["id","revision","model","mode","state","credentialStatus"])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
-      !["enabled","disabled","removed"].includes(p.state)||!["anonymous","missing","ready"].includes(p.credentialStatus))modelError();
+    if(!exact(p,["id","revision","model","mode","state","credentialStatus",...(hasTransport?["transport"]:[])])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
+      !["enabled","disabled","removed"].includes(p.state)||!["anonymous","missing","ready"].includes(p.credentialStatus)||
+      (hasTransport&&(!["public-https","local-loopback-anonymous","unavailable"].includes(p.transport)||
+        (p.transport==="local-loopback-anonymous"&&p.mode!=="anonymous")||
+        (p.state==="removed"&&p.transport!=="unavailable"))))modelError();
     ids.add(p.id);return {...p};
   });
   if(value.activeProfileId===null){if(value.activeProfileRevision!==null)modelError()}
@@ -302,13 +306,13 @@ export function validateProviderProfiles(value,requireSessionUncertain){
   for(const p of profiles){
     const active=p.id===value.activeProfileId&&p.revision===value.activeProfileRevision;
     const expected=active?(p.mode==="anonymous"?"anonymous":"ready"):"missing";
-    if(p.credentialStatus!==expected)modelError();
+    if(p.credentialStatus!==expected||(active&&p.transport==="unavailable"))modelError();
   }
   return {runtimeEnabled:value.runtimeEnabled,transcriptBody:value.transcriptBody,catalogRevision:value.catalogRevision,profiles,
     activeProfileId:value.activeProfileId,activeProfileRevision:value.activeProfileRevision,...(hasSession?{sessionUncertain:value.sessionUncertain}:{})};
 }
 export function activeModelProfile(value){
-  return value?.runtimeEnabled===true&&value.sessionUncertain!==true?value.profiles.find(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"&&
+  return value?.runtimeEnabled===true&&value.sessionUncertain!==true?value.profiles.find(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"&&p.transport!=="unavailable"&&
     (p.mode==="anonymous"?p.credentialStatus==="anonymous":p.credentialStatus==="ready"))??null:null;
 }
 // The form and IPC boundary use the same syntax checks. Return only field
@@ -318,11 +322,17 @@ export function providerCredentialIssue(mode,value){
   if(mode==="anonymous")return value===null?null:"credential";
   return typeof value==="string"&&/^[!-~]{1,8192}$/.test(value)?null:"credential";
 }
-export function providerInputIssue(endpoint,model,mode,credential){
+export function providerInputIssue(endpoint,model,mode,credential,transport="public-https"){
   if(typeof endpoint!=="string"||endpoint.length>4096)return "endpoint";
   let parsed;try{parsed=new URL(endpoint)}catch{return "endpoint"}
-  if(parsed.protocol!=="https:"||parsed.username||parsed.password||parsed.port==="0"||
-    endpoint.includes("?")||endpoint.includes("#")||parsed.pathname==="/"||endpoint!==parsed.href)return "endpoint";
+  if(!["public-https","local-loopback-anonymous"].includes(transport))return "transport";
+  if(parsed.username||parsed.password||parsed.port==="0"||endpoint.includes("?")||endpoint.includes("#")||endpoint.includes("\\")||parsed.pathname==="/"||endpoint!==parsed.href)return "endpoint";
+  if(transport==="public-https"){
+    if(parsed.protocol!=="https:")return "endpoint";
+  }else{
+    if(parsed.protocol!=="http:"||!["127.0.0.1","[::1]"].includes(parsed.hostname)||!parsed.port||Number(parsed.port)<1||Number(parsed.port)>65535)return "endpoint";
+    if(mode!=="anonymous")return "mode";
+  }
   if(!modelName(model))return "model";
   return providerCredentialIssue(mode,credential);
 }
@@ -444,9 +454,9 @@ export function createBridge(host){
       if(!scope||!setup.executionSetupEnabled||!setup.runtimeEnabled||s.runs.some(r=>r.phase!=="closed")||!validRevision(s.revision+1))teamError();
       catalog=validateTeamCatalog(catalog,scope,scope.expectedRevision,true);
       bindings=validateTeamMemberProfiles(bindings,scope);
-      known=validateProviderProfiles(known,true);
+      known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true);
       const member=catalog.members.find(m=>m.id===memberId&&m.kind==="agent-seat"),
-        profile=known.profiles.find(p=>p.id===profileId&&p.state==="enabled"),prior=bindings.bindings.find(row=>row.memberId===memberId);
+        profile=known.profiles.find(p=>p.id===profileId&&p.state==="enabled"&&p.transport!=="unavailable"),prior=bindings.bindings.find(row=>row.memberId===memberId);
       if(!known.runtimeEnabled||known.sessionUncertain||!positiveRevision(known.catalogRevision)||!member||!profile||
         (prior&&prior.memberRevision===member.configRevision&&prior.providerCatalogRevision===known.catalogRevision&&prior.profileId===profile.id&&prior.profileRevision===profile.revision&&prior.model===profile.model))teamError();
       const payload={...scope,memberId,memberRevision:member.configRevision,expectedBindingRevision:prior?.bindingRevision??null,
@@ -527,7 +537,7 @@ export function createBridge(host){
     },
     async providerProfiles(s){
       s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
-      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true);
+      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true);
       if(actual.runtimeEnabled!==s.capabilities.runtime)modelError();
       return actual;
     },
@@ -545,19 +555,22 @@ export function createBridge(host){
       s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
       return enableReceipt(await invoke("enable_model_runtime",{expectedRevision:s.revision}),s);
     },
-    async createProviderProfile(known,endpoint,model,mode,credential){
-      known=validateProviderProfiles(known);
-      if(!known.runtimeEnabled||known.sessionUncertain===true||providerInputIssue(endpoint,model,mode,credential))modelError();
-      return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint,model,mode,credential}),known);
+    async createProviderProfile(known,endpoint,model,mode,credential,transport,s){
+      const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true;
+      if((supported&&transport===undefined)||(!supported&&transport!==undefined))modelError();
+      known=validateProviderProfiles(known,supported?true:undefined,supported);
+      if(!known.runtimeEnabled||known.sessionUncertain===true||providerInputIssue(endpoint,model,mode,credential,transport))modelError();
+      return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint,model,mode,credential,...(supported?{transport}:{})}),known);
     },
-    async activateProviderProfile(known,profileId,profileRevision,credential){
-      known=validateProviderProfiles(known);
+    async activateProviderProfile(known,profileId,profileRevision,credential,s){
+      const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true;
+      known=validateProviderProfiles(known,supported?true:undefined,supported);
       const profile=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision&&p.state==="enabled");
-      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||providerCredentialIssue(profile.mode,credential))modelError();
-      return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential}),known,profile);
+      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||profile.transport==="unavailable"||providerCredentialIssue(profile.mode,credential))modelError();
+      return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential,...(supported?{transport:profile.transport}:{})}),known,profile);
     },
     async setProviderProfileState(s,known,profileId,profileRevision,state){
-      s=validateSnapshot(s);known=validateProviderProfiles(known,true);
+      s=validateSnapshot(s);known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true);
       const p=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision);
       if(s.capabilities.modelProfileLifecycle!==true||!s.capabilities.runtime||!known.runtimeEnabled||known.sessionUncertain||
         s.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))||
@@ -570,7 +583,7 @@ export function createBridge(host){
       return {...value};
     },
     async disconnectProvider(s,known){
-      s=validateSnapshot(s);known=validateProviderProfiles(known,s.capabilities.modelDisconnect===true);
+      s=validateSnapshot(s);known=validateProviderProfiles(known,s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true);
       const profile=activeModelProfile(known);
       if(s.capabilities.modelSetup!==true||s.capabilities.runtime!==true||s.capabilities.modelDisconnect!==true||!profile)modelError();
       const value=await invoke("forget_provider_credential",{expectedCatalogRevision:known.catalogRevision,profileId:profile.id,profileRevision:profile.revision});
@@ -580,7 +593,7 @@ export function createBridge(host){
       return {...value};
     },
     async sendModelMessage(s,userMessageId,known){
-      s=validateSnapshot(s);const scope=modelScope(s),profile=activeModelProfile(validateProviderProfiles(known,s.capabilities.modelDisconnect===true));
+      s=validateSnapshot(s);const scope=modelScope(s),profile=activeModelProfile(validateProviderProfiles(known,s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true));
       if(!validId(userMessageId)||!profile)modelError();
       return admissionReceipt(await invoke("send_model_message",{...scope,userMessageId,profileId:profile.id,profileRevision:profile.revision}),s,userMessageId);
     },

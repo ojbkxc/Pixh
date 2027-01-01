@@ -92,12 +92,14 @@ pub struct ProtocolProviderSummary {
     pub model: String,
 }
 impl ProtocolProviderSummary {
-    pub(super) fn legacy(self) -> Option<ProviderSummary> {
+    pub(super) fn legacy(self, destination: Option<&str>) -> Option<ProviderSummary> {
+        let mode = legacy_mode(self.protocol, self.credential_policy)?;
         Some(ProviderSummary {
             version: self.version,
             state: self.state,
-            mode: legacy_mode(self.protocol, self.credential_policy)?,
+            mode,
             model: self.model,
+            transport: ProviderTransport::from_metadata(destination, mode),
         })
     }
 }

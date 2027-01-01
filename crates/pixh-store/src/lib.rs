@@ -1870,7 +1870,8 @@ pub use provider_profiles::{
     ApprovedAnthropicMetadata, ApprovedProviderMetadata, ProfileMode, ProfileState,
     ProtocolMigrationPlan, ProtocolMigrationReceipt, ProtocolProviderMetadata,
     ProtocolProviderSnapshot, ProtocolProviderSummary, ProviderCatalog, ProviderCommit,
-    ProviderCredentialPolicy, ProviderProtocol, ProviderSnapshot, ProviderSummary, ProviderVersion,
+    ProviderCredentialPolicy, ProviderProtocol, ProviderSnapshot, ProviderSummary,
+    ProviderTransport, ProviderVersion,
 };
 mod model;
 pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, ModelSelection};

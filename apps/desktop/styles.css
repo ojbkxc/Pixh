@@ -673,6 +673,7 @@ summary svg { transition: transform 150ms ease; }
 details[open] summary svg { transform: rotate(180deg); }
 #purge-save { margin-top: 4px; }
 #provider-controls form { display: grid; gap: 8px; margin-block: 16px; }
+#provider-transport-field:not([hidden]) { display: grid; gap: 8px; min-width: 0; }
 #provider-controls button { justify-self: start; }
 #provider-controls label { margin: 6px 0 0; }
 #provider-list { padding-left: 20px; }
