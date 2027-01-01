@@ -290,6 +290,7 @@ jobs:
           PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
           PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
           PIXH_HANDOFF_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
           PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
           PIXH_HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
           PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
@@ -314,6 +315,7 @@ jobs:
           PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
           PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
           PIXH_HANDOFF_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
           PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
           PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
           PIXH_ENVELOPE_SHA256: ${{ steps.encrypt.outputs.envelope_sha256 }}

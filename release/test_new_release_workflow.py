@@ -104,6 +104,47 @@ class NewReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("python release/signing_handoff.py verify-signed --version 1.0.2", s)
         self.assertIn("python release/sign_verified_candidate.py --version 1.0.2", s)
 
+    def test_ciphertext_stage_context_matches_strict_exporter_guard(self):
+        # Encrypt calls the same product receipt validator as stage-asset.
+        # Explicit scope must travel to every step; workflows do not inherit
+        # the env of the earlier Build and verify step.
+        from export_unsigned_release import require_product_workflow_context
+        source, tree = "a"*40, "b"*40
+        expected = {"PIXH_SIGNING_INTENT": "publish-new-v1.0.2",
+                    "PIXH_EXPECTED_SOURCE": source, "PIXH_EXPECTED_TREE": tree}
+        expressions = {"needs.verify.outputs.intent": expected["PIXH_SIGNING_INTENT"],
+                       "needs.verify.outputs.commit": source, "needs.verify.outputs.tree": tree}
+        def validate(block, name):
+            actual = {}
+            for line in block.splitlines():
+                match = re.fullmatch(r" +([A-Z_]+): \$\{\{ ([a-z.]+) \}\}", line)
+                if match and match[1] in expected:
+                    self.assertIn(match[2], expressions)
+                    self.assertNotIn(match[1], actual)
+                    actual[match[1]] = expressions[match[2]]
+            self.assertEqual(actual, expected)
+            env = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main",
+                GITHUB_REPOSITORY="ojbkxc/Pixh", GITHUB_REPOSITORY_ID="1519224815",
+                GITHUB_JOB=name, GITHUB_WORKFLOW_SHA=source,
+                GITHUB_WORKFLOW="Pixh protected new release",
+                GITHUB_WORKFLOW_REF="ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main",
+                GITHUB_ACTOR="ojbkxc", GITHUB_ACTOR_ID="48278853",
+                GITHUB_TRIGGERING_ACTOR="ojbkxc", GITHUB_RUN_ATTEMPT="1", **actual)
+            require_product_workflow_context(env, "1.0.2", source, tree)
+            env.pop("PIXH_SIGNING_INTENT")
+            with self.assertRaisesRegex(ValueError, "release-product-new-workflow-context"):
+                require_product_workflow_context(env, "1.0.2", source, tree)
+        build = job(self.source, "build")
+        for step in ("Build and verify unsigned installer", "Encrypt verified installer handoff",
+                     "Record ciphertext artifact identity"):
+            marker = "      - name: " + step + "\n"
+            self.assertEqual(build.count(marker), 1)
+            block = build.split(marker, 1)[1].split("      - name: ", 1)[0]
+            validate(block, "build")
+        for name in ("sign", "publish", "execute_publication"):
+            block = job(self.source, name).split("    steps:\n", 1)[0]
+            validate(block, name)
+
     @unittest.skipUnless(BASH, "local POSIX Bash required; no WSL invocation")
     def test_actual_owner_guard_accepts_proof_or_execute_only_exact_inputs(self):
         script = shell(self.source, "Evaluate owner-only new-release trigger and exact intent")

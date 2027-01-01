@@ -204,72 +204,107 @@ def bind_envelope(env, expected, ciphertext, envelope):
 
 
 def encrypt(env):
-    expected = scope(env)
-    version=version_for_intent(env["PIXH_HANDOFF_INTENT"])
-    target, source = expected["target"], expected["sourceCommit"]
-    temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
-    owned_directory(temp)
-    asset_dir, receipt_dir = temp / "staged-assets", temp / "staged-receipts"
-    owned_directory(asset_dir)
-    owned_directory(receipt_dir)
-    assets = list(asset_dir.iterdir())
-    require(len(assets) == 1, "expected one staged installer")
-    asset = assets[0]
-    receipt = receipt_dir / (target + ".receipt.json")
-    require(set(receipt_dir.iterdir()) == {receipt}, "expected one staged product receipt")
-    record = make_handoff(platform=target, asset=asset, receipt=receipt, expected_source=source, version=version)
-    require(all(record[k] == val for k, val in expected.items()), "stage scope mismatch")
-    recipient = env.get("PIXH_HANDOFF_RECIPIENT", "")
-    recipient_sha = env.get("PIXH_HANDOFF_RECIPIENT_SHA256", "")
-    require(HEX64.fullmatch(recipient_sha) and len(recipient) <= 4096
-            and hashlib.sha256(recipient.encode("ascii")).hexdigest() == recipient_sha,
-            "recipient fingerprint not independently approved")
-    ciphertext, proof = output_paths(temp, target)
-    ciphertext.parent.mkdir(mode=0o700)
-    require(not os.path.lexists(proof), "existing envelope")
-    with tempfile.TemporaryDirectory(prefix="pixh-age-native-", dir=temp) as scratch:
-        work = Path(scratch).resolve()
-        handoff = work / (target + ".handoff.json")
-        write_handoff(platform=target, asset=asset, receipt=receipt, out=handoff, expected_source=source, version=version)
-        archive = work / "age.archive"
-        download_archive(target, archive)
-        age, inspector = extract_tools(target, archive, work)
-        check_age(age, PIN[target][4])
-        envelope = encrypt_target(platform=target, asset=asset, receipt=receipt, handoff=handoff,
-            ciphertext=ciphertext, expected_source=source, recipient=recipient,
-            recipient_sha256=recipient_sha, age=age, age_sha256=PIN[target][4], version=version)
-        inspect_ciphertext(inspector, PIN[target][5], ciphertext)
-        bind_envelope(env, expected, ciphertext, envelope)
-    raw = canonical(envelope)
-    with proof.open("xb") as output:
-        output.write(raw)
-    require(read_small(proof, 8192) == raw, "envelope readback failed")
-    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as output:
-        output.write("envelope_sha256=" + hashlib.sha256(raw).hexdigest() + "\n")
-    print("PIXH_ENCRYPTED_TARGET_V1 " + raw.decode("ascii").rstrip("\n"), flush=True)
+    phase = "scope"
+    try:
+        expected = scope(env)
+        version=version_for_intent(env["PIXH_HANDOFF_INTENT"])
+        target, source = expected["target"], expected["sourceCommit"]
+        phase = "staged-input"
+        temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
+        owned_directory(temp)
+        asset_dir, receipt_dir = temp / "staged-assets", temp / "staged-receipts"
+        owned_directory(asset_dir)
+        owned_directory(receipt_dir)
+        assets = list(asset_dir.iterdir())
+        require(len(assets) == 1, "expected one staged installer")
+        asset = assets[0]
+        receipt = receipt_dir / (target + ".receipt.json")
+        require(set(receipt_dir.iterdir()) == {receipt}, "expected one staged product receipt")
+        phase = "handoff-verification"
+        record = make_handoff(platform=target, asset=asset, receipt=receipt, expected_source=source, version=version)
+        require(all(record[k] == val for k, val in expected.items()), "stage scope mismatch")
+        phase = "recipient-policy"
+        recipient = env.get("PIXH_HANDOFF_RECIPIENT", "")
+        recipient_sha = env.get("PIXH_HANDOFF_RECIPIENT_SHA256", "")
+        require(HEX64.fullmatch(recipient_sha) and len(recipient) <= 4096
+                and hashlib.sha256(recipient.encode("ascii")).hexdigest() == recipient_sha,
+                "recipient fingerprint not independently approved")
+        phase = "ciphertext-destination"
+        ciphertext, proof = output_paths(temp, target)
+        ciphertext.parent.mkdir(mode=0o700)
+        require(not os.path.lexists(proof), "existing envelope")
+        with tempfile.TemporaryDirectory(prefix="pixh-age-native-", dir=temp) as scratch:
+            work = Path(scratch).resolve()
+            handoff = work / (target + ".handoff.json")
+            phase = "handoff-write"
+            write_handoff(platform=target, asset=asset, receipt=receipt, out=handoff, expected_source=source, version=version)
+            archive = work / "age.archive"
+            phase = "pinned-tool-download"
+            download_archive(target, archive)
+            phase = "pinned-tool-validation"
+            age, inspector = extract_tools(target, archive, work)
+            check_age(age, PIN[target][4])
+            phase = "encrypt-target"
+            envelope = encrypt_target(platform=target, asset=asset, receipt=receipt, handoff=handoff,
+                ciphertext=ciphertext, expected_source=source, recipient=recipient,
+                recipient_sha256=recipient_sha, age=age, age_sha256=PIN[target][4], version=version)
+            phase = "ciphertext-inspection"
+            inspect_ciphertext(inspector, PIN[target][5], ciphertext)
+            phase = "envelope-binding"
+            bind_envelope(env, expected, ciphertext, envelope)
+        phase = "receipt-write"
+        raw = canonical(envelope)
+        with proof.open("xb") as output:
+            output.write(raw)
+        require(read_small(proof, 8192) == raw, "envelope readback failed")
+        phase = "marker-output"
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as output:
+            output.write("envelope_sha256=" + hashlib.sha256(raw).hexdigest() + "\n")
+        print("PIXH_ENCRYPTED_TARGET_V1 " + raw.decode("ascii").rstrip("\n"), flush=True)
 
+    except Exception:
+        raise HandoffRefusal(phase) from None
 
 def record_artifact(env):
-    expected = scope(env)
-    target, run, attempt = (expected[k] for k in ("target", "runId", "runAttempt"))
-    temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
-    ciphertext, proof = output_paths(temp, target)
-    raw = read_small(proof, 8192)
-    envelope = strict_json(raw)
-    require(canonical(envelope) == raw and hashlib.sha256(raw).hexdigest() ==
-            env.get("PIXH_ENVELOPE_SHA256"), "trusted envelope changed after upload")
-    bind_envelope(env, expected, ciphertext, envelope)
-    identifier = env.get("PIXH_ARTIFACT_ID", "")
-    archive_sha = env.get("PIXH_ARTIFACT_DIGEST", "").removeprefix("sha256:")
-    version=version_for_intent(env["PIXH_HANDOFF_INTENT"])
-    name = f"pixh-encrypted-v{version}-{run}-{attempt}-{target}"
-    require(POSITIVE.fullmatch(identifier) and len(identifier) <= 19
-            and HEX64.fullmatch(archive_sha) and env.get("PIXH_ARTIFACT_NAME") == name,
-            "invalid exact upload receipt")
-    marker = {"schema": "pixh-encrypted-actions-artifact-v1", **expected,
-              "artifactName": name, "artifactId": int(identifier),
-              "artifactSha256": archive_sha, "envelopeSha256": hashlib.sha256(raw).hexdigest()}
-    print("PIXH_ENCRYPTED_ARTIFACT_V1 " + canonical(marker).decode("ascii").rstrip("\n"), flush=True)
+    phase = "scope"
+    try:
+        expected = scope(env)
+        target, run, attempt = (expected[k] for k in ("target", "runId", "runAttempt"))
+        phase = "record-input"
+        temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
+        ciphertext, proof = output_paths(temp, target)
+        raw = read_small(proof, 8192)
+        envelope = strict_json(raw)
+        require(canonical(envelope) == raw and hashlib.sha256(raw).hexdigest() ==
+                env.get("PIXH_ENVELOPE_SHA256"), "trusted envelope changed after upload")
+        phase = "envelope-binding"
+        bind_envelope(env, expected, ciphertext, envelope)
+        phase = "record-identity"
+        identifier = env.get("PIXH_ARTIFACT_ID", "")
+        archive_sha = env.get("PIXH_ARTIFACT_DIGEST", "").removeprefix("sha256:")
+        version=version_for_intent(env["PIXH_HANDOFF_INTENT"])
+        name = f"pixh-encrypted-v{version}-{run}-{attempt}-{target}"
+        require(POSITIVE.fullmatch(identifier) and len(identifier) <= 19
+                and HEX64.fullmatch(archive_sha) and env.get("PIXH_ARTIFACT_NAME") == name,
+                "invalid exact upload receipt")
+        phase = "marker-output"
+        marker = {"schema": "pixh-encrypted-actions-artifact-v1", **expected,
+                  "artifactName": name, "artifactId": int(identifier),
+                  "artifactSha256": archive_sha, "envelopeSha256": hashlib.sha256(raw).hexdigest()}
+        print("PIXH_ENCRYPTED_ARTIFACT_V1 " + canonical(marker).decode("ascii").rstrip("\n"), flush=True)
+
+    except Exception:
+        raise HandoffRefusal(phase) from None
+
+class HandoffRefusal(ValueError):
+    """A fixed local phase only; never includes the original exception."""
+
+HANDOFF_PHASES = frozenset((
+    "scope","staged-input","handoff-verification","recipient-policy","ciphertext-destination",
+    "handoff-write","pinned-tool-download","pinned-tool-validation","encrypt-target",
+    "ciphertext-inspection","envelope-binding","receipt-write","marker-output",
+    "record-input","record-identity",
+))
 
 
 def main():
@@ -278,9 +313,13 @@ def main():
     args = parser.parse_args()
     try:
         (encrypt if args.mode == "encrypt" else record_artifact)(os.environ)
-    except Exception:
-        # Do not expose exception values, endpoints, recipients, or env.
-        print("Hosted ciphertext handoff refused.", file=sys.stderr)
+    except Exception as exc:
+        # A strictly enumerated local phase is sufficient to locate refusal;
+        # never expose original exception values, paths, recipients or env.
+        phase=exc.args[0] if isinstance(exc,HandoffRefusal) and len(exc.args)==1 else "unknown"
+        if type(phase) is not str or phase not in HANDOFF_PHASES:
+            phase="unknown"
+        print("Hosted ciphertext handoff refused. phase="+phase, file=sys.stderr)
         return 1
     return 0
 

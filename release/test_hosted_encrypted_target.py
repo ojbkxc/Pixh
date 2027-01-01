@@ -1,5 +1,5 @@
 """Hosted wrapper unit tests. No network, upload, installer or crypto execution."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import io
 import json
@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import hosted_encrypted_target as target
+from export_unsigned_release import require_product_workflow_context
 
 SOURCE, TREE, RECIPIENT, DIGEST = "a"*40, "b"*40, "c"*64, "d"*64
 
@@ -152,6 +153,42 @@ class HostedEncryptedTests(unittest.TestCase):
                  redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
                 target.record_artifact(dict(e,**{k:v}))
             self.assertEqual(out.getvalue(),"")
+
+    def test_new_encrypt_scope_calls_real_stage_context_guard(self):
+        # Exact env shape from hosted build; signing intent must be present in
+        # this step, not only the preceding staging/preflight shell.
+        setup=dict(env(),GITHUB_WORKFLOW="Pixh protected new release",
+                   GITHUB_WORKFLOW_REF="ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main",
+                   GITHUB_WORKFLOW_SHA=SOURCE,GITHUB_ACTOR="ojbkxc",GITHUB_ACTOR_ID="48278853",
+                   GITHUB_TRIGGERING_ACTOR="ojbkxc",GITHUB_RUN_ATTEMPT="1",
+                   PIXH_HANDOFF_INTENT="publish-new-v1.0.2")
+        asset=Path("/tmp/staged-assets/Pixh-1.0.2-linux-x64.deb")
+        receipt=Path("/tmp/staged-receipts/linux-x64.receipt.json")
+        def iterdir(path):
+            return iter([asset] if path.name=="staged-assets" else [receipt])
+        def actual_context(**kwargs):
+            require_product_workflow_context(os.environ,"1.0.2",SOURCE,TREE)
+            return target.scope(os.environ)
+        for supplied,phase in (({}, "handoff-verification"),
+                               ({"PIXH_SIGNING_INTENT":"encrypt-replacement-v1.0.1"},"handoff-verification"),
+                               ({"PIXH_SIGNING_INTENT":"publish-new-v1.0.2"},"recipient-policy")):
+            with self.subTest(phase=phase),patch.dict(os.environ,dict(setup,**supplied),clear=True), \
+                 patch.object(target,"owned_directory"),patch.object(Path,"iterdir",iterdir), \
+                 patch.object(target,"make_handoff",side_effect=actual_context), \
+                 patch.object(target,"download_archive") as download, \
+                 patch("sys.argv",["hosted_encrypted_target.py","encrypt"]),redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(target.main(),1)
+                self.assertEqual(err.getvalue(),"Hosted ciphertext handoff refused. phase="+phase+"\n")
+                download.assert_not_called()
+
+    def test_diagnostic_never_echoes_original_exception_or_unknown_phase(self):
+        for error,expected in ((ValueError("private value fixture"),"unknown"),
+                               (target.HandoffRefusal("unauthorized phase fixture"),"unknown"),
+                               (target.HandoffRefusal("pinned-tool-download"),"pinned-tool-download")):
+            with patch.object(target,"encrypt",side_effect=error), \
+                 patch("sys.argv",["hosted_encrypted_target.py","encrypt"]),redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(target.main(),1)
+                self.assertEqual(err.getvalue(),"Hosted ciphertext handoff refused. phase="+expected+"\n")
 
 
 if __name__ == "__main__":
