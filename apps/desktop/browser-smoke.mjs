@@ -77,18 +77,155 @@ try{
     assert.equal(await page.getByRole("button",{name:"删除任务：Review prototype · Local owner",exact:true}).evaluate(e=>document.activeElement===e),true,"keyboard task delete restores focus to surviving task");
     await fits();
     await nav("设置");await page.locator("#theme").selectOption("dark");assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");await nav("对话");assert.equal(await page.locator("#messages article").count(),1);
+    await prompt.fill("第一条草稿");
     // Colleague's history search/delete must remain intact; retain original note.
-    if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Temporary second note");await page.locator("#prompt").press("Enter");
+    if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();assert.equal(await prompt.inputValue(), "");
+    await prompt.fill("Temporary second note");await page.locator("#prompt").press("Enter");
+    await prompt.fill("第二条草稿");
+    for (const [name, expected] of [[/打开对话 Actual local/, "第一条草稿"], [/打开对话 Temporary second/, "第二条草稿"]]) {
+      if (mobile) await page.locator("#open-nav").click();
+      await page.getByRole("button", {name}).click();
+      assert.equal(await prompt.inputValue(), expected);
+    }
+    assert.ok(!await page.evaluate(() => JSON.stringify(localStorage).includes("条草稿")));
     if(mobile)await page.locator("#open-nav").click();const search=page.locator("#history-search");await search.fill("not found");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();await search.press("Escape");assert.equal(await search.inputValue(),"");assert.equal(await page.locator(".history-row").count(),2);await search.fill("Temporary second");await page.getByRole("button",{name:/打开对话 Temporary second/}).waitFor();assert.equal(await page.locator(".history-row").count(),1);
     await page.getByRole("button",{name:/删除对话 Temporary second/}).focus();await page.keyboard.press("Enter");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();assert.equal(await search.evaluate(e=>document.activeElement===e),true,"keyboard delete returns to search when filtered rows empty");await search.fill("Actual local");await page.getByRole("button",{name:/打开对话 Actual local/}).click();assert.equal(await page.locator("#messages article").count(),1);await page.getByText("我的记录 · 未发送给模型").waitFor();await fits();
+    assert.equal(await prompt.inputValue(), "第一条草稿");
     // Same-titled records have distinct accessible names, then delete one
     // with keyboard and retain focus on the surviving history row.
     for(let i=0;i<2;i++){if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Same title");await page.locator("#prompt").press("Enter")}
     if(mobile)await page.locator("#open-nav").click();await search.fill("Same title");
     const first=page.getByRole("button",{name:"打开对话 Same title（同名对话 1/2）",exact:true});const second=page.getByRole("button",{name:"打开对话 Same title（同名对话 2/2）",exact:true});assert.equal(await first.count(),1);assert.equal(await second.count(),1);
     await page.getByRole("button",{name:"删除对话 Same title（同名对话 1/2）",exact:true}).focus();await page.keyboard.press("Enter");const surviving=page.getByRole("button",{name:"打开对话 Same title",exact:true});await surviving.waitFor();assert.equal(await surviving.evaluate(e=>document.activeElement===e),true);
+    const rename = page.getByRole("button", {name: "重命名对话 Same title", exact: true});
+    await rename.click();
+    const title = page.getByRole("textbox", {name: "新标题"});
+    await title.fill("  ");
+    assert.ok(await page.getByRole("button", {name: "保存标题"}).isDisabled());
+    await title.press("Escape");
+    assert.ok(await rename.evaluate(el => document.activeElement === el));
+    await rename.click();
+    await title.fill("  整理笔记  ");
+    await title.press("Enter");
+    const renamed = page.getByRole("button", {name: "打开对话 整理笔记", exact: true});
+    assert.ok(await renamed.evaluate(el => document.activeElement === el));
+    await page.reload();
+    if (mobile) await page.locator("#open-nav").click();
+    await renamed.click();
+    assert.ok((await page.locator("#messages article").textContent()).includes("Same title"));
+    await fits();
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
+  }
+  // Branch a local note on a narrow screen. A rejected write must leave the
+  // draft and history intact, and a committed branch must survive a reload.
+  {
+    const page = await browser.newPage({viewport: {width: 320, height: 680}});
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    const texts = () => page.locator("#messages article").evaluateAll(items =>
+      items.map(item => item.firstChild.textContent));
+    for (const text of ["原记录", "分支起点", "仅原对话"]) {
+      await prompt.fill(text);
+      await prompt.press("Enter");
+    }
+    await prompt.fill("留在原对话的草稿");
+    const fork = page.getByRole("button", {name: "从第 2 条消息创建分支"});
+    await page.evaluate(() => {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function () {
+        Storage.prototype.setItem = original;
+        throw new DOMException("fixture", "QuotaExceededError");
+      };
+    });
+    await fork.click();
+    assert.equal(await page.locator(".history-row").count(), 1);
+    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    await fork.press("Enter");
+    assert.equal(await prompt.inputValue(), "");
+    assert.deepEqual(await texts(), ["原记录", "分支起点"]);
+    await prompt.fill("仅分支");
+    await prompt.press("Enter");
+    await page.locator("#open-nav").click();
+    await page.getByRole("button", {name:"打开对话 原记录", exact:true}).click();
+    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    assert.deepEqual(await texts(), ["原记录", "分支起点", "仅原对话"]);
+    await page.locator("#open-nav").click();
+    await page.getByRole("button", {name:"打开对话 分支 · 原记录", exact:true}).click();
+    await page.reload();
+    assert.deepEqual(await texts(), ["原记录", "分支起点", "仅分支"]);
+    await page.close();
+  }
+  // Message-level find is scoped to the current panel. Searching a synthetic
+  // transcript must not fetch more data, rewrite the transcript or save queries.
+  {
+    const page = await browser.newPage({viewport:{width:320, height:640}});
+    await page.addInitScript(() => {
+      window.findCalls = [];
+      window.pixhHost = {invoke: async command => {
+        window.findCalls.push(command);
+        if (command === "get_snapshot") return {
+          schema:1, revision:5, workspaces:[{id:"1", workspaceEpoch:"2", title:"测试"}],
+          selectedWorkspaceId:"1", runs:[], capabilities:{runtime:false, teams:true, transcript:true},
+        };
+        if (command === "read_transcript") return {
+          workspaceId:"1", workspaceEpoch:"2", revision:5, nextAfterRevision:null,
+          entries:[
+            {id:"2", revision:2, role:"user", replyTo:null, text:"测试提问"},
+            {id:"3", revision:4, role:"assistant", replyTo:"2", text:"原生内容"},
+          ],
+        };
+        throw Error("unexpected command");
+      }};
+    });
+    await page.goto(origin);
+    const prompt = page.locator("#prompt"), query = page.locator("#find-query");
+    const count = () => page.locator("#find-count").textContent();
+    for (const text of ["[Pixh] [Pixh]", "内容\n".repeat(80), "结束 [pixh]"]) {
+      await prompt.fill(text);
+      await prompt.press("Enter");
+    }
+    await prompt.fill("保留草稿");
+    await prompt.press("Control+f");
+    await query.fill("[PIXH]");
+    assert.equal(await count(), "1 / 2");
+    const scroll = () => page.locator("#messages").evaluate(el => el.scrollTop);
+    const start = await scroll();
+    await query.press("Enter");
+    assert.equal(await count(), "2 / 2");
+    assert.ok(await scroll() > start);
+    await query.press("Shift+Enter");
+    assert.equal(await count(), "1 / 2");
+    await page.locator("#find-prev").click();
+    assert.equal(await count(), "2 / 2");
+    assert.ok(await page.locator("#message-find").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await query.fill("未发送给模型");
+    assert.equal(await count(), "0 / 0");
+    await query.press("Escape");
+    assert.ok(await query.isHidden());
+    assert.equal(await prompt.inputValue(), "保留草稿");
+    assert.ok(await prompt.evaluate(el => el === document.activeElement));
+    await page.locator("#find-toggle").click();
+    await query.fill("内容");
+    await page.locator("#open-nav").click();
+    await page.locator('[data-view="native-chat"]').click();
+    assert.ok(await query.isHidden());
+    await page.locator("#transcript-refresh").click();
+    const transcript = page.locator("#transcript-entries");
+    await transcript.locator(".assistant-entry").waitFor();
+    const snapshot = () => page.evaluate(() => [window.findCalls, JSON.stringify(localStorage),
+      document.getElementById("transcript-entries").innerHTML]);
+    const before = await snapshot();
+    await page.locator("#find-toggle").click();
+    assert.equal(await query.inputValue(), "");
+    await query.fill("[PIXH]");
+    assert.equal(await count(), "0 / 0");
+    await query.fill("原生内容");
+    assert.equal(await count(), "1 / 1");
+    await page.locator("#find-close").click();
+    assert.deepEqual(await snapshot(), before);
+    await page.close();
+    console.log("PIXH local and synthetic transcript find PASS");
   }
   // Exercise a long, unbroken note at the minimum supported desktop size.
   {
@@ -127,6 +264,64 @@ try{
       }
     }
     await page.close();
+  }
+  // A quotation only edits its own composer. No additional read or write is
+  // made to the synthetic native bridge, even on an oversized draft.
+  {
+    const page = await browser.newPage({viewport: {width: 1024, height: 768}});
+    await page.addInitScript(() => {
+      window.calls = [];
+      window.pixhHost = {invoke: async command => {
+        window.calls.push(command);
+        if (command === "get_snapshot") return {
+          schema: 1, revision: 5, workspaces: [{id:"1", workspaceEpoch:"7", title:"测试"}],
+          selectedWorkspaceId:"1", runs:[], capabilities:{runtime:false, teams:true, transcript:true},
+        };
+        if (command === "read_transcript") return {
+          workspaceId:"1", workspaceEpoch:"7", revision:5, nextAfterRevision:null,
+          entries:[
+            {id:"3", revision:2, role:"user", replyTo:null, text:"提问"},
+            {id:"4", revision:4, role:"assistant", replyTo:"3", text:"原生回复\n第二行"},
+          ],
+        };
+        throw Error("unexpected command");
+      }};
+    });
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    await prompt.fill("开头片段结尾");
+    await prompt.press("Enter");
+    await prompt.fill("左右");
+    await prompt.evaluate(el => { el.setSelectionRange(0, 1); el.blur(); });
+    await page.locator("#messages article").evaluate(el =>
+      getSelection().setBaseAndExtent(el.firstChild, 2, el.firstChild, 4));
+    const quote = page.locator("#messages .quote-btn");
+    await quote.click();
+    assert.equal(await prompt.inputValue(), "左\n\n> 片段\n\n右");
+    assert.equal(await prompt.evaluate(el => el.selectionStart), (await prompt.inputValue()).length - 1);
+    const full = "x".repeat(20000);
+    await prompt.fill(full);
+    await quote.click();
+    assert.equal(await prompt.inputValue(), full);
+    assert.equal(await page.locator("#messages article").count(), 1);
+    await page.locator('[data-view="native-chat"]').click();
+    await page.locator("#transcript-refresh").click();
+    const native = page.locator("#transcript-input");
+    const nativeQuote = page.locator(".assistant-entry .quote-btn");
+    await nativeQuote.waitFor();
+    const calls = await page.evaluate(() => window.calls);
+    await nativeQuote.click();
+    assert.equal(await native.inputValue(), "> 原生回复\n> 第二行\n\n");
+    assert.equal(await native.evaluate(el => el === document.activeElement), true);
+    assert.ok(!await page.evaluate(() => JSON.stringify(localStorage).includes("原生回复")));
+    const long = "🦀".repeat(499);
+    await native.fill(long);
+    await nativeQuote.click();
+    assert.equal(await native.inputValue(), long);
+    assert.equal(await prompt.inputValue(), full);
+    assert.deepEqual(await page.evaluate(() => window.calls), calls);
+    await page.close();
+    console.log("PIXH quote and draft isolation PASS");
   }
   // Browser-only synthetic IPC fixture: proves UI gating; not native or provider evidence.
   const context=await browser.newContext({viewport:{width:390,height:844}});

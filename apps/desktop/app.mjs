@@ -1,6 +1,6 @@
 import {renderMarkdown} from "./markdown.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -8,6 +8,8 @@ import {
   writeLocal,
   addConversation,
   selectConversation,
+  renameConversation,
+  forkConversation,
   deleteConversation,
   filterConversations,
   appendLocalNote,
@@ -56,6 +58,23 @@ try {
 } catch {
   readable = false;
   notify("本地工作区无法读取。为保护原始记录，本次更改仅保留在内存，不会覆盖原始数据。");
+}
+
+// Keep unsent local notes in memory only, separate from native transcripts.
+const noteDrafts = new Map();
+function switchConversation(next) {
+  const previous = state.active;
+  const input = $("prompt");
+  const text = input.value;
+  if (!commit(next)) return false;
+  if (previous !== state.active && previous !== null) {
+    if (text) noteDrafts.set(previous, text);
+    else noteDrafts.delete(previous);
+    input.value = noteDrafts.get(state.active) ?? "";
+    noteDrafts.delete(state.active);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  return true;
 }
 
 function commit(next) {
@@ -111,15 +130,57 @@ function copyMessageText(text, button) {
     });
 }
 
-function appendMessageMeta(article, label, text) {
-  // Plain-text messages retain article.firstChild as the original text; keep <small> text
+function insertQuote(input, text, nativeBody) {
+  // Preserve selected draft text, and keep the caret after the quoted block.
+  const offset = input.selectionEnd;
+  const before = input.value.slice(0, offset);
+  const after = input.value.slice(offset);
+  const spacing = !before || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const block = spacing + "> " + text.replace(/\r\n?|\n/g, "\n> ") + "\n\n";
+  const next = before + block + after;
+  if (nativeBody !== undefined) {
+    try { transcriptText(next, nativeBody); }
+    catch { return notify("引用后超出工作区消息限制，请缩短草稿或选择较短的片段。"); }
+  } else if (next.length > input.maxLength) {
+    return notify("引用后超出字数上限，请缩短草稿或选择较短的片段。");
+  }
+  input.focus();
+  input.setRangeText(block, offset, offset, "end");
+  input.dispatchEvent(new Event("input", {bubbles: true}));
+}
+
+function messageTextNodes(article) {
+  const body=article.firstChild;
+  if(body?.nodeType===Node.TEXT_NODE)return [body];
+  if(!body?.classList?.contains("markdown-body"))return [];
+  const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT,{
+    acceptNode(node){return node.parentElement?.closest(".markdown-code-bar")?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT}
+  });
+  const nodes=[];while(walker.nextNode())nodes.push(walker.currentNode);return nodes;
+}
+function appendMessageMeta(article, label, text, onQuote) {
+  // Plain-text messages keep article.firstChild as original text; keep <small> text
   // exact so native transcript observers match without DOM drift.
   const meta = el("div", undefined, "message-meta");
   const copy = el("button", "复制", "copy-btn");
   copy.type = "button";
   copy.setAttribute("aria-label", "复制消息");
   copy.onclick = () => copyMessageText(text, copy);
-  meta.append(el("small", label), copy);
+  const quote = el("button", "引用", "copy-btn quote-btn");
+  quote.type = "button";
+  quote.title = "引用选中的文字或整条消息到输入框";
+  // Keep a mouse selection intact until the click reads it.
+  quote.onmousedown = event => event.preventDefault();
+  quote.onclick = () => {
+    if (!article.isConnected) return;
+    const selection = window.getSelection();
+    const nodes=messageTextNodes(article);
+    const selectedHere=selection&&!selection.isCollapsed&&selection.rangeCount===1&&
+      nodes.includes(selection.anchorNode)&&nodes.includes(selection.focusNode)&&
+      ![...article.querySelectorAll(".markdown-code-bar")].some(bar=>selection.getRangeAt(0).intersectsNode(bar));
+    onQuote(selectedHere ? selection.toString() : text);
+  };
+  meta.append(el("small", label), copy, quote);
   article.append(meta);
 }
 
@@ -180,6 +241,105 @@ function trapNav(e) {
   }
 }
 
+// Search just the rendered message bodies. The native reader owns pagination,
+// and neither its raw text nodes nor their metadata should be rewritten.
+function setupMessageFind() {
+  const panel = $("message-find"), toggle = $("find-toggle"), input = $("find-query");
+  const prev = $("find-prev"), next = $("find-next"), count = $("find-count");
+  let list, scope, first, restoreFocus;
+  let hits = [], index = 0;
+
+  function jump(position) {
+    CSS.highlights?.delete("pixh-find");
+    prev.disabled = next.disabled = hits.length < 2;
+    if (!hits.length) {
+      count.textContent = input.value.trim() ? "0 / 0" : "";
+      return;
+    }
+    index = (position + hits.length) % hits.length;
+    count.textContent = (index + 1) + " / " + hits.length;
+    const {node, start, length} = hits[index];
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, start + length);
+    if (CSS.highlights) CSS.highlights.set("pixh-find", new Highlight(range));
+    // A single message can be much taller than its scroll area.
+    list.scrollIntoView({block: "nearest"});
+    const rect = range.getBoundingClientRect();
+    list.scrollTop += rect.top - list.getBoundingClientRect().top + (rect.height - list.clientHeight) / 2;
+  }
+
+  function search(position = 0) {
+    hits = [];
+    const query = input.value.trim();
+    if (query) {
+      const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
+      for (const item of list.children) {
+        for (const node of messageTextNodes(item)) {
+          const start=node.data.search(pattern);
+          if(start!==-1){hits.push({node,start,length:query.length});break}
+        }
+      }
+    }
+    jump(Math.min(position, hits.length - 1));
+  }
+
+  function open() {
+    if (panel.hidden) restoreFocus = document.activeElement;
+    viewTouched = true;
+    panel.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    input.focus();
+    input.select();
+  }
+  function close(restore = false) {
+    panel.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    input.value = "";
+    search();
+    if (restore) (restoreFocus?.isConnected && restoreFocus !== document.body ? restoreFocus : toggle).focus();
+    restoreFocus = null;
+  }
+  toggle.onclick = () => panel.hidden ? open() : close(true);
+  $("find-close").onclick = () => close(true);
+  input.oninput = () => search();
+  prev.onclick = () => jump(index - 1);
+  next.onclick = () => jump(index + 1);
+  panel.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close(true);
+    } else if (e.target === input && e.key === "Enter") {
+      e.preventDefault();
+      jump(index + (e.shiftKey ? -1 : 1));
+    }
+  };
+  document.addEventListener("keydown", e => {
+    if (toggle.hidden || navOpen() || commandPalette?.isOpen() || e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      open();
+    }
+  });
+  $("history-search").addEventListener("focus", () => { if (!panel.hidden) close(); });
+
+  return () => {
+    const native = view === "native-chat" ? transcriptScope(snapshot) : null;
+    const current = native ? "native:" + native.id + ":" + native.workspaceEpoch
+      : view === "chat" ? "local:" + state.active : null;
+    list = native ? $("transcript-entries") : view === "chat" ? $("messages") : null;
+    toggle.hidden = !list?.childElementCount;
+    if (!panel.hidden) {
+      if (scope !== current || toggle.hidden) close();
+      else if (first !== list.firstElementChild) search(index);
+    }
+    scope = current;
+    first = list?.firstElementChild;
+  };
+}
+const syncMessageFind = setupMessageFind();
+
 function updateNavigationLabels(){
   const native=snapshot?.capabilities?.modelSetup===true;
   $("chat-label").textContent = native ? "本地笔记" : "对话";
@@ -208,6 +368,7 @@ function show(next, focus = true) {
   closeNav(false);
   nativeHistoryView?.update();
   transcriptView?.update();
+  syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
@@ -221,6 +382,49 @@ function resolvedTheme(theme) {
   return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
     ? "dark"
     : "light";
+}
+
+function editHistoryTitle(row, conversation, opener) {
+  const previous = [...row.children];
+  const form = el("form", undefined, "history-editor");
+  const field = el("input");
+  field.maxLength = 80;
+  field.value = conversation.title;
+  field.setAttribute("aria-label", "新标题");
+  const save = el("button", "✓", "history-action");
+  save.type = "submit";
+  save.setAttribute("aria-label", "保存标题");
+  const cancel = el("button", "×", "history-action");
+  cancel.type = "button";
+  cancel.setAttribute("aria-label", "取消重命名");
+  cancel.onclick = () => {
+    row.replaceChildren(...previous);
+    opener.focus();
+  };
+  form.onkeydown = (event) => {
+    if (event.key === "Escape" && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    }
+  };
+  field.oninput = () => { save.disabled = !field.value.trim(); };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (!field.value.trim()) return;
+    if (field.value.trim() === conversation.title) return cancel.click();
+    if (!commit(renameConversation(state, conversation.id, field.value))) {
+      field.focus();
+      return;
+    }
+    const index = filterConversations(state.conversations, searchQuery)
+      .findIndex(c => c.id === conversation.id);
+    ($("history").querySelectorAll(".history-select")[index] ?? $("history-search")).focus();
+  };
+  form.append(field, save, cancel);
+  row.replaceChildren(form);
+  field.focus();
+  field.select();
 }
 
 function render() {
@@ -247,15 +451,22 @@ function render() {
       openBtn.setAttribute("aria-label", "打开对话 " + accessibleTitle);
       if (c.id === state.active) openBtn.setAttribute("aria-current", "true");
       openBtn.onclick = () => {
-        if (commit(selectConversation(state, c.id))) show("chat");
+        if (switchConversation(selectConversation(state, c.id))) show("chat");
       };
 
-      const delBtn = el("button", "×", "history-delete");
+      const rename = el("button", "✎", "history-action history-rename");
+      rename.type = "button";
+      rename.title = "重命名";
+      rename.setAttribute("aria-label", "重命名对话 " + accessibleTitle);
+      rename.onclick = () => editHistoryTitle(li, c, rename);
+
+      const delBtn = el("button", "×", "history-action history-delete");
       delBtn.type = "button";
       delBtn.setAttribute("aria-label", "删除对话 " + accessibleTitle);
       delBtn.title = "删除对话";
       delBtn.onclick = () => {
-        if (!commit(deleteConversation(state, c.id))) return;
+        if (!switchConversation(deleteConversation(state, c.id))) return;
+        noteDrafts.delete(c.id);
         // The original focused button was removed. Keep keyboard navigation
         // inside the history list, or return to search when no rows remain.
         const remaining = history.querySelectorAll(".history-select");
@@ -263,7 +474,7 @@ function render() {
         (next ?? $("history-search")).focus();
       };
 
-      li.append(openBtn, delBtn);
+      li.append(openBtn, rename, delBtn);
       history.append(li);
     }
   }
@@ -275,9 +486,26 @@ function render() {
   $("chat").dataset.empty = isEmpty ? "true" : "false";
 
   if (!isEmpty) {
-    for (const m of conversation.messages) {
+    for (const [index, m] of conversation.messages.entries()) {
       const item = el("article", m.text, "message");
-      appendMessageMeta(item, "我的记录 · 未发送给模型", m.text);
+      appendMessageMeta(item, "我的记录 · 未发送给模型", m.text, text => {
+        if (view === "chat") insertQuote($("prompt"), text);
+      });
+      const fork = el("button", "分支", "copy-btn");
+      fork.type = "button";
+      fork.title = "复制到这条消息为止的记录，建立独立对话";
+      fork.setAttribute("aria-label", "从第 " + (index + 1) + " 条消息创建分支");
+      fork.onclick = () => {
+        if (!switchConversation(forkConversation(state, m.id))) return;
+        // The search may only match a later message in the original.
+        if (searchQuery) {
+          $("history-search").value = "";
+          $("history-search").dispatchEvent(new Event("input"));
+        }
+        $("prompt").focus();
+        messages.lastElementChild?.scrollIntoView({block: "nearest"});
+      };
+      item.querySelector(".message-meta").append(fork);
       messages.append(item);
     }
   }
@@ -354,6 +582,7 @@ function renderNative(){
   updateNavigationLabels();
   nativeHistoryView?.update();
   transcriptView?.update();
+  syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
@@ -523,7 +752,7 @@ function createCommandPalette(){
     }
     for(const [i,c] of state.conversations.entries()){
       add("note:"+c.id,c.title,"本地笔记 "+(i+1),()=>{
-        if(state.conversations.some(row=>row.id===c.id)&&commit(selectConversation(state,c.id)))show("chat");
+        if(state.conversations.some(row=>row.id===c.id)&&switchConversation(selectConversation(state,c.id)))show("chat");
       },"note chat");
     }
     for(const [i,t] of state.tasks.entries()){
@@ -767,11 +996,24 @@ function createProviderView(){
   };
   mode.onchange=keys;
   choice.onchange=()=>{activateKey.value="";update()};
+  function reportIssue(issue,password){
+    const [field,hint]={
+      endpoint:[endpoint,"请输入完整的 HTTPS 地址，使用小写域名并包含接口路径，去掉账号、密码、查询参数和片段。"],
+      model:[model,"模型 ID 限 1 至 128 个字符，只能使用英文字母、数字和 . _ : / -。"],
+      mode:[mode,"请选择有效的认证方式。"],
+      credential:[password,"请重新输入 API Key，限 1 至 8192 个可见 ASCII 字符，不含空格。"],
+    }[issue];
+    message=hint;
+    update();
+    field.focus();
+  }
   create.onsubmit=e=>{
     e.preventDefault();if(locked())return;
     const known=providers,url=endpoint.value,modelId=model.value,auth=mode.value;
     let credential=auth==="anonymous"?null:keyInput.value;
     keyInput.value="";message="";
+    const issue=providerInputIssue(url,modelId,auth,credential);
+    if(issue)return reportIssue(issue,keyInput);
     return nativeOperation(async()=>{
       // Invoke once; clear the transient string reference before awaiting.
       providers=null;
@@ -787,6 +1029,8 @@ function createProviderView(){
     e.preventDefault();const profile=selected();if(locked()||!profile)return;
     const known=providers;let credential=profile.mode==="anonymous"?null:activateKey.value;
     activateKey.value="";message="";
+    const issue=providerCredentialIssue(profile.mode,credential);
+    if(issue)return reportIssue(issue,activateKey);
     return nativeOperation(async()=>{
       providers=null;
       const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential);
@@ -836,27 +1080,33 @@ function createPurgeView(){
   function show(next){
     enabled.checked=next.enabled;position.value=next.presetPosition;
     preset.value=next.presetText;rules.value=rulesText(next.rewriteRules);
+    // Textareas normalize line endings. The line editor also cannot represent
+    // disabled rules or every literal delimiter. Keep the exact native fields
+    // until the corresponding displayed value is actually edited.
+    loaded={settings:next,preset:preset.value,rules:rules.value};
   }
   function update(){
-    const disabled=!available()||busy||bridgeBusy||bridgeUncertain;
+    const disabled=!available()||!loaded||busy||bridgeBusy||bridgeUncertain;
     for(const field of [enabled,position,preset,rules,save])field.disabled=disabled;
     status.textContent=busy?"正在同步破甲配置…":message||(!bridge?"尚未连接原生服务。":!available()?"当前原生服务未提供模型配置，破甲控制台不可用。":loaded?"已读取破甲配置。启用后仅影响之后发起的模型请求。":"尚未读取破甲配置。");
   }
   async function refresh(){
     if(!available()){loaded=null;update();return}
     busy=true;message="";update();
-    try{const next=await bridge.getPurgeSettings();loaded=next;show(next)}
+    try{show(await bridge.getPurgeSettings())}
     catch{loaded=null;message="破甲配置读取失败，未改变已有设置。"}
     finally{busy=false;update()}
   }
   save.onclick=async()=>{
-    if(!available()||busy||bridgeBusy||bridgeUncertain)return;
+    if(!available()||!loaded||busy||bridgeBusy||bridgeUncertain)return;
+    const presetText=preset.value===loaded.preset?loaded.settings.presetText:preset.value;
     let list;
-    try{list=parseRules(rules.value)}catch(error){message=error.message;update();return}
+    try{list=rules.value===loaded.rules?loaded.settings.rewriteRules:parseRules(rules.value)}
+    catch(error){message=error.message;update();return}
     busy=true;message="";update();
     try{
-      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText:preset.value,presetPosition:position.value,rewriteRules:list});
-      loaded=next;show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
+      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText,presetPosition:position.value,rewriteRules:list});
+      show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
     }catch{message="破甲配置保存失败或结果未确认，请重新读取核对。"}
     finally{busy=false;update()}
   };
@@ -1007,7 +1257,10 @@ function createTranscriptView(){
         const item=el("article",undefined,"message"+(e.role==="assistant"?" assistant-entry":""));
         const markdown=renderMarkdown(document,e.text,copyMessageText);
         if(markdown)item.append(markdown);else item.textContent=e.text;
-        appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text);
+        appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text,text=>{
+          if(view!=="native-chat"||input.disabled||!currentLoaded()||shownKey!==key)return;
+          insertQuote(input,text,body());
+        });
         entries.append(item);
       }
       if (follow) entries.scrollTop = entries.scrollHeight;
@@ -1482,7 +1735,7 @@ for (const b of document.querySelectorAll("[data-view]")) {
 $("new-chat").onclick = () => {
   searchQuery = "";
   $("history-search").value = "";
-  if (commit(addConversation(state))) {
+  if (switchConversation(addConversation(state))) {
     show("chat");
     $("prompt").focus();
   }

@@ -3,6 +3,8 @@
 //! trusted Rust caller, not a substitute for actual native human consent.
 //! Production effectful tools must not use this in-memory receipt as a
 //! durable authorization or reconstructed dispatch authority.
+pub mod durable;
+
 use pixh_core::{DispatchFence, RunKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

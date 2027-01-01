@@ -92,6 +92,45 @@ def require_steps(job, names):
     return numbers
 
 
+def envelope_base(ctx,target,attempt):
+    base = {k: ctx[k] for k in ("sourceCommit", "sourceTree", "overlaySha256",
+                               "runId", "baselineSha256", "recipientSha256", "features")}
+    base.update(intent=INTENT, version=VERSION, runAttempt=str(attempt),
+                target=target)
+    return base
+
+
+def validate_envelope(env,ctx,target,attempt):
+    base=envelope_base(ctx,target,attempt)
+    require(type(env) is dict and set(env) == {*base, "schema", "asset", "assetBytes",
+            "assetSha256", "nativeSha256", "stageReceiptSha256", "handoffSha256",
+            "ciphertext", "ciphertextBytes", "ciphertextSha256", "ageVersion",
+            "ageSha256", "publicationAuthorized"}
+            and all(env[k] == v for k,v in base.items()) and env["schema"] == ENVELOPE
+            and env["asset"] == f"Pixh-{VERSION}-{target}.{ARTIFACT_EXTENSIONS[target]}"
+            and env["ciphertext"] == target+".age"
+            and all(matches(SHA,env[k]) for k in ("assetSha256","nativeSha256","stageReceiptSha256",
+                                                  "handoffSha256","ciphertextSha256"))
+            and positive(env["assetBytes"]) and env["assetBytes"] <= MAX_TARGET
+            and positive(env["ciphertextBytes"]) and env["assetBytes"] < env["ciphertextBytes"] <= MAX_CIPHER
+            and env["ageVersion"] == AGE_VERSION and env["ageSha256"] == AGE_PINS[target]
+            and env["publicationAuthorized"] is False, "reset-selection-envelope")
+    return base
+
+
+def validate_artifact_record(record,env,ctx,target,attempt):
+    base=validate_envelope(env,ctx,target,attempt)
+    envelope_sha = sha(canonical(env))
+    name = f"pixh-reset-encrypted-v{VERSION}-{ctx['runId']}-{attempt}-{target}"
+    require(type(record) is dict and set(record) == {*base,"schema","artifactName","artifactId",
+                                                     "artifactSha256","envelopeSha256"}
+            and all(record[k] == v for k,v in base.items())
+            and record["schema"] == ARTIFACT and record["artifactName"] == name
+            and positive(record["artifactId"]) and matches(SHA,record["artifactSha256"])
+            and record["envelopeSha256"] == envelope_sha, "reset-selection-log-binding")
+    return envelope_sha,name
+
+
 def selected_target(ctx, target, obs, now):
     """Validate one explicitly selected prior build, without network or bytes.
 
@@ -115,33 +154,8 @@ def selected_target(ctx, target, obs, now):
     verify_job(job, ctx, attempt, name, RUNNERS[target][0])
     steps = require_steps(job, BUILD_STEPS)
 
-    base = {k: ctx[k] for k in ("sourceCommit", "sourceTree", "overlaySha256",
-                               "runId", "baselineSha256", "recipientSha256", "features")}
-    base.update(intent=INTENT, version=VERSION, runAttempt=str(attempt),
-                target=target)
-    env = obs["envelope"]
-    require(type(env) is dict and set(env) == {*base, "schema", "asset", "assetBytes",
-            "assetSha256", "nativeSha256", "stageReceiptSha256", "handoffSha256",
-            "ciphertext", "ciphertextBytes", "ciphertextSha256", "ageVersion",
-            "ageSha256", "publicationAuthorized"}
-            and all(env[k] == v for k,v in base.items()) and env["schema"] == ENVELOPE
-            and env["asset"] == f"Pixh-{VERSION}-{target}.{ARTIFACT_EXTENSIONS[target]}"
-            and env["ciphertext"] == target+".age"
-            and all(matches(SHA,env[k]) for k in ("assetSha256","nativeSha256","stageReceiptSha256",
-                                                  "handoffSha256","ciphertextSha256"))
-            and positive(env["assetBytes"]) and env["assetBytes"] <= MAX_TARGET
-            and positive(env["ciphertextBytes"]) and env["assetBytes"] < env["ciphertextBytes"] <= MAX_CIPHER
-            and env["ageVersion"] == AGE_VERSION and env["ageSha256"] == AGE_PINS[target]
-            and env["publicationAuthorized"] is False, "reset-selection-envelope")
-    record = obs["artifactRecord"]
-    envelope_sha = sha(canonical(env))
-    name = f"pixh-reset-encrypted-v{VERSION}-{ctx['runId']}-{attempt}-{target}"
-    require(type(record) is dict and set(record) == {*base,"schema","artifactName","artifactId",
-                                                     "artifactSha256","envelopeSha256"}
-            and all(record[k] == v for k,v in base.items())
-            and record["schema"] == ARTIFACT and record["artifactName"] == name
-            and positive(record["artifactId"]) and matches(SHA,record["artifactSha256"])
-            and record["envelopeSha256"] == envelope_sha, "reset-selection-log-binding")
+    env=obs["envelope"];record=obs["artifactRecord"]
+    envelope_sha,name=validate_artifact_record(record,env,ctx,target,attempt)
     a = obs["artifact"]; aid = record["artifactId"]
     require(type(a) is dict and type(a.get("id")) is int and a["id"] == aid
             and a.get("name") == name and a.get("digest") == "sha256:"+record["artifactSha256"]

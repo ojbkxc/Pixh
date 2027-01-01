@@ -243,6 +243,122 @@ impl TeamRunBindings {
     }
 }
 
+/// Candidate durable arm record. It identifies the *already committed* queue
+/// binding and the exact prepared request approved by the native owner.
+/// These hashes are not consent tokens. No caller may construct a production
+/// record from renderer data, a recovered queue, or an unapproved request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ArmRecord {
+    pub(super) key: RunKey,
+    pub(super) task: TaskId,
+    pub(super) approval_revision: u64,
+    pub(super) workspace_revision: u64,
+    pub(super) selection_sha256: [u8; 32],
+    pub(super) request_sha256: [u8; 32],
+}
+
+impl ArmRecord {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.push(12);
+        for n in [
+            self.key.workspace.get(),
+            self.key.epoch.get(),
+            self.key.run.get(),
+            self.task.get(),
+            self.approval_revision,
+            self.workspace_revision,
+        ] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out.extend_from_slice(&self.selection_sha256);
+        out.extend_from_slice(&self.request_sha256);
+    }
+
+    pub(super) fn decode(raw: &[u8]) -> Result<Self, StoreError> {
+        if raw.first() != Some(&12) || raw.len() != 113 {
+            return Err(StoreError::CorruptState);
+        }
+        let n = |i: usize| super::u64_at(raw, 1 + i * 8);
+        Ok(Self {
+            key: RunKey {
+                workspace: pixh_core::WorkspaceId::new(n(0)?).ok_or(StoreError::CorruptState)?,
+                epoch: pixh_core::WorkspaceEpoch::new(n(1)?).ok_or(StoreError::CorruptState)?,
+                run: pixh_core::RunId::new(n(2)?).ok_or(StoreError::CorruptState)?,
+            },
+            task: TaskId::new(n(3)?).ok_or(StoreError::CorruptState)?,
+            approval_revision: n(4)?,
+            workspace_revision: n(5)?,
+            selection_sha256: raw[49..81]
+                .try_into()
+                .map_err(|_| StoreError::CorruptState)?,
+            request_sha256: raw[81..113]
+                .try_into()
+                .map_err(|_| StoreError::CorruptState)?,
+        })
+    }
+}
+
+impl TeamRunBindings {
+    /// Proposed transition only, never effect execution. The future sole
+    /// actor must commit it before returning this exact Launch intent. The
+    /// live native owner must consume its original process-local prepared
+    /// request after a real affirmative OS decision; this method cannot
+    /// authenticate that decision. Replay must discard the intent.
+    pub(super) fn propose_arm(
+        &self,
+        team: &TeamCatalog,
+        workspace: &Workspace,
+        current_revision: u64,
+        record: &ArmRecord,
+    ) -> Result<(Workspace, pixh_core::Intent), StoreError> {
+        let binding = self.get(record.task).ok_or(StoreError::InvalidInput)?;
+        if binding.key != record.key
+            || binding.selection.digest() != record.selection_sha256
+            || binding.request_sha256 != record.request_sha256
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        self.verify_queued(
+            team,
+            workspace,
+            current_revision,
+            record.approval_revision,
+            binding,
+        )?;
+        let proposed =
+            workspace.propose(record.workspace_revision, Command::ArmDispatch(record.key))?;
+        let Some(intent @ pixh_core::Intent::Launch { key, fence }) = proposed.intent() else {
+            return Err(StoreError::CorruptState);
+        };
+        if !proposed.changed() || key != record.key {
+            return Err(StoreError::CorruptState);
+        }
+        let next = proposed.into_next();
+        let run = next.get(key)?;
+        if run.phase != RunPhase::DispatchUncertain
+            || run.fence != Some(fence)
+            || run.cancel_requested
+            || run.result_id.is_some()
+        {
+            return Err(StoreError::CorruptState);
+        }
+        Ok((next, intent))
+    }
+
+    /// Journal reconstruction cannot grant any execution authority. The
+    /// deterministic next workspace is the only returned state.
+    pub(super) fn replay_arm(
+        &self,
+        team: &TeamCatalog,
+        workspace: &Workspace,
+        current_revision: u64,
+        record: &ArmRecord,
+    ) -> Result<Workspace, StoreError> {
+        self.propose_arm(team, workspace, current_revision, record)
+            .map(|(workspace, _)| workspace)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,5 +683,92 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn staged_arm_reuses_actual_core_fence_but_replay_has_no_effect_authority() {
+        let f = fixture(false);
+        let (ledger, workspace) = TeamRunBindings::default()
+            .propose_queue(
+                &f.team,
+                &f.workspace,
+                f.revision,
+                f.revision,
+                f.workspace.revision(),
+                f.binding.clone(),
+            )
+            .unwrap();
+        let current = f.revision + 1;
+        let record = ArmRecord {
+            key: f.binding.key,
+            task: f.binding.task.task,
+            approval_revision: current,
+            workspace_revision: workspace.revision(),
+            selection_sha256: f.binding.selection.digest(),
+            request_sha256: f.binding.request_sha256,
+        };
+        // Proposal only. No actor journal, native dialog, provider or process
+        // exists in this fixture; the synthetic hashes authenticate nothing.
+        let (next, intent) = ledger
+            .propose_arm(&f.team, &workspace, current, &record)
+            .unwrap();
+        let pixh_core::Intent::Launch { key, fence } = intent else {
+            panic!("wrong core intent")
+        };
+        assert_eq!(key, f.binding.key);
+        let run = next.get(key).unwrap();
+        assert_eq!(run.phase, RunPhase::DispatchUncertain);
+        assert_eq!(run.fence, Some(fence));
+        assert_eq!(workspace.get(key).unwrap().phase, RunPhase::Queued);
+        assert_eq!(
+            ledger
+                .replay_arm(&f.team, &workspace, current, &record)
+                .unwrap(),
+            next
+        );
+        // Already armed does not re-issue a new intent.
+        assert!(
+            ledger
+                .propose_arm(&f.team, &next, current + 1, &record)
+                .is_err()
+        );
+        let mut changed = record;
+        changed.approval_revision = current + 1;
+        changed.workspace_revision = next.revision();
+        assert!(
+            ledger
+                .propose_arm(&f.team, &next, current + 1, &changed)
+                .is_err()
+        );
+        for mutate in [
+            (|r: &mut ArmRecord| r.approval_revision += 1) as fn(&mut ArmRecord),
+            |r: &mut ArmRecord| r.workspace_revision += 1,
+            |r: &mut ArmRecord| r.selection_sha256[0] ^= 1,
+            |r: &mut ArmRecord| r.request_sha256[0] ^= 1,
+            |r: &mut ArmRecord| r.key.epoch = WorkspaceEpoch::new(8).unwrap(),
+            |r: &mut ArmRecord| r.task = TaskId::new(88).unwrap(),
+        ] {
+            let mut invalid = record;
+            mutate(&mut invalid);
+            assert!(
+                ledger
+                    .propose_arm(&f.team, &workspace, current, &invalid)
+                    .is_err()
+            );
+        }
+        let canceled = workspace
+            .propose(workspace.revision(), Command::RequestCancel(key))
+            .unwrap()
+            .into_next();
+        let canceled_record = ArmRecord {
+            approval_revision: current + 1,
+            workspace_revision: canceled.revision(),
+            ..record
+        };
+        assert!(
+            ledger
+                .propose_arm(&f.team, &canceled, current + 1, &canceled_record)
+                .is_err()
+        );
+        assert!(next.get(key).unwrap().result_id.is_none());
     }
 }

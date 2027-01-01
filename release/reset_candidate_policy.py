@@ -115,6 +115,7 @@ def matches(pattern, value):
 def no_secret_env(env):
     forbidden = {"PIXH_PUBLICATION_WRITE_TOKEN", "PIXH_ACTIONS_READ_TOKEN",
                  "PIXH_HANDOFF_AGE_IDENTITY", "PIXH_PUBLISH_AGE_IDENTITY",
+                 "PIXH_RESET_READ_TOKEN", "PIXH_RESET_COLLECT_READ_TOKEN",
                  "GITHUB_TOKEN", "GH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
                  "WINDOWS_CERTIFICATE", "WINDOWS_CERTIFICATE_PASSWORD"}
     require(not any(k.upper() in forbidden or k.upper().startswith(("TAURI_SIGNING_", "APPLE_"))

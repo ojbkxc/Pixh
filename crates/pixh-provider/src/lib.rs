@@ -249,12 +249,18 @@ fn dispatch(
         if usage_seen {
             return Err(DecodeError::DuplicateUsage);
         }
-        usage_seen = true;
-        events.push(Event::Usage(Usage {
+        let counts = Usage {
             prompt_tokens: count_at(usage, "prompt_tokens")?,
             completion_tokens: count_at(usage, "completion_tokens")?,
             total_tokens: count_at(usage, "total_tokens")?,
-        }));
+        };
+        // Do not publish a finish or any other event from a record with
+        // inconsistent accounting, including totals that would wrap.
+        if counts.prompt_tokens.checked_add(counts.completion_tokens) != Some(counts.total_tokens) {
+            return Err(DecodeError::InvalidChunk);
+        }
+        usage_seen = true;
+        events.push(Event::Usage(counts));
     }
     if choices.is_empty() && events.is_empty() {
         return Err(DecodeError::InvalidChunk);
@@ -525,6 +531,25 @@ mod tests {
         }
         let mut d = Decoder::new();
         assert_eq!(d.feed(b":\xff\n", |_| {}), Err(DecodeError::InvalidUtf8));
+    }
+
+    #[test]
+    fn inconsistent_or_overflowing_usage_rejects_the_entire_record() {
+        for (prompt, completion, total) in [(4, 5, 8), (u64::MAX, 1, 0)] {
+            let chunk = serde_json::json!({
+                "choices": [{"index":0,"delta":{"content":"uncommitted"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":prompt,"completion_tokens":completion,"total_tokens":total}
+            });
+            let mut decoder = Decoder::new();
+            let frame = format!("data: {chunk}\n\n");
+            assert_eq!(
+                decoder.feed(frame.as_bytes(), |_| panic!("leaked partial record")),
+                Err(DecodeError::InvalidChunk)
+            );
+            assert!(decoder.choices.is_empty());
+            assert!(!decoder.usage_seen);
+            assert_eq!(decoder.state(), State::Failed);
+        }
     }
 
     #[test]

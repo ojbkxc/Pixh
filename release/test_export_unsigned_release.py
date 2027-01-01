@@ -95,7 +95,7 @@ class ProductReleaseProofTests(unittest.TestCase):
             overlay.write_text(json.dumps(exporter.EXPECTED_OVERLAY),encoding="utf-8")
             env=hosted_product_env(COMMIT, PRODUCT_CONTEXT["sourceTree"])
             (root/"release").mkdir()
-            (root/"release/identity.json").write_text(json.dumps(exporter.load_identity()),encoding="utf-8")
+            (root/"release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.2"}),encoding="utf-8")
             responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b"",overlay.read_bytes()]
             with patch.object(exporter.os,"environ",env),patch.object(exporter,"command",side_effect=responses):
                 actual=exporter.trusted_product_context(root)

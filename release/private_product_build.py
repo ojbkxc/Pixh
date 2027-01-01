@@ -64,7 +64,7 @@ def read_reset_file(path, limit):
     return raw
 
 
-def reset_product_admission(root, source, tree, *, command_fn=command, env=None):
+def reset_product_admission(root, source, tree, *, command_fn=command, env=None, allow_verify=False):
     """Same trusted reset dispatch/identity/overlay gate at build and export.
 
     Caller has already verified exact HEAD, clean tracked state and runner.
@@ -72,7 +72,7 @@ def reset_product_admission(root, source, tree, *, command_fn=command, env=None)
     """
     if env is None:env=os.environ
     require(reset_requested(env) and env.get("PIXH_RESET_INTENT")==RESET_INTENT
-            and env.get("GITHUB_JOB")=="build",
+            and (env.get("GITHUB_JOB")=="build" or (allow_verify is True and env.get("GITHUB_JOB")=="verify")),
             "product-build-reset-workflow")
     root=Path(root)
     raw=read_reset_file(root/"release/identity.json",8192)

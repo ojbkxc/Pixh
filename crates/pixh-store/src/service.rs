@@ -554,6 +554,62 @@ impl HostService {
         Ok((receipt, binding))
     }
     #[cfg(test)]
+    fn team_arm_fixture(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        record: team_dispatch::ArmRecord,
+    ) -> Result<CommitReceipt, StoreError> {
+        // Fixed test-only actor ingress. The caller is a synthetic fixture,
+        // not a native consent source or an actual prepared provider owner.
+        // No execution is performed here or exposed to the product.
+        self.team_authority(auth)?;
+        if self.capabilities.runtime || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        if record.approval_revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        let receipt = self
+            .store
+            .execute(None, expected, |_| Ok(Record::TeamArm(record)), false)?;
+        let Some(Intent::Launch { key, fence }) = receipt.intent else {
+            return Err(StoreError::OutcomeUnknown);
+        };
+        if receipt.disposition != Disposition::Committed
+            || key != record.key
+            || expected.checked_add(1) != Some(receipt.revision)
+        {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        let verified = (|| -> Result<bool, StoreError> {
+            let state = &self.store.state;
+            if state.revision != receipt.revision || state.selected != Some(key.workspace) {
+                return Ok(false);
+            }
+            let desk = state
+                .desks
+                .get(&key.workspace)
+                .ok_or(StoreError::WorkspaceNotFound)?;
+            let binding = desk
+                .team_runs
+                .get(record.task)
+                .ok_or(StoreError::InvalidInput)?;
+            let run = desk.workspace.get(key)?;
+            Ok(binding.key == key
+                && binding.request_sha256 == record.request_sha256
+                && binding.selection.digest() == record.selection_sha256
+                && run.phase == RunPhase::DispatchUncertain
+                && run.fence == Some(fence)
+                && !run.cancel_requested
+                && run.result_id.is_none())
+        })();
+        if !matches!(verified, Ok(true)) {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(receipt)
+    }
+    #[cfg(test)]
     fn team_queue_read_fixture(
         &self,
         auth: &HostAuthority,
@@ -1042,6 +1098,12 @@ enum Message {
         SyncSender<Result<(CommitReceipt, team_dispatch::Binding), StoreError>>,
     ),
     #[cfg(test)]
+    TeamArmFixture(
+        u64,
+        team_dispatch::ArmRecord,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    #[cfg(test)]
     TeamQueueReadFixture(
         pixh_team::Scope,
         u64,
@@ -1141,6 +1203,11 @@ impl CatalogActor {
                                     let _ = reply.send(service.team_queue_fixture(
                                         &auth, expected, task, selection, hash,
                                     ));
+                                }
+                                #[cfg(test)]
+                                Message::TeamArmFixture(expected, record, reply) => {
+                                    let _ = reply
+                                        .send(service.team_arm_fixture(&auth, expected, record));
                                 }
                                 #[cfg(test)]
                                 Message::TeamQueueReadFixture(scope, expected, task, reply) => {
@@ -1435,6 +1502,16 @@ impl CatalogActor {
         self.send(Message::TeamQueueFixture(
             expected, task, selection, hash, tx,
         ))?;
+        receive(rx)
+    }
+    #[cfg(test)]
+    pub(super) fn team_arm_fixture(
+        &self,
+        expected: u64,
+        record: team_dispatch::ArmRecord,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamArmFixture(expected, record, tx))?;
         receive(rx)
     }
     #[cfg(test)]

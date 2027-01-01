@@ -1,0 +1,244 @@
+name: Pixh fresh reset candidate verification
+
+# Candidate only. No signer, publisher, tag creation/removal or Release mutation.
+# Source must be reviewed main with the fresh version and exact team overlay.
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: 'Prepare fresh v1.0.1 candidates; preserve old releases'
+        required: true
+        type: choice
+        options: [new-reset-v1.0.1]
+      source_commit:
+        description: 'Reviewed immutable main commit SHA'
+        required: true
+        type: string
+      source_tree:
+        description: 'Reviewed immutable source tree SHA'
+        required: true
+        type: string
+      tag:
+        description: 'Candidate filename version; NO tag mutation'
+        required: true
+        type: choice
+        options: [v1.0.1]
+      targets:
+        description: 'All native targets'
+        required: true
+        type: choice
+        options: [all]
+      baseline_sha256:
+        description: 'Reviewed preserved old-release and backup identity digest'
+        required: true
+        type: string
+      handoff_recipient_sha256:
+        description: 'Reviewed PQ ciphertext custody public recipient fingerprint'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pixh-reset-candidate
+  cancel-in-progress: false
+
+env:
+  PIXH_RESET_INTENT: ${{ inputs.intent }}
+  PIXH_EXPECTED_SOURCE: ${{ inputs.source_commit }}
+  PIXH_EXPECTED_TREE: ${{ inputs.source_tree }}
+  PIXH_RESET_BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
+  PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+
+jobs:
+  verify:
+    name: Verify exact reset source and preserved old releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      matrix: ${{ steps.guard.outputs.matrix }}
+    steps:
+      - name: Evaluate exact owner reset candidate intent
+        id: owner
+        shell: bash
+        env:
+          RESET_TAG: ${{ inputs.tag }}
+          TARGETS: ${{ inputs.targets }}
+          HANDOFF_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$CI" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = ojbkxc/Pixh/.github/workflows/reset-v101-candidate.yml@refs/heads/main
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$PIXH_RESET_INTENT" = new-reset-v1.0.1
+          test "$RESET_TAG" = v1.0.1
+          test "$TARGETS" = all
+          test "$HANDOFF_READY" = true
+          [[ "$PIXH_EXPECTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PIXH_EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PIXH_RESET_BASELINE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PIXH_HANDOFF_RECIPIENT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$PIXH_EXPECTED_SOURCE" = "$GITHUB_SHA"
+      - name: Checkout exact reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.source_commit }}
+      - name: Validate exact source and preserved old release baseline
+        id: guard
+        shell: bash
+        env:
+          PIXH_RESET_READ_TOKEN: ${{ github.token }}
+          HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          python -c 'import hashlib,os,re; r=os.environ["HANDOFF_RECIPIENT"]; assert re.fullmatch(r"age1pq1[023456789acdefghjklmnpqrstuvwxyz]{100,4096}",r) and hashlib.sha256(r.encode("ascii")).hexdigest()==os.environ["PIXH_HANDOFF_RECIPIENT_SHA256"]'
+          python release/reset_candidate_preflight.py
+          unset PIXH_RESET_READ_TOKEN HANDOFF_RECIPIENT
+          MATRIX_JSON="$(python release/export_unsigned_release.py matrix --selection all)"
+          python -c 'import json,sys; m=json.loads(sys.argv[1]); assert len(m)==4 and {x["platform"] for x in m}=={"linux-x64","windows-x64","macos-x64","macos-arm64"}' "$MATRIX_JSON"
+          printf 'matrix=%s\n' "$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Run release and workspace verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Historical offline tests intentionally exercise old release modes.
+          # Do not let this candidate's live intent stand in for their fixtures.
+          unset PIXH_RESET_INTENT PIXH_SIGNING_INTENT GITHUB_WORKFLOW GITHUB_WORKFLOW_REF
+          node release/validate.mjs
+          node --test apps/desktop/*.test.mjs release/*.test.mjs
+          PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s scripts -p 'test_*.py'
+          PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s release -p 'test_*.py'
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --exclude pixh-desktop --all-features --all-targets -- -D warnings
+          cargo test --locked --workspace --exclude pixh-desktop --all-features --all-targets
+          cargo build --locked --workspace --exclude pixh-desktop
+
+  build:
+    name: Verify reset installer (${{ matrix.platform }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.verify.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Checkout exact reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.source_commit }}
+      - name: Verify preserved old releases before native work
+        shell: bash
+        env:
+          PIXH_RESET_READ_TOKEN: ${{ github.token }}
+        run: python release/reset_candidate_preflight.py
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Verify native host architecture and source
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST"
+          test "$(git rev-parse HEAD)" = "$PIXH_EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$PIXH_EXPECTED_TREE"
+      - run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p pixh-desktop --all-targets
+      - run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile private native smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-smoke,tauri/custom-protocol
+      - name: Verify actual embedded WebView and durable catalog
+        run: python release/native_smoke_ci.py catalog
+      - name: Compile private native transcript smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.transcript-smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-transcript-smoke,tauri/custom-protocol
+      - name: Verify actual embedded transcript and durable scoped readback
+        run: python release/native_smoke_ci.py transcript
+      - name: Compile and test exact native team product
+        shell: bash
+        run: python release/private_product_build.py --platform "$PIXH_TARGET_PLATFORM" --reset-team-product
+      - name: Build and verify unsigned installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          RECEIPT_FILE="$RUNNER_TEMP/reset-candidate-receipt.json"
+          test ! -e "$RECEIPT_FILE" && test ! -L "$RECEIPT_FILE"
+          export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --reset-team-product --system-install | tee "$RECEIPT_FILE"
+          else
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --reset-team-product --system-install | tee "$RECEIPT_FILE"
+          fi
+          python release/export_unsigned_release.py stage-asset \
+            --platform "$PIXH_TARGET_PLATFORM" --receipt "$RECEIPT_FILE" \
+            --require-reset-team-product-installed \
+            --out-dir "$RUNNER_TEMP/staged-assets" --receipt-out "$RUNNER_TEMP/staged-receipts"
+      - name: Recheck exact preserved old releases after native work
+        shell: bash
+        env:
+          PIXH_RESET_READ_TOKEN: ${{ github.token }}
+        run: python release/reset_candidate_preflight.py
+      - name: Encrypt verified reset installer handoff
+        id: encrypt
+        shell: bash
+        env:
+          PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          PIXH_HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
+        run: python release/reset_encrypted_target.py encrypt
+      - name: Upload encrypted target only
+        id: encrypted_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-reset-encrypted-v1.0.1-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/pixh-reset-encrypted-output/${{ matrix.platform }}.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: false
+          include-hidden-files: false
+      - name: Record reset ciphertext artifact identity
+        shell: bash
+        env:
+          PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          PIXH_ENVELOPE_SHA256: ${{ steps.encrypt.outputs.envelope_sha256 }}
+          PIXH_ARTIFACT_ID: ${{ steps.encrypted_upload.outputs.artifact-id }}
+          PIXH_ARTIFACT_DIGEST: ${{ steps.encrypted_upload.outputs.artifact-digest }}
+          PIXH_ARTIFACT_NAME: pixh-reset-encrypted-v1.0.1-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+        run: python release/reset_encrypted_target.py record

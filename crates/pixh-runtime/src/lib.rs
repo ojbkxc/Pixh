@@ -1,6 +1,7 @@
 //! Native model orchestration. No IPC, boot replay, provider registry mutation,
 //! executable process, automatic retry or model invocation in default app.
 //! Only a fresh durable admission can produce the single-use ActiveRun.
+mod execution_binding;
 #[cfg(feature = "native-profile-activation")]
 pub mod profile_activation;
 #[cfg(feature = "native-worker")]
@@ -695,14 +696,12 @@ impl<'a> ActiveRun<'a> {
                 return Err(ended);
             }
         };
-        let version = evidence.profile_version();
-        if !evidence.belongs_to(owner.registry)
-            || version.id().get() != binding.selection.profile_id
-            || version.revision() != binding.selection.profile_revision
-            || evidence.model().as_str() != binding.selection.model
-            || evidence.context_sha256() != binding.selection.context_sha256
-            || evidence.request_sha256() != request_sha256
-        {
+        if !execution_binding::matches_completion(
+            owner.registry,
+            &binding.selection,
+            request_sha256,
+            &evidence,
+        ) {
             let mut state = gate.lock().map_err(|_| RuntimeError::GateUnavailable)?;
             let ended = owner.end_once(&binding, fence, ModelEndReason::RemoteOutcomeUnknown, None);
             if matches!(

@@ -564,6 +564,8 @@ enum Record {
     #[cfg(test)]
     TeamQueue(team_dispatch::QueueRecord),
     #[cfg(test)]
+    TeamArm(team_dispatch::ArmRecord),
+    #[cfg(test)]
     TeamQueueCancel {
         workspace_revision: u64,
         key: RunKey,
@@ -637,6 +639,8 @@ fn encode_record(record: &Record) -> Vec<u8> {
         #[cfg(test)]
         Record::TeamQueue(write) => write.encode(&mut out),
         #[cfg(test)]
+        Record::TeamArm(write) => write.encode(&mut out),
+        #[cfg(test)]
         Record::TeamQueueCancel {
             workspace_revision,
             key,
@@ -701,6 +705,10 @@ fn decode_record(
         #[cfg(test)]
         10 if version == TEAM_QUEUE_VERSION => {
             Record::TeamQueue(team_dispatch::QueueRecord::decode(raw)?)
+        }
+        #[cfg(test)]
+        12 if version == TEAM_QUEUE_VERSION => {
+            Record::TeamArm(team_dispatch::ArmRecord::decode(raw)?)
         }
         #[cfg(test)]
         11 if version == TEAM_QUEUE_VERSION && raw.len() == 33 => Record::TeamQueueCancel {
@@ -842,6 +850,24 @@ impl Catalog {
                 )?;
                 desk.team_runs = bindings;
                 desk.workspace = workspace;
+            }
+            #[cfg(test)]
+            Record::TeamArm(record) => {
+                if next.selected != Some(record.key.workspace) {
+                    return Err(StoreError::InvalidInput);
+                }
+                let desk = next
+                    .desks
+                    .get_mut(&record.key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                let (workspace, launch) = desk.team_runs.propose_arm(
+                    &desk.team,
+                    &desk.workspace,
+                    next.revision,
+                    record,
+                )?;
+                desk.workspace = workspace;
+                intent = Some(launch);
             }
             #[cfg(test)]
             Record::TeamQueueCancel {
@@ -1186,7 +1212,7 @@ fn plan_tx(
     #[cfg(test)]
     if matches!(
         record,
-        Record::TeamQueue(_) | Record::TeamQueueCancel { .. }
+        Record::TeamQueue(_) | Record::TeamQueueCancel { .. } | Record::TeamArm(_)
     ) && version != TEAM_QUEUE_VERSION
     {
         return Err(StoreError::MigrationRequired);
@@ -3490,6 +3516,32 @@ mod tests {
         assert_eq!(root.canonicalize().unwrap(), root);
         let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
         let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
+        if mode == "team-arm-before" || mode == "team-arm-after" {
+            assert_eq!(schema_version(&s.conn).unwrap(), TEAM_QUEUE_VERSION);
+            let record = Record::TeamArm(fixed_team_arm_record(&s.state));
+            if mode.ends_with("-after") {
+                let receipt = s.execute(Some(rid(91)), 6, |_| Ok(record), false).unwrap();
+                assert!(matches!(receipt.intent, Some(Intent::Launch { .. })));
+                // The synthetic process deliberately executes NOTHING.
+                std::process::exit(98);
+            }
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(rid(91)),
+                6,
+                |_| Ok(record),
+                false,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(97);
+        }
         if mode == "team-queue-before" || mode == "team-queue-after" {
             assert_eq!(schema_version(&s.conn).unwrap(), TEAM_QUEUE_VERSION);
             let record = fixed_team_queue_record(&s.state);
@@ -5183,6 +5235,250 @@ mod tests {
         assert!(run.fence.is_none() && run.result_id.is_none());
         let receipt = store
             .execute(Some(rid(90)), 5, |_| Ok(record.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
+        assert!(receipt.intent.is_none());
+        assert_eq!(store.head.entries, head.entries + 1);
+    }
+    fn fixed_team_arm_record(state: &Catalog) -> team_dispatch::ArmRecord {
+        assert_eq!(state.revision, 6);
+        assert_eq!(state.selected, Some(wid(1)));
+        let desk = &state.desks[&wid(1)];
+        let scope = pixh_team::Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let snap = desk.team.read(scope, 6, 6).unwrap();
+        assert_eq!(snap.tasks.len(), 1);
+        let task = &snap.tasks[0].task;
+        assert_eq!(task.title, "Fixture task");
+        let binding = desk.team_runs.get(task.id).unwrap();
+        assert_eq!(binding.selection.model, "fixture-model");
+        assert_eq!(binding.request_sha256, [3; 32]);
+        team_dispatch::ArmRecord {
+            key: binding.key,
+            task: task.id,
+            approval_revision: 6,
+            workspace_revision: desk.workspace.revision(),
+            selection_sha256: binding.selection.digest(),
+            request_sha256: binding.request_sha256,
+        }
+    }
+
+    fn staged_team_arm_queue(
+        scratch: &Scratch,
+    ) -> (
+        CatalogActor,
+        team_dispatch::Binding,
+        team_dispatch::ArmRecord,
+    ) {
+        use pixh_team::{Command as T, MemberKind, Scope, TaskKind};
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.enable_team_catalog(2).unwrap();
+        let member = actor
+            .mutate_team(
+                scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: "Fixture seat".into(),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap()
+            .snapshot
+            .members[0]
+            .clone();
+        let created = actor
+            .mutate_team(
+                scope,
+                3,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: "Fixture task".into(),
+                    description: "Synthetic only".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let task = &created.snapshot.tasks[0].task;
+        let assigned = actor
+            .mutate_team(
+                scope,
+                4,
+                TeamAction::Change(T::Assign {
+                    task: task.id,
+                    expected_assignment_revision: task.assignment_revision,
+                    member: Some(member.id),
+                }),
+            )
+            .unwrap();
+        let task = &assigned.snapshot.tasks[0].task;
+        actor.enable_team_queue_fixture(5).unwrap();
+        let (receipt, binding) = actor
+            .team_queue_fixture(
+                5,
+                team_dispatch::TaskExpectation {
+                    scope,
+                    task: task.id,
+                    task_revision: task.modified_revision,
+                    assignment_revision: task.assignment_revision,
+                    dependency_revision: task.dependency_revision,
+                    member: member.id,
+                    member_revision: member.config_revision,
+                },
+                ModelSelection {
+                    profile_id: 1,
+                    profile_revision: 1,
+                    model: "fixture-model".into(),
+                    context_sha256: [2; 32],
+                },
+                [3; 32],
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 6);
+        assert!(receipt.intent.is_none());
+        let record = team_dispatch::ArmRecord {
+            key: binding.key,
+            task: task.id,
+            approval_revision: 6,
+            workspace_revision: 1,
+            selection_sha256: binding.selection.digest(),
+            request_sha256: binding.request_sha256,
+        };
+        (actor, binding, record)
+    }
+
+    #[test]
+    fn staged_team_arm_actor_fresh_commit_only_and_no_restart_replay() {
+        let scratch = Scratch::new();
+        let (actor, binding, record) = staged_team_arm_queue(&scratch);
+        let mut wrong = record;
+        wrong.request_sha256[0] ^= 1;
+        assert!(actor.team_arm_fixture(6, wrong).is_err());
+        assert!(actor.team_arm_fixture(5, record).is_err());
+        assert_eq!(actor.snapshot().unwrap().revision, 6);
+        // Test-only synthetic record, not native approval or a model request.
+        let receipt = actor.team_arm_fixture(6, record).unwrap();
+        assert_eq!(receipt.disposition, Disposition::Committed);
+        assert_eq!(receipt.revision, 7);
+        let Some(Intent::Launch { key, fence }) = receipt.intent else {
+            panic!("fresh core intent")
+        };
+        assert_eq!(key, binding.key);
+        assert!(actor.team_arm_fixture(6, record).is_err());
+        assert!(
+            actor
+                .team_arm_fixture(
+                    7,
+                    team_dispatch::ArmRecord {
+                        approval_revision: 7,
+                        workspace_revision: 2,
+                        ..record
+                    }
+                )
+                .is_err()
+        );
+        assert!(actor.team_queue_cancel_fixture(7, key).is_err());
+        assert_eq!(actor.snapshot().unwrap().revision, 7);
+        actor.shutdown().unwrap();
+        {
+            let mut store = scratch.store();
+            let run = store.state.desks[&wid(1)].workspace.get(key).unwrap();
+            assert_eq!(run.phase, RunPhase::DispatchUncertain);
+            assert_eq!(run.fence, Some(fence));
+            assert!(run.result_id.is_none());
+            let typed = Record::TeamArm(record);
+            let raw = encode_record(&typed);
+            assert_eq!(raw[0], 12);
+            assert_eq!(
+                decode_record(
+                    &raw,
+                    &store.state,
+                    &store.conn,
+                    receipt.request_id,
+                    TEAM_QUEUE_VERSION
+                )
+                .unwrap(),
+                typed
+            );
+            assert!(
+                decode_record(
+                    &raw,
+                    &store.state,
+                    &store.conn,
+                    receipt.request_id,
+                    TEAM_VERSION
+                )
+                .is_err()
+            );
+            let duplicate = store
+                .execute(Some(receipt.request_id), 6, |_| Ok(typed), false)
+                .unwrap();
+            assert_eq!(duplicate.disposition, Disposition::AlreadyCommitted);
+            assert!(duplicate.intent.is_none());
+            assert_eq!(store.head.revision, 7);
+        }
+        let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert!(!reopened.team_catalog_setup_state().unwrap().team_enabled);
+        assert!(
+            reopened
+                .team_arm_fixture(
+                    7,
+                    team_dispatch::ArmRecord {
+                        approval_revision: 7,
+                        workspace_revision: 2,
+                        ..record
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(
+            reopened
+                .team_queue_read_fixture(binding.task.scope, 7, binding.task.task)
+                .unwrap(),
+            Some(binding)
+        );
+        assert_eq!(reopened.snapshot().unwrap().revision, 7);
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn staged_team_arm_crash_before_and_after_commit_preserves_uncertainty() {
+        let scratch = Scratch::new();
+        let (actor, binding, record) = staged_team_arm_queue(&scratch);
+        actor.shutdown().unwrap();
+        let (before, head) = {
+            let store = scratch.store();
+            assert_eq!(fixed_team_arm_record(&store.state), record);
+            (store.state.clone(), store.head)
+        };
+        crash(&scratch, "team-arm-before", 97);
+        {
+            let store = scratch.store();
+            assert_eq!(store.state, before);
+            assert_eq!(store.head, head);
+        }
+        crash(&scratch, "team-arm-after", 98);
+        let mut store = scratch.store();
+        assert_eq!(store.head.entries, head.entries + 1);
+        assert_eq!(store.head.revision, head.revision + 1);
+        let run = store.state.desks[&wid(1)]
+            .workspace
+            .get(binding.key)
+            .unwrap();
+        assert_eq!(run.phase, RunPhase::DispatchUncertain);
+        assert!(run.fence.is_some() && run.result_id.is_none());
+        let receipt = store
+            .execute(Some(rid(91)), 6, |_| Ok(Record::TeamArm(record)), false)
             .unwrap();
         assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
         assert!(receipt.intent.is_none());

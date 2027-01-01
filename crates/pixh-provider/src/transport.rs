@@ -17,6 +17,8 @@ use tokio::{
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WALL_TIME: Duration = Duration::from_secs(900);
+#[cfg(test)]
+pub(crate) const ANTHROPIC_FIXTURE_KEY: &str = "pixh-anthropic-fixture-only";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
@@ -70,6 +72,8 @@ pub enum FailureKind {
     InvalidContentType,
     ResponseTooLarge,
     Decode(DecodeError),
+    #[cfg(test)]
+    AnthropicDecode(crate::anthropic::Error),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +230,46 @@ pub struct Transport {
     timeouts: Timeouts,
 }
 
+/// The HTTP body driver owns framing lifecycle, cancellation and error
+/// attribution, while the protocol decoder alone defines event semantics.
+/// A protocol implementation cannot construct or change its HTTP destination.
+trait BodyDecoder {
+    type Event;
+    fn feed_body(&mut self, chunk: &[u8], emit: impl FnMut(Self::Event))
+    -> Result<(), FailureKind>;
+    fn finish_body(&mut self) -> Result<(), FailureKind>;
+    fn cancel_body(&mut self);
+}
+impl BodyDecoder for Decoder {
+    type Event = Event;
+    fn feed_body(&mut self, chunk: &[u8], emit: impl FnMut(Event)) -> Result<(), FailureKind> {
+        self.feed(chunk, emit).map_err(FailureKind::Decode)
+    }
+    fn finish_body(&mut self) -> Result<(), FailureKind> {
+        self.eof().map_err(FailureKind::Decode)
+    }
+    fn cancel_body(&mut self) {
+        self.cancel();
+    }
+}
+#[cfg(test)]
+impl BodyDecoder for crate::anthropic::StreamingDecoder {
+    type Event = crate::anthropic::Event;
+    fn feed_body(
+        &mut self,
+        chunk: &[u8],
+        emit: impl FnMut(Self::Event),
+    ) -> Result<(), FailureKind> {
+        self.feed(chunk, emit).map_err(FailureKind::AnthropicDecode)
+    }
+    fn finish_body(&mut self) -> Result<(), FailureKind> {
+        self.eof().map_err(FailureKind::AnthropicDecode)
+    }
+    fn cancel_body(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Transport {
     pub fn new(timeouts: Timeouts) -> Result<Self, Failure> {
         Self::with_resolver(timeouts, PublicResolver::system())
@@ -283,22 +327,85 @@ impl Transport {
         key: Option<&str>,
         request: &Value,
         cancellation: &Cancellation,
-        mut emit: impl FnMut(Event),
+        emit: impl FnMut(Event),
     ) -> Result<(), Failure> {
         if cancellation.is_cancelled() {
             return Err(Failure::before(FailureKind::Cancelled));
         }
         let body = request_bytes(request)?;
         let auth = auth_header(key)?;
-        let mut builder = self
-            .client
-            .post(endpoint.0.clone())
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "text/event-stream")
-            .body(body);
+        let mut builder = self.post_sse(endpoint, body);
         if let Some(auth) = auth {
             builder = builder.header(header::AUTHORIZATION, auth);
         }
+        self.drive_body(builder, cancellation, &mut Decoder::new(), emit)
+            .await
+    }
+
+    fn post_sse(&self, endpoint: &Endpoint, body: Vec<u8>) -> reqwest::RequestBuilder {
+        self.client
+            .post(endpoint.0.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .body(body)
+    }
+
+    /// Private literal-loopback synthetic fixture only. This API and its
+    /// protocol-specific authentication header are absent in normal builds.
+    /// No caller can use it for HTTPS, DNS/LAN or real provider credentials.
+    #[cfg(test)]
+    pub(crate) async fn stream_anthropic_fixture(
+        &self,
+        endpoint: &Endpoint,
+        fixture_key: &str,
+        prepared_bytes: Vec<u8>,
+        cancellation: &Cancellation,
+        emit: impl FnMut(crate::anthropic::Event),
+    ) -> Result<crate::anthropic::Usage, Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        // Reuse the existing, literal-loopback-only admission gate without
+        // an implicit exception in the HTTPS path.
+        Endpoint::loopback_http(endpoint.canonical_url().as_str())?;
+        if !endpoint.canonical_url().path().ends_with("/messages") {
+            return Err(Failure::before(FailureKind::InvalidEndpoint));
+        }
+        if prepared_bytes.is_empty() || prepared_bytes.len() > MAX_REQUEST_BYTES {
+            return Err(Failure::before(FailureKind::InvalidRequest));
+        }
+        // Deliberately accept the fixed fixture key only. There is no real API
+        // key input, no Bearer reuse or arbitrary header selection.
+        if fixture_key != ANTHROPIC_FIXTURE_KEY {
+            return Err(Failure::before(FailureKind::InvalidCredential));
+        }
+        let mut key = header::HeaderValue::from_str(fixture_key)
+            .map_err(|_| Failure::before(FailureKind::InvalidCredential))?;
+        key.set_sensitive(true);
+        let builder = self
+            .post_sse(endpoint, prepared_bytes)
+            .header(crate::anthropic::KEY_HEADER, key)
+            .header(
+                crate::anthropic::VERSION_HEADER,
+                crate::anthropic::API_VERSION,
+            );
+        let mut decoder = crate::anthropic::StreamingDecoder::new();
+        self.drive_body(builder, cancellation, &mut decoder, emit)
+            .await?;
+        decoder.verified_usage().ok_or_else(|| {
+            Failure::after(FailureKind::AnthropicDecode(
+                crate::anthropic::Error::Incomplete,
+            ))
+        })
+    }
+
+    async fn drive_body<D: BodyDecoder>(
+        &self,
+        builder: reqwest::RequestBuilder,
+        cancellation: &Cancellation,
+        decoder: &mut D,
+        mut emit: impl FnMut(D::Event),
+    ) -> Result<(), Failure> {
         let mut cancel = cancellation.0.subscribe();
         if *cancel.borrow() {
             return Err(Failure::before(FailureKind::Cancelled));
@@ -333,7 +440,6 @@ impl Transport {
         {
             return Err(Failure::after(FailureKind::ResponseTooLarge));
         }
-        let mut decoder = Decoder::new();
         let mut bytes = 0usize;
         loop {
             let Some(chunk) =
@@ -342,12 +448,10 @@ impl Transport {
                 if cancellation.is_cancelled() {
                     return Err(Failure::after(FailureKind::Cancelled));
                 }
-                return decoder
-                    .eof()
-                    .map_err(|x| Failure::after(FailureKind::Decode(x)));
+                return decoder.finish_body().map_err(Failure::after);
             };
             if cancellation.is_cancelled() {
-                decoder.cancel();
+                decoder.cancel_body();
                 return Err(Failure::after(FailureKind::Cancelled));
             }
             if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes) {
@@ -356,16 +460,16 @@ impl Transport {
             bytes += chunk.len();
             // Don't forward later events of the same chunk after observed
             // cancellation, even if the callback itself cancels the stream.
-            let result = decoder.feed(&chunk, |event| {
+            let result = decoder.feed_body(&chunk, |event| {
                 if !cancellation.is_cancelled() {
                     emit(event);
                 }
             });
             if cancellation.is_cancelled() {
-                decoder.cancel();
+                decoder.cancel_body();
                 return Err(Failure::after(FailureKind::Cancelled));
             }
-            result.map_err(|x| Failure::after(FailureKind::Decode(x)))?;
+            result.map_err(Failure::after)?;
         }
     }
 }
@@ -409,6 +513,10 @@ pub(crate) mod tests {
         serde_json::json!({"model":"fixture", "messages":[{"role":"user","content":"fixed"}], "stream":true})
     }
     pub(crate) fn read_request(socket: &mut TcpStream) -> (String, Value) {
+        let (header, body) = read_request_bytes(socket);
+        (header, serde_json::from_slice(&body).unwrap())
+    }
+    pub(crate) fn read_request_bytes(socket: &mut TcpStream) -> (String, Vec<u8>) {
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -430,11 +538,7 @@ pub(crate) mod tests {
                     })
                     .unwrap();
                 if data.len() >= header_end + 4 + len {
-                    return (
-                        header,
-                        serde_json::from_slice(&data[header_end + 4..header_end + 4 + len])
-                            .unwrap(),
-                    );
+                    return (header, data[header_end + 4..header_end + 4 + len].to_vec());
                 }
             }
         }
@@ -442,13 +546,18 @@ pub(crate) mod tests {
     pub(crate) fn serve(
         handler: impl FnOnce(TcpStream) + Send + 'static,
     ) -> (Endpoint, thread::JoinHandle<()>) {
+        serve_at("/v1/chat/completions", handler)
+    }
+    pub(crate) fn serve_at(
+        path: &str,
+        handler: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (Endpoint, thread::JoinHandle<()>) {
+        assert!(matches!(path, "/v1/chat/completions" | "/v1/messages"));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let endpoint = Endpoint::loopback_http(&format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let endpoint =
+            Endpoint::loopback_http(&format!("http://{}{path}", listener.local_addr().unwrap()))
+                .unwrap();
         let task = thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             loop {

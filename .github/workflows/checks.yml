@@ -52,6 +52,12 @@ jobs:
       - run: cargo clippy --locked --workspace --exclude pixh-desktop --all-features --all-targets -- -D warnings
       - run: cargo test --locked --workspace --exclude pixh-desktop --all-features --all-targets
       - run: cargo build --locked --workspace --exclude pixh-desktop
+      - name: Verify Windows local NTFS project containment fixture
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/heads/release-candidate/')
+        shell: bash
+        env:
+          PIXH_NTFS_PROOF_INTENT: verify-owned-ntfs-fixture-v1
+        run: cargo test --locked -p pixh-project --test windows_ntfs_proof -- --ignored --exact actual_local_ntfs_handle_relative_static_proof --nocapture
   ui-state:
     name: Workbench and release identity tests
     runs-on: ubuntu-24.04

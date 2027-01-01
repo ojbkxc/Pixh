@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes,workspaceTitle,workspaceManagementAllowed} from "./bridge.mjs";
+import {createBridge,providerCredentialIssue,providerInputIssue,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes,workspaceTitle,workspaceManagementAllowed} from "./bridge.mjs";
 
 const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2};
 const snapshot={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Desk"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true}};
@@ -43,6 +43,9 @@ test("provider setup and activation invoke exact bounded scope once, no secret e
   for(const url of ["http://example.invalid/v1/chat/completions","https://user@example.invalid/v1/chat/completions","https://example.invalid/v1/chat/completions?key=x","https://example.invalid/","https://example.invalid/v1/chat/completions#"]){
     await assert.rejects(b.createProviderProfile(enabledEmpty,url,"fixture-model","bearer-required",credential));
   }
+  await assert.rejects(b.createProviderProfile(enabledEmpty,endpoint,"bad model","bearer-required",credential));
+  await assert.rejects(b.createProviderProfile(enabledEmpty,endpoint,"valid","anonymous",credential));
+  await assert.rejects(b.activateProviderProfile(ready,"10",3,"contains spaces"));
   assert.equal(calls.length,1);
   reply={status:"activated",catalogRevision:4,profileId:"10",profileRevision:4};
   assert.deepEqual(await b.activateProviderProfile(ready,"10",3,credential),reply);
@@ -202,6 +205,50 @@ test("lost model admission ack and denial never resend the already saved user re
     assert.equal(w.nodes.get("transcript-entries").children.length,1);
   }
 });
+test("invalid provider inputs stay editable without IPC; a lost native acknowledgement still locks the form",async()=>{
+  const nodes=fakeNodes(),calls=[],notices=[];
+  const bridge=createBridge({invoke:async command=>{calls.push(command);throw Error("lost acknowledgement")}});
+  const scope={snapshot,providers:ready,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,
+    providerInputIssue,providerCredentialIssue,transcriptView:{hasActiveModel:()=>false},$:id=>nodes.get(id),el:nodes.make,
+    notify:message=>notices.push(message)};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
+    section("function createProviderView(){","/** Authoritative native records;")+
+    "\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
+  const field=name=>nodes.get("provider-"+name);
+  const submit=form=>field(form).onsubmit({preventDefault(){}});
+  const endpoint="https://fixture.invalid/v1/chat/completions";
+  const secret="synthetic-sensitive";
+  const defaults={endpoint,model:"fixture-model",mode:"bearer-required",key:secret,"activate-key":secret};
+  for(const [name,bad,hint] of [
+    ["endpoint",endpoint+"?key="+secret,/HTTPS/],
+    ["endpoint","https://fixture.invalid:0/path",/HTTPS/],
+    ["model","invalid model",/模型 ID/],
+    ["key",secret+" ",/API Key/],
+    ["activate-key"," "+secret,/API Key/],
+  ]){
+    for(const [id,value] of Object.entries(defaults))field(id).value=value;
+    field(name).value=bad;
+    let focused=false;
+    field(name).focus=()=>{focused=true};
+    const activate=name==="activate-key",form=activate?"activate":"create";
+    await submit(form);
+    assert.equal(focused,true);
+    assert.equal(field(activate?"activate-key":"key").value,"");
+    assert.match(field("status").textContent,hint);
+    assert.equal(field("status").textContent.includes(secret),false);
+    assert.equal(scope.bridgeUncertain,false);
+    assert.equal(field(form+"-submit").disabled,false);
+    assert.deepEqual(calls,[]);
+    assert.deepEqual(notices,[]);
+  }
+  field("activate-key").value=secret;
+  await submit("activate");
+  assert.equal(scope.bridgeUncertain,true);
+  assert.equal(field("activate-submit").disabled,true);
+  await submit("activate");
+  assert.deepEqual(calls,["activate_provider_profile"]);
+});
 test("actual provider form clears transient credential before native call and validates readback",async()=>{
   const nodes=fakeNodes(),secret="synthetic-not-a-real-key";let profileState=enabledEmpty,setupCalls=0;
   const bridge=createBridge({invoke:async(command,payload)=>{
@@ -215,6 +262,7 @@ test("actual provider form clears transient credential before native call and va
     throw Error("unexpected command");
   }});
   const scope={snapshot,providers:enabledEmpty,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+    providerInputIssue,providerCredentialIssue,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(s=scope.snapshot){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
   vm.createContext(scope);
@@ -273,7 +321,7 @@ test("actual runtime enable denial preserves pre-state, remains an explicit choi
       if(c==="enable_model_runtime"){attempts++;return {status:"denied",revision:2,transcriptBody}}
       throw Error("unexpected command");
     }});
-    const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+    const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
       $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
       async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
     vm.createContext(scope);
@@ -375,7 +423,7 @@ test("prior closure denial preserves action; unknown unconfirmed acknowledgement
 test("global nonclosed task prevents runtime enable despite selected recovery list being empty",async()=>{
   const nodes=fakeNodes(),s=recoverySnap(6,true,true),metadata={...disabled,transcriptBody:true};let attempts=0;
   const bridge=createBridge({invoke:async(c)=>{if(c==="get_snapshot")return s;if(c==="get_provider_profiles")return metadata;if(c==="enable_model_runtime")attempts++;throw Error("unexpected command")}});
-  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
   vm.createContext(scope);
@@ -413,7 +461,7 @@ function providerWorkbench(initialSnapshot,initialMetadata,scenario){
     }
     throw Error("unexpected command");
   }});
-  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
   vm.createContext(scope);
@@ -543,7 +591,7 @@ function disconnectWorkbench(scenario,metadata=readySession,s=disconnectSnap){
     }
     throw Error("unexpected command");
   }});
-  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
   vm.createContext(scope);

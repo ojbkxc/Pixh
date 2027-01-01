@@ -234,16 +234,20 @@ export function activeModelProfile(value){
   return value?.runtimeEnabled===true&&value.sessionUncertain!==true?value.profiles.find(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"&&
     (p.mode==="anonymous"?p.credentialStatus==="anonymous":p.credentialStatus==="ready"))??null:null;
 }
-function credentialInput(mode,value){
-  if(mode==="anonymous"){if(value!==null)modelError();return null}
-  if(typeof value!=="string"||!/^[!-~]{1,8192}$/.test(value))modelError();
-  return value;
+// The form and IPC boundary use the same syntax checks. Return only field
+// identifiers, never user input. Destination admission stays with the host.
+export function providerCredentialIssue(mode,value){
+  if(!profileMode(mode))return "mode";
+  if(mode==="anonymous")return value===null?null:"credential";
+  return typeof value==="string"&&/^[!-~]{1,8192}$/.test(value)?null:"credential";
 }
-function providerEndpoint(value){
-  if(typeof value!=="string"||value.length>4096)modelError();
-  let parsed;try{parsed=new URL(value)}catch{modelError()}
-  if(parsed.protocol!=="https:"||parsed.username||parsed.password||value.includes("?")||value.includes("#")||parsed.pathname==="/"||value!==parsed.href)modelError();
-  return value;
+export function providerInputIssue(endpoint,model,mode,credential){
+  if(typeof endpoint!=="string"||endpoint.length>4096)return "endpoint";
+  let parsed;try{parsed=new URL(endpoint)}catch{return "endpoint"}
+  if(parsed.protocol!=="https:"||parsed.username||parsed.password||parsed.port==="0"||
+    endpoint.includes("?")||endpoint.includes("#")||parsed.pathname==="/"||endpoint!==parsed.href)return "endpoint";
+  if(!modelName(model))return "model";
+  return providerCredentialIssue(mode,credential);
 }
 function enableReceipt(value,s){
   if(!exact(value,["status","revision","transcriptBody"])||!["enabled","denied"].includes(value.status)||!validRevision(value.revision)||value.revision<s.revision||typeof value.transcriptBody!=="boolean"||
@@ -391,14 +395,14 @@ export function createBridge(host){
     },
     async createProviderProfile(known,endpoint,model,mode,credential){
       known=validateProviderProfiles(known);
-      if(!known.runtimeEnabled||known.sessionUncertain===true||!modelName(model)||!profileMode(mode))modelError();
-      return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint:providerEndpoint(endpoint),model,mode,credential:credentialInput(mode,credential)}),known);
+      if(!known.runtimeEnabled||known.sessionUncertain===true||providerInputIssue(endpoint,model,mode,credential))modelError();
+      return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint,model,mode,credential}),known);
     },
     async activateProviderProfile(known,profileId,profileRevision,credential){
       known=validateProviderProfiles(known);
       const profile=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision&&p.state==="enabled");
-      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile)modelError();
-      return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential:credentialInput(profile.mode,credential)}),known,profile);
+      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||providerCredentialIssue(profile.mode,credential))modelError();
+      return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential}),known,profile);
     },
     async setProviderProfileState(s,known,profileId,profileRevision,state){
       s=validateSnapshot(s);known=validateProviderProfiles(known,true);
