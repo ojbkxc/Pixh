@@ -97,6 +97,23 @@ try{
     if(mobile)await page.locator("#open-nav").click();await search.fill("Same title");
     const first=page.getByRole("button",{name:"打开对话 Same title（同名对话 1/2）",exact:true});const second=page.getByRole("button",{name:"打开对话 Same title（同名对话 2/2）",exact:true});assert.equal(await first.count(),1);assert.equal(await second.count(),1);
     await page.getByRole("button",{name:"删除对话 Same title（同名对话 1/2）",exact:true}).focus();await page.keyboard.press("Enter");const surviving=page.getByRole("button",{name:"打开对话 Same title",exact:true});await surviving.waitFor();assert.equal(await surviving.evaluate(e=>document.activeElement===e),true);
+    const rename = page.getByRole("button", {name: "重命名对话 Same title", exact: true});
+    await rename.click();
+    const title = page.getByRole("textbox", {name: "新标题"});
+    await title.fill("  ");
+    assert.ok(await page.getByRole("button", {name: "保存标题"}).isDisabled());
+    await title.press("Escape");
+    assert.ok(await rename.evaluate(el => document.activeElement === el));
+    await rename.click();
+    await title.fill("  整理笔记  ");
+    await title.press("Enter");
+    const renamed = page.getByRole("button", {name: "打开对话 整理笔记", exact: true});
+    assert.ok(await renamed.evaluate(el => document.activeElement === el));
+    await page.reload();
+    if (mobile) await page.locator("#open-nav").click();
+    await renamed.click();
+    assert.ok((await page.locator("#messages article").textContent()).includes("Same title"));
+    await fits();
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
   }

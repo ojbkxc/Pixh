@@ -6,6 +6,7 @@ import {
   writeLocal,
   addConversation,
   selectConversation,
+  renameConversation,
   deleteConversation,
   filterConversations,
   appendLocalNote,
@@ -237,6 +238,49 @@ function resolvedTheme(theme) {
     : "light";
 }
 
+function editHistoryTitle(row, conversation, opener) {
+  const previous = [...row.children];
+  const form = el("form", undefined, "history-editor");
+  const field = el("input");
+  field.maxLength = 80;
+  field.value = conversation.title;
+  field.setAttribute("aria-label", "新标题");
+  const save = el("button", "✓", "history-action");
+  save.type = "submit";
+  save.setAttribute("aria-label", "保存标题");
+  const cancel = el("button", "×", "history-action");
+  cancel.type = "button";
+  cancel.setAttribute("aria-label", "取消重命名");
+  cancel.onclick = () => {
+    row.replaceChildren(...previous);
+    opener.focus();
+  };
+  form.onkeydown = (event) => {
+    if (event.key === "Escape" && !event.isComposing) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancel.click();
+    }
+  };
+  field.oninput = () => { save.disabled = !field.value.trim(); };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (!field.value.trim()) return;
+    if (field.value.trim() === conversation.title) return cancel.click();
+    if (!commit(renameConversation(state, conversation.id, field.value))) {
+      field.focus();
+      return;
+    }
+    const index = filterConversations(state.conversations, searchQuery)
+      .findIndex(c => c.id === conversation.id);
+    ($("history").querySelectorAll(".history-select")[index] ?? $("history-search")).focus();
+  };
+  form.append(field, save, cancel);
+  row.replaceChildren(form);
+  field.focus();
+  field.select();
+}
+
 function render() {
   const history = $("history");
   history.replaceChildren();
@@ -264,7 +308,13 @@ function render() {
         if (switchConversation(selectConversation(state, c.id))) show("chat");
       };
 
-      const delBtn = el("button", "×", "history-delete");
+      const rename = el("button", "✎", "history-action history-rename");
+      rename.type = "button";
+      rename.title = "重命名";
+      rename.setAttribute("aria-label", "重命名对话 " + accessibleTitle);
+      rename.onclick = () => editHistoryTitle(li, c, rename);
+
+      const delBtn = el("button", "×", "history-action history-delete");
       delBtn.type = "button";
       delBtn.setAttribute("aria-label", "删除对话 " + accessibleTitle);
       delBtn.title = "删除对话";
@@ -278,7 +328,7 @@ function render() {
         (next ?? $("history-search")).focus();
       };
 
-      li.append(openBtn, delBtn);
+      li.append(openBtn, rename, delBtn);
       history.append(li);
     }
   }

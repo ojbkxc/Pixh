@@ -7,3 +7,15 @@ test("filterConversations matches titles and message bodies case-insensitively",
 test("deleteConversation updates active selection and rejects unknown ids",()=>{let s=appendLocalNote(createWorkspace(),"First",id);const first=s.active;s=addConversation(s,id);s=appendLocalNote(s,"Second",id);const second=s.active;assert.equal(s.active,second);assert.throws(()=>deleteConversation(s,"unknown"));s=deleteConversation(s,second);assert.equal(s.conversations.length,1);assert.equal(s.active,first);s=deleteConversation(s,first);assert.equal(s.conversations.length,0);assert.equal(s.active,null);assert.doesNotThrow(()=>validateWorkspace(s));});
 test("deleteTask removes matching task and rejects unknown ids",()=>{let s=addTask(createWorkspace(),"First","Alice",id);const firstId=s.tasks[0].id;s=addTask(s,"Second","",id);const secondId=s.tasks[1].id;assert.throws(()=>deleteTask(s,"unknown"));s=deleteTask(s,firstId);assert.equal(s.tasks.length,1);assert.equal(s.tasks[0].id,secondId);assert.doesNotThrow(()=>validateWorkspace(s));s=deleteTask(s,secondId);assert.equal(s.tasks.length,0);assert.doesNotThrow(()=>validateWorkspace(s));});
 test("renameConversation trims title and rejects unknown id or invalid length",()=>{let s=appendLocalNote(createWorkspace(),"Initial",id);const cid=s.active;s=renameConversation(s,cid,"  Updated title  ");assert.equal(s.conversations[0].title,"Updated title");assert.doesNotThrow(()=>validateWorkspace(s));assert.throws(()=>renameConversation(s,"unknown","Valid"));assert.throws(()=>renameConversation(s,cid,"   "));assert.throws(()=>renameConversation(s,cid,"x".repeat(81)));});
+
+test("a custom title survives the first note and invalid renames leave history untouched", () => {
+  const empty = addConversation(createWorkspace(), id);
+  const named = renameConversation(empty, empty.active, "  迁移清单  ");
+  const saved = appendLocalNote(named, "first body", id);
+  assert.equal(saved.conversations[0].title, "迁移清单");
+  assert.equal(empty.conversations[0].title, "新对话");
+  for (const title of ["  ", "长".repeat(81)]) {
+    assert.throws(() => renameConversation(saved, saved.active, title));
+  }
+  assert.equal(saved.conversations[0].title, "迁移清单");
+});

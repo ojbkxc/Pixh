@@ -264,8 +264,11 @@ nav { display: grid; gap: 3px; }
   padding: 9px 12px;
   border-radius: 10px;
 }
+.history-editor { display: flex; align-items: center; width: 100%; gap: 2px; }
+.history-editor .history-action { opacity: 1; }
+.history-editor input { flex: 1; outline-offset: -2px; }
 .history-select:focus-visible { outline-offset: -2px; }
-.history-delete {
+.history-action {
   flex: none;
   width: 32px;
   min-height: 32px;
@@ -276,8 +279,8 @@ nav { display: grid; gap: 3px; }
   opacity: 0;
   font-size: 1.125rem;
 }
-.history-row:hover .history-delete, .history-row:focus-within .history-delete { opacity: 1; }
-.history-delete:hover:not(:disabled) { background: var(--line); color: var(--text); }
+.history-row:hover .history-action, .history-row:focus-within .history-action { opacity: 1; }
+.history-action:hover:not(:disabled) { background: var(--line); color: var(--text); }
 .sidebar-foot {
   padding: 10px 0 max(14px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--separator);
@@ -855,7 +858,7 @@ details[open] summary svg { transform: rotate(180deg); }
   .task { grid-template-columns: minmax(0, 1fr); }
   .task-controls { flex-wrap: wrap; }
   .task-controls select { flex: 1 1 108px; }
-  .history-delete { opacity: .8; }
+  .history-action { opacity: .8; }
   .history-select { min-height: 48px; }
   #native-teams, #task-form { padding: 14px; }
   #settings input, #settings textarea, #team input, select, #history-search { font-size: 1rem; }
@@ -881,11 +884,11 @@ details[open] summary svg { transform: rotate(180deg); }
 }
 @media (pointer: coarse), (max-width: 720px) {
   button, [data-view], #history-search, #insert-menu button, .starters button,
-  .copy-btn, .history-delete, .icon-btn, .send-btn, #task-form button, #team-catalog button,
+  .copy-btn, .history-action, .icon-btn, .send-btn, #task-form button, #team-catalog button,
   input:not([type="checkbox"]), select { min-height: 48px; }
-  .icon-btn, .send-btn, .history-delete { width: 48px; }
+  .icon-btn, .send-btn, .history-action { width: 48px; }
   .purge-check { min-height: 48px; }
-  .history-delete { margin-right: 0; }
+  .history-action { margin-right: 0; }
   .search-wrap kbd, #new-key { display: none; }
   .composer-row { gap: 6px; }
   .mode { margin-left: 0; }
@@ -897,7 +900,7 @@ details[open] summary svg { transform: rotate(180deg); }
   .welcome h2 { font-size: clamp(1.25rem, 7.5vw, 1.5rem); }
 }
 @media (hover: none) {
-  .history-delete { opacity: .8; }
+  .history-action { opacity: .8; }
   kbd { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {

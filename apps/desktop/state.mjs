@@ -27,7 +27,7 @@ export function filterConversations(conversations,query){const needle=typeof que
 export function appendLocalNote(s,value,makeId=id,clock=now){
   const body=text(value,20000);
   if(s.active===null)s=addConversation(s,makeId);
-  return {...s,conversations:s.conversations.map(c=>c.id!==s.active?c:{...c,title:c.messages.length?c.title:Array.from(body.replace(/\s+/g," ")).slice(0,36).join(""),messages:[...c.messages,{id:makeId(),kind:"local-note",text:body,createdAt:clock()}]})};
+  return {...s,conversations:s.conversations.map(c=>c.id!==s.active?c:{...c,title:c.messages.length || c.title!=="新对话"?c.title:Array.from(body.replace(/\s+/g," ")).slice(0,36).join(""),messages:[...c.messages,{id:makeId(),kind:"local-note",text:body,createdAt:clock()}]})};
 }
 export function addTask(s,title,owner="",makeId=id){return {...s,tasks:[...s.tasks,{id:makeId(),title:text(title,160),owner:typeof owner==="string"&&owner.length<=80?owner.trim():"",status:"todo"}]};}
 export function setTaskStatus(s,key,status){if(!TASK_STATES.includes(status)||!s.tasks.some(t=>t.id===key))throw Error("invalid task change");return {...s,tasks:s.tasks.map(t=>t.id===key?{...t,status}:t)};}
