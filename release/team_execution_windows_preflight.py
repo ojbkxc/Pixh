@@ -321,9 +321,10 @@ def reported_version_observation(raw,version):
 
 def verify_reported_version(result,version):
     try:
-        # Keep the original verified grammar, exact version and strict ASCII.
+        # Actual signed driver on 406d60 reported the second exact prefix.
+        # No generic extraction, case folding, BOM or stderr fallback.
         valid=(result.returncode==0 and len(result.stdout)<1024 and
-               re.match(r"MSEdgeDriver "+re.escape(version)+r"(?:\s|$)",result.stdout.decode("ascii","strict")) is not None)
+               re.match(r"(?:MSEdgeDriver|Microsoft Edge WebDriver) "+re.escape(version)+r"(?:\s|$)",result.stdout.decode("ascii","strict")) is not None)
     except UnicodeDecodeError:
         valid=False
     if not valid:

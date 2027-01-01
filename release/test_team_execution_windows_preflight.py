@@ -79,8 +79,17 @@ class WindowsPreflightPolicyTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             p.verify_reported_version(SimpleNamespace(returncode=0,stdout=b"MSEdgeDriver 159.0.4402.78 (fixture)",stderr=b""),version)
         self.assertEqual(out.getvalue(),"")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            p.verify_reported_version(SimpleNamespace(returncode=0,stdout=b"Microsoft Edge WebDriver 159.0.4402.78 (fixture)",stderr=b""),version)
+        self.assertEqual(out.getvalue(),"")
         cases=(
-            (0,b"Microsoft Edge WebDriver 159.0.4402.78 private-secret",b"", "MICROSOFT_EDGE_WEBDRIVER:EXACT_VERSION"),
+            (0,b"Microsoft Edge WebDriver 159.0.4402.77 private-secret",b"", "MICROSOFT_EDGE_WEBDRIVER:OTHER_VERSION"),
+            (0,b"Microsoft Edge Driver 159.0.4402.78 private-secret",b"", "MICROSOFT_EDGE_DRIVER:EXACT_VERSION"),
+            (0,b"Microsoft Edge WebDriverX 159.0.4402.78 private-secret",b"", "OTHER:NO_VERSION"),
+            (0,b"Microsoft Edge WebDriver 159.0.4402.780 private-secret",b"", "MICROSOFT_EDGE_WEBDRIVER:OTHER_VERSION"),
+            (0,b"Microsoft Edge WebDriver 159.0.4402.78.0 private-secret",b"", "MICROSOFT_EDGE_WEBDRIVER:NO_VERSION"),
+            (0,b"microsoft Edge WebDriver 159.0.4402.78 private-secret",b"", "OTHER:NO_VERSION"),
+            (0,b" Microsoft Edge WebDriver 159.0.4402.78 private-secret",b"", "LEADING_MICROSOFT_EDGE_WEBDRIVER:EXACT_VERSION"),
             (0,b"MSEdgeDriver 159.0.4402.77 private-secret",b"", "MSEDGEDRIVER_EXACT:OTHER_VERSION"),
             (1,b"MSEdgeDriver 159.0.4402.78 private-secret",b"", "RC_NONZERO"),
             (0,b"",b"MSEdgeDriver 159.0.4402.78 private-secret", "STDERR_BOUNDED:ASCII:MSEDGEDRIVER_EXACT:EXACT_VERSION"),
