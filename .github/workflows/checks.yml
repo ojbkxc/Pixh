@@ -63,7 +63,8 @@ jobs:
         shell: bash
         env:
           PIXH_NTFS_PROOF_INTENT: verify-owned-ntfs-fixture-v1
-        run: cargo test --locked -p pixh-project --features private-windows-project-rehearsal --test windows_ntfs_proof -- --ignored chain_rehearsal:: --nocapture
+        run: |
+          cargo test --locked -p pixh-project --features private-windows-project-rehearsal --test windows_ntfs_proof -- --ignored chain_rehearsal:: --nocapture
   ui-state:
     name: Workbench and release identity tests
     runs-on: ubuntu-24.04
