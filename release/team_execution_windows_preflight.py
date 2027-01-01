@@ -285,6 +285,56 @@ class Lease:
         if self.h:self.k.CloseHandle(self.h);self.h=None
 
 
+def reported_version_observation(raw,version):
+    """Classify known shapes only. Never return driver output or version text."""
+    if not raw:return ("EMPTY","NONE","NONE","NONE")
+    if len(raw)>=1024:return ("OVERSIZED","NONE","NONE","NONE")
+    encoding="ASCII"
+    try:
+        if raw.startswith(b"\xef\xbb\xbf"):
+            encoding="UTF8_BOM";text=raw.decode("utf-8-sig","strict")
+        elif raw.startswith((b"\xff\xfe",b"\xfe\xff")):
+            encoding="UTF16_BOM";text=raw.decode("utf-16","strict")
+        else:
+            try:text=raw.decode("ascii","strict")
+            except UnicodeDecodeError:
+                encoding="UTF8";text=raw.decode("utf-8","strict")
+    except UnicodeDecodeError:
+        return ("BOUNDED","INVALID","NONE","NONE")
+    # Recognize fixed names solely for diagnostics; only original grammar is
+    # authorized by verify_reported_version below.
+    candidate=text.lstrip()
+    prefix="OTHER";tail=""
+    for name,label in (("MSEdgeDriver","MSEDGEDRIVER_EXACT"),
+            ("Microsoft Edge WebDriver","MICROSOFT_EDGE_WEBDRIVER"),
+            ("Microsoft Edge Driver","MICROSOFT_EDGE_DRIVER"),
+            ("msedgedriver","MSEDGEDRIVER_LOWER")):
+        if candidate.startswith(name) and (len(candidate)==len(name) or candidate[len(name)].isspace()):
+            prefix=label;tail=candidate[len(name):].lstrip();break
+    if prefix=="OTHER" and candidate.lower().startswith("msedgedriver "):
+        prefix="MSEDGEDRIVER_OTHER_CASE";tail=candidate[len("msedgedriver"):].lstrip()
+    parsed=re.match(r"([0-9]+(?:\.[0-9]+){3})(?=\s|$)",tail)
+    state="NO_VERSION" if not parsed else ("EXACT_VERSION" if parsed.group(1)==version else "OTHER_VERSION")
+    if candidate!=text:prefix="LEADING_"+prefix
+    return ("BOUNDED",encoding,prefix,state)
+
+
+def verify_reported_version(result,version):
+    try:
+        # Keep the original verified grammar, exact version and strict ASCII.
+        valid=(result.returncode==0 and len(result.stdout)<1024 and
+               re.match(r"MSEdgeDriver "+re.escape(version)+r"(?:\s|$)",result.stdout.decode("ascii","strict")) is not None)
+    except UnicodeDecodeError:
+        valid=False
+    if not valid:
+        rc="ZERO" if result.returncode==0 else "NONZERO"
+        stdout=reported_version_observation(result.stdout,version)
+        stderr=reported_version_observation(result.stderr,version)
+        print("PIXH_WINDOWS_TEAM_DRIVER_VERSION_REFUSED=RC_"+rc+":STDOUT_"+":".join(stdout)+
+              ":STDERR_"+":".join(stderr),flush=True)
+    require(valid,"win-team-driver-reported-version")
+
+
 def guarded_driver(temp,context,env):
     import winreg
     from private_candidate import file_digest,assert_arch
@@ -308,7 +358,7 @@ def guarded_driver(temp,context,env):
     version=validate_driver(context,doc,os.environ.get("PIXH_WINDOWS_EDGE_DRIVER_SHA256"),file_digest(driver),versions,auth)
     assert_arch(driver,TARGET)
     result=subprocess.run([str(driver),"--version"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
-    require(result.returncode==0 and len(result.stdout)<1024 and re.match(r"MSEdgeDriver "+re.escape(version)+r"(?:\s|$)",result.stdout.decode("ascii","strict")),"win-team-driver-reported-version")
+    verify_reported_version(result,version)
     require(manifest.read_bytes()==raw and file_digest(driver)==(doc["driverBytes"],doc["driverSha256"]),"win-team-driver-changed")
     return driver,version,raw
 

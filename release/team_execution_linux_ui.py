@@ -44,6 +44,22 @@ def labels(selector):
          ("team-action-review-accept-",("接受结果",))):
         if re.fullmatch("#"+prefix+r"[1-9][0-9]{0,15}",selector):return values
     raise ValueError("webdriver-control-not-allowed")
+def click_control_code(selector):
+    # Static selector-to-category mapping only; durable record IDs, raw DOM
+    # contents and arbitrary selectors are never echoed in diagnostics.
+    require(bool(labels(selector)),"webdriver-control-not-allowed")
+    if selector==TEAM:return "nav-team"
+    if selector==SETTINGS:return "nav-settings"
+    if selector=="#team-member-profiles > summary":return "team-member-profiles-summary"
+    if selector in TEXTS:
+        require(re.fullmatch(r"#[a-z0-9-]+",selector) is not None,"webdriver-control-not-allowed")
+        return selector[1:]
+    for family in ("catalog-assign","team-action-read","team-action-send",
+                   "team-action-cancel","team-action-review-accept"):
+        if re.fullmatch("#"+family+r"-[1-9][0-9]{0,15}",selector):
+            return family
+    raise ValueError("webdriver-control-not-allowed")
+
 def selector_allowed(selector):
     if selector in OBSERVE:return True
     if re.fullmatch(r'#(?:team-member-choice|team-profile-choice|catalog-field-memberId) option\[value="[1-9][0-9]{0,15}"\]',selector):return True
@@ -245,10 +261,32 @@ class WebDriver:
                     "webdriver-action-result")
         finally: self._action=None
     def click(self,selector,recheck):
-        item=wait_for(lambda:self.visible(selector,True),"webdriver-click-visible")
-        require(self.property(item,"text") in labels(selector),"webdriver-click-label")
+        control=click_control_code(selector)
+        expected=labels(selector)
+        last="not-observed"
+        def ready():
+            nonlocal last
+            item=self.element(selector)
+            if item is None:
+                last="absent";return None
+            displayed=self.property(item,"displayed")
+            if displayed is not True:
+                last="hidden" if displayed is False else "invalid-display";return None
+            enabled=self.property(item,"enabled")
+            if enabled is not True:
+                last="disabled" if enabled is False else "invalid-enabled";return None
+            last="ready"
+            return item
+        try:
+            # Same deadline and exact allowed observation commands as before.
+            item=wait_for(ready,"webdriver-click-visible")
+        except ValueError as exc:
+            if exc.args!=("webdriver-click-visible",):raise
+            raise ValueError("webdriver-click-visible-"+control+"-"+last) from None
+        require(self.property(item,"text") in expected,"webdriver-click-label-"+control)
         recheck()
-        require(self.visible(selector,True)==item and self.property(item,"text") in labels(selector),"webdriver-control-changed")
+        require(self.visible(selector,True)==item and self.property(item,"text") in expected,
+                "webdriver-control-changed-"+control)
         self.act("click",item)
     def enter(self,selector,value,recheck):
         require(selector in INPUTS and value in INPUTS[selector],"webdriver-input-scope")

@@ -2,7 +2,7 @@
 from email.message import Message
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch,Mock
 import os
 import private_candidate as candidate
 import private_system_install as install
@@ -102,6 +102,43 @@ class Tests(unittest.TestCase):
         self.assertTrue(ui.selector_allowed('#provider-transport option[value="local-loopback-anonymous"]'))
         self.assertFalse(ui.permitted_command("POST","/session/s/element/x/value",{"text":"arbitrary"},
                          native,"s",("keys","x","arbitrary")))
+
+    def test_click_diagnostic_fixed_selector_and_last_state_no_raw_dom(self):
+        def timed_out(probe,code):
+            self.assertIsNone(probe())
+            raise ValueError(code)
+        cases=((ui.TEAM,None,{},"nav-team-absent"),
+               ("#team-setup-refresh","item",{"displayed":False},"team-setup-refresh-hidden"),
+               ("#team-setup-enable","item",{"displayed":True,"enabled":False},"team-setup-enable-disabled"),
+               ("#team-action-send-91234567890","item",{"displayed":"private raw text"},"team-action-send-invalid-display"),
+               ("#team-action-cancel-91234567890","item",{"displayed":True,"enabled":"private raw text"},"team-action-cancel-invalid-enabled"))
+        for selector,item,properties,suffix in cases:
+            client=ui.WebDriver(Path("/usr/bin/pixh"));recheck=Mock()
+            with self.subTest(selector=selector),patch.object(client,"element",return_value=item), \
+                 patch.object(client,"property",side_effect=lambda item,name:properties[name]), \
+                 patch.object(client,"act") as action,patch.object(ui,"wait_for",side_effect=timed_out):
+                with self.assertRaisesRegex(ValueError,"^webdriver-click-visible-"+suffix+"$"):
+                    client.click(selector,recheck)
+                recheck.assert_not_called();action.assert_not_called()
+        for selector in ("body","#team-action-send-1, body","#team-action-send-0"):
+            client=ui.WebDriver(Path("/usr/bin/pixh"))
+            with patch.object(client,"element") as read:
+                with self.assertRaisesRegex(ValueError,"webdriver-control-not-allowed"):
+                    client.click(selector,Mock())
+                read.assert_not_called()
+
+    def test_click_positive_retains_exact_label_and_pre_action_recheck(self):
+        client=ui.WebDriver(Path("/usr/bin/pixh"));recheck=Mock()
+        order=[]
+        expected=ui.labels("#team-setup-refresh")[0]
+        def observed(item,name):
+            self.assertEqual(item,"item")
+            return {"displayed":True,"enabled":True,"text":expected}[name]
+        with patch.object(client,"element",return_value="item"),patch.object(client,"property",side_effect=observed), \
+             patch.object(client,"act",side_effect=lambda *args:order.append(args)):
+            recheck.side_effect=lambda:order.append("recheck")
+            client.click("#team-setup-refresh",recheck)
+            self.assertEqual(order,["recheck",("click","item")])
 
     def test_explicit_loopback_dispatch_and_linux_only_install_hook(self):
         fixture=acceptance_tests.Tests();args=fixture.context();args[1]["inputs"]["linux_loopback"]="true"

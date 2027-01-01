@@ -73,6 +73,29 @@ class WindowsPreflightPolicyTests(unittest.TestCase):
         self.assertIn("does not enable model runtime",p.expected_body(7))
         with self.assertRaises(ValueError):p.expected_body(True)
 
+    def test_reported_driver_version_failure_diagnostic_no_raw_output(self):
+        import contextlib,io
+        version="159.0.4402.78"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            p.verify_reported_version(SimpleNamespace(returncode=0,stdout=b"MSEdgeDriver 159.0.4402.78 (fixture)",stderr=b""),version)
+        self.assertEqual(out.getvalue(),"")
+        cases=(
+            (0,b"Microsoft Edge WebDriver 159.0.4402.78 private-secret",b"", "MICROSOFT_EDGE_WEBDRIVER:EXACT_VERSION"),
+            (0,b"MSEdgeDriver 159.0.4402.77 private-secret",b"", "MSEDGEDRIVER_EXACT:OTHER_VERSION"),
+            (1,b"MSEdgeDriver 159.0.4402.78 private-secret",b"", "RC_NONZERO"),
+            (0,b"",b"MSEdgeDriver 159.0.4402.78 private-secret", "STDERR_BOUNDED:ASCII:MSEDGEDRIVER_EXACT:EXACT_VERSION"),
+            (0,"MSEdgeDriver 159.0.4402.78 private-secret".encode("utf-8-sig"),b"", "UTF8_BOM:MSEDGEDRIVER_EXACT:EXACT_VERSION"),
+            (0,"MSEdgeDriver 159.0.4402.78 private-secret".encode("utf-16"),b"", "UTF16_BOM:MSEDGEDRIVER_EXACT:EXACT_VERSION"),
+            (0,b"private-secret"*1024,b"", "OVERSIZED"),
+            (0,b"private-secret"+bytes([255]),b"", "INVALID"))
+        for rc,stdout,stderr,label in cases:
+            with self.subTest(label=label),contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaisesRegex(ValueError,"win-team-driver-reported-version"):
+                    p.verify_reported_version(SimpleNamespace(returncode=rc,stdout=stdout,stderr=stderr),version)
+                self.assertIn(label,out.getvalue())
+                self.assertNotIn("private-secret",out.getvalue())
+                self.assertNotIn(version,out.getvalue())
+
     def test_signature_probe_separate_bounded_path_and_parsing(self):
         import subprocess
         env={"SYSTEMROOT":"/owned/windows"}
