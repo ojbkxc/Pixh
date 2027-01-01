@@ -117,6 +117,35 @@ try{
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
   }
+  // Pin and unpin an inactive conversation without changing the active draft.
+  {
+    const page = await browser.newPage({viewport:{width:320, height:640}});
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    await prompt.fill("第一条");
+    await prompt.press("Enter");
+    await page.keyboard.press("Control+Shift+o");
+    await prompt.fill("第二条");
+    await prompt.press("Enter");
+    await prompt.fill("待补充");
+    await page.locator("#open-nav").click();
+    const pin = page.getByRole("button", {name:"置顶对话 第一条", exact:true});
+    const titles = () => page.locator(".history-select").allTextContents();
+    await pin.click();
+    assert.ok(await pin.evaluate(el => el === document.activeElement));
+    assert.deepEqual(await titles(), ["第一条", "第二条"]);
+    assert.equal(await prompt.inputValue(), "待补充");
+    assert.equal(await page.locator(".history-select[aria-current]").textContent(), "第二条");
+    await page.reload();
+    await page.locator("#open-nav").click();
+    assert.equal(await pin.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(await titles(), ["第一条", "第二条"]);
+    await pin.press("Enter");
+    assert.deepEqual(await titles(), ["第二条", "第一条"]);
+    assert.ok(await page.locator("#history").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await page.close();
+    console.log("PIXH persistent conversation pins PASS");
+  }
   // Branch a local note on a narrow screen. A rejected write must leave the
   // draft and history intact, and a committed branch must survive a reload.
   {

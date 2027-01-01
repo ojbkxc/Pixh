@@ -10,6 +10,7 @@ import {
   forkConversation,
   deleteConversation,
   filterConversations,
+  toggleConversationPin,
   appendLocalNote,
   addTask,
   setTaskStatus,
@@ -404,14 +405,17 @@ function editHistoryTitle(row, conversation, opener) {
       field.focus();
       return;
     }
-    const index = filterConversations(state.conversations, searchQuery)
-      .findIndex(c => c.id === conversation.id);
-    ($("history").querySelectorAll(".history-select")[index] ?? $("history-search")).focus();
+    focusHistoryRow(conversation.id, ".history-select");
   };
   form.append(field, save, cancel);
   row.replaceChildren(form);
   field.focus();
   field.select();
+}
+
+function focusHistoryRow(id, selector) {
+  const row = [...$("history").children].find(li => li.dataset.conversation === id);
+  (row?.querySelector(selector) ?? $("history-search")).focus();
 }
 
 function render() {
@@ -431,6 +435,7 @@ function render() {
         ? c.title + "（同名对话 " + ordinal + "/" + titleCounts.get(c.title) + "）"
         : c.title;
       const li = el("li", undefined, "history-row");
+      li.dataset.conversation = c.id;
       if (c.id === state.active) li.dataset.active = "true";
 
       const openBtn = el("button", c.title, "history-select");
@@ -439,6 +444,15 @@ function render() {
       if (c.id === state.active) openBtn.setAttribute("aria-current", "true");
       openBtn.onclick = () => {
         if (switchConversation(selectConversation(state, c.id))) show("chat");
+      };
+
+      const pin = el("button", c.pinned ? "★" : "☆", "history-action history-pin");
+      pin.type = "button";
+      pin.title = c.pinned ? "取消置顶" : "置顶";
+      pin.setAttribute("aria-label", "置顶对话 " + accessibleTitle);
+      pin.setAttribute("aria-pressed", String(!!c.pinned));
+      pin.onclick = () => {
+        if (commit(toggleConversationPin(state, c.id))) focusHistoryRow(c.id, ".history-pin");
       };
 
       const rename = el("button", "✎", "history-action history-rename");
@@ -461,7 +475,7 @@ function render() {
         (next ?? $("history-search")).focus();
       };
 
-      li.append(openBtn, rename, delBtn);
+      li.append(openBtn, pin, rename, delBtn);
       history.append(li);
     }
   }

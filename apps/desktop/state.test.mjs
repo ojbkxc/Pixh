@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,deleteConversation,filterConversations,appendLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
+import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,deleteConversation,toggleConversationPin,filterConversations,appendLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
 let seq=0;const id=()=>String(++seq);
 test("conversation history contains only actual local notes; never synthetic assistant replies",()=>{let s=appendLocalNote(createWorkspace(),"  real input  ",id,()=> "2026-12-31T00:00:00Z");const first=s.active;assert.equal(s.conversations[0].title,"real input");assert.equal(s.conversations[0].messages[0].kind,"local-note");s=addConversation(s,id);s=selectConversation(s,first);assert.equal(s.conversations.find(c=>c.id===first).messages[0].text,"real input");assert.doesNotThrow(()=>validateWorkspace(s));assert.throws(()=>selectConversation(s,"invalid"));assert.throws(()=>appendLocalNote(s," ",id));});
 test("team tasks support manual status, no agent execution",()=>{let s=addTask(createWorkspace(),"Audit","Sam",id);s=setTaskStatus(s,s.tasks[0].id,"doing");assert.equal(s.tasks[0].status,"doing");assert.throws(()=>setTaskStatus(s,s.tasks[0].id,"executed"));assert.throws(()=>setTaskStatus(s,"unknown","done"));});
@@ -45,4 +45,21 @@ test("a custom title survives the first note and invalid renames leave history u
     assert.throws(() => renameConversation(saved, saved.active, title));
   }
   assert.equal(saved.conversations[0].title, "迁移清单");
+});
+
+test("pins sort filtered history without reordering records or switching the active draft", () => {
+  let s = createWorkspace();
+  for (const title of ["First", "Middle", "Last"]) s = appendLocalNote(addConversation(s, id), title, id);
+  const order = (s, query) => filterConversations(s.conversations, query).map(c => c.title);
+  const oldest = s.conversations.at(-1).id;
+  const pinned = toggleConversationPin(s, oldest);
+  assert.equal(pinned.active, s.active);
+  assert.deepEqual(order(pinned), ["First", "Last", "Middle"]);
+  assert.deepEqual(order(pinned, "st"), ["First", "Last"]);
+  assert.deepEqual(order(s), ["Last", "Middle", "First"]);
+  assert.deepEqual(order(toggleConversationPin(pinned, oldest)), order(s));
+  assert.throws(() => toggleConversationPin(s, "missing"));
+  const broken = structuredClone(pinned);
+  broken.conversations[0].pinned = "false";
+  assert.throws(() => validateWorkspace(broken));
 });
