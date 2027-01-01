@@ -131,17 +131,30 @@ def dpkg_status():
     require(len(values)==3,"deb-install-status")
     return tuple(values)
 
-def installed_proof(native, resource_root, platform, work, identity, expected, plan):
+def require_product_proof(proof, product_runtime):
+    # Product intent is passed only by the verified same-job product build
+    # caller. Optional receipt fields never independently authorize a product
+    # launch, and partial/false markers cannot masquerade as legacy proof.
+    fields=("productStartupNoMigration","productStartupNoProviderMetadata")
+    require(type(product_runtime) is bool and
+            (all(proof.get(key) is True for key in fields) if product_runtime
+             else all(key not in proof for key in fields)), "system-install-product-proof")
+
+
+def installed_proof(native, resource_root, platform, work, identity, expected, plan, *, product_runtime=False):
+    require(type(product_runtime) is bool,"system-install-product-proof")
     ordinary(native,stat.S_ISREG)
     require(file_digest(native)==expected,"installed-native-byte-mismatch")
     assert_arch(native,platform)
     notices=verify_notice_readback(resource_root,plan,POLICY[platform][0].lower())
-    proof=verify_normal_launch(native,platform,work,identity,expected,installed=True)
+    proof=verify_normal_launch(native,platform,work,identity,expected,installed=True,
+                               product_runtime=product_runtime)
     require(proof.get("normalExitVerified") is True and proof.get("profileRemoved") is True,
             "installed-normal-launch-incomplete")
+    require_product_proof(proof,product_runtime)
     return notices,proof
 
-def install_deb(candidate, platform, work, identity, expected, plan):
+def install_deb(candidate, platform, work, identity, expected, plan, *, product_runtime=False):
     for field,value in (("Package","pixh"),("Architecture","amd64"),("Version",identity["version"])):
         require(command("dpkg-deb","-f",str(candidate),field).decode().strip()==value,
                 "deb-install-metadata")
@@ -162,7 +175,8 @@ def install_deb(candidate, platform, work, identity, expected, plan):
         # No apt-get/fix-broken or installing dependencies; refuse a non-ready image.
         subprocess.run(["sudo","-n","dpkg","--install",str(candidate)],check=True,timeout=180)
         require(dpkg_status()==("install ok installed",version,"amd64"),"deb-install-dpkg-state")
-        result=installed_proof(Path("/usr/bin/pixh"),Path("/usr/lib/Pixh"),platform,work,identity,expected,plan)
+        result=installed_proof(Path("/usr/bin/pixh"),Path("/usr/lib/Pixh"),platform,work,identity,expected,plan,
+                               product_runtime=product_runtime)
     finally:
         status=dpkg_status()
         if status is not None:
@@ -223,7 +237,7 @@ def windows_installed_view(destination,key,views,version):
     require(present,"windows-install-registry-missing")
     return present
 
-def install_windows(candidate, platform, work, identity, expected, plan):
+def install_windows(candidate, platform, work, identity, expected, plan, *, product_runtime=False):
     import winreg
     destination,key,manufacturer,views=windows_prep()
     # Pinned Tauri NSIS default currentUser; do not override location, use
@@ -238,7 +252,8 @@ def install_windows(candidate, platform, work, identity, expected, plan):
     windows_installed_view(destination,key,views,identity["version"])
     # Only uninstall the exact fresh installation we have positively identified.
     try:
-        result=installed_proof(native,destination,platform,work,identity,expected,plan)
+        result=installed_proof(native,destination,platform,work,identity,expected,plan,
+                               product_runtime=product_runtime)
     finally:
         windows_installed_view(destination,key,views,identity["version"])
         ordinary(uninstaller,stat.S_ISREG)
@@ -262,7 +277,7 @@ def install_windows(candidate, platform, work, identity, expected, plan):
             require(previous is None or previous==str(destination),"windows-uninstall-unexpected-registry")
     return result
 
-def install_mac(extracted_native,platform,work,identity,expected,plan):
+def install_mac(extracted_native,platform,work,identity,expected,plan, *, product_runtime=False):
     source=extracted_native.parent.parent.parent
     require(source.name=="Pixh.app" and source.parent==work and
             extracted_native==source/"Contents/MacOS/pixh","mac-install-extracted-app")
@@ -283,7 +298,8 @@ def install_mac(extracted_native,platform,work,identity,expected,plan):
                 info.get("CFBundleShortVersionString")==identity["version"] and
                 info.get("CFBundleExecutable")=="pixh","mac-install-metadata")
         result=installed_proof(destination/"Contents/MacOS/pixh",destination/"Contents/Resources",
-                               platform,work/"system-install-launch",identity,expected,plan)
+                               platform,work/"system-install-launch",identity,expected,plan,
+                               product_runtime=product_runtime)
     finally:
         current=ordinary(destination,stat.S_ISDIR)
         require((meta.st_dev,meta.st_ino)==(current.st_dev,current.st_ino),"mac-install-unowned-cleanup")
@@ -292,34 +308,37 @@ def install_mac(extracted_native,platform,work,identity,expected,plan):
         if made: applications.rmdir()
     return result
 
-def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof):
+def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
+                          *, product_runtime=False):
     candidate,work=Path(candidate),Path(work)
     guard(candidate,record,identity,platform,work,os.environ)
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
-                                         extracted_native,private_normal_proof)
+                                         extracted_native,private_normal_proof,product_runtime=product_runtime)
 
 
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
-                                  extracted_native,private_normal_proof):
+                                  extracted_native,private_normal_proof, *, product_runtime=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
                 ("normalBinaryExecution","normalWindowObserved","normalExitVerified","profileReopenVerified","profileRemoved")),
             "system-install-private-launch-required")
+    require_product_proof(private_normal_proof,product_runtime)
     # Distinct normal-launch scratch; the prior extracted proof already used
     # work/home and other private XDG folders.
     launch_work=work/"system-install-launch"
     launch_work.mkdir(mode=0o700)
     if platform=="linux-x64":
-        result=install_deb(candidate,platform,launch_work,identity,expected,plan)
+        result=install_deb(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime)
     elif platform=="windows-x64":
-        result=install_windows(candidate,platform,launch_work,identity,expected,plan)
+        result=install_windows(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime)
     else:
         # mac copy source must be the exact inspected private DMG app.
         require(extracted_native.parent.parent.parent.parent==work,"mac-install-source-root")
-        result=install_mac(extracted_native,platform,work,identity,expected,plan)
+        result=install_mac(extracted_native,platform,work,identity,expected,plan,product_runtime=product_runtime)
     require(file_digest(candidate)==(record["bytes"],record["sha256"]),"install-candidate-changed")
     notices,launch=result
+    require_product_proof(launch,product_runtime)
     return {"status":"disposable-runner-system-install-and-remove-verified",
             "scope":"user-app-copy" if platform.startswith("macos-") else "native-package-install",
             "sourceCommit":record["sourceCommit"],"target":platform,"assetSha256":record["sha256"],

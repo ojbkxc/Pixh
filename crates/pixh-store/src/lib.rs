@@ -1481,12 +1481,12 @@ mod team;
 pub use pixh_team as team_domain;
 pub use team::{TeamAction, TeamCommit};
 mod service;
-#[cfg(feature = "provider-profile-metadata")]
-pub use service::ModelRuntimeSetupState;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
     SnapshotRun, SnapshotWorkspace,
 };
+#[cfg(feature = "provider-profile-metadata")]
+pub use service::{ModelRuntimeSetupState, PriorModelRecoveryCandidate};
 pub type HostError = StoreError;
 
 #[cfg(test)]
@@ -2906,6 +2906,252 @@ mod tests {
             );
             actor.shutdown().unwrap();
         }
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    #[test]
+    fn prior_model_recovery_after_actual_process_exit_exact_old_binding() {
+        let scratch = Scratch::new();
+        let mut s = CatalogStore::open_mode(scratch.profile(), true).unwrap();
+        create(&mut s, 1, "Desk");
+        let scope = transcript_scope(1, 1);
+        let user = s
+            .execute(
+                None,
+                1,
+                |_| {
+                    Ok(Record::Transcript(
+                        transcript::TranscriptWrite::new(scope, None, "fixed model question")
+                            .unwrap(),
+                    ))
+                },
+                true,
+            )
+            .unwrap()
+            .request_id;
+        drop(s);
+        // Real child exits immediately after durable model admission. Even
+        // this fixture cannot authorize a NotAttempted claim on restart.
+        crash(&scratch, "model-admit-after", 79);
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert!(matches!(
+            actor.prior_model_recovery_candidates(scope, 3),
+            Err(StoreError::InvalidInput)
+        )); // unselected scope
+        let revision = actor.select_workspace(3, Some(wid(1))).unwrap();
+        assert_eq!(revision, 4);
+        let candidates = actor
+            .prior_model_recovery_candidates(scope, revision)
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.user_message, user);
+        assert_eq!(candidate.revision, revision);
+        assert_eq!(candidate.profile_id, 17);
+        assert_eq!(candidate.profile_revision, 3);
+        let key = candidate.key;
+        let known = actor
+            .read_model_for_user(scope, user, revision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(known.run.phase, RunPhase::DispatchUncertain);
+        assert!(matches!(
+            actor.enable_model_runtime(revision),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(matches!(
+            actor.record_model_end(
+                revision,
+                key,
+                known.run.fence.unwrap(),
+                user,
+                &known.binding.selection,
+                ModelEndReason::NotAttempted
+            ),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        // The original user is no longer the tail; recover the captured
+        // binding, not a guessed most-recent message.
+        let later = actor
+            .append_user_message_body_local(revision, scope, "later local note")
+            .unwrap();
+        assert!(matches!(
+            actor.reconcile_prior_model(scope, revision, key.run, user),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            actor.prior_model_recovery_candidates(transcript_scope(1, 2), later.revision),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+        assert!(matches!(
+            actor.reconcile_prior_model(scope, later.revision, key.run, later.request_id),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(matches!(
+            actor.reconcile_prior_model(
+                scope,
+                later.revision,
+                RunId::new(key.run.get() + 1).unwrap(),
+                user
+            ),
+            Err(StoreError::InvalidInput)
+        ));
+        let candidates = actor
+            .prior_model_recovery_candidates(scope, later.revision)
+            .unwrap();
+        assert_eq!(candidates[0].user_message, user);
+        assert_eq!(candidates[0].revision, later.revision);
+        let before = actor
+            .read_transcript(transcript_read(scope, later.revision, 0, 10))
+            .unwrap();
+        let closed = actor
+            .reconcile_prior_model(scope, later.revision, key.run, user)
+            .unwrap();
+        assert_eq!(closed.disposition, Disposition::Committed);
+        assert_eq!(closed.intent, None);
+        assert_eq!(closed.revision, later.revision + 1);
+        let read = actor
+            .read_model_for_user(scope, user, closed.revision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.binding, known.binding);
+        assert_eq!(read.run.phase, RunPhase::Closed);
+        assert_eq!(read.run.closed_by, Some(pixh_core::ClosedBy::ConfirmedExit));
+        assert!(read.run.result_id.is_none());
+        assert_eq!(read.termination, Some(ModelEndReason::RemoteOutcomeUnknown));
+        assert_eq!(
+            actor
+                .read_transcript(transcript_read(scope, closed.revision, 0, 10))
+                .unwrap()
+                .entries,
+            before.entries
+        );
+        assert!(
+            actor
+                .prior_model_recovery_candidates(scope, closed.revision)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            actor.reconcile_prior_model(scope, closed.revision, key.run, user),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let readback = actor
+            .read_model_for_user(scope, user, closed.revision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(readback, read);
+        assert!(
+            actor
+                .prior_model_recovery_candidates(scope, closed.revision)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            actor
+                .enable_model_runtime(closed.revision)
+                .unwrap()
+                .runtime_enabled
+        );
+        assert!(matches!(
+            actor.prior_model_recovery_candidates(scope, closed.revision),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        // The prior profile identity isn't reallocated after recovery.
+        let metadata = ApprovedProviderMetadata::confirmed_by_host(
+            "https://example.org/v1/chat/completions",
+            "fixture-model",
+            ProfileMode::Anonymous,
+        )
+        .unwrap();
+        let configured = actor.create_provider_profile(0, metadata).unwrap();
+        assert!(configured.version.id > known.binding.selection.profile_id);
+        actor.shutdown().unwrap();
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    #[test]
+    fn prior_recovery_refused_for_current_session_and_same_user_never_replayed() {
+        let scratch = Scratch::new();
+        let actor =
+            CatalogActor::open_with_body_storage(scratch.profile(), runtime_caps()).unwrap();
+        let scope = transcript_scope(1, 1);
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let rev = actor.select_workspace(1, Some(wid(1))).unwrap();
+        let user = actor
+            .append_user_message_body_local(rev, scope, "synthetic question")
+            .unwrap();
+        let selection = model_selection(
+            actor
+                .read_model_context(scope, user.request_id, user.revision)
+                .unwrap(),
+        );
+        let admitted = actor
+            .admit_model_run(user.revision, scope, user.request_id, selection.clone())
+            .unwrap();
+        let Some(Intent::Launch { key, .. }) = admitted.intent else {
+            panic!("missing admission")
+        };
+        assert!(matches!(
+            actor.prior_model_recovery_candidates(scope, admitted.revision),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        assert!(matches!(
+            actor.reconcile_prior_model(scope, admitted.revision, key.run, user.request_id),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        actor.shutdown().unwrap();
+        // New ordinary lease, not a current-session worker.
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(
+            actor
+                .prior_model_recovery_candidates(scope, admitted.revision)
+                .unwrap()[0]
+                .key,
+            key
+        );
+        let closed = actor
+            .reconcile_prior_model(scope, admitted.revision, key.run, user.request_id)
+            .unwrap();
+        assert!(
+            actor
+                .enable_model_runtime(closed.revision)
+                .unwrap()
+                .runtime_enabled
+        );
+        let selection = model_selection(
+            actor
+                .read_model_context(scope, user.request_id, closed.revision)
+                .unwrap(),
+        );
+        assert!(matches!(
+            actor.admit_model_run(closed.revision, scope, user.request_id, selection),
+            Err(StoreError::RequestConflict)
+        ));
+        let next = actor
+            .append_user_message_body_local(closed.revision, scope, "new deliberate question")
+            .unwrap();
+        let next_selection = model_selection(
+            actor
+                .read_model_context(scope, next.request_id, next.revision)
+                .unwrap(),
+        );
+        let next_admission = actor
+            .admit_model_run(next.revision, scope, next.request_id, next_selection)
+            .unwrap();
+        assert!(matches!(next_admission.intent, Some(Intent::Launch { .. })));
+        // After enable the recovery path remains unavailable even when a
+        // new admission is unresolved in this current session.
+        assert!(matches!(
+            actor.prior_model_recovery_candidates(scope, next_admission.revision),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        actor.shutdown().unwrap();
     }
 
     #[test]

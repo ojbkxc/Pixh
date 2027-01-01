@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,transcriptScope,transcriptText,transcriptTextBytes} from "./bridge.mjs";
+import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes} from "./bridge.mjs";
 
 const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2};
 const snapshot={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Desk"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true}};
@@ -281,4 +281,105 @@ test("actual runtime enable denial preserves pre-state, remains an explicit choi
     assert.equal(attempts,1);assert.equal(scope.bridgeUncertain,false);assert.equal(scope.providers.runtimeEnabled,false);
     assert.equal(nodes.get("provider-enable").disabled,false);assert.match(nodes.get("provider-status").textContent,/未批准启用/);
   }
+});
+
+const recoveryCandidate={runId:"1",userMessageId:"3",profileId:"10",profileRevision:3,cancelRequested:false};
+const recoverableRun={id:"1",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"};
+const recoverySnap=(revision=5,closed=false,other=false)=>({...stopped(revision),capabilities:{...stopped(revision).capabilities,modelRecovery:true},
+  runs:[{...recoverableRun,phase:closed?"closed":"dispatch-uncertain"},...(other?[{...recoverableRun,id:"2",workspaceId:"2",workspaceEpoch:"8",phase:"queued"}]:[])],
+  workspaces:[...snapshot.workspaces,...(other?[{id:"2",workspaceEpoch:"8",title:"Other"}]:[])]});
+const recoveryList=(revision=5,closed=false)=>({workspaceId:"1",workspaceEpoch:"7",revision,candidates:closed?[]:[recoveryCandidate]});
+test("prior recovery bridge admits only exact selected prior run and no new command for legacy or live runtime",async()=>{
+  const s=recoverySnap(),known=recoveryList(),calls=[];
+  let reply=known;
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.deepEqual(await b.priorModelRecoveryCandidates(s),known);
+  assert.deepEqual(calls,[["prior_model_recovery_candidates",{workspaceId:"1",workspaceEpoch:"7",expectedRevision:5}]]);
+  for(const bad of [{...known,revision:4},{...known,workspaceEpoch:"8"},{...known,candidates:[recoveryCandidate,recoveryCandidate]},
+    {...known,candidates:[{...recoveryCandidate,cancelRequested:true}]},{...known,candidates:[{...recoveryCandidate,runId:"2"}]},
+    {...known,candidates:[{...recoveryCandidate,credential:"never"}]}])assert.throws(()=>validatePriorModelRecovery(bad,s));
+  await assert.rejects(b.priorModelRecoveryCandidates(stopped(5)));await assert.rejects(b.priorModelRecoveryCandidates({...s,capabilities:{...s.capabilities,runtime:true}}));
+  await assert.rejects(b.closePriorModelRun(s,known,"1","4"));assert.equal(calls.length,1);
+  reply={status:"denied",revision:5};
+  assert.deepEqual(await b.closePriorModelRun(s,known,"1","3"),reply);
+  assert.deepEqual(calls[1],["close_prior_model_run",{workspaceId:"1",workspaceEpoch:"7",expectedRevision:5,runId:"1",userMessageId:"3"}]);
+  reply={status:"closed",revision:6,workspaceId:"1",workspaceEpoch:"7",runId:"1",userMessageId:"3",termination:"remote-outcome-unknown"};
+  assert.deepEqual(await b.closePriorModelRun(s,known,"1","3"),reply);
+  reply={...reply,termination:"not-attempted"};await assert.rejects(b.closePriorModelRun(s,known,"1","3"));
+});
+function recoveryWorkbench(scenario,other=false){
+  let revision=5,closed=false,attempts=0;const nodes=fakeNodes(),calls=[],rows=[user,{id:"5",revision:5,role:"user",replyTo:null,text:"Later local note"}];
+  const metadata={...disabled,transcriptBody:true};
+  const bridge=createBridge({invoke:async(command,payload)=>{
+    calls.push([command,payload]);
+    if(command==="get_snapshot")return recoverySnap(revision,closed,other);
+    if(command==="get_provider_profiles")return metadata;
+    if(command==="prior_model_recovery_candidates"){assert.equal(payload.expectedRevision,revision);return recoveryList(revision,closed)}
+    if(command==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision,entries:rows.filter(r=>r.revision>payload.afterRevision),nextAfterRevision:null};
+    if(command==="read_model_run_status"){
+      assert.equal(payload.expectedRevision,revision);assert.equal(payload.userMessageId,"3");
+      return {...status,revision,cancelRequested:scenario==="wrong-cancel"&&closed,phase:closed?"closed":"dispatch-uncertain",termination:closed?"remote-outcome-unknown":null};
+    }
+    if(command==="close_prior_model_run"){
+      attempts++;assert.equal(payload.runId,"1");assert.equal(payload.userMessageId,"3");assert.equal(payload.expectedRevision,revision);
+      if(scenario==="denied")return {status:"denied",revision};
+      if(scenario==="unknown")throw Error("lost before commit");
+      closed=true;revision++;
+      if(scenario==="lost-closed")throw Error("lost after commit");
+      return {status:"closed",revision,workspaceId:"1",workspaceEpoch:"7",runId:"1",userMessageId:"3",termination:"remote-outcome-unknown"};
+    }
+    throw Error("unexpected command "+command);
+  }});
+  const scope={snapshot:recoverySnap(revision,false,other),providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,view:"native-chat",
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},activeModelProfile,transcriptScope,transcriptText,transcriptTextBytes,
+    document:{activeElement:null,body:{}},setTimeout:()=>1,clearTimeout(){},notify(){},
+    async readProviders(s){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createTranscriptView(){","/** Separate durable catalog UI.")+"\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
+  const flatten=n=>[n,...n.children.flatMap(flatten)];
+  const contents=()=>flatten(nodes.get("model-recovery"));
+  return {scope,calls,nodes,contents,attempts:()=>attempts,refresh:()=>nodes.get("transcript-refresh").onclick(),
+    close:()=>contents().find(n=>n.id==="model-recover-1")};
+}
+test("actual recovery uses earlier durable prior candidate instead of transcript tail; closure readback never resends",async()=>{
+  for(const scenario of ["closed","lost-closed"]){
+    const w=recoveryWorkbench(scenario,true);await w.refresh();
+    assert.ok(w.calls.findIndex(([c])=>c==="prior_model_recovery_candidates")<w.calls.findIndex(([c])=>c==="read_transcript"));
+    assert.ok(w.contents().some(n=>n.textContent.includes("消息 #3")));
+    assert.ok(w.contents().some(n=>n.textContent.includes("其他工作区")));
+    assert.equal(w.nodes.get("model-open-workspaces").hidden,false);
+    assert.equal(w.nodes.get("model-cancel").hidden,true);assert.equal(w.nodes.get("transcript-input").disabled,true);
+    await w.close().onclick();assert.equal(w.attempts(),1);
+    assert.ok(w.contents().some(n=>n.textContent.includes("已结束本地任务")));
+    assert.equal(w.close(),undefined);assert.equal(w.scope.bridgeUncertain,false);
+    assert.equal(w.nodes.get("transcript-entries").children.length,2);
+    assert.equal(w.calls.some(([c])=>["send_model_message","append_user_message","enable_model_runtime","activate_provider_profile"].includes(c)),false);
+  }
+});
+test("prior closure denial preserves action; unknown unconfirmed acknowledgement remains read-only",async()=>{
+  for(const scenario of ["denied","unknown","wrong-cancel"]){
+    const w=recoveryWorkbench(scenario);await w.refresh();await w.close().onclick();assert.equal(w.attempts(),1);
+    if(scenario==="denied"){
+      assert.ok(w.contents().some(n=>n.textContent.includes("未确认结束")));assert.equal(w.close().disabled,false);
+      assert.equal(w.scope.bridgeUncertain,false);
+    }else{
+      assert.equal(w.scope.bridgeUncertain,true);await w.refresh();
+      assert.ok(w.contents().some(n=>n.textContent.includes("结果尚待核验")));
+      assert.equal(w.close(),undefined);assert.equal(w.nodes.get("transcript-input").disabled,true);
+    }
+    assert.equal(w.attempts(),1);
+  }
+});
+
+test("global nonclosed task prevents runtime enable despite selected recovery list being empty",async()=>{
+  const nodes=fakeNodes(),s=recoverySnap(6,true,true),metadata={...disabled,transcriptBody:true};let attempts=0;
+  const bridge=createBridge({invoke:async(c)=>{if(c==="get_snapshot")return s;if(c==="get_provider_profiles")return metadata;if(c==="enable_model_runtime")attempts++;throw Error("unexpected command")}});
+  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
+    async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
+  assert.equal(nodes.get("provider-enable").disabled,true);
+  assert.match(nodes.get("provider-status").textContent,/仍有未结束/);
+  await nodes.get("provider-enable").onclick();assert.equal(attempts,0);
 });

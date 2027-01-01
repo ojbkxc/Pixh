@@ -20,12 +20,14 @@ use pixh_runtime::{
     worker::WorkerError,
 };
 use pixh_store::{
-    ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason, ProfileMode, ProfileState,
-    ProviderVersion, RequestId, StoreError, TranscriptScope,
+    ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
+    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderVersion, RequestId, StoreError,
+    TranscriptScope,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -48,6 +50,10 @@ struct Session {
     // An unconfirmed admission/configuration must not be replaced/replayed
     // by a subsequent renderer operation in this session.
     uncertain: bool,
+    // A failed recovery receipt can still represent a committed closure.
+    // Keep the exact old identity until read-only proof of that closure,
+    // never resend the native action to resolve an unknown result.
+    recovery_unknown: Option<PriorModelRecoveryCandidate>,
 }
 pub(crate) struct ModelHost {
     actor: RwLock<Option<Arc<CatalogActor>>>,
@@ -167,7 +173,10 @@ impl ModelHost {
     }
     fn enable(&self, window: &WebviewWindow, expected: u64) -> Result<Value, &'static str> {
         safe_revision(expected)?;
-        let _session = self.lock()?;
+        let session = self.lock()?;
+        if session.uncertain || session.recovery_unknown.is_some() || session.worker.is_some() {
+            return Err(REFUSED);
+        }
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
         let before = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
@@ -524,6 +533,126 @@ impl ModelHost {
             "userMessageId":user.get().to_string(), "revision":admitted.revision}),
         )
     }
+    fn recovery_candidates(&self, payload: RecoveryScopePayload) -> Result<Value, &'static str> {
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let (workspace, epoch) = scope(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+        )?;
+        let scope = TranscriptScope { workspace, epoch };
+        let candidates =
+            checked_recovery_candidates(actor, &session, scope, payload.expected_revision)?;
+        // A lost closure receipt can be reconciled only by exact durable
+        // readback. This read path never submits or retries a mutation.
+        if let Some(prior) = session.recovery_unknown.as_ref()
+            && prior.key.workspace == workspace
+            && prior.key.epoch == epoch
+            && prior.revision < payload.expected_revision
+            && prior_closed(actor, prior, payload.expected_revision, &candidates)
+        {
+            session.recovery_unknown = None;
+        }
+        let rows: Vec<Value> = candidates
+            .iter()
+            .map(|candidate| {
+                json!({
+                    "runId":candidate.key.run.get().to_string(),
+                    "userMessageId":candidate.user_message.get().to_string(),
+                    "profileId":candidate.profile_id.to_string(),
+                    "profileRevision":candidate.profile_revision,
+                    "cancelRequested":candidate.cancel_requested
+                })
+            })
+            .collect();
+        Ok(
+            json!({"workspaceId":payload.workspace_id,"workspaceEpoch":payload.workspace_epoch,
+            "revision":payload.expected_revision,"candidates":rows}),
+        )
+    }
+
+    fn close_prior(
+        &self,
+        window: &WebviewWindow,
+        payload: RecoveryClosePayload,
+    ) -> Result<Value, &'static str> {
+        let mut session = self.lock()?;
+        if session.uncertain || session.recovery_unknown.is_some() {
+            return Err(REFUSED);
+        }
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let (workspace, epoch) = scope(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+        )?;
+        let scope = TranscriptScope { workspace, epoch };
+        safe_revision(payload.expected_revision.checked_add(1).ok_or(REFUSED)?)?;
+        let run = id(&payload.run_id).and_then(RunId::new).ok_or(REFUSED)?;
+        let user = request_id(&payload.user_message_id)?;
+        let before =
+            checked_recovery_candidates(actor, &session, scope, payload.expected_revision)?;
+        let prior = before
+            .into_iter()
+            .find(|candidate| candidate.key.run == run && candidate.user_message == user)
+            .ok_or(REFUSED)?;
+        // Native dialog contents derive only from the exact durable cohort,
+        // not from a renderer-supplied approval or remote result assertion.
+        let text = ConsentText::recovery(
+            prior.key.workspace.get(),
+            prior.key.epoch.get(),
+            prior.key.run.get(),
+            prior.user_message.get(),
+            prior.revision,
+        );
+        if !self.decision(window, text)? {
+            return Ok(json!({"status":"denied","revision":prior.revision}));
+        }
+        // The session/actor ownership is pinned across the real native
+        // dialog, but ordinary workspace actions may have changed revision.
+        // Re-read exact scope and identity after affirmative; actor CAS is
+        // still mandatory even after this check.
+        let current = checked_recovery_candidates(actor, &session, scope, prior.revision)?;
+        if !current.contains(&prior) {
+            return Err(REFUSED);
+        }
+        let receipt = match actor.reconcile_prior_model(scope, prior.revision, run, user) {
+            Ok(receipt) => receipt,
+            // These actor replies are explicit precondition refusals.
+            // Do not turn a known stale/foreign request into a sticky
+            // unknown closure; all other failure classes remain uncertain.
+            Err(
+                StoreError::RevisionConflict
+                | StoreError::CapabilitiesDisabled
+                | StoreError::InvalidInput
+                | StoreError::RequestConflict
+                | StoreError::WorkspaceNotFound,
+            ) => return Err(REFUSED),
+            Err(_) => {
+                session.recovery_unknown = Some(prior);
+                return Err(UNKNOWN);
+            }
+        };
+        let verified = receipt.disposition == Disposition::Committed
+            && receipt.intent.is_none()
+            && prior.revision.checked_add(1) == Some(receipt.revision)
+            && receipt.revision <= MAX_REVISION
+            && checked_recovery_candidates(actor, &session, scope, receipt.revision)
+                .is_ok_and(|candidates| prior_closed(actor, &prior, receipt.revision, &candidates));
+        if !verified {
+            session.recovery_unknown = Some(prior);
+            return Err(UNKNOWN);
+        }
+        Ok(
+            json!({"status":"closed","revision":receipt.revision,"workspaceId":payload.workspace_id,
+            "workspaceEpoch":payload.workspace_epoch,"runId":payload.run_id,"userMessageId":payload.user_message_id,
+            "termination":"remote-outcome-unknown"}),
+        )
+    }
+
     fn status(&self, payload: StatusPayload) -> Result<Value, &'static str> {
         if self.closing.load(Ordering::Acquire) {
             return Err(UNAVAILABLE);
@@ -612,6 +741,80 @@ impl ModelHost {
         }
         Ok(json!({"status":"requested","revision":receipt.revision}))
     }
+}
+/// Only the still-disabled ordinary lease may recover its captured prior
+/// admissions. An empty selected list is not evidence that other workspaces
+/// or ordinary queued jobs are clear; runtime enable retains the global gate.
+fn checked_recovery_candidates(
+    actor: &CatalogActor,
+    session: &Session,
+    scope: TranscriptScope,
+    expected: u64,
+) -> Result<Vec<PriorModelRecoveryCandidate>, &'static str> {
+    safe_revision(expected)?;
+    if session.worker.is_some() {
+        return Err(REFUSED);
+    }
+    let state = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
+    if state.runtime_enabled || !state.body_storage || state.revision != expected {
+        return Err(REFUSED);
+    }
+    let candidates = actor
+        .prior_model_recovery_candidates(scope, expected)
+        .map_err(|_| REFUSED)?;
+    if candidates.len() > 10000 {
+        return Err(UNKNOWN);
+    }
+    let mut runs = BTreeSet::new();
+    let mut users = BTreeSet::new();
+    for prior in &candidates {
+        if prior.key.workspace != scope.workspace
+            || prior.key.epoch != scope.epoch
+            || prior.revision != expected
+            || prior.profile_id == 0
+            || prior.profile_revision == 0
+            || prior.profile_revision > MAX_REVISION
+            || !runs.insert(prior.key.run)
+            || !users.insert(prior.user_message.get())
+        {
+            return Err(UNKNOWN);
+        }
+    }
+    Ok(candidates)
+}
+fn prior_closed(
+    actor: &CatalogActor,
+    prior: &PriorModelRecoveryCandidate,
+    revision: u64,
+    candidates: &[PriorModelRecoveryCandidate],
+) -> bool {
+    if candidates
+        .iter()
+        .any(|candidate| candidate.key == prior.key || candidate.user_message == prior.user_message)
+    {
+        return false;
+    }
+    let scope = TranscriptScope {
+        workspace: prior.key.workspace,
+        epoch: prior.key.epoch,
+    };
+    actor
+        .read_model_for_user(scope, prior.user_message, revision)
+        .is_ok_and(|result| {
+            result.is_some_and(|read| {
+                read.revision == revision
+                    && read.binding.key == prior.key
+                    && read.binding.user_message == prior.user_message
+                    && read.binding.selection.profile_id == prior.profile_id
+                    && read.binding.selection.profile_revision == prior.profile_revision
+                    && read.run.key == prior.key
+                    && read.run.phase == RunPhase::Closed
+                    && read.run.closed_by == Some(pixh_core::ClosedBy::ConfirmedExit)
+                    && read.run.result_id.is_none()
+                    && read.run.cancel_requested == prior.cancel_requested
+                    && read.termination == Some(ModelEndReason::RemoteOutcomeUnknown)
+            })
+        })
 }
 fn safe_revision(value: u64) -> Result<(), &'static str> {
     if value > MAX_REVISION {
@@ -784,6 +987,22 @@ struct SendPayload {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecoveryScopePayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RecoveryClosePayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+    run_id: String,
+    user_message_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StatusPayload {
     workspace_id: String,
     workspace_epoch: String,
@@ -933,6 +1152,42 @@ pub(crate) async fn send_model_message(
         .map_err(|_| UNKNOWN)?
 }
 #[tauri::command]
+pub(crate) async fn prior_model_recovery_candidates(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: RecoveryScopePayload = parse(
+        &request,
+        &["workspaceId", "workspaceEpoch", "expectedRevision"],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.recovery_candidates(payload))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(crate) async fn close_prior_model_run(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: RecoveryClosePayload = parse(
+        &request,
+        &[
+            "workspaceId",
+            "workspaceEpoch",
+            "expectedRevision",
+            "runId",
+            "userMessageId",
+        ],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.close_prior(&window, payload))
+        .await
+        .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
 pub(crate) async fn read_model_run_status(
     window: WebviewWindow,
     host: State<'_, NativeHost>,
@@ -1004,6 +1259,7 @@ mod tests {
         let wire = host.snapshot_wire().unwrap();
         assert_eq!(wire["capabilities"]["runtime"], false);
         assert_eq!(wire["capabilities"]["modelSetup"], true);
+        assert_eq!(wire["capabilities"]["modelRecovery"], true);
         let disabled = host.model.profiles().unwrap();
         assert_eq!(
             disabled,
@@ -1072,6 +1328,144 @@ mod tests {
         host.model.shutdown().unwrap();
     }
     #[test]
+    fn recovery_wire_is_exact_prior_scope_and_readback_never_retries() {
+        use pixh_core::{WorkspaceEpoch, WorkspaceId};
+        use pixh_store::{HostCapabilities, ModelSelection};
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let actor = CatalogActor::open_with_body_storage(
+            HostProfile::open(&app).unwrap(),
+            HostCapabilities {
+                runtime: true,
+                teams: true,
+            },
+        )
+        .unwrap();
+        let workspace = WorkspaceId::new(1).unwrap();
+        let epoch = WorkspaceEpoch::new(1).unwrap();
+        let scope = TranscriptScope { workspace, epoch };
+        actor
+            .create_workspace(0, workspace, epoch, "Synthetic", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(workspace)).unwrap();
+        let user = actor
+            .append_user_message_body_local(2, scope, "synthetic user")
+            .unwrap();
+        let context = actor
+            .read_model_context(scope, user.request_id, user.revision)
+            .unwrap();
+        let admitted = actor
+            .admit_model_run(
+                user.revision,
+                scope,
+                user.request_id,
+                ModelSelection {
+                    profile_id: 17,
+                    profile_revision: 3,
+                    model: "fixture-model".into(),
+                    context_sha256: context.sha256,
+                },
+            )
+            .unwrap();
+        assert!(admitted.intent.is_some());
+        // Only direct synthetic store admission; no provider or actual
+        // dispatch. Closing this test actor and taking a new ordinary lease
+        // witnesses prior-session identity, not a physical crash or native
+        // OS approval. Store's crash fixture covers actual process exit.
+        actor.shutdown().unwrap();
+        let host = NativeHost::open(&app).unwrap();
+        assert!(!host.snapshot().unwrap().capabilities.runtime);
+        host.append_user_message("1", "1", admitted.revision, "later local record")
+            .unwrap();
+        let revision = host.snapshot().unwrap().revision;
+        assert_eq!(revision, admitted.revision + 1);
+        let request = |rev| RecoveryScopePayload {
+            workspace_id: "1".into(),
+            workspace_epoch: "1".into(),
+            expected_revision: rev,
+        };
+        assert!(
+            host.model
+                .recovery_candidates(request(admitted.revision))
+                .is_err()
+        );
+        assert!(
+            host.model
+                .recovery_candidates(RecoveryScopePayload {
+                    workspace_id: "1".into(),
+                    workspace_epoch: "2".into(),
+                    expected_revision: revision
+                })
+                .is_err()
+        );
+        let current = host.model.recovery_candidates(request(revision)).unwrap();
+        let prior = {
+            let state = host.model.lock().unwrap();
+            host.model
+                .with_catalog(|actor| {
+                    checked_recovery_candidates(actor, &state, scope, revision)
+                        .map(|mut candidates| candidates.remove(0))
+                })
+                .unwrap()
+        };
+        assert_eq!(prior.user_message, user.request_id);
+        assert_eq!(
+            current,
+            json!({"workspaceId":"1","workspaceEpoch":"1","revision":revision,
+            "candidates":[{"runId":prior.key.run.get().to_string(),"userMessageId":user.request_id.get().to_string(),"profileId":"17","profileRevision":3,"cancelRequested":false}]})
+        );
+        // Only simulate missing acknowledgement custody, never a second
+        // model or recovery mutation from the read route.
+        host.model.lock().unwrap().recovery_unknown = Some(prior.clone());
+        assert_eq!(
+            host.model.recovery_candidates(request(revision)).unwrap(),
+            current
+        );
+        assert!(host.model.lock().unwrap().recovery_unknown.is_some());
+        assert_eq!(host.snapshot().unwrap().revision, revision);
+        // Test-only direct store closure (not OS dialog automation), then
+        // authoritative read-only native recovery clears only that identity.
+        let closed = host
+            .model
+            .with_catalog(|actor| {
+                actor
+                    .reconcile_prior_model(scope, revision, prior.key.run, prior.user_message)
+                    .map_err(|_| UNKNOWN)
+            })
+            .unwrap();
+        assert!(closed.intent.is_none());
+        assert_eq!(closed.revision, revision + 1);
+        assert_eq!(
+            host.model
+                .recovery_candidates(request(closed.revision))
+                .unwrap(),
+            json!({"workspaceId":"1","workspaceEpoch":"1","revision":closed.revision,"candidates":[]})
+        );
+        assert!(host.model.lock().unwrap().recovery_unknown.is_none());
+        let status = host
+            .model
+            .status(StatusPayload {
+                workspace_id: "1".into(),
+                workspace_epoch: "1".into(),
+                user_message_id: user.request_id.get().to_string(),
+                expected_revision: closed.revision,
+            })
+            .unwrap();
+        assert_eq!(status["phase"], "closed");
+        assert_eq!(status["termination"], "remote-outcome-unknown");
+        assert!(status["resultMessageId"].is_null());
+        assert_eq!(
+            host.read_transcript("1", "1", closed.revision, 0, 10)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        assert!(!host.snapshot().unwrap().capabilities.runtime);
+        host.model.shutdown().unwrap();
+    }
+
+    #[test]
     fn strict_payload_requires_every_key_and_rejects_renderer_approval() {
         let keys = [
             "expectedCatalogRevision",
@@ -1090,6 +1484,19 @@ mod tests {
         excess["approved"] = true.into();
         assert!(parse_value::<CreatePayload>(&excess, &keys).is_err());
         assert!(parse_value::<Empty>(&json!({"approved":true}), &[]).is_err());
+        let recovery_keys = [
+            "workspaceId",
+            "workspaceEpoch",
+            "expectedRevision",
+            "runId",
+            "userMessageId",
+        ];
+        let recovery = json!({"workspaceId":"1","workspaceEpoch":"1","expectedRevision":4,"runId":"1","userMessageId":"3"});
+        assert!(parse_value::<RecoveryClosePayload>(&recovery, &recovery_keys).is_ok());
+        let mut spoof = recovery;
+        spoof["termination"] = "not-attempted".into();
+        assert!(parse_value::<RecoveryClosePayload>(&spoof, &recovery_keys).is_err());
+
         assert!(provider_version("01", 1).is_err());
         assert!(provider_version("1", 0).is_err());
         assert!(provider_version("1", MAX_REVISION + 1).is_err());

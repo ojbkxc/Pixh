@@ -25,6 +25,25 @@ pub struct ModelRuntimeSetupState {
     pub body_storage: bool,
     pub runtime_enabled: bool,
 }
+/// Native readback of a durable model admission left by a prior leased
+/// session. No fence, destination, credentials, transcript text or authority.
+#[cfg(feature = "provider-profile-metadata")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorModelRecoveryCandidate {
+    pub key: RunKey,
+    pub user_message: RequestId,
+    pub profile_id: u64,
+    pub profile_revision: u64,
+    pub cancel_requested: bool,
+    pub revision: u64,
+}
+
+#[cfg(feature = "provider-profile-metadata")]
+struct PriorModelBinding {
+    binding: ModelBinding,
+    fence: pixh_core::DispatchFence,
+}
+
 /// Non-cloneable, non-serializable process-local capability. No predictable
 /// secret, raw token or custom cryptography in this trust boundary.
 pub struct HostAuthority {
@@ -119,6 +138,10 @@ pub struct HostService {
     capabilities: HostCapabilities,
     store: CatalogStore,
     team_enabled: bool,
+    /// Only admissions reconstructed at ordinary startup with runtime off.
+    /// Never capture a run created by this session or repurpose a live worker.
+    #[cfg(feature = "provider-profile-metadata")]
+    prior_model_recovery: Option<BTreeMap<RunKey, PriorModelBinding>>,
 }
 impl fmt::Debug for HostService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -144,6 +167,35 @@ impl HostService {
             OpenMode::Body => CatalogStore::open_mode(profile, true)?,
             OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
         };
+        #[cfg(feature = "provider-profile-metadata")]
+        let prior_model_recovery = if mode == OpenMode::Ordinary && !capabilities.runtime {
+            let mut captured = BTreeMap::new();
+            for desk in store.state.desks.values() {
+                for binding in desk.models.values() {
+                    let run = desk.workspace.get(binding.key)?;
+                    if run.phase == RunPhase::DispatchUncertain {
+                        let fence = run.fence.ok_or(StoreError::CorruptState)?;
+                        if run.result_id.is_some()
+                            || desk.model_ends.contains_key(&binding.key.run)
+                            || captured
+                                .insert(
+                                    binding.key,
+                                    PriorModelBinding {
+                                        binding: binding.clone(),
+                                        fence,
+                                    },
+                                )
+                                .is_some()
+                        {
+                            return Err(StoreError::CorruptState);
+                        }
+                    }
+                }
+            }
+            Some(captured)
+        } else {
+            None
+        };
         let identity = Arc::new(());
         let auth = HostAuthority {
             identity: identity.clone(),
@@ -155,6 +207,8 @@ impl HostService {
                 capabilities,
                 store,
                 team_enabled: mode == OpenMode::Team && capabilities.teams,
+                #[cfg(feature = "provider-profile-metadata")]
+                prior_model_recovery,
             },
             auth,
         ))
@@ -203,6 +257,8 @@ impl HostService {
     ) -> Result<ModelRuntimeSetupState, StoreError> {
         self.verify_authority(auth)?;
         self.store.enable_body_runtime(expected)?;
+        // Never reopen the prior-session reconciliation door after a grant.
+        self.prior_model_recovery = None;
         self.capabilities.runtime = true;
         Ok(ModelRuntimeSetupState {
             revision: self.store.state.revision,
@@ -210,6 +266,144 @@ impl HostService {
             runtime_enabled: true,
         })
     }
+    /// Check only the ordinary startup capture under the original exclusive
+    /// lease. A session that enabled runtime can never use this path.
+    #[cfg(feature = "provider-profile-metadata")]
+    fn recovery_scope(
+        &self,
+        auth: &HostAuthority,
+        scope: TranscriptScope,
+        expected: u64,
+    ) -> Result<&BTreeMap<RunKey, PriorModelBinding>, StoreError> {
+        self.verify_authority(auth)?;
+        if self.capabilities.runtime {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let captured = self
+            .prior_model_recovery
+            .as_ref()
+            .ok_or(StoreError::CapabilitiesDisabled)?;
+        if self.store.state.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        if self.store.state.selected != Some(scope.workspace) {
+            return Err(StoreError::InvalidInput);
+        }
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.workspace.epoch() != scope.epoch {
+            return Err(StoreError::Core(CoreError::ScopeMismatch));
+        }
+        Ok(captured)
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    fn exact_prior_readback(
+        &self,
+        prior: &PriorModelBinding,
+        expected: u64,
+    ) -> Result<ModelReadback, StoreError> {
+        let read = model::readback(&self.store.state, prior.binding.key, expected)?;
+        if read.binding != prior.binding || read.run.fence != Some(prior.fence) {
+            return Err(StoreError::RequestConflict);
+        }
+        if read.run.phase != RunPhase::DispatchUncertain
+            || read.termination.is_some()
+            || read.run.result_id.is_some()
+        {
+            return Err(StoreError::Core(CoreError::InvalidPhase));
+        }
+        Ok(read)
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    fn prior_model_recovery_candidates(
+        &self,
+        auth: &HostAuthority,
+        scope: TranscriptScope,
+        expected: u64,
+    ) -> Result<Vec<PriorModelRecoveryCandidate>, StoreError> {
+        let captured = self.recovery_scope(auth, scope, expected)?;
+        let mut candidates = Vec::new();
+        for (key, prior) in captured {
+            if key.workspace != scope.workspace || key.epoch != scope.epoch {
+                continue;
+            }
+            let read = self.exact_prior_readback(prior, expected)?;
+            candidates.push(PriorModelRecoveryCandidate {
+                key: *key,
+                user_message: read.binding.user_message,
+                profile_id: read.binding.selection.profile_id,
+                profile_revision: read.binding.selection.profile_revision,
+                cancel_requested: read.run.cancel_requested,
+                revision: read.revision,
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Trusted native consent only. Close the local slot of a prior session
+    /// without claiming a remote result, no effect, or starting a request.
+    #[cfg(feature = "provider-profile-metadata")]
+    fn reconcile_prior_model(
+        &mut self,
+        auth: &HostAuthority,
+        scope: TranscriptScope,
+        expected: u64,
+        run: RunId,
+        user: RequestId,
+    ) -> Result<CommitReceipt, StoreError> {
+        let key = RunKey {
+            workspace: scope.workspace,
+            epoch: scope.epoch,
+            run,
+        };
+        let captured = self.recovery_scope(auth, scope, expected)?;
+        let prior = captured.get(&key).ok_or(StoreError::InvalidInput)?;
+        let read = self.exact_prior_readback(prior, expected)?;
+        if read.binding.user_message != user {
+            return Err(StoreError::RequestConflict);
+        }
+        let original_binding = read.binding;
+        let fence = prior.fence;
+        let end = model::End {
+            key,
+            fence,
+            user_message: user,
+            selection_sha256: original_binding.selection.digest(),
+            reason: ModelEndReason::RemoteOutcomeUnknown,
+        };
+        let receipt = self
+            .store
+            .execute(None, expected, |_| Ok(Record::ModelEnd(end)), true)?;
+        let verified = receipt.disposition == Disposition::Committed
+            && receipt.intent.is_none()
+            && expected.checked_add(1) == Some(receipt.revision)
+            && model::readback(&self.store.state, key, receipt.revision).is_ok_and(|closed| {
+                closed.binding == original_binding
+                    && closed.run.fence == Some(fence)
+                    && closed.run.phase == RunPhase::Closed
+                    && closed.run.closed_by == Some(pixh_core::ClosedBy::ConfirmedExit)
+                    && closed.run.result_id.is_none()
+                    && closed.termination == Some(ModelEndReason::RemoteOutcomeUnknown)
+            });
+        if !verified
+            || self
+                .prior_model_recovery
+                .as_mut()
+                .and_then(|captured| captured.remove(&key))
+                .is_none()
+        {
+            self.store.poisoned = true;
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(receipt)
+    }
+
     #[cfg(feature = "provider-profile-metadata")]
     fn actor_provider_profiles(
         &mut self,
@@ -545,6 +739,20 @@ enum Message {
     #[cfg(feature = "provider-profile-metadata")]
     RuntimeSetup(SyncSender<Result<ModelRuntimeSetupState, StoreError>>),
     #[cfg(feature = "provider-profile-metadata")]
+    PriorRecoveryCandidates(
+        TranscriptScope,
+        u64,
+        SyncSender<Result<Vec<PriorModelRecoveryCandidate>, StoreError>>,
+    ),
+    #[cfg(feature = "provider-profile-metadata")]
+    ReconcilePriorModel(
+        TranscriptScope,
+        u64,
+        RunId,
+        RequestId,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    #[cfg(feature = "provider-profile-metadata")]
     EnableModelRuntime(u64, SyncSender<Result<ModelRuntimeSetupState, StoreError>>),
     #[cfg(feature = "provider-profile-metadata")]
     ProviderSnapshot(SyncSender<Result<ProviderSnapshot, StoreError>>),
@@ -713,6 +921,20 @@ impl CatalogActor {
                                     let _ = reply.send(service.model_runtime_setup_state(&auth));
                                 }
                                 #[cfg(feature = "provider-profile-metadata")]
+                                Message::PriorRecoveryCandidates(scope, expected, reply) => {
+                                    let _ =
+                                        reply.send(service.prior_model_recovery_candidates(
+                                            &auth, scope, expected,
+                                        ));
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
+                                Message::ReconcilePriorModel(scope, expected, run, user, reply) => {
+                                    let _ =
+                                        reply.send(service.reconcile_prior_model(
+                                            &auth, scope, expected, run, user,
+                                        ));
+                                }
+                                #[cfg(feature = "provider-profile-metadata")]
                                 Message::EnableModelRuntime(expected, reply) => {
                                     let _ =
                                         reply.send(service.enable_model_runtime(&auth, expected));
@@ -845,6 +1067,45 @@ impl CatalogActor {
         self.send(Message::RuntimeSetup(tx))?;
         receive(rx)
     }
+    /// Native-only read of exact unresolved model admissions from this
+    /// actor's ordinary startup. No endpoint, prompt, credential or fence.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn prior_model_recovery_candidates(
+        &self,
+        scope: TranscriptScope,
+        expected_revision: u64,
+    ) -> Result<Vec<PriorModelRecoveryCandidate>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::PriorRecoveryCandidates(
+            scope,
+            expected_revision,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
+    /// Native trusted action only after actual user acknowledgement that
+    /// the remote outcome remains unknown and no current local worker owns
+    /// this prior admission. Unknown receipt: read back, never resubmit.
+    #[cfg(feature = "provider-profile-metadata")]
+    pub fn reconcile_prior_model(
+        &self,
+        scope: TranscriptScope,
+        expected_revision: u64,
+        run: RunId,
+        user: RequestId,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ReconcilePriorModel(
+            scope,
+            expected_revision,
+            run,
+            user,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
     /// Native trusted action only after actual user consent. Exact global CAS;
     /// no automatic migration, provider activation, credential or network call.
     #[cfg(feature = "provider-profile-metadata")]

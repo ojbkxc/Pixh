@@ -180,6 +180,13 @@ impl NativeHost {
         {
             return Err("native snapshot capability collision");
         }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
+            .insert("modelRecovery".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
         Ok(value)
     }
 
@@ -639,6 +646,11 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("modelSetup");
+            assert_eq!(wire["capabilities"]["modelRecovery"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelRecovery");
         }
         assert_eq!(restored, serde_json::to_value(initial).unwrap());
         assert!(host.create_workspace("   ", 2).is_err());

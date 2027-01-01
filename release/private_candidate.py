@@ -343,12 +343,15 @@ def main():
                              "publication":"disabled"}
         if product is not None:
             require(product["nativeSha256"] == before[1], "product-package-native-binding")
+            require(all(normal.get(flag) is True for flag in
+                        ("productStartupNoMigration","productStartupNoProviderMetadata")),
+                    "product-package-startup-proof")
             candidate_receipt["nativeProductBuild"] = product
         print(json.dumps(candidate_receipt, separators=(",", ":")))
         if args.system_install:
             from private_system_install import verify_system_install
             installed = verify_system_install(candidate, record, ident, platform, work, before,
-                                              notice_plan, payload, normal)
+                                              notice_plan, payload, normal, product_runtime=product is not None)
             print(json.dumps(installed, separators=(",", ":")))
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,

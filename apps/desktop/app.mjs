@@ -424,6 +424,7 @@ function createProviderView(){
     endpoint=$("provider-endpoint"),model=$("provider-model"),mode=$("provider-mode"),
     keyInput=$("provider-key"),activateKey=$("provider-activate-key");
   let message="",rendered;
+  const priorBlockers=()=>snapshot?.capabilities?.modelRecovery===true&&!snapshot.capabilities.runtime&&snapshot.runs.some(r=>r.phase!=="closed");
   const selected=()=>providers?.profiles.find(p=>p.id===choice.value&&p.state==="enabled");
   const locked=()=>bridgeBusy||bridgeUncertain||!providers?.runtimeEnabled||transcriptView?.hasActiveModel();
   function keys(){
@@ -438,9 +439,9 @@ function createProviderView(){
   function update(){
     refresh.disabled=!bridge||bridgeBusy||!!transcriptView?.hasActiveModel();
     enable.hidden=!providers||providers.runtimeEnabled;
-    enable.disabled=bridgeBusy||bridgeUncertain||!snapshot||!!transcriptView?.hasActiveModel();
+    enable.disabled=bridgeBusy||bridgeUncertain||!snapshot||priorBlockers()||!!transcriptView?.hasActiveModel();
     controls.hidden=!providers?.runtimeEnabled;
-    $("provider-status").textContent=bridgeBusy?"等待原生服务…":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":message||(!bridge?"尚未连接原生服务。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生服务未提供模型配置。":providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):"启用需要原生确认；不会自动发送模型请求。");
+    $("provider-status").textContent=bridgeBusy?"等待原生服务…":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":message||(!bridge?"尚未连接原生服务。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生服务未提供模型配置。":providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。");
     if(rendered!==providers){
       const previous=choice.value;
       const list=$("provider-list");list.replaceChildren();choice.replaceChildren();
@@ -473,7 +474,7 @@ function createProviderView(){
   }
   refresh.onclick=refreshStatus;
   enable.onclick=()=>{
-    if(!snapshot||!providers||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||transcriptView?.hasActiveModel())return;
+    if(!snapshot||!providers||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||priorBlockers()||transcriptView?.hasActiveModel())return;
     const before=snapshot,priorBody=providers.transcriptBody;message="";
     return nativeOperation(async()=>{
       const result=await bridge.enableModelRuntime(before);
@@ -520,7 +521,7 @@ function createTranscriptView(){
   const panel=$("native-chat"),input=$("transcript-input"),refresh=$("transcript-refresh"),more=$("transcript-more"),save=$("transcript-save"),reconcile=$("transcript-reconcile"),
     send=$("model-send"),cancelModel=$("model-cancel"),checkModelButton=$("model-check"),
     openModelSettings=$("model-open-settings"),openWorkspaces=$("model-open-workspaces");
-  const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null,modelTimer=null;
+  const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null,modelTimer=null,renderedRecovery=null;
   // Actual owned runtime cannot exist without body storage. This fallback
   // permits durable reply readback when profile metadata is busy/unavailable,
   // but never grants a profile or send permission.
@@ -528,8 +529,50 @@ function createTranscriptView(){
   const waiting=m=>!!m&&["requesting","admitted","unknown","verifying"].includes(m.state);
   const keyOf=scope=>scope?scope.id+":"+scope.workspaceEpoch:null;
   const currentScope=()=>transcriptScope(snapshot);
-  const draft=key=>{if(!states.has(key))states.set(key,{text:"",pending:null,model:null,recoveryUnknown:false});return states.get(key)};
+  const draft=key=>{if(!states.has(key))states.set(key,{text:"",pending:null,model:null,recoveryUnknown:false,recovery:null,recoveryPending:null,recoveryMessage:"",recoveryPage:0});return states.get(key)};
   const currentLoaded=()=>loaded&&loaded.key===shownKey&&loaded.revision===snapshot?.revision;
+  const recoveryEnabled=s=>s?.capabilities?.modelRecovery===true&&!s.capabilities.runtime;
+  const requiresRecovery=s=>recoveryEnabled(s)&&(providers===null||providers===undefined||body(s));
+  const freshRecovery=(s,box)=>!!box?.recovery&&box.recovery.revision===s?.revision;
+  const recoveryBlocked=(s,box)=>!!box?.recoveryPending||!!box?.recoveryUnknown||
+    (requiresRecovery(s)&&(!freshRecovery(s,box)||box.recovery.candidates.length>0));
+  function renderRecovery(s,scope,box){
+    const area=$("model-recovery"),other=!!scope&&recoveryEnabled(s)&&s.runs.some(r=>r.phase!=="closed"&&(r.workspaceId!==scope.id||r.workspaceEpoch!==scope.workspaceEpoch));
+    const candidates=requiresRecovery(s)&&freshRecovery(s,box)?box.recovery.candidates:[];
+    const pending=box?.recoveryPending,unknown=requiresRecovery(s)&&(!freshRecovery(s,box)||box?.recoveryUnknown);
+    const candidateIds=new Set(candidates.map(c=>c.runId));
+    const localOther=!!scope&&recoveryEnabled(s)&&s.runs.some(r=>r.phase!=="closed"&&r.workspaceId===scope.id&&r.workspaceEpoch===scope.workspaceEpoch&&!candidateIds.has(r.id));
+    const visible=recoveryEnabled(s)&&(requiresRecovery(s)||other||localOther||!!box?.recoveryMessage);
+    area.hidden=!visible;
+    const state=[visible,box?.recovery,box?.recoveryPage,pending,unknown,other,localOther,bridgeBusy,bridgeUncertain,s?.revision,box?.recoveryMessage];
+    if(renderedRecovery?.every((v,i)=>v===state[i]))return other||localOther;
+    renderedRecovery=state;area.replaceChildren();
+    if(!visible)return false;
+    if(other)area.append(el("p","其他工作区仍有未结束任务，请选择其所属工作区核对。"));
+    if(localOther)area.append(el("p","当前工作区仍有其他未结束任务，请在原生任务中核对。"));
+    if(box?.recoveryMessage)area.append(el("p",box.recoveryMessage));
+    if(unknown)area.append(el("p","历史模型任务尚未核验，请读取原生记录。不会重发。"));
+    if(pending)area.append(el("p","结束本地任务的结果尚待核验。仅可重新读取状态，不会自动重试。若持续无法核验，请关闭应用后重新打开再核对。"));
+    if(candidates.length){
+      area.append(el("p","上次运行留下 "+candidates.length+" 个未结算的模型任务。远端是否完成或产生费用均无法确认。"));
+      const page=Math.min(box.recoveryPage,Math.floor((candidates.length-1)/20)),list=el("ul");
+      for(const c of candidates.slice(page*20,page*20+20)){
+        const row=el("li"),label=el("p","消息 #"+c.userMessageId+" · 任务 #"+c.runId);
+        const action=el("button","确认结束本地任务（远端结果仍未知）");
+        action.type="button";action.id="model-recover-"+c.runId;
+        action.setAttribute("aria-label","确认结束本地任务 #"+c.runId+"（消息 #"+c.userMessageId+"，远端结果仍未知）");
+        action.disabled=bridgeBusy||bridgeUncertain||!!pending||unknown;
+        action.onclick=()=>closeRecovery(c);row.append(label,action);list.append(row);
+      }
+      area.append(list);
+      for(const [label,delta] of [["上一页",-1],["下一页",1]]){
+        if(candidates.length<=20)break;
+        const button=el("button",label);button.type="button";button.disabled=delta<0?page===0:(page+1)*20>=candidates.length;
+        button.onclick=()=>{box.recoveryPage=page+delta;update()};area.append(button);
+      }
+    }
+    return other||localOther;
+  }
   function acceptPage(s,scope,prior,page){
     const key=keyOf(scope),entries=[...prior,...page.entries];
     const box=draft(key);
@@ -564,7 +607,7 @@ function createTranscriptView(){
       "此工作区尚无原生记录。";
     $("transcript-status").textContent=status;
     const modelState=box?.model,profile=activeModelProfile(providers);
-    const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending&&!box.recoveryUnknown&&!waiting(modelState)&&
+    const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending&&!recoveryBlocked(snapshot,box)&&!waiting(modelState)&&
       !(snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&providers===null);
     input.disabled=!canEdit;
     if(input.value!==(box?.text??""))input.value=box?.text??"";
@@ -575,8 +618,10 @@ function createTranscriptView(){
     const text=modelState?({requesting:"等待原生发送确认…",admitted:!snapshot?.capabilities.runtime?"发现未结算的模型任务；当前模型服务未启用，远端结果不确定。仅可核对，不会重发。":modelState.cancelRequested?"已请求取消，正在核对。远端结果尚不确定。":"已提交模型，等待真实回复…",unknown:"模型操作结果尚未确认。请核对状态，不要重复发送。",verifying:"模型已结束，正在核验原生回复…",completed:"已核验原生模型回复。",denied:"消息已保存；未批准发送。","not-attempted":"消息已保存；模型请求未尝试。","remote-outcome-unknown":"本地模型任务已结束；远端结果不确定。未生成虚构回复。"}[modelState.state]??""):
       box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":"未启用模型；可仅保存原生记录。";
     $("model-status").textContent=text;
+    const recoveryNavigation=renderRecovery(snapshot,scope,box);
     openModelSettings.hidden=snapshot?.capabilities?.modelSetup!==true||!!profile;
-    openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||!!scope;
+    openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||!!scope&&!recoveryNavigation;
+    openWorkspaces.textContent=scope?"查看未结束任务 / 选择工作区":"选择工作区";
     checkModelButton.hidden=!waiting(modelState)||modelState?.state==="requesting";
     checkModelButton.disabled=bridgeBusy||!scope;
     cancelModel.hidden=!(snapshot?.capabilities.runtime===true&&modelState?.status?.phase==="dispatch-uncertain"&&!modelState.status.cancelRequested&&!modelState.cancelRequested&&!modelState.cancelUnknown&&modelState.status.revision===snapshot?.revision);
@@ -635,7 +680,7 @@ function createTranscriptView(){
     }
   }
   async function restoreModelFromTail(fresh,scope,box){
-    if(box.model||!fresh.capabilities.modelSetup||!body(fresh)||loaded?.next!==null)return;
+    if(recoveryEnabled(fresh)||box.model||!fresh.capabilities.modelSetup||!body(fresh)||loaded?.next!==null)return;
     box.recoveryUnknown=false;
     const last=loaded.entries.filter(e=>e.role==="user").at(-1);
     if(!last)return;
@@ -646,6 +691,43 @@ function createTranscriptView(){
         await readModel(fresh,scope,box.model);
       }
     }catch{if(box.model){box.model.status=null;box.model.state="unknown"}else box.recoveryUnknown=true}
+  }
+  async function readRecovery(fresh,scope,box){
+    if(!requiresRecovery(fresh))return;
+    box.recoveryUnknown=false;
+    try{
+      if(!body(fresh))throw Error("body storage unknown");
+      const actual=await bridge.priorModelRecoveryCandidates(fresh);
+      if(box.recoveryPending){
+        const c=box.recoveryPending;
+        const status=await bridge.readModelRunStatus(fresh,c.userMessageId);
+        if(!status||status.runId!==c.runId||status.profileId!==c.profileId||status.profileRevision!==c.profileRevision||status.cancelRequested!==c.cancelRequested||status.phase!=="closed"||status.termination!=="remote-outcome-unknown"||status.resultMessageId!==null||actual.candidates.some(r=>r.runId===c.runId||r.userMessageId===c.userMessageId))throw Error("prior closure unconfirmed");
+        box.recoveryPending=null;
+        box.recoveryMessage="已结束本地任务；远端结果仍未知。未重新发送。";
+        if(box.model?.runId===c.runId)box.model=null;
+      }
+      box.recovery=actual;
+    }catch{box.recovery=null;box.recoveryUnknown=true}
+  }
+  function closeRecovery(candidate){
+    const s=snapshot,scope=currentScope(),box=scope?draft(keyOf(scope)):null;
+    if(!scope||!requiresRecovery(s)||!freshRecovery(s,box)||box.recoveryUnknown||box.recoveryPending||bridgeBusy||bridgeUncertain||!box.recovery.candidates.some(c=>c===candidate))return;
+    const known=box.recovery;
+    return nativeOperation(async()=>{
+      box.recoveryPending=candidate;box.recoveryMessage="";
+      let receipt;
+      try{receipt=await bridge.closePriorModelRun(s,known,candidate.runId,candidate.userMessageId)}
+      catch{/* acknowledgement is unknown; reconcile by read only */}
+      const fresh=await bridge.snapshot(),nextScope=transcriptScope(fresh);
+      if(keyOf(nextScope)!==keyOf(scope)||fresh.capabilities.runtime||fresh.revision<(receipt?.revision??s.revision))throw Error("prior closure scope unconfirmed");
+      if(receipt?.status==="denied"){box.recoveryPending=null;box.recoveryMessage="未确认结束，任务仍待核对。"}
+      await readRecovery(fresh,nextScope,box);
+      if(box.recoveryPending||box.recoveryUnknown)throw Error("prior closure unconfirmed");
+      // Re-read the transcript at its new revision, never manufacture a row.
+      // Closure proof remains true even if this independent read is unavailable.
+      try{const page=await bridge.readTranscript(fresh,0,100,[],body(fresh));acceptPage(fresh,nextScope,[],page)}catch{loaded=null}
+      return fresh;
+    },{mutation:true,label:"结束本地模型任务"});
   }
   function checkModel(automatic=false){
     const s=snapshot,scope=currentScope(),box=scope?draft(keyOf(scope)):null,m=box?.model;
@@ -664,10 +746,11 @@ function createTranscriptView(){
     const fresh=await bridge.snapshot(),scope=transcriptScope(fresh),box=scope?draft(keyOf(scope)):null;
     // Provider metadata is unavailable during unresolved model admission.
     // Do not erase a confirmed active selection or block transcript/status reads.
-    if(!waiting(box?.model))await readProviders(fresh);
+    if(!waiting(box?.model)||recoveryEnabled(fresh))await readProviders(fresh);
     if(scope){
+      await readRecovery(fresh,scope,box);
       const page=await bridge.readTranscript(fresh,0,100,[],body(fresh));acceptPage(fresh,scope,[],page);
-      if(box.model&&waiting(box.model)){try{await readModel(fresh,scope,box.model)}catch{box.model.status=null;box.model.state="unknown"}}
+      if(!recoveryEnabled(fresh)&&box.model&&waiting(box.model)){try{await readModel(fresh,scope,box.model)}catch{box.model.status=null;box.model.state="unknown"}}
       else await restoreModelFromTail(fresh,scope,box);
     }
     return fresh;
@@ -725,7 +808,7 @@ function createTranscriptView(){
   };
   input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(!send.hidden&&!send.disabled)send.click();else $("transcript-form").requestSubmit()}};
   reconcile.onclick=()=>{const scope=currentScope();if(!scope||!currentLoaded()||loaded.next!==null||bridgeBusy)return;const box=draft(keyOf(scope));if(!box.pending)return;box.pending=null;box.text="";update();notify("已人工清除待确认草稿，未重发。")};
-  return {update,refresh:()=>refresh.onclick(),hasActiveModel:()=>[...states.values()].some(box=>waiting(box.model)||box.recoveryUnknown)};
+  return {update,refresh:()=>refresh.onclick(),hasActiveModel:()=>recoveryEnabled(snapshot)?[...states.values()].some(box=>!!box.recoveryPending)||!!(currentScope()&&recoveryBlocked(snapshot,draft(keyOf(currentScope())))): [...states.values()].some(box=>waiting(box.model)||box.recoveryUnknown)};
 }
 
 /** Separate durable catalog UI. Never creates browser-local task records or

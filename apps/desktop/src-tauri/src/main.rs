@@ -197,7 +197,9 @@ fn model_bridge() -> String {
                 command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
                 command === 'send_model_message' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision','profileId','profileRevision'] :
                 command === 'read_model_run_status' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision'] :
-                command === 'cancel_model_run' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] : null;"#;
+                command === 'cancel_model_run' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] :
+                command === 'prior_model_recovery_candidates' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'close_prior_model_run' ? ['workspaceId','workspaceEpoch','expectedRevision','runId','userMessageId'] : null;"#;
     assert_eq!(
         BRIDGE.matches(TAIL).count(),
         1,
@@ -242,7 +244,9 @@ fn main() {
         model_host::activate_provider_profile,
         model_host::send_model_message,
         model_host::read_model_run_status,
-        model_host::cancel_model_run
+        model_host::cancel_model_run,
+        model_host::prior_model_recovery_candidates,
+        model_host::close_prior_model_run
     ]);
     #[cfg(not(feature = "native-model-runtime"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -279,11 +283,24 @@ fn main() {
     #[cfg(feature = "native-model-runtime")]
     let result = match builder.build(tauri::generate_context!()) {
         Ok(app) => {
-            let owner = app.state::<NativeHost>().model.clone();
-            let status = app.run_return(|_, _| {});
+            // Tauri 2.12.1 runs Builder::setup on Ready, not during build().
+            // Capture the real managed owner only after setup has completed;
+            // lookup before run_return would panic before window creation.
+            let owner = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let ready_owner = owner.clone();
+            let status = app.run_return(move |handle, event| {
+                if matches!(event, tauri::RunEvent::Ready)
+                    && let Some(host) = handle.try_state::<NativeHost>()
+                    && let Ok(mut slot) = ready_owner.lock()
+                {
+                    *slot = Some(host.model.clone());
+                }
+            });
             // Run-loop has ended; no UI thread is held during worker/actor join.
-            let closed = owner.shutdown();
-            if status != 0 || closed.is_err() {
+            // Missing Ready/custody is failure, not a synthetic clean shutdown.
+            let retained = owner.lock().ok().and_then(|mut slot| slot.take());
+            let closed = retained.is_some_and(|owner| owner.shutdown().is_ok());
+            if status != 0 || !closed {
                 eprintln!("Pixh model runtime shutdown not confirmed");
                 std::process::exit(1);
             }

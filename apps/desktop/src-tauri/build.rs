@@ -91,6 +91,8 @@ fn main() {
             "send_model_message",
             "read_model_run_status",
             "cancel_model_run",
+            "prior_model_recovery_candidates",
+            "close_prior_model_run",
         ]
     } else if team_webview_smoke {
         &[

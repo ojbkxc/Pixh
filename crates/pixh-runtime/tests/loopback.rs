@@ -1325,3 +1325,339 @@ fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
     no_request(&listen);
     reopened.shutdown().unwrap();
 }
+
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+const PRIOR_CRASH_ROOT: &str = "PIXH_RUNTIME_PRIOR_CRASH_ROOT";
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+const PRIOR_CRASH_PARENT: &str = "PIXH_RUNTIME_PRIOR_CRASH_PARENT";
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+const PRIOR_CRASH_MARKER: &str = "prior-model-runtime-fixture";
+
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+#[test]
+fn prior_session_crash_child_fixture_only() {
+    use pixh_core::Intent;
+    use pixh_store::ModelSelection;
+    // The ordinary test invocation does no work. Only the parent test's
+    // exclusive temporary fixture is admitted to this deliberate exit path.
+    let Some(root) = std::env::var_os(PRIOR_CRASH_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let parent: u32 = std::env::var(PRIOR_CRASH_PARENT).unwrap().parse().unwrap();
+    assert!(parent > 0);
+    assert_eq!(
+        root.parent(),
+        Some(std::env::temp_dir().canonicalize().unwrap().as_path())
+    );
+    assert_eq!(root.canonicalize().unwrap(), root);
+    let name = root.file_name().unwrap().to_str().unwrap();
+    let prefix = format!("pixh-runtime-fixture-{parent}-");
+    assert!(
+        name.strip_prefix(&prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    );
+    let marker = root.join(PRIOR_CRASH_MARKER);
+    assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_file());
+    assert_eq!(
+        fs::read(&marker).unwrap(),
+        b"owned synthetic prior-runtime fixture"
+    );
+
+    let actor =
+        CatalogActor::open_with_body_storage(HostProfile::open(&root).unwrap(), caps()).unwrap();
+    actor
+        .create_workspace(0, scope().workspace, scope().epoch, "Prior fixture", 1)
+        .unwrap();
+    assert_eq!(
+        actor.select_workspace(1, Some(scope().workspace)).unwrap(),
+        2
+    );
+    let user = actor
+        .append_user_message_body_local(2, scope(), "prior question")
+        .unwrap();
+    assert_eq!(user.revision, 3);
+    let selection = ModelSelection {
+        profile_id: 17,
+        profile_revision: 3,
+        model: "fixture-model".to_owned(),
+        context_sha256: actor
+            .read_model_context(scope(), user.request_id, user.revision)
+            .unwrap()
+            .sha256,
+    };
+    let admission = actor
+        .admit_model_run(user.revision, scope(), user.request_id, selection)
+        .unwrap();
+    assert_eq!(admission.revision, 4);
+    assert!(matches!(admission.intent, Some(Intent::Launch { .. })));
+    // Real process exits with SQLite admission durable and no local owner
+    // reconstructed. The next process must still classify remote outcome as
+    // unknown; this fixture's local knowledge is not transferable authority.
+    std::process::exit(79);
+}
+
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+#[test]
+fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
+    use pixh_provider::registry::ActivationCredential;
+    use pixh_runtime::profile_activation::activate_current_profile_worker;
+    use pixh_store::{
+        ApprovedProviderMetadata, Disposition, ProfileMode, ProfileState, StoreError,
+    };
+    use std::{process::Command, sync::Arc};
+
+    let scratch = Scratch::new();
+    fs::write(
+        scratch.0.join(PRIOR_CRASH_MARKER),
+        b"owned synthetic prior-runtime fixture",
+    )
+    .unwrap();
+    let listen = listener();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_clear();
+    // Required executable/system/temp resolution only, no inherited provider
+    // credential or model execution environment.
+    for key in ["PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .arg("--exact")
+        .arg("prior_session_crash_child_fixture_only")
+        .env(PRIOR_CRASH_ROOT, &scratch.0)
+        .env(PRIOR_CRASH_PARENT, std::process::id().to_string())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("prior crash fixture did not exit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(79));
+    no_request(&listen);
+
+    // A real new exclusive lease begins runtime-disabled.
+    let actor =
+        Arc::new(CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap());
+    let setup = actor.model_runtime_setup_state().unwrap();
+    assert_eq!(setup.revision, 4);
+    assert!(setup.body_storage && !setup.runtime_enabled);
+    let candidates = actor.prior_model_recovery_candidates(scope(), 4).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].revision, 4);
+    let key = candidates[0].key;
+    let user = candidates[0].user_message;
+    let prior = actor
+        .read_model_for_user(scope(), user, 4)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.run.phase, RunPhase::DispatchUncertain);
+    assert!(prior.termination.is_none() && prior.run.result_id.is_none());
+    assert_eq!(candidates[0].profile_id, 17);
+    assert_eq!(candidates[0].profile_revision, 3);
+    assert_eq!(actor.snapshot().unwrap().revision, 4); // candidate read was read-only
+    assert!(matches!(
+        actor.enable_model_runtime(4),
+        Err(StoreError::Unavailable)
+    ));
+
+    // The actual captured user is no longer the tail; never target the
+    // subsequent local note, stale revision or another workspace/run.
+    let later = actor
+        .append_user_message_body_local(4, scope(), "later local note")
+        .unwrap();
+    let snapshot = actor
+        .prior_model_recovery_candidates(scope(), later.revision)
+        .unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].key, key);
+    assert_eq!(snapshot[0].user_message, user);
+    assert_eq!(snapshot[0].revision, later.revision);
+    assert!(matches!(
+        actor.reconcile_prior_model(scope(), 4, key.run, user),
+        Err(StoreError::RevisionConflict)
+    ));
+    assert!(matches!(
+        actor.reconcile_prior_model(scope(), later.revision, key.run, later.request_id),
+        Err(StoreError::RequestConflict)
+    ));
+    let before = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: later.revision,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    let closed = actor
+        .reconcile_prior_model(scope(), later.revision, key.run, user)
+        .unwrap();
+    assert_eq!(closed.disposition, Disposition::Committed);
+    assert!(closed.intent.is_none());
+    assert_eq!(closed.revision, later.revision + 1);
+    let recovered = actor
+        .read_model_for_user(scope(), user, closed.revision)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.binding, prior.binding);
+    assert_eq!(recovered.run.key, key);
+    assert_eq!(recovered.run.fence, prior.run.fence);
+    assert_eq!(recovered.run.phase, RunPhase::Closed);
+    assert_eq!(
+        recovered.termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    assert!(recovered.run.result_id.is_none());
+    assert_eq!(
+        actor
+            .read_transcript(TranscriptRead {
+                scope: scope(),
+                expected_revision: closed.revision,
+                after_revision: 0,
+                limit: 10
+            })
+            .unwrap()
+            .entries,
+        before.entries
+    );
+    assert!(
+        actor
+            .prior_model_recovery_candidates(scope(), closed.revision)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        actor.reconcile_prior_model(scope(), closed.revision, key.run, user),
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+    no_request(&listen);
+
+    // Only a fresh explicit grant and exact new persistent profile activation
+    // may dispatch. Historical identity cannot be reused or reconstructed.
+    let enabled = actor.enable_model_runtime(closed.revision).unwrap();
+    assert!(enabled.runtime_enabled && enabled.body_storage);
+    assert_eq!(enabled.revision, closed.revision);
+    let metadata = ApprovedProviderMetadata::confirmed_by_host(
+        &format!(
+            "http://{}/v1/chat/completions",
+            listen.local_addr().unwrap()
+        ),
+        "fixture-model",
+        ProfileMode::Anonymous,
+    )
+    .unwrap();
+    let created = actor.create_provider_profile(0, metadata).unwrap();
+    assert!(created.version.id > prior.binding.selection.profile_id);
+    let provider = actor
+        .set_provider_profile_state(
+            created.catalog_revision,
+            created.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+    let worker = activate_current_profile_worker(
+        actor.clone(),
+        provider.catalog_revision,
+        provider.version,
+        ActivationCredential::from_native_input(None),
+        worker_timeouts(),
+    )
+    .unwrap();
+    let handle = worker.handle();
+    assert!(
+        handle
+            .preview_consent(scope(), user, closed.revision, worker.profile_version())
+            .is_err()
+    );
+    assert!(
+        actor
+            .read_model_for_user(scope(), later.request_id, closed.revision)
+            .unwrap()
+            .is_none()
+    );
+    no_request(&listen);
+
+    let new_user = actor
+        .append_user_message_body_local(closed.revision, scope(), "new deliberate question")
+        .unwrap();
+    let prompt = handle
+        .preview_consent(
+            scope(),
+            new_user.request_id,
+            new_user.revision,
+            worker.profile_version(),
+        )
+        .unwrap();
+    assert_eq!(prompt.display().message_count, 3);
+    let task = serve_once(&listen, |mut socket| {
+        assert_eq!(
+            read_post(&mut socket),
+            json!({
+                "model":"fixture-model", "messages":[
+                    {"role":"user","content":"prior question"},
+                    {"role":"user","content":"later local note"},
+                    {"role":"user","content":"new deliberate question"}
+                ], "stream":true, "n":1
+            })
+        );
+        respond(&mut socket, &full_response("fresh deliberate reply"));
+    });
+    let ticket = handle.approve_consent_by_host(prompt).unwrap();
+    assert_ne!(ticket.admission.key, key);
+    assert_eq!(ticket.admission.user_message, new_user.request_id);
+    let result = ticket.wait(Duration::from_secs(20)).unwrap();
+    assert_eq!(result.receipt.revision, new_user.revision + 2);
+    assert_eq!(result.user_message, new_user.request_id);
+    task.join().unwrap();
+    no_request(&listen);
+    let final_revision = result.receipt.revision;
+    assert_eq!(
+        actor
+            .read_model_for_user(scope(), user, final_revision)
+            .unwrap()
+            .unwrap()
+            .termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    worker.shutdown().unwrap();
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+
+    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    assert!(
+        !reopened
+            .model_runtime_setup_state()
+            .unwrap()
+            .runtime_enabled
+    );
+    assert!(
+        reopened
+            .prior_model_recovery_candidates(scope(), final_revision)
+            .unwrap()
+            .is_empty()
+    );
+    let page = reopened
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: final_revision,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), 4);
+    assert_eq!(
+        page.entries[3].reply_to.as_deref(),
+        Some(new_user.request_id.get().to_string().as_str())
+    );
+    assert_eq!(page.entries[3].text, "fresh deliberate reply");
+    no_request(&listen);
+    reopened.shutdown().unwrap();
+}

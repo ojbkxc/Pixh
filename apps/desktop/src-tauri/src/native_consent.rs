@@ -50,6 +50,8 @@ enum ConsentKind {
     Setup,
     #[cfg(feature = "native-model-runtime")]
     Enable,
+    #[cfg(feature = "native-model-runtime")]
+    Recovery,
 }
 
 pub(crate) struct ConsentText(String, ConsentKind);
@@ -61,6 +63,8 @@ impl ConsentKind {
             Self::Setup => "Pixh - Confirm provider configuration",
             #[cfg(feature = "native-model-runtime")]
             Self::Enable => "Pixh - Enable model runtime",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Recovery => "Pixh - End prior local model task",
         }
     }
     #[cfg(not(windows))]
@@ -71,6 +75,8 @@ impl ConsentKind {
             Self::Setup => "Confirm setup",
             #[cfg(feature = "native-model-runtime")]
             Self::Enable => "Enable for this session",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Recovery => "End local task",
         }
     }
 }
@@ -245,6 +251,15 @@ impl ConsentText {
                 "Enable model configuration for this Pixh session?\n\nCatalog revision: {revision}\n{migration}\nExisting conversations remain local. This does not send a model request or grant future external requests. Enabling must be repeated after restart."
             ),
             ConsentKind::Enable,
+        )
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn recovery(workspace: u64, epoch: u64, run: u64, user: u64, revision: u64) -> Self {
+        Self(
+            format!(
+                "End only the local record of this prior model task?\n\nWorkspace: {workspace} / epoch {epoch}\nRun: {run} / user message {user} / catalog revision {revision}\n\nThe remote provider may have received or executed the request and may have charged usage. Its outcome is unknown. This closes only the prior local task, preserves the original user message, does not cancel a remote request, claim a refund, or resend anything."
+            ),
+            ConsentKind::Recovery,
         )
     }
 }
@@ -590,6 +605,18 @@ mod tests {
         assert!(enable.0.contains("Catalog revision: 8"));
         assert!(!enable.0.contains("Destination:"));
         assert!(ConsentText::enable(true, 8).0.contains("no upgrade"));
+        let recovery = ConsentText::recovery(1, 2, 3, 4, 5);
+        assert_eq!(recovery.1.title(), "Pixh - End prior local model task");
+        assert!(recovery.0.contains("Workspace: 1 / epoch 2"));
+        assert!(
+            recovery
+                .0
+                .contains("Run: 3 / user message 4 / catalog revision 5")
+        );
+        assert!(recovery.0.contains("may have charged usage"));
+        assert!(recovery.0.contains("outcome is unknown"));
+        assert!(recovery.0.contains("does not cancel a remote request"));
+        assert!(!recovery.0.contains("Destination:"));
     }
 
     #[test]

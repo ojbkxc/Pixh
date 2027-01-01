@@ -12,13 +12,13 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean"))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{})}};
 }
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
 export function workspaceTitle(value){
@@ -235,6 +235,28 @@ function modelScope(s,requiresRuntime=true){
   if(!scope||(requiresRuntime&&!s.capabilities.runtime)||s.capabilities.modelSetup!==true)modelError();
   return {workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision};
 }
+function recoveryScope(s){
+  s=validateSnapshot(s);
+  if(s.capabilities.modelRecovery!==true||s.capabilities.runtime)modelError();
+  return modelScope(s,false);
+}
+export function validatePriorModelRecovery(value,s){
+  const scope=recoveryScope(s);
+  if(!exact(value,["workspaceId","workspaceEpoch","revision","candidates"])||value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.revision!==scope.expectedRevision||!Array.isArray(value.candidates)||value.candidates.length>10000)modelError();
+  const runs=new Map(s.runs.map(r=>[r.id,r])),ids=new Set(),users=new Set();
+  const candidates=value.candidates.map(c=>{
+    if(!exact(c,["runId","userMessageId","profileId","profileRevision","cancelRequested"])||!validId(c.runId)||!validId(c.userMessageId)||!validId(c.profileId)||!positiveRevision(c.profileRevision)||typeof c.cancelRequested!=="boolean"||ids.has(c.runId)||users.has(c.userMessageId))modelError();
+    const run=runs.get(c.runId);
+    if(!run||run.workspaceId!==scope.workspaceId||run.workspaceEpoch!==scope.workspaceEpoch||run.phase!=="dispatch-uncertain"||run.resultState!=="none"||run.cancelRequested!==c.cancelRequested)modelError();
+    ids.add(c.runId);users.add(c.userMessageId);return {...c};
+  });
+  return {workspaceId:scope.workspaceId,workspaceEpoch:scope.workspaceEpoch,revision:scope.expectedRevision,candidates};
+}
+function recoveryReceipt(value,scope,candidate){
+  if(exact(value,["status","revision"])&&value.status==="denied"&&value.revision===scope.expectedRevision)return {...value};
+  if(!exact(value,["status","revision","workspaceId","workspaceEpoch","runId","userMessageId","termination"])||value.status!=="closed"||!validRevision(value.revision)||value.revision!==scope.expectedRevision+1||value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.runId!==candidate.runId||value.userMessageId!==candidate.userMessageId||value.termination!=="remote-outcome-unknown")modelError();
+  return {...value};
+}
 export function validateModelStatus(value,s,userMessageId){
   const scope=modelScope(s,false);
   if(!validId(userMessageId))modelError();
@@ -315,6 +337,16 @@ export function createBridge(host){
     async readModelRunStatus(s,userMessageId){
       const scope=modelScope(s,false);if(!validId(userMessageId))modelError();
       return validateModelStatus(await invoke("read_model_run_status",{...scope,userMessageId}),s,userMessageId);
+    },
+    async priorModelRecoveryCandidates(s){
+      const scope=recoveryScope(s);
+      return validatePriorModelRecovery(await invoke("prior_model_recovery_candidates",scope),s);
+    },
+    async closePriorModelRun(s,known,runId,userMessageId){
+      const scope=recoveryScope(s);
+      const candidate=validatePriorModelRecovery(known,s).candidates.find(c=>c.runId===runId&&c.userMessageId===userMessageId);
+      if(!candidate)modelError();
+      return recoveryReceipt(await invoke("close_prior_model_run",{...scope,runId,userMessageId}),scope,candidate);
     },
     async cancelModelRun(s,status){
       const scope=modelScope(s);status=validateModelStatus(status,s,status?.userMessageId);
