@@ -2,6 +2,8 @@
 from contextlib import redirect_stdout
 import io
 import os
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -29,7 +31,7 @@ class Tests(unittest.TestCase):
         for i in range(len(launcher.STAGES)+1):
             stage=launcher.STAGES[i-1] if i else "before-netns"
             with self.subTest(stage=stage),self.assertRaisesRegex(ValueError,
-                    "^team-ui-launch-refused-"+stage+"-child-exit$"):
+                    "^team-ui-launch-refused-"+stage+"-"+("xvfb-start-refused" if stage=="privileges-dropped" else "child-exit")+"$"):
                 launcher.stage_result(markers(launcher.STAGES[:i],b"sensitive-untrusted-stderr\n"),1)
         with self.assertRaisesRegex(ValueError,"^team-ui-launch-refused-python-imports-ready-fixture-xauth$"):
             launcher.stage_result(markers(launcher.STAGES[:6],
@@ -57,6 +59,46 @@ class Tests(unittest.TestCase):
             self.assertIn(expected,argv)
         self.assertFalse(any("dummy-secret" in arg or "host-bus" in arg or arg=="DISPLAY=:0" for arg in argv))
         self.assertNotIn("--installed-native",argv);self.assertNotIn("--installer",argv)
+
+    def test_exact_xvfb_style_stderr_merge_is_restored_by_inner_fd(self):
+        # Simulate the reviewed Ubuntu wrapper's exact final "$@" 2>&1,
+        # no real X server, desktop, provider or privileged command.
+        argv=launcher.namespace_argv({"PATH":"/usr/bin"},Path("/private/work"),1000,1000,
+                                     "net:[1]",["--environment-preflight"])
+        outer=next(x for x in argv if "exec 3>&2" in x)
+        inner=next(x for x in argv if "PIXH_TEAM_UI_STAGE xvfb-ready" in x)
+        wrapper='exec "$@" 2>&1'
+        child='printf "%s\\n" "PIXH_TEAM_UI_STAGE dbus-ready" >&2; printf "%s\\n" "{\\"receipt\\":true}"'
+        result=subprocess.run(["/bin/bash","-euc",outer,"--",
+            "/bin/bash","-euc",wrapper,"--","/bin/bash","-euc",inner,"--",
+            "/bin/bash","-euc",child],capture_output=True,check=True)
+        self.assertEqual(result.stdout,b'{"receipt":true}\n')
+        self.assertEqual(result.stderr.splitlines(),[
+            b"PIXH_TEAM_UI_STAGE privileges-dropped",b"PIXH_TEAM_UI_STAGE xvfb-ready",
+            b"PIXH_TEAM_UI_STAGE dbus-ready"])
+        # Negative control: the old merge corrupts JSON and hides markers.
+        old=subprocess.run(["/bin/bash","-euc",wrapper,"--",
+                            "/bin/bash","-euc",child],capture_output=True,check=True)
+        self.assertIn(b"PIXH_TEAM_UI_STAGE dbus-ready",old.stdout);self.assertEqual(old.stderr,b"")
+
+    def test_xvfb_failure_categories_and_private_file_custody(self):
+        prefix=markers(launcher.STAGES[:3])
+        for code,raw,kind in ((1,b"Cannot establish any listening sockets","xvfb-socket-conflict"),
+                              (1,b"Permission denied private/path","xvfb-permission-refused"),
+                              (1,b"Could not create lock file","xvfb-lock-refused"),
+                              (3,b"","xvfb-xauth-unavailable"),(6,b"","xvfb-arguments-refused"),
+                              (1,b"unrecognized raw text","xvfb-start-refused")):
+            with self.subTest(code=code,kind=kind),self.assertRaisesRegex(ValueError,
+                    "^team-ui-launch-refused-privileges-dropped-"+kind+"$"):
+                launcher.stage_result(prefix,code,raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp).resolve()
+            launcher.prepare_xvfb_files(work,os.getuid())
+            self.assertEqual(launcher.read_xvfb_error(work,os.getuid()),b"")
+            error=work/"xvfb-error.log";error.write_bytes(b"test")
+            self.assertEqual(launcher.read_xvfb_error(work,os.getuid()),b"test")
+            error.chmod(0o644)
+            with self.assertRaises(ValueError):launcher.read_xvfb_error(work,os.getuid())
 
     def test_preflight_refuses_missing_optin_and_wrong_receipt(self):
         with patch.dict(os.environ,{},clear=True),patch.object(launcher,"source_context",return_value=CTX), \

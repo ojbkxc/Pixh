@@ -55,7 +55,25 @@ _STAGE_PREFIX="PIXH_TEAM_UI_STAGE "
 _REFUSAL_PREFIX="PIXH_INSTALLED_TEAM_EXECUTION_REFUSED "
 
 
-def stage_result(stderr,returncode):
+def xvfb_failure(returncode,stderr,server_error):
+    """Only fixed categories from the exact xvfb-run exit codes and bounded log."""
+    require(type(server_error) is bytes and len(server_error)<=MAX_DIAGNOSTIC,
+            "team-ui-xvfb-error-bound")
+    raw=(stderr+b"\n"+server_error).lower()
+    for needles,kind in (
+        ((b"cannot establish any listening sockets",b"server is already active for display"),"socket-conflict"),
+        ((b"permission denied",b"operation not permitted"),"permission-refused"),
+        ((b"could not create lock file",b"could not create lock"),"lock-refused"),
+        ((b"failed to compile keymap",b"could not open default font"),"resource-refused"),
+    ):
+        if any(needle in raw for needle in needles):
+            return "xvfb-"+kind
+    return {1:"xvfb-start-refused",2:"xvfb-no-command",3:"xvfb-xauth-unavailable",
+            4:"xvfb-temp-collision",5:"xvfb-cleanup-refused",6:"xvfb-arguments-refused"}.get(
+                returncode,"xvfb-wrapper-exit")
+
+
+def stage_result(stderr,returncode,server_error=b""):
     """Return only fixed ordered stage facts, never raw command output."""
     require(type(stderr) is bytes and len(stderr)<=MAX_DIAGNOSTIC,"team-ui-launch-diagnostic-bound")
     lines=stderr.decode("ascii","replace").splitlines()
@@ -66,7 +84,9 @@ def stage_result(stderr,returncode):
             "team-ui-launch-stage-marker-invalid")
     last=observed[-1] if observed else "before-netns"
     if returncode!=0:
-        category=refused[0] if refused else "child-exit"
+        category=(refused[0] if refused else
+                  xvfb_failure(returncode,stderr,server_error) if last=="privileges-dropped"
+                  else "child-exit")
         raise ValueError("team-ui-launch-refused-"+last+"-"+category)
     require(observed==list(STAGES) and not refused,"team-ui-launch-stage-incomplete")
     return last
@@ -85,12 +105,51 @@ def namespace_argv(env,work,uid,gid,parent,args):
             f"--reuid={uid}",f"--regid={gid}","--clear-groups","--no-new-privs",
             "--bounding-set=-all","--inh-caps=-all","--ambient-caps=-all","--",
             "/usr/bin/env","-i",*[f"{k}={v}" for k,v in clean.items()],
-            "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE privileges-dropped" >&2; exec "$@"',"--",
+            # Ubuntu noble xvfb-run explicitly executes its command with
+            # 2>&1. Save stderr only after privilege drop, restore it inside
+            # the Xvfb child before D-Bus/Python to keep JSON stdout clean.
+            "/bin/bash","-euc",'exec 3>&2; printf "%s\n" "PIXH_TEAM_UI_STAGE privileges-dropped" >&3; exec "$@"',"--",
             "/usr/bin/xvfb-run","--auto-servernum","--server-args=-screen 0 1600x1000x24 -nolisten tcp",
-            "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE xvfb-ready" >&2; exec "$@"',"--",
+            "--auth-file="+str(work/"Xauthority"),"--error-file="+str(work/"xvfb-error.log"),
+            "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE xvfb-ready" >&3; exec "$@" 2>&3 3>&-',"--",
             "/usr/bin/dbus-run-session","--",
             "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE dbus-ready" >&2; exec "$@"',"--",
             "/usr/bin/python3",str(ROOT/"release/team_execution_installed_linux.py"),*args]
+
+
+def private_regular(path,uid,limit):
+    info=path.lstat()
+    require(path.resolve(strict=True)==path and stat.S_ISREG(info.st_mode)
+            and info.st_uid==uid and info.st_nlink==1 and stat.S_IMODE(info.st_mode)==0o600
+            and 0<=info.st_size<=limit,"team-ui-xvfb-private-file")
+    return info
+
+
+def prepare_xvfb_files(work,uid):
+    info=work.lstat()
+    require(work.resolve(strict=True)==work and stat.S_ISDIR(info.st_mode) and info.st_uid==uid
+            and stat.S_IMODE(info.st_mode)==0o700,"team-ui-launch-scratch")
+    for name in ("Xauthority","xvfb-error.log"):
+        path=work/name
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        os.close(fd)
+        private_regular(path,uid,0)
+
+
+def read_xvfb_error(work,uid):
+    path=work/"xvfb-error.log"
+    before=private_regular(path,uid,MAX_DIAGNOSTIC)
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        require(os.path.samestat(before,os.fstat(fd)),"team-ui-xvfb-error-identity")
+        with os.fdopen(fd,"rb",closefd=False) as stream:
+            raw=stream.read(MAX_DIAGNOSTIC+1)
+        after=private_regular(path,uid,MAX_DIAGNOSTIC)
+        require(os.path.samestat(before,after) and before.st_size==after.st_size==len(raw),
+                "team-ui-xvfb-error-changed")
+        return raw
+    finally:
+        os.close(fd)
 
 
 def verified_namespace_process(env,args,timeout):
@@ -100,11 +159,14 @@ def verified_namespace_process(env,args,timeout):
     temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="pixh-team-loopback-scope-",dir=temp) as loc:
         work=Path(loc).resolve(strict=True)
-        require(stat.S_IMODE(work.stat().st_mode)==0o700,"team-ui-launch-scratch")
+        prepare_xvfb_files(work,uid)
         argv=namespace_argv(env,work,uid,gid,parent,args)
         proc=subprocess.run(argv,cwd=ROOT,env={"PATH":env["PATH"],"LANG":"C.UTF-8"},
                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False,timeout=timeout)
-        stage_result(proc.stderr,proc.returncode)
+        stage_result(proc.stderr,proc.returncode,read_xvfb_error(work,uid))
+        # xauth may atomically replace its own authority file. Verify owned
+        # regular path and mode; never read or log its cookie contents.
+        private_regular(work/"Xauthority",uid,64*1024)
         require(0<len(proc.stdout)<=MAX_RECEIPT,"team-ui-launch-proof-unavailable")
         result=json.loads(proc.stdout)
     require(os.readlink("/proc/self/ns/net")==parent,"team-ui-launch-namespace-change")
