@@ -159,7 +159,7 @@ def old_preflight_expected(source):
 
 def _plan_from_verified(*, preflight, context, signed_raw, verified_signed,
                        trusted_signed_set_sha256, trusted_handoffs, backup,
-                       signer_sha256, key_fingerprint, verifier_sha256):
+                       signer_sha256, key_fingerprint, verifier_sha256, fresh_rollback=None):
     """Pure structural binding after caller's actual backup and crypto verification."""
     exact_object(context, {"sourceCommit", "sourceTree", "runId", "runAttempt", "overlaySha256"})
     require(all(type(v) is str for v in context.values())
@@ -175,6 +175,21 @@ def _plan_from_verified(*, preflight, context, signed_raw, verified_signed,
                         "archiveBytes": BACKUP_BYTES, "oldAssetCount": len(ASSETS),
                         "oldAssetBytesVerified": True, "rawAnnotatedTagVerified": True,
                         "restorationMetadataVerified": True}
+    if fresh_rollback is not None:
+        expected_backup={"archiveSha256":BACKUP_ARCHIVE,"manifestSha256":BACKUP_MANIFEST,
+                         "originalExternalBackupBytesVerifiedHere":False}
+        require(type(fresh_rollback) is dict and fresh_rollback.get("schema")=="pixh-v101-hosted-fresh-rollback-v1"
+                and fresh_rollback.get("sourceCommit")==context["sourceCommit"]
+                and fresh_rollback.get("oldTagObject")==OLD_TAG and fresh_rollback.get("oldCommit")==OLD_COMMIT
+                and fresh_rollback.get("oldReleaseId")==OLD_RELEASE
+                and fresh_rollback.get("oldAssets")==[{"id":aid,"name":name,"bytes":size,"sha256":digest}
+                    for aid,(name,size,digest) in sorted(ASSETS.items())]
+                and fresh_rollback.get("originalExternalBackupManifestSha256")==BACKUP_MANIFEST
+                and fresh_rollback.get("originalExternalBackupArchiveSha256")==BACKUP_ARCHIVE
+                and fresh_rollback.get("originalExternalBackupBytesVerifiedHere") is False
+                and fresh_rollback.get("freshRollbackBytesVerifiedHere") is True
+                and fresh_rollback.get("publicationAuthorized") is False,
+                "plan-fresh-rollback-proof")
     exact_object(backup, expected_backup)
     require(all(type(backup[k]) is type(v) and backup[k] == v for k,v in expected_backup.items()), "plan-backup-proof")
     require(type(signed_raw) is bytes and 0 < len(signed_raw) <= MAX_RECEIPT
@@ -222,6 +237,7 @@ def _plan_from_verified(*, preflight, context, signed_raw, verified_signed,
     return {"schema": "pixh-v101-replacement-read-only-plan-v1", **context,
             "version": "1.0.1", "oldReleaseId": OLD_RELEASE, "oldTagObject": OLD_TAG,
             "oldCommit": OLD_COMMIT, "backup": backup,
+            **({"freshRollback":fresh_rollback} if fresh_rollback is not None else {}),
             "oldAssets": [{"id": aid, "name": name, "bytes": size, "sha256": digest}
                           for aid,(name,size,digest) in sorted(ASSETS.items())],
             "signedSetSha256": trusted_signed_set_sha256,
