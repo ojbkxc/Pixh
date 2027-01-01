@@ -156,6 +156,77 @@ try{
     assert.deepEqual(await texts(), ["原记录", "分支起点", "仅分支"]);
     await page.close();
   }
+  // Message-level find is scoped to the current panel. Searching a synthetic
+  // transcript must not fetch more data, rewrite the transcript or save queries.
+  {
+    const page = await browser.newPage({viewport:{width:320, height:640}});
+    await page.addInitScript(() => {
+      window.findCalls = [];
+      window.pixhHost = {invoke: async command => {
+        window.findCalls.push(command);
+        if (command === "get_snapshot") return {
+          schema:1, revision:5, workspaces:[{id:"1", workspaceEpoch:"2", title:"测试"}],
+          selectedWorkspaceId:"1", runs:[], capabilities:{runtime:false, teams:true, transcript:true},
+        };
+        if (command === "read_transcript") return {
+          workspaceId:"1", workspaceEpoch:"2", revision:5, nextAfterRevision:null,
+          entries:[
+            {id:"2", revision:2, role:"user", replyTo:null, text:"测试提问"},
+            {id:"3", revision:4, role:"assistant", replyTo:"2", text:"原生内容"},
+          ],
+        };
+        throw Error("unexpected command");
+      }};
+    });
+    await page.goto(origin);
+    const prompt = page.locator("#prompt"), query = page.locator("#find-query");
+    const count = () => page.locator("#find-count").textContent();
+    for (const text of ["[Pixh] [Pixh]", "内容\n".repeat(80), "结束 [pixh]"]) {
+      await prompt.fill(text);
+      await prompt.press("Enter");
+    }
+    await prompt.fill("保留草稿");
+    await prompt.press("Control+f");
+    await query.fill("[PIXH]");
+    assert.equal(await count(), "1 / 2");
+    const scroll = () => page.locator("#messages").evaluate(el => el.scrollTop);
+    const start = await scroll();
+    await query.press("Enter");
+    assert.equal(await count(), "2 / 2");
+    assert.ok(await scroll() > start);
+    await query.press("Shift+Enter");
+    assert.equal(await count(), "1 / 2");
+    await page.locator("#find-prev").click();
+    assert.equal(await count(), "2 / 2");
+    assert.ok(await page.locator("#message-find").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await query.fill("未发送给模型");
+    assert.equal(await count(), "0 / 0");
+    await query.press("Escape");
+    assert.ok(await query.isHidden());
+    assert.equal(await prompt.inputValue(), "保留草稿");
+    assert.ok(await prompt.evaluate(el => el === document.activeElement));
+    await page.locator("#find-toggle").click();
+    await query.fill("内容");
+    await page.locator("#open-nav").click();
+    await page.locator('[data-view="native-chat"]').click();
+    assert.ok(await query.isHidden());
+    await page.locator("#transcript-refresh").click();
+    const transcript = page.locator("#transcript-entries");
+    await transcript.locator(".assistant-entry").waitFor();
+    const snapshot = () => page.evaluate(() => [window.findCalls, JSON.stringify(localStorage),
+      document.getElementById("transcript-entries").innerHTML]);
+    const before = await snapshot();
+    await page.locator("#find-toggle").click();
+    assert.equal(await query.inputValue(), "");
+    await query.fill("[PIXH]");
+    assert.equal(await count(), "0 / 0");
+    await query.fill("原生内容");
+    assert.equal(await count(), "1 / 1");
+    await page.locator("#find-close").click();
+    assert.deepEqual(await snapshot(), before);
+    await page.close();
+    console.log("PIXH local and synthetic transcript find PASS");
+  }
   // Exercise a long, unbroken note at the minimum supported desktop size.
   {
     const page = await browser.newPage({viewport: {width: 320, height: 480}});

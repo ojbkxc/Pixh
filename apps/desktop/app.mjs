@@ -229,6 +229,105 @@ function trapNav(e) {
   }
 }
 
+// Search just the rendered message bodies. The native reader owns pagination,
+// and neither its raw text nodes nor their metadata should be rewritten.
+function setupMessageFind() {
+  const panel = $("message-find"), toggle = $("find-toggle"), input = $("find-query");
+  const prev = $("find-prev"), next = $("find-next"), count = $("find-count");
+  let list, scope, first, restoreFocus;
+  let hits = [], index = 0;
+
+  function jump(position) {
+    CSS.highlights?.delete("pixh-find");
+    prev.disabled = next.disabled = hits.length < 2;
+    if (!hits.length) {
+      count.textContent = input.value.trim() ? "0 / 0" : "";
+      return;
+    }
+    index = (position + hits.length) % hits.length;
+    count.textContent = (index + 1) + " / " + hits.length;
+    const {node, start, length} = hits[index];
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, start + length);
+    if (CSS.highlights) CSS.highlights.set("pixh-find", new Highlight(range));
+    // A single message can be much taller than its scroll area.
+    list.scrollIntoView({block: "nearest"});
+    const rect = range.getBoundingClientRect();
+    list.scrollTop += rect.top - list.getBoundingClientRect().top + (rect.height - list.clientHeight) / 2;
+  }
+
+  function search(position = 0) {
+    hits = [];
+    const query = input.value.trim();
+    if (query) {
+      const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu");
+      for (const item of list.children) {
+        const node = item.firstChild;
+        if (node?.nodeType !== Node.TEXT_NODE) continue;
+        const start = node.data.search(pattern);
+        if (start !== -1) hits.push({node, start, length: query.length});
+      }
+    }
+    jump(Math.min(position, hits.length - 1));
+  }
+
+  function open() {
+    if (panel.hidden) restoreFocus = document.activeElement;
+    viewTouched = true;
+    panel.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    input.focus();
+    input.select();
+  }
+  function close(restore = false) {
+    panel.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    input.value = "";
+    search();
+    if (restore) (restoreFocus?.isConnected && restoreFocus !== document.body ? restoreFocus : toggle).focus();
+    restoreFocus = null;
+  }
+  toggle.onclick = () => panel.hidden ? open() : close(true);
+  $("find-close").onclick = () => close(true);
+  input.oninput = () => search();
+  prev.onclick = () => jump(index - 1);
+  next.onclick = () => jump(index + 1);
+  panel.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      close(true);
+    } else if (e.target === input && e.key === "Enter") {
+      e.preventDefault();
+      jump(index + (e.shiftKey ? -1 : 1));
+    }
+  };
+  document.addEventListener("keydown", e => {
+    if (toggle.hidden || navOpen() || e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      open();
+    }
+  });
+  $("history-search").addEventListener("focus", () => { if (!panel.hidden) close(); });
+
+  return () => {
+    const native = view === "native-chat" ? transcriptScope(snapshot) : null;
+    const current = native ? "native:" + native.id + ":" + native.workspaceEpoch
+      : view === "chat" ? "local:" + state.active : null;
+    list = native ? $("transcript-entries") : view === "chat" ? $("messages") : null;
+    toggle.hidden = !list?.childElementCount;
+    if (!panel.hidden) {
+      if (scope !== current || toggle.hidden) close();
+      else if (first !== list.firstElementChild) search(index);
+    }
+    scope = current;
+    first = list?.firstElementChild;
+  };
+}
+const syncMessageFind = setupMessageFind();
+
 function updateNavigationLabels(){
   const native=snapshot?.capabilities?.modelSetup===true;
   $("chat-label").textContent = native ? "本地笔记" : "对话";
@@ -256,6 +355,7 @@ function show(next, focus = true) {
   updateNavigationLabels();
   closeNav(false);
   transcriptView?.update();
+  syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
@@ -468,6 +568,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThem
 function renderNative(){
   updateNavigationLabels();
   transcriptView?.update();
+  syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();

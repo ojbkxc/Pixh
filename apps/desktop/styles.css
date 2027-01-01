@@ -329,6 +329,32 @@ header h1 {
   background: currentColor;
 }
 #theme-toggle { color: var(--text); }
+#message-find {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  width: min(100%, 780px);
+  margin: 0 auto 4px;
+  padding-inline: var(--gutter);
+}
+#find-query {
+  flex: 1;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 1rem;
+  background: var(--surface);
+}
+#find-count {
+  color: var(--muted);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+#find-count:empty { display: none; }
+::highlight(pixh-find) { background: #ffdc70; color: #191919; }
 :root:not([data-appearance="dark"]) .sun, [data-appearance="dark"] .moon { display: none; }
 #notice:not(:empty) {
   align-self: center;
