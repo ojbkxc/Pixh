@@ -1,0 +1,168 @@
+// Read-only feasibility probe for the same installed ordinary Pixh.app.
+// No AX action, event injection, screen capture, setting/TCC mutation,
+// WebDriver/debug IPC, network request, secret or user content output.
+// A successful preflight is NOT native consent or team execution proof.
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import Darwin
+
+private func refuse(_ stage: Int32) -> Never {
+    FileHandle.standardError.write(Data("PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_\(stage)\n".utf8))
+    exit(stage)
+}
+private func require(_ condition: @autoclosure () -> Bool, _ stage: Int32) {
+    if !condition() { refuse(stage) }
+}
+private func attr(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else {
+        return nil
+    }
+    return value
+}
+private func text(_ element: AXUIElement, _ key: String) -> String? {
+    attr(element, key) as? String
+}
+private func flag(_ element: AXUIElement, _ key: String) -> Bool? {
+    (attr(element, key) as? NSNumber)?.boolValue
+}
+private func owned(_ element: AXUIElement, _ pid: pid_t) -> Bool {
+    var actual: pid_t = 0
+    return AXUIElementGetPid(element, &actual) == .success && actual == pid
+}
+private func children(_ element: AXUIElement) -> [AXUIElement]? {
+    var value: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
+    if status == .success { return value as? [AXUIElement] }
+    // A missing attribute is a leaf only when the known attribute inventory
+    // confirms absence. Permission/timeout/malformed data never proves it.
+    if status == .attributeUnsupported || status == .noValue {
+        var names: CFArray?
+        guard AXUIElementCopyAttributeNames(element, &names) == .success,
+              let names = names as? [String], !names.contains(kAXChildrenAttribute)
+        else { return nil }
+        return []
+    }
+    return nil
+}
+private func tree(_ root: AXUIElement, _ pid: pid_t) -> [AXUIElement]? {
+    var stack: [(AXUIElement, Int)] = [(root, 0)]
+    var result: [AXUIElement] = []
+    let deadline = ProcessInfo.processInfo.systemUptime + 10
+    while let (node, depth) = stack.popLast() {
+        guard ProcessInfo.processInfo.systemUptime < deadline,
+              depth <= 24, result.count < 512, owned(node, pid),
+              let next = children(node), next.count <= 256
+        else { return nil }
+        // A remote WebKit accessibility node of unproven owner refuses.
+        // No global system tree or other process is inspected.
+        result.append(node)
+        for child in next.reversed() { stack.append((child, depth + 1)) }
+    }
+    return result
+}
+private func label(_ element: AXUIElement, _ expected: String) -> Bool {
+    text(element, kAXTitleAttribute) == expected ||
+        text(element, kAXDescriptionAttribute) == expected
+}
+private func uniquelyExposedButton(_ nodes: [AXUIElement], _ name: String) -> Bool {
+    let hits = nodes.filter {
+        text($0, kAXRoleAttribute) == kAXButtonRole && label($0, name)
+    }
+    guard hits.count == 1, let node = hits.first, flag(node, kAXEnabledAttribute) == true
+    else { return false }
+    var actions: CFArray?
+    guard AXUIElementCopyActionNames(node, &actions) == .success,
+          let names = actions as? [String]
+    else { return false }
+    // Observe the action's existence. Never perform it.
+    return names.contains(kAXPressAction)
+}
+private func visible(_ pid: pid_t) -> Bool {
+    guard let windows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+    ) as? [[String: Any]] else { return false }
+    let matches = windows.filter {
+        guard ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+              let bounds = $0[kCGWindowBounds as String] as? [String: Any]
+        else { return false }
+        return ((bounds["Width"] as? NSNumber)?.doubleValue ?? 0) >= 320 &&
+            ((bounds["Height"] as? NSNumber)?.doubleValue ?? 0) >= 480
+    }
+    return matches.count == 1
+}
+private func exactApp(_ pid: pid_t, _ executable: URL, _ notBefore: TimeInterval) -> NSRunningApplication? {
+    guard let app = NSRunningApplication(processIdentifier: pid),
+          !app.isTerminated, app.bundleIdentifier == "com.ojbkxc.pixh",
+          let appURL = app.bundleURL?.standardizedFileURL,
+          let nativeURL = app.executableURL?.standardizedFileURL,
+          appURL.path == executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path,
+          nativeURL.path == executable.path,
+          let launch = app.launchDate?.timeIntervalSince1970,
+          launch >= notBefore - 1, launch <= Date().timeIntervalSince1970 + 1
+    else { return nil }
+    return app
+}
+
+private func main() {
+    let env = ProcessInfo.processInfo.environment
+    require(env["PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT"] == "verify-installed-team-ax-readonly-v1"
+            && env["GITHUB_ACTIONS"] == "true" && env["RUNNER_OS"] == "macOS"
+            && env["RUNNER_ENVIRONMENT"] == "github-hosted", 10)
+    #if arch(arm64)
+    require(env["RUNNER_ARCH"] == "ARM64", 11)
+    #elseif arch(x86_64)
+    require(env["RUNNER_ARCH"] == "X64", 11)
+    #else
+    refuse(11)
+    #endif
+    // Trusted installer owner provides the PID of its newly launched exact
+    // app and prelaunch timestamp; no standalone application discovery.
+    guard CommandLine.arguments.count == 4,
+          let pid = Int32(CommandLine.arguments[1]), pid > 1,
+          let notBefore = TimeInterval(CommandLine.arguments[3]), notBefore.isFinite,
+          Date().timeIntervalSince1970 - notBefore < 90,
+          notBefore <= Date().timeIntervalSince1970
+    else { refuse(12) }
+    let executable = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL
+    require(executable.path == CommandLine.arguments[2] &&
+            executable.resolvingSymlinksInPath().path == executable.path &&
+            executable.lastPathComponent == "pixh" &&
+            executable.deletingLastPathComponent().lastPathComponent == "MacOS" &&
+            executable.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "Contents" &&
+            executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "Pixh.app",
+            13)
+    // AXIsProcessTrusted has no permission-prompt option. This preflight
+    // only checks current OS trust; never prompts or grants it.
+    require(AXIsProcessTrusted(), 20)
+    let deadline = ProcessInfo.processInfo.systemUptime + 25
+    var ready = false
+    repeat {
+        if let app = exactApp(pid, executable, notBefore), app.isActive, visible(pid) {
+            ready = true
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.2)
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    require(ready, 21)
+    let app = AXUIElementCreateApplication(pid)
+    require(owned(app, pid) && AXUIElementSetMessagingTimeout(app, 1.5) == .success, 22)
+    guard let windows = attr(app, kAXWindowsAttribute) as? [AXUIElement],
+          windows.count == 1, let main = windows.first, owned(main, pid),
+          text(main, kAXRoleAttribute) == kAXWindowRole,
+          text(main, kAXTitleAttribute) == "Pixh",
+          flag(main, kAXMinimizedAttribute) == false
+    else { refuse(23) }
+    guard let nodes = tree(main, pid) else { refuse(24) }
+    require(nodes.filter { text($0, kAXRoleAttribute) == "AXWebArea" }.count == 1, 25)
+    require(!nodes.contains { text($0, kAXRoleAttribute) == kAXSheetRole }, 26)
+    require(uniquelyExposedButton(nodes, "团队任务"), 27)
+    require(uniquelyExposedButton(nodes, "设置"), 28)
+    require(exactApp(pid, executable, notBefore)?.isActive == true && visible(pid), 29)
+    // Fixed metadata only. Never claim actual consent, readback or isolation.
+    print("{\"schema\":\"pixh-macos-team-ax-preflight-v1\",\"axTrusted\":true,\"exactOwnerWindow\":true,\"webAreaAndControlsExposed\":true,\"nativeConsentVerified\":false,\"controlledExecutionVerified\":false,\"externalNetworkIsolationVerified\":false}")
+}
+main()

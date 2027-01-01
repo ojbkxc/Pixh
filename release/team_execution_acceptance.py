@@ -24,6 +24,9 @@ WORKFLOW = "Pixh private native team execution acceptance"
 WORKFLOW_PATH = ".github/workflows/team-execution-acceptance.yml"
 CANDIDATE_BRANCH = "private-team-execution/linux-installed-acceptance-v1"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE_BRANCH
+MAC_AX_CANDIDATE_BRANCH = "private-team-execution/macos-ax-preflight-v1"
+MAC_AX_CANDIDATE_REF = "refs/heads/" + MAC_AX_CANDIDATE_BRANCH
+MAC_AX_ENTRYPOINT = "macos-ax-preflight-push"
 MAX_BINARY=128*1024*1024
 MAX_ASSET=128*1024*1024
 NORMAL_FLAGS=("normalBinaryExecution","normalWindowObserved","normalExitVerified",
@@ -37,7 +40,8 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
     source,tree=env.get("GITHUB_SHA"),env.get("PIXH_EXPECTED_TREE")
     target=env.get("PIXH_TARGET_PLATFORM")
     push=env.get("GITHUB_EVENT_NAME")=="push"
-    ref=CANDIDATE_REF if push else "refs/heads/main"
+    mac_push=push and env.get("GITHUB_REF")==MAC_AX_CANDIDATE_REF
+    ref=(MAC_AX_CANDIDATE_REF if mac_push else CANDIDATE_REF) if push else "refs/heads/main"
     require(target in POLICY and all(matches(OID,x) for x in (source,tree))
             and env.get("GITHUB_ACTIONS")=="true" and env.get("CI")=="true"
             and env.get("RUNNER_ENVIRONMENT")=="github-hosted"
@@ -45,7 +49,8 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
             and env.get("GITHUB_ACTOR")==OWNER and env.get("GITHUB_ACTOR_ID")==str(OWNER_ID)
             and env.get("GITHUB_TRIGGERING_ACTOR")==OWNER
             and env.get("GITHUB_EVENT_NAME") in ("workflow_dispatch","push") and env.get("GITHUB_REF")==ref
-            and (not push or target=="linux-x64")
+            and (not push or (mac_push and target in ("macos-x64","macos-arm64"))
+                 or (not mac_push and target=="linux-x64"))
             and env.get("GITHUB_WORKFLOW")==WORKFLOW
             and env.get("GITHUB_WORKFLOW_REF")==REPO+"/"+WORKFLOW_PATH+"@"+ref
             and env.get("GITHUB_WORKFLOW_SHA")==source==env.get("PIXH_EXPECTED_SOURCE")
@@ -69,7 +74,7 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
                 and event["sender"].get("login")==OWNER
                 and event.get("head_commit",{}).get("id")==source
                 and "inputs" not in event,"team-execution-acceptance-candidate-push")
-        loopback=True
+        loopback=not mac_push
     else:
         inputs=event.get("inputs",{})
         require(type(inputs) is dict and set(inputs)=={"intent","source_commit","source_tree",
@@ -92,7 +97,8 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
     return {"schema":"pixh-team-execution-acceptance-context-v1","intent":INTENT,"version":version,
             "sourceCommit":source,"sourceTree":tree,"target":target,"runId":env["GITHUB_RUN_ID"],
             "runAttempt":"1","features":policy.features,"overlaySha256":overlay_sha,
-            "linuxLoopbackRequested":loopback,"entrypoint":"candidate-push" if push else "manual-main",
+            "linuxLoopbackRequested":loopback,"entrypoint":(MAC_AX_ENTRYPOINT if mac_push else
+                ("candidate-push" if push else "manual-main")),
             "publicationAuthorized":False}
 
 
@@ -102,9 +108,11 @@ def _check_context(context):
             and context["schema"]=="pixh-team-execution-acceptance-context-v1" and context["intent"]==INTENT
             and context["publicationAuthorized"] is False and context["target"] in POLICY
             and type(context["linuxLoopbackRequested"]) is bool
-            and context["entrypoint"] in ("manual-main","candidate-push")
+            and context["entrypoint"] in ("manual-main","candidate-push",MAC_AX_ENTRYPOINT)
             and (context["entrypoint"]!="candidate-push" or (context["target"]=="linux-x64"
                          and context["linuxLoopbackRequested"] is True))
+            and (context["entrypoint"]!=MAC_AX_ENTRYPOINT or
+                 (context["target"] in ("macos-x64","macos-arm64") and context["linuxLoopbackRequested"] is False))
             and matches(ID,context["runId"]) and context["runAttempt"]=="1"
             and all(matches(OID,context[k]) for k in ("sourceCommit","sourceTree"))
             and matches(SHA,context["overlaySha256"])

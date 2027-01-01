@@ -141,15 +141,17 @@ def require_product_proof(proof, product_runtime):
              else all(key not in proof for key in fields)), "system-install-product-proof")
 
 
-def installed_proof(native, resource_root, platform, work, identity, expected, plan, *, product_runtime=False):
+def installed_proof(native, resource_root, platform, work, identity, expected, plan, *, product_runtime=False,
+                    installed_macos_preflight=None):
     require(type(product_runtime) is bool,"system-install-product-proof")
     ordinary(native,stat.S_ISREG)
     observed_native=file_digest(native)
     require(observed_native==expected,"installed-native-byte-mismatch")
     assert_arch(native,platform)
     notices=verify_notice_readback(resource_root,plan,POLICY[platform][0].lower())
+    options={"installed_macos_preflight":installed_macos_preflight} if installed_macos_preflight is not None else {}
     proof=verify_normal_launch(native,platform,work,identity,expected,installed=True,
-                               product_runtime=product_runtime)
+                               product_runtime=product_runtime,**options)
     require(proof.get("normalExitVerified") is True and proof.get("profileRemoved") is True,
             "installed-normal-launch-incomplete")
     require_product_proof(proof,product_runtime)
@@ -289,7 +291,8 @@ def install_windows(candidate, platform, work, identity, expected, plan, *, prod
             require(previous is None or previous==str(destination),"windows-uninstall-unexpected-registry")
     return result
 
-def install_mac(extracted_native,platform,work,identity,expected,plan, *, product_runtime=False):
+def install_mac(extracted_native,platform,work,identity,expected,plan, *, product_runtime=False,
+                mac_preflight_candidate=None):
     source=extracted_native.parent.parent.parent
     require(source.name=="Pixh.app" and source.parent==work and
             extracted_native==source/"Contents/MacOS/pixh","mac-install-extracted-app")
@@ -309,9 +312,17 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
         require(info.get("CFBundleIdentifier")==identity["appIdentifier"] and
                 info.get("CFBundleShortVersionString")==identity["version"] and
                 info.get("CFBundleExecutable")=="pixh","mac-install-metadata")
+        options={}
+        if mac_preflight_candidate is not None:
+            from team_execution_macos_ax_preflight import probe_existing_installed_process
+            candidate,record=mac_preflight_candidate
+            def preflight(process,profile,started):
+                return probe_existing_installed_process(process,destination/"Contents/MacOS/pixh",
+                            candidate,record,expected,profile,platform,started)
+            options["installed_macos_preflight"]=preflight
         result=installed_proof(destination/"Contents/MacOS/pixh",destination/"Contents/Resources",
                                platform,work/"system-install-launch",identity,expected,plan,
-                               product_runtime=product_runtime)
+                               product_runtime=product_runtime,**options)
     finally:
         current=ordinary(destination,stat.S_ISDIR)
         require((meta.st_dev,meta.st_ino)==(current.st_dev,current.st_ino),"mac-install-unowned-cleanup")
@@ -321,19 +332,26 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
     return result
 
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
-                          *, product_runtime=False,team_execution_loopback=False):
+                          *, product_runtime=False,team_execution_loopback=False,team_macos_ax_preflight=False):
+    require(type(team_macos_ax_preflight) is bool and (not team_macos_ax_preflight or
+            (platform.startswith("macos-") and product_runtime is True and
+             os.environ.get("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT")=="verify-installed-team-ax-readonly-v1" and
+             os.environ.get("GITHUB_REF")=="refs/heads/private-team-execution/macos-ax-preflight-v1")),
+             "team-macos-ax-preflight-install-mode")
     require(type(team_execution_loopback) is bool and
             (not team_execution_loopback or (platform=="linux-x64" and product_runtime is True)),
             "team-ui-install-mode")
     candidate,work=Path(candidate),Path(work)
     guard(candidate,record,identity,platform,work,os.environ)
     options={"team_execution_loopback":True} if team_execution_loopback else {}
+    if team_macos_ax_preflight: options["team_macos_ax_preflight"]=True
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                          extracted_native,private_normal_proof,product_runtime=product_runtime,**options)
 
 
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
-                                  extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False):
+                                  extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False,
+                                  team_macos_ax_preflight=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
@@ -352,7 +370,8 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
     else:
         # mac copy source must be the exact inspected private DMG app.
         require(extracted_native.parent.parent.parent.parent==work,"mac-install-source-root")
-        result=install_mac(extracted_native,platform,work,identity,expected,plan,product_runtime=product_runtime)
+        options={"mac_preflight_candidate":(candidate,record)} if team_macos_ax_preflight else {}
+        result=install_mac(extracted_native,platform,work,identity,expected,plan,product_runtime=product_runtime,**options)
     require(file_digest(candidate)==(record["bytes"],record["sha256"]),"install-candidate-changed")
     notices,launch=result
     require_product_proof(launch,product_runtime)

@@ -49,8 +49,8 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
             self.assertTrue(
                 script.startswith(
                     'set -euo pipefail\n'
-                    'test "$RUNNER_OS" = Linux\n'
-                    f'[[ "$GITHUB_REF" == {CANDIDATE} ]]\n'
+                    'test "$RUNNER_OS" = Linux || exit 1\n'
+                    f"test \"$GITHUB_REF\" = '{CANDIDATE}' || exit 1\n"
                 )
             )
             self.assertNotIn("cargo run", script)
@@ -160,6 +160,18 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
                             cwd=ROOT, env=env, capture_output=True, timeout=10,
                         )
                         if not allowed:
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertFalse(record.exists())
+                            # Fail closed even on shells whose errexit does
+                            # not terminate a failed compound conditional.
+                            without_errexit = script.replace(
+                                "set -euo pipefail\n", "set +e\nset -uo pipefail\n", 1
+                            )
+                            self.assertNotEqual(without_errexit, script)
+                            result = subprocess.run(
+                                [BASH, "--noprofile", "--norc", "-c", without_errexit],
+                                cwd=ROOT, env=env, capture_output=True, timeout=10,
+                            )
                             self.assertNotEqual(result.returncode, 0)
                             self.assertFalse(record.exists())
                             continue

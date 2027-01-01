@@ -120,9 +120,15 @@ def linux_close(pid, expected_title):
         time.sleep(0.2)
     raise ValueError("normal-window-not-observed")
 
-def launch_once(native, platform, work, env, expected_title):
+def launch_once(native, platform, work, env, expected_title, *, before_close=None):
+    require(before_close is None or platform.startswith("macos-"),"normal-macos-preflight-scope")
+    launch_started=time.time()
     proc=subprocess.Popen([str(native)],cwd=work,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    observation=None
     try:
+        if before_close is not None:
+            observation=before_close(proc,launch_started)
+            require(proc.poll() is None,"normal-macos-preflight-process-exit")
         if platform=="windows-x64":
             script=work/"close-window.ps1"
             script.write_text(WINDOWS_CLOSE,encoding="utf-8")
@@ -136,6 +142,7 @@ def launch_once(native, platform, work, env, expected_title):
         else:
             linux_close(proc.pid,expected_title)
         require(proc.wait(timeout=20)==0,"normal-exit-not-success")
+        return observation
     finally:
         # Failure path only: reap the exact child, never kill by global name.
         if proc.poll() is None:
@@ -505,7 +512,9 @@ def verify_product_startup_disabled(root):
 
 
 def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False,
-                         product_runtime=False):
+                         product_runtime=False, installed_macos_preflight=None):
+    require(installed_macos_preflight is None or (installed is True and product_runtime is True and
+            platform.startswith("macos-")),"normal-macos-preflight-scope")
     require(same_repository(os.environ.get("GITHUB_REPOSITORY")) and os.environ.get("CI")=="true","not-pixh-ci")
     require(file_digest(native)==expected_digest,"normal-binary-digest")
     expected_title=identity.get("product")
@@ -514,6 +523,11 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
     # No development or smoke permissions are passed to this binary.
     require(not any(k.startswith("PIXH_NATIVE_SMOKE") for k in env),"unexpected-smoke-environment")
     root=fresh_profile(platform,work,identity["appIdentifier"],env)
+    if installed_macos_preflight is not None:
+        # Do not pass workflow credentials or test/driver settings to the
+        # installed app, even in this read-only startup observation.
+        env={k:v for k,v in env.items() if k in ("PATH","HOME","USER","LOGNAME","TMPDIR",
+                "LANG","LC_ALL","LC_CTYPE","__CF_USER_TEXT_ENCODING")}
     if platform=="linux-x64" and not installed: native.chmod(0o700)
     if installed: require(os.access(native,os.X_OK),"installed-native-not-executable")
     wm=None
@@ -526,7 +540,16 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
             # Allow WM initialization; the actual window checks still gate success.
             time.sleep(1)
             require(wm.poll() is None,"linux-window-manager")
-        launch_once(native,platform,work,env,expected_title)
+        if installed_macos_preflight is None:
+            launch_once(native,platform,work,env,expected_title)
+            preflight=None
+        else:
+            preflight=launch_once(native,platform,work,env,expected_title,
+                before_close=lambda process,started: installed_macos_preflight(process,root,started))
+            require(type(preflight) is dict and preflight.get("schema")=="pixh-macos-team-ax-preflight-v1" and
+                    preflight.get("status") in ("blocked","read-only-ax-exposure-observed") and
+                    all(preflight.get(k) is False for k in ("nativeConsentVerified","controlledExecutionVerified",
+                        "externalNetworkIsolationVerified","publicationAuthorized")),"normal-macos-preflight-receipt")
         first=profile_identity(root)
         if product_runtime:
             verify_product_startup_disabled(root)
@@ -553,4 +576,6 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
              "scope":"system-installed-normal-executable" if installed else "private-extracted-normal-executable"}
     if product_runtime:
         proof.update(productStartupNoMigration=True, productStartupNoProviderMetadata=True)
+    if installed_macos_preflight is not None:
+        proof["macTeamAxPreflight"]=preflight
     return proof

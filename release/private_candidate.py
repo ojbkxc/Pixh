@@ -259,6 +259,12 @@ def main():
             and (not args.team_execution_loopback or
                  (args.team_execution_acceptance and args.system_install and args.platform=="linux-x64")),
             "candidate-team-loopback-mode")
+    from team_execution_acceptance import MAC_AX_ENTRYPOINT
+    from team_execution_macos_ax_preflight import INTENT_PREFLIGHT
+    mac_ax_requested=os.environ.get("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT")==INTENT_PREFLIGHT
+    require(("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT" not in os.environ or mac_ax_requested) and
+            (not mac_ax_requested or (args.team_execution_acceptance and args.system_install and
+             args.platform in ("macos-x64","macos-arm64"))),"candidate-macos-ax-preflight-mode")
     from private_product_build import reset_requested, reset_context, execution_requested, execution_context
     require(args.reset_team_product is reset_requested(os.environ),"candidate-reset-product-mode")
     require(args.team_execution_acceptance is execution_requested(os.environ),
@@ -302,6 +308,8 @@ def main():
             require(type(product.get("linuxLoopbackRequested")) is bool
                     and args.team_execution_loopback is (platform=="linux-x64" and product["linuxLoopbackRequested"]),
                     "candidate-team-loopback-dispatch")
+            require(mac_ax_requested is (product.get("entrypoint")==MAC_AX_ENTRYPOINT),
+                    "candidate-macos-ax-preflight-dispatch")
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
     # Bundle only the normal release executable, not the dedicated smoke feature binary.
@@ -376,6 +384,7 @@ def main():
         if args.system_install:
             from private_system_install import verify_system_install
             options={"team_execution_loopback":True} if args.team_execution_loopback else {}
+            if mac_ax_requested: options["team_macos_ax_preflight"]=True
             installed = verify_system_install(candidate, record, ident, platform, work, before,
                                               notice_plan, payload, normal, product_runtime=product is not None,**options)
             if product is not None:
@@ -403,6 +412,17 @@ def main():
                 else:
                     require("teamExecutionLoopback" not in installed["normalLaunch"],
                             "candidate-unexpected-team-loopback")
+                if mac_ax_requested:
+                    from team_execution_macos_ax_preflight import validate_final_preflight
+                    observed=validate_final_preflight(installed["normalLaunch"]["macTeamAxPreflight"],
+                            source_context(platform),product,(record["bytes"],record["sha256"]))
+                    ready=observed["status"]=="read-only-ax-exposure-observed"
+                    print(("PIXH_MAC_TEAM_AX_PREFLIGHT_READY " if ready else "PIXH_MAC_TEAM_AX_PREFLIGHT_BLOCKED ")
+                          +json.dumps(observed,separators=(",",":")),flush=True)
+                    require(ready,"candidate-macos-ax-preflight-blocked")
+                else:
+                    require("macTeamAxPreflight" not in installed["normalLaunch"],
+                            "candidate-unexpected-macos-ax-preflight")
                 return
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,

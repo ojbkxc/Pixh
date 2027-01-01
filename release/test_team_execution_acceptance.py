@@ -113,6 +113,47 @@ class Tests(unittest.TestCase):
         self.assertEqual(manual["entrypoint"],"manual-main")
         self.assertFalse(manual["linuxLoopbackRequested"])
 
+
+    def test_exact_mac_ax_candidate_push_only_native_macs_no_loopback(self):
+        env,_,checkout,identity,raw,tracked=self.context()
+        source=env["GITHUB_SHA"]
+        env.update(GITHUB_EVENT_NAME="push",GITHUB_REF=gate.MAC_AX_CANDIDATE_REF,
+                   GITHUB_WORKFLOW_REF=gate.REPO+"/"+gate.WORKFLOW_PATH+"@"+gate.MAC_AX_CANDIDATE_REF)
+        event={"ref":gate.MAC_AX_CANDIDATE_REF,"after":source,"deleted":False,"forced":False,"created":True,
+               "repository":{"id":gate.REPO_ID,"full_name":gate.REPO},
+               "sender":{"id":gate.OWNER_ID,"login":gate.OWNER},"head_commit":{"id":source}}
+        for target,arch in (("macos-x64","X64"),("macos-arm64","ARM64")):
+            e={**env,"PIXH_TARGET_PLATFORM":target,"RUNNER_OS":"macOS","RUNNER_ARCH":arch}
+            ctx=gate.admit(e,event,checkout,identity,raw,tracked)
+            self.assertEqual(ctx["entrypoint"],gate.MAC_AX_ENTRYPOINT)
+            self.assertFalse(ctx["linuxLoopbackRequested"])
+            self.assertFalse(ctx["publicationAuthorized"])
+            gate._check_context(ctx)
+            for k,bad in (("linuxLoopbackRequested",True),("target","linux-x64"),
+                          ("entrypoint","candidate-push"),("publicationAuthorized",True)):
+                changed={**ctx,k:bad}
+                with self.subTest(k=k),self.assertRaises(ValueError):gate._check_context(changed)
+            with self.assertRaises(ValueError):
+                exporter.require_product_workflow_context(e,identity["version"],source,checkout["tree"])
+            for k,bad in (("GITHUB_REF",gate.CANDIDATE_REF),("GITHUB_EVENT_NAME","workflow_dispatch"),
+                          ("GITHUB_ACTOR","other"),("GITHUB_RUN_ATTEMPT","2"),
+                          ("RUNNER_ARCH","ARM64" if arch=="X64" else "X64")):
+                changed={**e,k:bad}
+                with self.subTest(k=k),self.assertRaises(ValueError):
+                    gate.admit(changed,event,checkout,identity,raw,tracked)
+            for k,bad in (("forced",True),("ref",gate.CANDIDATE_REF),
+                          ("sender",{"id":1,"login":"other"}),("inputs",{})):
+                with self.subTest(k=k),self.assertRaises(ValueError):
+                    gate.admit(e,{**event,k:bad},checkout,identity,raw,tracked)
+        for target,host in (("linux-x64","Linux"),("windows-x64","Windows")):
+            changed={**env,"PIXH_TARGET_PLATFORM":target,"RUNNER_OS":host,"RUNNER_ARCH":"X64"}
+            with self.assertRaises(ValueError):gate.admit(changed,event,checkout,identity,raw,tracked)
+        manual_args=self.context();manual_args[0].update(PIXH_TARGET_PLATFORM="macos-arm64",
+                                                        RUNNER_OS="macOS",RUNNER_ARCH="ARM64")
+        manual=gate.admit(*manual_args)
+        self.assertEqual(manual["entrypoint"],"manual-main")
+        self.assertFalse(manual["linuxLoopbackRequested"])
+
     def test_opt_in_compiler_invocation_and_receipt_are_distinct(self):
         ctx=gate.admit(*self.context())
         with tempfile.TemporaryDirectory() as tmp:
@@ -159,17 +200,24 @@ class Tests(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
         self.assertIn("workflow_dispatch:",src)
         self.assertIn("contents: read",src)
-        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"']",src)
+        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"']",src)
         self.assertIn("if: github.event_name == 'push'",src)
         for forbidden in ("contents: write","upload-artifact","secrets.","--reset-team-product",
                           "--model-runtime-product","gh release","git push","branches: [main]"):
             self.assertNotIn(forbidden,src)
         self.assertEqual(src.count("--team-execution-acceptance"),3)
         import re
-        matrix=re.search(r"matrix: \$\{\{ fromJSON\(github.event_name == 'push' && '([^']+)' \|\| '([^']+)'\)",src)
+        matrix=re.search(
+            r"matrix: \$\{\{ fromJSON\(github.event_name == 'push' && \(github.ref == '"+
+            re.escape(gate.MAC_AX_CANDIDATE_REF)+r"' && '([^']+)' \|\| '([^']+)'\) \|\| '([^']+)'\)",src)
         self.assertIsNotNone(matrix)
-        self.assertEqual(json.loads(matrix.group(1))["include"],[{"platform":"linux-x64","runner":"ubuntu-24.04"}])
-        self.assertEqual({r["platform"] for r in json.loads(matrix.group(2))["include"]},set(gate.POLICY))
+        self.assertEqual(json.loads(matrix.group(1))["include"],[
+            {"platform":"macos-x64","runner":"macos-26-intel"},
+            {"platform":"macos-arm64","runner":"macos-26"}])
+        self.assertEqual(json.loads(matrix.group(2))["include"],[{"platform":"linux-x64","runner":"ubuntu-24.04"}])
+        self.assertEqual({r["platform"] for r in json.loads(matrix.group(3))["include"]},set(gate.POLICY))
+        self.assertIn('if [[ "$GITHUB_REF" == '+gate.MAC_AX_CANDIDATE_REF+' ]]; then',src)
+        self.assertEqual(src.count("export PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT=verify-installed-team-ax-readonly-v1"),1)
 
     def test_actual_local_bytes_install_receipt_cannot_claim_execution(self):
         ctx=gate.admit(*self.context())
