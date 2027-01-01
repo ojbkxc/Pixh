@@ -205,6 +205,14 @@ def _canonical_descendant(root, path, filename):
                       and re.fullmatch(
                           r"preferences[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
                           folded[-1]) is not None)
+    # Hosted WebView2 shutdown also observed a vanished Default profile
+    # bookmark surface ordering through this exact prefixed UUID temporary
+    # basename (WinError 2). Same narrow replacement-temp class as the
+    # Preferences temp above: no other prefix, directory or suffix is admitted.
+    bookmark_ordering_temp=(len(folded)==3 and folded[:2]==("ebwebview","default")
+                            and re.fullmatch(
+                                r"bookmarkmergedsurfaceordering[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+                                folded[-1]) is not None)
     # Hosted WebView2 shutdown also observed a vanished Local State UUID
     # replacement temp directly beneath EBWebView (WinError 2). Do not admit
     # the durable Local State file, other directories, or arbitrary prefixes.
@@ -213,7 +221,8 @@ def _canonical_descendant(root, path, filename):
                           r"local state[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
                           folded[-1]) is not None)
     snapshot=(folded==("ebwebview","default","cache","no_vary_search","snapshot-new.baf"))
-    return child if uuid_temp or sdch_temp or preferences_temp or local_state_temp or snapshot else None
+    return child if (uuid_temp or sdch_temp or preferences_temp or bookmark_ordering_temp
+                     or local_state_temp or snapshot) else None
 
 
 def _existing_cleanup_parents(root, child, observed):
