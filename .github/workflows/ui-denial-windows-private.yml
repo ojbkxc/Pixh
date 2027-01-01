@@ -1,0 +1,69 @@
+name: Pixh private Windows product UI denial
+on:
+  push:
+    branches: ['ui-denial-audit/windows-*']
+permissions:
+  contents: read
+jobs:
+  ui_denial:
+    if: github.event_name == 'push' && github.repository_id == '1519224815'
+    name: Private Windows product setup and denied send
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      PIXH_TARGET_PLATFORM: windows-x64
+      PIXH_PRODUCT_UI_AUDIT_INTENT: verify-product-ui-setup-denied-send
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact reviewed scratch scope before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          python release/private_product_ui_denial.py --preflight
+          test "$RUNNER_ARCH" = X64
+          rustc -vV | grep -Fx 'host: x86_64-pc-windows-msvc'
+      - run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p pixh-desktop --all-targets
+      - run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile private native smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-smoke,tauri/custom-protocol
+      - name: Verify actual embedded WebView and durable catalog
+        run: python release/native_smoke_ci.py catalog
+      - name: Compile private native transcript smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.transcript-smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-transcript-smoke,tauri/custom-protocol
+      - name: Verify actual embedded transcript and durable scoped readback
+        run: python release/native_smoke_ci.py transcript
+      - name: Verify offline private candidate and UI denial tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c 'import sys,hashlib,sqlite3; assert sys.version_info >= (3,11) and hasattr(hashlib, "file_digest")'
+          python -m unittest discover -s release -p 'test_private*.py'
+      - name: Compile and test exact native model product
+        shell: bash
+        run: python release/private_product_build.py --platform windows-x64
+      - name: Inspect exact unsigned candidate, normal product startup and disposable installation
+        shell: bash
+        env:
+          PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL: '1'
+        run: |
+          set -euo pipefail
+          unset PIXH_PRIVATE_JOB_CONTEXT
+          log="$RUNNER_TEMP/pixh-windows-ui-denial-candidate.jsonl"
+          test ! -e "$log" && test ! -L "$log"
+          python release/private_candidate.py --platform windows-x64 --normal-launch --model-runtime-product --system-install | tee "$log"
+      - name: Verify real Windows product configuration dialogs and denied send
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset GITHUB_TOKEN GH_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN PIXH_JOB_LOOKUP_TOKEN
+          python release/private_product_ui_denial.py
