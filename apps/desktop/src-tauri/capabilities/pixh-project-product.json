@@ -1,0 +1,14 @@
+{
+  "identifier": "pixh-project-product",
+  "description": "Explicit Linux native folder chooser and volatile read-only project grant. No shell, file writes or upload.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-choose-project-root",
+    "allow-get-project-grant",
+    "allow-list-project-directory",
+    "allow-read-project-text",
+    "allow-revoke-project-grant"
+  ]
+}

@@ -550,6 +550,16 @@ section {
 .transcript-toolbar h2 { font-size: 0.9375rem; font-weight: 500; margin: 0; }
 #transcript-refresh { color: var(--muted); border: 0; font-size: 0.8125rem; padding-inline: 8px; }
 #transcript-refresh svg { width: 16px; }
+.project-files { border: 1px solid var(--line); border-radius: 12px; padding: 10px 13px; margin-block: 8px; min-width: 0; }
+.project-files summary { cursor: pointer; font-weight: 500; font-size: .875rem; }
+.project-files[open] { margin-bottom: 12px; }
+.project-files #project-status, .project-files #project-location { font-size: .8rem; overflow-wrap: anywhere; }
+.project-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+#project-list { list-style: none; padding: 0; margin: 8px 0; max-height: 190px; overflow: auto; overscroll-behavior: contain; }
+#project-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-block: 4px; }
+#project-list button { flex: 1 1 140px; text-align: left; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+#project-preview h3 { font-size: .875rem; margin: 0; overflow-wrap: anywhere; }
+#project-preview-body { white-space: pre-wrap; overflow-wrap: anywhere; font: .8rem/1.5 ui-monospace,monospace; max-height: 190px; overflow: auto; padding: 10px; border-radius: 8px; background: var(--bubble); }
 #transcript-status, #transcript-count, #model-status, #offline-help p {
   font-size: 0.8125rem;
   color: var(--muted);

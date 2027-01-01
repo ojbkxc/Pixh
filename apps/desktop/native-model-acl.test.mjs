@@ -10,24 +10,37 @@ const commands = block => [...block.matchAll(/"([a-z][a-z0-9_]*)"/g)].map(match 
 const permission = command => `allow-${command.replaceAll("_", "-")}`;
 const PRODUCT_ONLY = ["get_purge_settings", "set_purge_settings", "forget_provider_credential", "set_provider_profile_state"];
 
-test("model-only and optional team product handlers, manifests, and capabilities agree", () => {
+test("normal, model, team, execution and Linux project product handlers, manifests, and capabilities agree", () => {
   const build = read("build.rs"), main = read("src/main.rs");
   const manifest = build.match(/macro_rules! model_manifest_commands[\s\S]*?=> \{\s*&\[([\s\S]*?)\]\s*\};\s*\}/);
   const normalArm = build.match(/let commands: &'static \[&'static str\] = if model_runtime \{([\s\S]*?)\} else if team_webview_smoke/);
   const teamArm = build.match(/macro_rules! team_manifest_commands[\s\S]*?=> \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
-  const executionArm=normalArm?.[1].match(/if team_execution_product \{\s*team_manifest_commands!\(([\s\S]*?)\)\s*\} else if team_product/);
-  assert.ok(manifest && normalArm && teamArm && executionArm, "model/optional team manifest missing");
-  const modelCommands = commands(manifest[1]), extraTeamCommands=commands(teamArm[1]), executionCommands=commands(executionArm[1]);
+  const executionArm=build.match(/macro_rules! execution_manifest_commands[\s\S]*?=> \{\s*team_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
+  const projectArm=normalArm?.[1].match(/if project_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\} else if team_execution_product \{\s*execution_manifest_commands!\(\)\s*\} else if team_product \{\s*team_manifest_commands!\(\)\s*\} else \{\s*model_manifest_commands!\(\)\s*\}/);
+  const normalManifest=build.match(/\} else \{\s*&\[([^\]]+)\]\s*\}\s*;/);
+  assert.ok(manifest && normalArm && teamArm && executionArm && projectArm && normalManifest,"exact model/team/execution/project manifest missing");
+  const normalCommands=commands(normalManifest[1]),modelCommands=commands(manifest[1]),extraTeamCommands=commands(teamArm[1]),executionCommands=commands(executionArm[1]),projectCommands=commands(projectArm[1]);
   const handler=main.match(/macro_rules! model_native_handlers[\s\S]*?=> \{\s*tauri::generate_handler!\[([\s\S]*?)\]\s*\};\s*\}/);
   const teamHandlers=main.match(/macro_rules! team_native_handlers[\s\S]*?=> \{\s*model_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
-  const executionHandlers=main.match(/#\[cfg\(feature = "native-team-execution-product"\)\]\s+let builder = builder\.invoke_handler\(team_native_handlers!\(([\s\S]*?)\)\);/);
-  assert.ok(handler && teamHandlers && executionHandlers,"shared model and optional team handler registry missing");
+  const executionHandlers=main.match(/macro_rules! execution_native_handlers[\s\S]*?=> \{\s*team_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
+  const projectHandlers=main.match(/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
+  const normalHandlers=main.match(/#\[cfg\(not\(feature = "native-model-runtime"\)\)\]\s+let builder = builder\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\);/);
+  assert.ok(handler && teamHandlers && executionHandlers && projectHandlers && normalHandlers,"exact shared and project handler registry missing");
+  assert.match(main,/#\[cfg\(all\(\s*feature = "native-team-execution-product",\s*not\(feature = "native-project-product"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(\)\);/);
+  assert.match(build,/!project_product\s*\|\| \(team_execution_product\s*&& std::env::var\("CARGO_CFG_TARGET_OS"\)\.ok\(\)\.as_deref\(\) == Some\("linux"\)\)/);
+  assert.match(build,/!project_product \|\| !project_rehearsal/);
+  assert.match(read("Cargo.toml"),/^native-project-product = \["native-team-execution-product", "dep:pixh-project"\]$/m);
   assert.match(main,/#\[cfg\(all\([\s\S]*?feature = "native-team-product",[\s\S]*?not\(feature = "native-team-execution-product"\)[\s\S]*?\)\)\]\s+let builder = builder\.invoke_handler\(team_native_handlers!\(\)\);/);
   assert.match(main,/#\[cfg\(all\(feature = "native-model-runtime", not\(feature = "native-team-product"\)\)\)\]\s+let builder = builder\.invoke_handler\(model_native_handlers!\(\)\);/);
-  const names=block=>block.replace(/\$\(\$extra\),\*/g,"").replace(/\$\(,\$extra\)\*/g,"").split(",").map(name=>name.trim()).filter(Boolean).map(name=>name.replace(/^model_host::(?:team_host::|team_execution_host::)?/,""));
+  const names=block=>block.replace(/\$\(\$extra\),\*/g,"").replace(/\$\(,\$extra\)\*/g,"").split(",").map(name=>name.trim()).filter(Boolean).map(name=>name.replace(/^(?:model_host::(?:team_host::|team_execution_host::)?|native_project::)/,""));
   const nativeCommands=names(handler[1]), nativeTeam=names(teamHandlers[1]);
   const teamExpected=["get_team_catalog_setup","enable_team_catalog","get_team_catalog_capabilities","read_team_catalog","edit_team_catalog"];
   const executionExpected=["get_team_execution_setup","enable_team_execution_setup","read_team_member_profiles","bind_team_member_profile","send_team_task","read_team_execution","cancel_team_task","review_team_result","prior_team_candidates","reconcile_prior_team"];
+  const projectExpected=["choose_project_root","get_project_grant","list_project_directory","read_project_text","revoke_project_grant"];
+  assert.deepEqual(projectCommands,projectExpected);
+  assert.deepEqual(names(projectHandlers[1]),projectExpected);
+  assert.deepEqual(normalCommands,["get_snapshot","queue_run","request_cancel","create_workspace","select_workspace","read_transcript","append_user_message"]);
+  assert.deepEqual(names(normalHandlers[1]),normalCommands);
   assert.deepEqual([...executionCommands].sort(),[...executionExpected].sort());
   assert.deepEqual([...names(executionHandlers[1])].sort(),[...executionExpected].sort());
   assert.equal(new Set(modelCommands).size, modelCommands.length);
@@ -42,10 +55,13 @@ test("model-only and optional team product handlers, manifests, and capabilities
   assert.deepEqual(teamOverlay,[...overlay,"pixh-team-product"]);
   const executionOverlay=json("tauri.team-execution-product-overlay.json");
   assert.deepEqual(executionOverlay.app.security.capabilities,[...teamOverlay,"pixh-team-execution-product"]);
+  const projectOverlay=json("tauri.project-product-overlay.json");
+  assert.deepEqual(projectOverlay.app.security.capabilities,[...executionOverlay.app.security.capabilities,"pixh-project-product"]);
   const baseAssets=json("tauri.conf.json").build.frontendDist;
   const teamAssets=json("tauri.team-product-overlay.json").build.frontendDist;
   assert.deepEqual(teamAssets,baseAssets,"team overlay must preserve exact branded frontend assets");
   assert.deepEqual(executionOverlay.build.frontendDist,teamAssets);
+  assert.deepEqual(projectOverlay.build.frontendDist,teamAssets);
   assert.equal(teamAssets.filter(x=>x==="../pixh.png").length,1);
   assert.equal(teamAssets.filter(x=>x==="../team-manual-lifecycle.mjs").length,1);
   assert.equal(teamAssets.filter(x=>x==="../markdown.mjs").length,1);
@@ -56,9 +72,21 @@ test("model-only and optional team product handlers, manifests, and capabilities
     assert.equal(scope.remote,undefined,"no remote capability");
     return scope.permissions;
   });
+  assert.deepEqual([...new Set(granted(base))].sort(),normalCommands.map(permission).sort());
   assert.deepEqual([...new Set(granted(overlay))].sort(), modelCommands.map(permission).sort());
   assert.deepEqual([...new Set(granted(teamOverlay))].sort(), [...modelCommands,...extraTeamCommands].map(permission).sort());
   assert.deepEqual([...new Set(granted(executionOverlay.app.security.capabilities))].sort(),[...modelCommands,...extraTeamCommands,...executionCommands].map(permission).sort());
+  const allCommands=[...modelCommands,...extraTeamCommands,...executionCommands,...projectCommands];
+  assert.equal(new Set(allCommands).size,allCommands.length);
+  assert.deepEqual([...new Set(granted(projectOverlay.app.security.capabilities))].sort(),allCommands.map(permission).sort());
+  assert.deepEqual(json("capabilities/pixh-project-product.json").permissions,projectExpected.map(permission));
+  for(const command of projectExpected){
+    assert.equal(commands(build.slice(normalArm.index+normalArm[0].length)).includes(command),false);
+    for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-project-product.json")
+      assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),false,name);
+  }
+  assert.match(build,/if project_product \{\s*include_str!\("tauri.project-product-overlay.json"\)/);
+  assert.match(build,/!overlay.contains\("pixh-project-product"\)/);
   for(const command of executionExpected){for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-team-execution-product.json")assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),false,name);}
   for(const command of PRODUCT_ONLY){
     assert.equal(modelCommands.filter(name=>name===command).length,1);
@@ -76,10 +104,10 @@ test("model-only and optional team product handlers, manifests, and capabilities
   assert.match(build,/include_str!\("tauri.model-runtime-overlay.json"\)/);
 });
 
-test("actual injected product bridge admits only exact lifecycle, disconnect and purge payloads", async () => {
+test("actual injected product bridges admit only exact lifecycle, disconnect, purge, transport and project payloads", async () => {
   const main=read("src/main.rs");
   const base=main.match(/const BRIDGE: &str = r#"([\s\S]+?)"#;/)?.[1];
-  const model=main.match(/let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  const model=main.match(/fn model_bridge\(\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
   const tail="command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;";
   assert.ok(base && model);
   assert.equal(base.split(tail).length,2);
@@ -133,7 +161,8 @@ test("actual injected product bridge admits only exact lifecycle, disconnect and
   assert.deepEqual(team.calls,teamPayloads);
   const executionReplacement=main.match(/let execution_replacement\s*=\s*r#"([\s\S]+?)"#;/)?.[1];
   assert.ok(executionReplacement);
-  const execution=instantiate(modelScript.replace(" : null;",teamReplacement).replace(" : null;",executionReplacement));
+  const executionScript=modelScript.replace(" : null;",teamReplacement).replace(" : null;",executionReplacement);
+  const execution=instantiate(executionScript);
   const executionPayloads=[["get_team_execution_setup",{}],["enable_team_execution_setup",{expectedRevision:2}],
     ["read_team_member_profiles",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2}],
     ["bind_team_member_profile",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,memberId:"1",memberRevision:2,
@@ -154,4 +183,44 @@ test("actual injected product bridge admits only exact lifecycle, disconnect and
   assert.deepEqual(execution.calls,executionPayloads);
   assert.equal(normal.calls.length,0);
   assert.equal(product.calls.length,4);
+  const projectReplacement=main.match(/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s*fn project_bridge\(script: String\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  assert.ok(projectReplacement);
+  assert.equal(executionScript.split(" : null;").length,2);
+  assert.match(main,/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s*let script = project_bridge\(script\);/);
+  const project=instantiate(executionScript.replace(" : null;",projectReplacement));
+  const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2},grant={...scope,grantId:"22"},path={...grant,components:["src","main.rs"]};
+  const projectPayloads=[["choose_project_root",scope],["get_project_grant",scope],["list_project_directory",path],["read_project_text",path],["revoke_project_grant",grant]];
+  const oldCounts=[normal,product,team,execution].map(x=>x.calls.length);
+  for(const [name,payload] of projectPayloads){
+    for(const old of [normal,product,team,execution])await assert.rejects(old.bridge.invoke(name,payload));
+    for(const extra of [{approved:true},{rootPath:"/not-a-real-path"},{path:"/not-a-real-path"},{transport:"local-loopback-anonymous"},{credential:"synthetic"}])
+      await assert.rejects(project.bridge.invoke(name,{...payload,...extra}));
+    for(const key of Object.keys(payload)){
+      const incomplete={...payload};delete incomplete[key];await assert.rejects(project.bridge.invoke(name,incomplete));
+    }
+    await project.bridge.invoke(name,payload);
+  }
+  await assert.rejects(project.bridge.invoke("write_project_text",path));
+  await assert.rejects(project.bridge.invoke("execute_project_command",grant));
+  assert.deepEqual([normal,product,team,execution].map(x=>x.calls.length),oldCounts);
+  assert.deepEqual(project.calls,projectPayloads);
+  // Native model transport is optional for old callers, present only on
+  // create/activation and exact enum strings. It must survive each real
+  // injected bridge composition, not merely the higher-level UI adapter.
+  const create={expectedCatalogRevision:3,endpoint:"https://example.invalid/v1/chat/completions",model:"fixture",mode:"anonymous",credential:null};
+  const activate={expectedCatalogRevision:3,profileId:"1",profileRevision:3,credential:null};
+  for(const [name,payload] of [["create_provider_profile",create],["activate_provider_profile",activate]]){
+    await assert.rejects(normal.bridge.invoke(name,payload));
+    await assert.rejects(normal.bridge.invoke(name,{...payload,transport:"public-https"}));
+    for(const variant of [product,team,execution,project]){
+      const count=variant.calls.length;
+      for(const bad of [null,"unsupported",true])await assert.rejects(variant.bridge.invoke(name,{...payload,transport:bad}));
+      await assert.rejects(variant.bridge.invoke(name,{...payload,transport:"public-https",approved:true}));
+      await variant.bridge.invoke(name,payload);
+      for(const transport of ["public-https","local-loopback-anonymous"])await variant.bridge.invoke(name,{...payload,transport});
+      assert.deepEqual(variant.calls.slice(count),[[name,payload],[name,{...payload,transport:"public-https"}],[name,{...payload,transport:"local-loopback-anonymous"}]]);
+      await assert.rejects(variant.bridge.invoke("forget_provider_credential",{...activate,transport:"public-https"}));
+    }
+  }
+  assert.equal(normal.calls.length,0);
 });

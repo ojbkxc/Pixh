@@ -7,6 +7,19 @@ fn main() {
     let team_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_PRODUCT").is_some();
     let team_execution_product =
         std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_EXECUTION_PRODUCT").is_some();
+    let project_product = std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_PRODUCT").is_some();
+    let project_rehearsal =
+        std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_GRANT_REHEARSAL").is_some();
+    assert!(
+        !project_product || !project_rehearsal,
+        "native project fixture and product are exclusive"
+    );
+    assert!(
+        !project_product
+            || (team_execution_product
+                && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux")),
+        "native-project-product is Linux-only and requires team execution product"
+    );
     assert!(
         !team_execution_product || team_product,
         "native-team-execution-product requires native-team-product"
@@ -25,7 +38,9 @@ fn main() {
                 && std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_none(),
             "native-model-runtime must not be combined with private smoke features"
         );
-        let expected_overlay = if team_execution_product {
+        let expected_overlay = if project_product {
+            include_str!("tauri.project-product-overlay.json")
+        } else if team_execution_product {
             include_str!("tauri.team-execution-product-overlay.json")
         } else if team_product {
             include_str!("tauri.team-product-overlay.json")
@@ -41,7 +56,8 @@ fn main() {
         assert!(
             !overlay.contains("pixh-model")
                 && !overlay.contains("pixh-team-product")
-                && !overlay.contains("pixh-team-execution-product"),
+                && !overlay.contains("pixh-team-execution-product")
+                && !overlay.contains("pixh-project-product"),
             "model runtime capability requires native-model-runtime"
         );
     }
@@ -93,6 +109,7 @@ fn main() {
     println!("cargo:rerun-if-changed=tauri.model-runtime-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-execution-product-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.project-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.transcript-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.runtime-smoke-overlay.json");
@@ -133,8 +150,8 @@ fn main() {
             )
         };
     }
-    let commands: &'static [&'static str] = if model_runtime {
-        if team_execution_product {
+    macro_rules! execution_manifest_commands {
+        ($($extra:literal),*) => {
             team_manifest_commands!(
                 "get_team_execution_setup",
                 "enable_team_execution_setup",
@@ -145,8 +162,21 @@ fn main() {
                 "cancel_team_task",
                 "review_team_result",
                 "prior_team_candidates",
-                "reconcile_prior_team"
+                "reconcile_prior_team" $(,$extra)*
             )
+        };
+    }
+    let commands: &'static [&'static str] = if model_runtime {
+        if project_product {
+            execution_manifest_commands!(
+                "choose_project_root",
+                "get_project_grant",
+                "list_project_directory",
+                "read_project_text",
+                "revoke_project_grant"
+            )
+        } else if team_execution_product {
+            execution_manifest_commands!()
         } else if team_product {
             team_manifest_commands!()
         } else {

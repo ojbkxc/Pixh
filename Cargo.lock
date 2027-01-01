@@ -2438,6 +2438,7 @@ dependencies = [
  "objc2-foundation",
  "pixh-core",
  "pixh-host",
+ "pixh-project",
  "pixh-provider",
  "pixh-runtime",
  "pixh-store",

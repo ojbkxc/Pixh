@@ -6,6 +6,8 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::ProtectedRootPolicy;
 
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 16;
@@ -164,6 +166,27 @@ impl ProjectGrant {
             );
             Err(Error::UnsupportedPlatform)
         }
+    }
+
+    /// Acquire a candidate BEFORE the separate native affirmative consent.
+    /// The caller must not expose a candidate or any operation on it until
+    /// the exact identity and selected workspace have been revalidated.
+    #[cfg(target_os = "linux")]
+    pub fn from_protected_native_candidate(
+        grant_id: u64,
+        selected: CurrentWorkspace,
+        path: &Path,
+        policy: std::sync::Arc<ProtectedRootPolicy>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            binding: Binding::new(grant_id, selected)?,
+            root: linux::Root::open_protected(path, policy)?,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn revalidate_native_candidate(&self) -> Result<(), Error> {
+        self.root.check_root()
     }
 
     pub fn list(

@@ -1030,4 +1030,86 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic explicit local model transport PASS",width);
   }
+  // Native read-only project is one disclosure in the existing workspace.
+  // Synthetic IPC only: no physical picker/filesystem or model call.
+  for(const [width,stale] of [[1280,false],[390,false],[320,true]]){
+    const context=await browser.newContext({viewport:{width,height:844}});
+    await context.addInitScript(()=>{
+      const snap={schema:1,revision:5,workspaces:[{id:"1",workspaceEpoch:"7",title:"Project workspace"},{id:"2",workspaceEpoch:"9",title:"Other workspace"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:false,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,projectReadOnly:true}};
+      const calls=[];let grant=null;
+      window.__project={calls,deny:true,stale:false};
+      const scope=()=>({workspaceId:snap.selectedWorkspaceId,workspaceEpoch:snap.workspaces.find(w=>w.id===snap.selectedWorkspaceId).workspaceEpoch,revision:snap.revision});
+      const check=p=>{const current=scope();if(p.workspaceId!==current.workspaceId||p.workspaceEpoch!==current.workspaceEpoch||p.expectedRevision!==current.revision)throw Error("unexpected project scope")};
+      const descriptor=()=>grant&&grant.workspaceId===scope().workspaceId?{...grant,...scope()}:null;
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(snap);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:false,sessionUncertain:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_project_grant"){check(p);if(Object.keys(p).length!==3)throw Error();return descriptor()}
+        if(c==="choose_project_root"){
+          check(p);if(Object.keys(p).length!==3)throw Error("renderer path refused");
+          if(window.__project.deny)return {status:"denied"};
+          grant={grantId:"22",workspaceId:snap.selectedWorkspaceId,displayName:"fixture-project"};
+          return {status:"granted",...descriptor()};
+        }
+        if(c==="list_project_directory"){
+          check(p);if(p.grantId!=="22"||Object.keys(p).length!==5||!descriptor())throw Error();
+          const path=p.components.join("/");
+          const entries=path===""?[{name:"src",kind:"directory",bytes:null},{name:"large.txt",kind:"file",bytes:1048577}]:
+            path==="src"?[{name:"main.rs",kind:"file",bytes:15}]:null;
+          if(!entries)throw Error();
+          return {grantId:"22",...scope(),entries,excluded:path===""?2:0};
+        }
+        if(c==="read_project_text"){
+          check(p);if(p.grantId!=="22"||p.components.join("/")!=="src/main.rs")throw Error();
+          const text="<b>fixture</b>\n",value={grantId:"22",...scope(),text,bytes:new TextEncoder().encode(text).length};
+          if(window.__project.stale)snap.revision++;
+          return value;
+        }
+        if(c==="revoke_project_grant"){
+          check(p);if(p.grantId!=="22"||Object.keys(p).length!==4)throw Error();
+          grant=null;return {status:"revoked",grantId:"22",...scope()};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.locator("#project-files-summary").waitFor();
+    assert.equal(await page.evaluate(()=>window.__project.calls.filter(({c})=>c.includes("project")).length),0);
+    await page.locator("#project-files-summary").click();await page.locator("#project-refresh").click();
+    await page.getByText("当前工作区没有项目授权。",{exact:true}).waitFor();
+    await page.locator("#project-choose").click();await page.getByText("未批准选择文件夹。原授权保持不变。",{exact:true}).waitFor();
+    await page.evaluate(()=>window.__project.deny=false);await page.locator("#project-choose").click();
+    await page.getByText("已核验只读授权。不会自动读取文件或发送内容。",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__project.calls.filter(({c})=>c==="list_project_directory"||c==="read_project_text").length),0);
+    await page.locator("#project-browse").click();await page.getByText("已跳过 2 个不允许读取的条目。",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"预览：large.txt",exact:true}).isDisabled(),true);
+    await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
+    await page.evaluate(stale=>window.__project.stale=stale,stale);
+    await page.getByRole("button",{name:"预览：main.rs",exact:true}).click();
+    if(stale){
+      await page.getByText("项目读取未完成。请重新读取当前授权；文件可能不可访问、已变更或不是支持的文本。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#project-preview").isVisible(),false);assert.equal(await page.locator("#project-preview-body").textContent(),"");
+      await page.locator("#project-refresh").click();await page.getByText("当前项目授权已核验。可手动读取文件列表。",{exact:true}).waitFor();
+    }else{
+      await page.locator("#project-preview").waitFor({state:"visible"});
+      assert.equal(await page.locator("#project-preview-body").textContent(),"<b>fixture</b>\n");
+      assert.equal(await page.locator("#project-preview-body b").count(),0);
+      assert.equal(await page.locator("#transcript-input").inputValue(),"");
+      // Closing the disclosure drops preview bytes (not simply hides them).
+      await page.locator("#project-files-summary").click();
+      assert.equal(await page.locator("#project-preview-body").textContent(),"");
+      await page.locator("#project-files-summary").click();
+    }
+    await page.locator("#project-revoke").click();await page.getByText("已撤销当前工作区的文件夹授权。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#project-preview-body").textContent(),"");
+    const writes=await page.evaluate(()=>window.__project.calls.filter(({c})=>["choose_project_root","revoke_project_grant","append_user_message","send_model_message"].includes(c)));
+    assert.deepEqual(writes.map(({c})=>c),["choose_project_root","choose_project_root","revoke_project_grant"]);
+    assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("fixture")),false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic scoped read-only project PASS",width,stale);
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

@@ -6,6 +6,10 @@ mod model_host;
 #[cfg(feature = "native-model-runtime")]
 mod native_consent;
 mod native_origin;
+#[cfg(all(feature = "native-project-product", target_os = "linux"))]
+mod native_project;
+#[cfg(all(feature = "native-project-product", target_os = "linux"))]
+mod project_host;
 #[cfg(feature = "native-smoke")]
 mod rehearsal_custody;
 #[cfg(feature = "native-smoke")]
@@ -29,13 +33,33 @@ async fn get_snapshot(
         return Err("native request refused");
     }
     let host = host.inner().clone();
-    let result = tauri::async_runtime::spawn_blocking(move || host.snapshot_wire())
-        .await
-        .map_err(|_| {
-            #[cfg(feature = "native-smoke")]
-            eprintln!("PIXH_SMOKE_FAILURE_35");
-            "native journal unavailable"
-        })?;
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    let project = window
+        .try_state::<native_project::NativeProject>()
+        .map(|state| state.inner().clone());
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let snapshot = host.snapshot_wire()?;
+        #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+        {
+            let mut snapshot = snapshot;
+            if project.is_some_and(|owner| owner.ready()) {
+                let caps = snapshot
+                    .get_mut("capabilities")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .ok_or("native project unavailable")?;
+                caps.insert("projectReadOnly".into(), true.into());
+            }
+            Ok(snapshot)
+        }
+        #[cfg(not(all(feature = "native-project-product", target_os = "linux")))]
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|_| {
+        #[cfg(feature = "native-smoke")]
+        eprintln!("PIXH_SMOKE_FAILURE_35");
+        "native journal unavailable"
+    })?;
     #[cfg(feature = "native-smoke")]
     if result.is_ok() {
         window.state::<smoke::SmokeState>().observe_snapshot();
@@ -197,8 +221,8 @@ fn model_bridge() -> String {
                 command === 'get_purge_settings' ? [] :
                 command === 'set_purge_settings' ? ['settings'] :
                 command === 'enable_model_runtime' ? ['expectedRevision'] :
-                command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential'] :
-                command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
+                command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential', ...(payload && Object.hasOwn(payload, 'transport') && ['public-https','local-loopback-anonymous'].includes(payload.transport) ? ['transport'] : [])] :
+                command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential', ...(payload && Object.hasOwn(payload, 'transport') && ['public-https','local-loopback-anonymous'].includes(payload.transport) ? ['transport'] : [])] :
                 command === 'forget_provider_credential' ? ['expectedCatalogRevision','profileId','profileRevision'] :
                 command === 'set_provider_profile_state' ? ['expectedCatalogRevision','profileId','profileRevision','state'] :
                 command === 'send_model_message' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision','profileId','profileRevision'] :
@@ -251,6 +275,23 @@ fn team_execution_bridge(script: String) -> String {
         "team execution bridge anchor changed"
     );
     script.replace(TAIL, execution_replacement)
+}
+
+#[cfg(all(feature = "native-project-product", target_os = "linux"))]
+fn project_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let replacement = r#" :
+                command === 'choose_project_root' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'get_project_grant' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'list_project_directory' ? ['workspaceId','workspaceEpoch','expectedRevision','grantId','components'] :
+                command === 'read_project_text' ? ['workspaceId','workspaceEpoch','expectedRevision','grantId','components'] :
+                command === 'revoke_project_grant' ? ['workspaceId','workspaceEpoch','expectedRevision','grantId'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "project bridge anchor changed"
+    );
+    script.replace(TAIL, replacement)
 }
 
 #[cfg(feature = "native-smoke")]
@@ -320,17 +361,34 @@ fn main() {
     ))]
     let builder = builder.invoke_handler(team_native_handlers!());
     #[cfg(feature = "native-team-execution-product")]
-    let builder = builder.invoke_handler(team_native_handlers!(
-        model_host::team_execution_host::get_team_execution_setup,
-        model_host::team_execution_host::enable_team_execution_setup,
-        model_host::team_execution_host::read_team_member_profiles,
-        model_host::team_execution_host::bind_team_member_profile,
-        model_host::team_execution_host::send_team_task,
-        model_host::team_execution_host::read_team_execution,
-        model_host::team_execution_host::cancel_team_task,
-        model_host::team_execution_host::review_team_result,
-        model_host::team_execution_host::prior_team_candidates,
-        model_host::team_execution_host::reconcile_prior_team
+    macro_rules! execution_native_handlers {
+        ($($extra:path),*) => {
+            team_native_handlers!(
+                model_host::team_execution_host::get_team_execution_setup,
+                model_host::team_execution_host::enable_team_execution_setup,
+                model_host::team_execution_host::read_team_member_profiles,
+                model_host::team_execution_host::bind_team_member_profile,
+                model_host::team_execution_host::send_team_task,
+                model_host::team_execution_host::read_team_execution,
+                model_host::team_execution_host::cancel_team_task,
+                model_host::team_execution_host::review_team_result,
+                model_host::team_execution_host::prior_team_candidates,
+                model_host::team_execution_host::reconcile_prior_team $(,$extra)*
+            )
+        };
+    }
+    #[cfg(all(
+        feature = "native-team-execution-product",
+        not(feature = "native-project-product")
+    ))]
+    let builder = builder.invoke_handler(execution_native_handlers!());
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    let builder = builder.invoke_handler(execution_native_handlers!(
+        native_project::choose_project_root,
+        native_project::get_project_grant,
+        native_project::list_project_directory,
+        native_project::read_project_text,
+        native_project::revoke_project_grant
     ));
     #[cfg(not(feature = "native-model-runtime"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -348,12 +406,16 @@ fn main() {
         // The lock lives in managed state for the life of the application.
         // No default window exists before this point.
         app.manage(host);
+        #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+        app.manage(native_project::NativeProject::open(&app_root));
         #[cfg(feature = "native-model-runtime")]
         let script = model_bridge();
         #[cfg(feature = "native-team-product")]
         let script = team_bridge(script);
         #[cfg(feature = "native-team-execution-product")]
         let script = team_execution_bridge(script);
+        #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+        let script = project_bridge(script);
         #[cfg(not(feature = "native-model-runtime"))]
         let script = BRIDGE;
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -376,6 +438,10 @@ fn main() {
             // lookup before run_return would panic before window creation.
             let owner = std::sync::Arc::new(std::sync::Mutex::new(None));
             let ready_owner = owner.clone();
+            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            let project_owner = std::sync::Arc::new(std::sync::Mutex::new(None));
+            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            let ready_project = project_owner.clone();
             let status = app.run_return(move |handle, event| {
                 if matches!(event, tauri::RunEvent::Ready)
                     && let Some(host) = handle.try_state::<NativeHost>()
@@ -383,11 +449,26 @@ fn main() {
                 {
                     *slot = Some(host.model.clone());
                 }
+                #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+                if matches!(event, tauri::RunEvent::Ready)
+                    && let Some(project) = handle.try_state::<native_project::NativeProject>()
+                    && let Ok(mut slot) = ready_project.lock()
+                {
+                    *slot = Some(project.inner().clone());
+                }
             });
             // Run-loop has ended; no UI thread is held during worker/actor join.
             // Missing Ready/custody is failure, not a synthetic clean shutdown.
+            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            let project_closed = project_owner
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .is_some_and(|owner| owner.shutdown().is_ok());
+            #[cfg(not(all(feature = "native-project-product", target_os = "linux")))]
+            let project_closed = true;
             let retained = owner.lock().ok().and_then(|mut slot| slot.take());
-            let closed = retained.is_some_and(|owner| owner.shutdown().is_ok());
+            let closed = retained.is_some_and(|owner| owner.shutdown().is_ok()) && project_closed;
             if status != 0 || !closed {
                 eprintln!("Pixh model runtime shutdown not confirmed");
                 std::process::exit(1);

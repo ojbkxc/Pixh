@@ -23,6 +23,8 @@ path = "src/bin/team-catalog-smoke.rs"
 required-features = ["native-team-webview-smoke"]
 
 [features]
+native-project-product = ["native-team-execution-product", "dep:pixh-project"]
+native-project-grant-rehearsal = ["dep:pixh-project"]
 native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
 native-smoke = []
 native-transcript-smoke = ["native-smoke"]
@@ -34,11 +36,17 @@ native-model-runtime = ["native-os-consent", "dep:pixh-provider", "dep:pixh-runt
 native-os-consent = ["dep:windows", "dep:gtk", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:block2"]
 
 [[test]]
+name = "native_project_grant"
+path = "tests/native_project_grant.rs"
+required-features = ["native-project-grant-rehearsal"]
+
+[[test]]
 name = "native_team_catalog"
 path = "tests/native_team_catalog.rs"
 required-features = ["native-team-catalog-smoke"]
 
 [dependencies]
+pixh-project = { path = "../../../crates/pixh-project", optional = true }
 pixh-host = { path = "../../../crates/pixh-host" }
 pixh-core = { path = "../../../crates/pixh-core" }
 pixh-store = { path = "../../../crates/pixh-store" }

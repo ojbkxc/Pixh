@@ -1,6 +1,6 @@
 import {renderMarkdown} from "./markdown.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, projectScope } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -36,7 +36,7 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
-let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette;
+let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette, projectView;
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -372,6 +372,7 @@ function show(next, focus = true) {
   closeNav(false);
   nativeHistoryView?.update();
   transcriptView?.update();
+  projectView?.update();
   syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
@@ -602,6 +603,7 @@ function renderNative(){
   updateNavigationLabels();
   nativeHistoryView?.update();
   transcriptView?.update();
+  projectView?.update();
   syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
@@ -859,6 +861,147 @@ async function refreshNative(initial=false){
     show("native-chat",false);
     await transcriptView?.refresh();
   }
+}
+
+/** Project files are a volatile read-only disclosure inside the existing
+ * native workspace. Nothing is copied to history, localStorage, a composer,
+ * a model request or an export. Native picker/consent owns root authority. */
+function createProjectView(){
+  const panel=$("project-files"),status=$("project-status"),
+    refresh=$("project-refresh"),choose=$("project-choose"),revoke=$("project-revoke"),
+    browse=$("project-browse"),up=$("project-up"),where=$("project-location"),list=$("project-list"),
+    preview=$("project-preview"),previewTitle=$("project-preview-title"),previewBody=$("project-preview-body");
+  let stateKey=null,grant=undefined,components=[],listing=null,readback=null,message="",unknown=false,rendered=null;
+  const key=s=>{const scope=projectScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch,scope.expectedRevision]):null};
+  const current=()=>projectScope(snapshot);
+  const fresh=()=>!!current()&&stateKey===key(snapshot);
+  const blocked=()=>bridgeBusy||!fresh()||grant===undefined;
+  const mutationBlocked=()=>blocked()||bridgeUncertain||unknown;
+  function clearFiles(){components=[];listing=null;readback=null}
+  function clearState(){grant=undefined;clearFiles();message="";unknown=false;rendered=null}
+  function equalGrant(a,b){return a===null?b===null:!!a&&!!b&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>a[k]===b[k])}
+  function update(){
+    const active=view==="native-chat",scope=current(),nextKey=active?key(snapshot):null;
+    if(nextKey!==stateKey){clearState();stateKey=nextKey;panel.open=false;}
+    panel.hidden=!active||!scope;
+    refresh.disabled=bridgeBusy;
+    choose.disabled=mutationBlocked();choose.hidden=grant===undefined;
+    revoke.hidden=!grant;revoke.disabled=mutationBlocked()||!grant;
+    browse.hidden=!grant;browse.disabled=blocked()||unknown||!grant;
+    up.hidden=!listing||!components.length;up.disabled=blocked()||unknown||!listing||!components.length;
+    panel.setAttribute("aria-busy",String(bridgeBusy));
+    status.textContent=bridgeBusy?"等待读取原生项目状态…":unknown?"上次授权操作结果未确认，请读取项目状态核对，不会自动重新授权。":message||
+      (grant===undefined?"请读取当前工作区的项目授权。":grant===null?"尚未选择文件夹。仅通过系统选择器授权本机只读访问。":"已授权文件夹："+grant.displayName+"。点击读取文件列表。");
+    choose.textContent=grant?"更换文件夹":"选择文件夹";
+    if(panel.hidden){list.replaceChildren();previewBody.textContent="";preview.hidden=true;where.textContent="";return}
+    const signature=[grant,listing,readback,components,blocked(),unknown,view];
+    if(rendered?.every((v,i)=>v===signature[i]))return;
+    rendered=signature;
+    const focused=list.contains(document.activeElement)?document.activeElement.id:null;
+    where.textContent=grant?[grant.displayName,...components].join(" / "):"";
+    list.replaceChildren();
+    if(listing){
+      if(!listing.entries.length)list.append(el("li","没有可读取的条目。","section-hint"));
+      // Native list is bounded; folders first is UI-only presentation.
+      const ordered=[...listing.entries].sort((a,b)=>Number(b.kind==="directory")-Number(a.kind==="directory"));
+      for(const [index,entry] of ordered.entries()){
+        const item=el("li"),control=el("button",entry.kind==="directory"?"打开文件夹："+entry.name:"预览："+entry.name);
+        control.type="button";control.id="project-item-"+index;control.disabled=blocked()||unknown||
+          (entry.kind==="file"&&entry.bytes>1048576)||components.length>=16;
+        control.onclick=()=>openEntry(entry);
+        item.append(control,el("span",entry.kind==="directory"?"文件夹":entry.bytes>1048576?"超过 1 MiB · 不预览":entry.bytes+" 字节","section-hint"));
+        list.append(item);
+      }
+      if(listing.excluded)list.append(el("li","已跳过 "+listing.excluded+" 个不允许读取的条目。","section-hint"));
+    }
+    preview.hidden=!readback;
+    previewTitle.textContent=readback?readback.name+" · "+readback.bytes+" 字节":"";
+    previewBody.textContent=readback?.text??"";
+    if(focused){const target=$(focused);if(target&&!target.disabled)target.focus();else if(!browse.disabled&&!browse.hidden)browse.focus()}
+  }
+  async function sameSnapshot(before){
+    const actual=await bridge.snapshot();
+    if(key(actual)!==key(before)||view!=="native-chat"||!panel.open)throw Error("project scope changed");
+    return actual;
+  }
+  function failRead(next){
+    clearFiles();grant=undefined;message="项目读取未完成。请重新读取当前授权；文件可能不可访问、已变更或不是支持的文本。";
+    stateKey=key(next);
+  }
+  async function safeRead(work){
+    if(!current()||bridgeBusy)return;
+    const prior=snapshot;
+    return nativeOperation(async()=>{
+      try{
+        const before=await sameSnapshot(prior);
+        const result=await work(before);
+        const next=await sameSnapshot(before);
+        stateKey=key(next);result();return next;
+      }catch{
+        const next=await bridge.snapshot();
+        failRead(next);return next;
+      }
+    });
+  }
+  refresh.onclick=()=>safeRead(async before=>{
+    const actual=await bridge.projectGrant(before);
+    return ()=>{clearFiles();grant=actual;unknown=false;message=actual?"当前项目授权已核验。可手动读取文件列表。":"当前工作区没有项目授权。"};
+  });
+  function changeGrant(kind){
+    if(mutationBlocked()||!grant&&kind==="revoke"||!current())return;
+    const prior=snapshot,known=grant;
+    return nativeOperation(async()=>{
+      try{
+        const before=await sameSnapshot(prior);
+        // The native chooser is the only source of a root. No renderer path,
+        // approval boolean or automatically repeated operation is accepted.
+        const receipt=kind==="choose"?await bridge.chooseProjectRoot(before):await bridge.revokeProjectGrant(before,known);
+        const next=await sameSnapshot(before),actual=await bridge.projectGrant(next);
+        if(kind==="choose"&&receipt.status==="denied"){
+          if(!equalGrant(known,actual))throw Error();
+          message="未批准选择文件夹。原授权保持不变。";
+        }else if(kind==="choose"){
+          const {status,...expected}=receipt;if(!equalGrant(expected,actual))throw Error();
+          message="已核验只读授权。不会自动读取文件或发送内容。";
+        }else{
+          if(actual!==null)throw Error();
+          message="已撤销当前工作区的文件夹授权。";
+        }
+        await sameSnapshot(next);
+        clearFiles();grant=actual;unknown=false;stateKey=key(next);return next;
+      }catch{
+        clearFiles();grant=undefined;unknown=true;
+        throw Error("project grant outcome unconfirmed");
+      }
+    },{mutation:true,label:kind==="choose"?"选择项目文件夹":"撤销项目授权"});
+  }
+  choose.onclick=()=>changeGrant("choose");revoke.onclick=()=>changeGrant("revoke");
+  function readDirectory(path){
+    if(blocked()||unknown||!grant)return;
+    const selected=grant;
+    return safeRead(async before=>{
+      const result=await bridge.listProjectDirectory(before,selected,path);
+      return ()=>{components=[...path];listing=result;readback=null;message="已读取当前文件列表。仅显示允许访问的条目。"};
+    });
+  }
+  browse.onclick=()=>readDirectory(components);
+  up.onclick=()=>{if(listing&&components.length)return readDirectory(components.slice(0,-1))};
+  function openEntry(entry){
+    if(blocked()||unknown||!grant||!listing||components.length>=16||!listing.entries.includes(entry))return;
+    const path=[...components,entry.name];
+    if(entry.kind==="directory")return readDirectory(path);
+    if(entry.kind!=="file"||entry.bytes>1048576)return;
+    const selected=grant;
+    return safeRead(async before=>{
+      const result=await bridge.readProjectText(before,selected,path);
+      return ()=>{readback={name:entry.name,bytes:result.bytes,text:result.text};message="已读取文本预览。内容不会自动加入对话或发送。"};
+    });
+  }
+  panel.ontoggle=()=>{
+    if(!panel.open){clearFiles();rendered=null;update()}
+  };
+  $("project-close-preview").onclick=()=>{readback=null;rendered=null;update();if(!browse.hidden)browse.focus()};
+  return {update};
 }
 
 /** Actual native provider configuration. Browser-local state/export never
@@ -2198,6 +2341,7 @@ providerView=createProviderView();
 purgeView=createPurgeView();
 nativeHistoryView=createNativeHistoryView();
 commandPalette=createCommandPalette();
+projectView=createProjectView();
 render();
 show(view, false);
 if (bridge) refreshNative(true);

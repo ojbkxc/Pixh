@@ -69,6 +69,8 @@ enum ConsentKind {
     TeamResultReview,
     #[cfg(feature = "native-team-execution-product")]
     TeamPriorClose,
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    ProjectReadOnly,
 }
 
 pub(crate) struct ConsentText(String, ConsentKind);
@@ -98,6 +100,8 @@ impl ConsentKind {
             Self::TeamResultReview => "Pixh - Review team task result",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamPriorClose => "Pixh - End prior local team task",
+            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            Self::ProjectReadOnly => "Pixh - Allow local project reading",
         }
     }
     #[cfg(not(windows))]
@@ -126,6 +130,8 @@ impl ConsentKind {
             Self::TeamResultReview => "Confirm review",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamPriorClose => "End local task",
+            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            Self::ProjectReadOnly => "Allow read-only access",
         }
     }
 }
@@ -228,6 +234,24 @@ fn destination_policy_allows(
 const LOCAL_TRANSPORT_NOTICE: &str = "Local service on this computer. HTTP is not encrypted. No API key is sent. The local service could forward data elsewhere.";
 
 impl ConsentText {
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    pub(crate) fn project_read_only(
+        path: &std::path::Path,
+        selected: pixh_project::CurrentWorkspace,
+    ) -> Option<Self> {
+        let path = path.to_str()?;
+        if !path.starts_with('/') || path.len() > 4096 || path.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            || selected.workspace_id == 0 || selected.workspace_epoch == 0
+            || selected.revision > 9_007_199_254_740_991 { return None; }
+        Some(Self(
+            format!(
+                "Allow Pixh to list and read supported local text files in the selected folder?\n\nFolder: {path}\nWorkspace: {} (epoch {}, revision {})\n\nRead-only for this workspace and session. No file changes, commands, background indexing, or upload to a model. Revoke the folder access or close Pixh to end the grant.",
+                selected.workspace_id, selected.workspace_epoch, selected.revision
+            ),
+            ConsentKind::ProjectReadOnly,
+        ))
+    }
+
     // Refuse an unrepresentable destination rather than silently shorten it.
     // Values must already have been canonicalized by the trusted registry.
     pub(crate) fn from_display(
@@ -560,18 +584,18 @@ impl ConsentText {
     }
 }
 
-type Completion = Box<dyn FnOnce(NativeDecision) + Send + 'static>;
+type Completion<T = NativeDecision> = Box<dyn FnOnce(T) + Send + 'static>;
 type ParentValidator = fn(&WebviewWindow) -> bool;
 
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
-struct DecisionSink(Arc<Mutex<Option<Completion>>>);
-impl DecisionSink {
-    fn new(callback: Completion) -> Self {
+struct DecisionSink<T = NativeDecision>(Arc<Mutex<Option<Completion<T>>>>);
+impl<T> DecisionSink<T> {
+    fn new(callback: Completion<T>) -> Self {
         Self(Arc::new(Mutex::new(Some(callback))))
     }
-    fn resolve(&self, decision: NativeDecision) {
+    fn resolve(&self, decision: T) {
         // No callback while holding the mutex. Poisoned state is never affirmative.
         let callback = self.0.lock().ok().and_then(|mut slot| slot.take());
         if let Some(callback) = callback {
@@ -623,6 +647,80 @@ pub(crate) fn request_dialog(
         .is_err()
     {
         sink.resolve(NativeDecision::Unavailable);
+    }
+}
+
+/// Real GTK folder picker on the native UI thread. Choosing is NOT approval.
+/// Shares the existing one-native-dialog-at-a-time gate with provider/team
+/// consent; no model request can duplicate or steal this prompt.
+#[cfg(all(feature = "native-project-product", target_os = "linux"))]
+pub(crate) fn request_project_folder(
+    window: &WebviewWindow,
+    validate_parent: ParentValidator,
+    callback: Completion<Result<Option<std::path::PathBuf>, &'static str>>,
+) {
+    use gtk::{FileChooserAction, FileChooserDialog, ResponseType, prelude::*};
+    if DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        callback(Err("native project picker unavailable"));
+        return;
+    }
+    let sink = DecisionSink::new(Box::new(move |result| {
+        DIALOG_OPEN.store(false, Ordering::Release);
+        callback(result);
+    }));
+    let parent = window.clone();
+    let completion = sink.clone();
+    if window
+        .run_on_main_thread(move || {
+            if !parent_ready(&parent, validate_parent) {
+                completion.resolve(Err("native project picker unavailable"));
+                return;
+            }
+            let Ok(native_parent) = parent.gtk_window() else {
+                completion.resolve(Err("native project picker unavailable"));
+                return;
+            };
+            let dialog = FileChooserDialog::with_buttons(
+                Some("Pixh - Choose a local project folder"),
+                Some(&native_parent),
+                FileChooserAction::SelectFolder,
+                &[
+                    ("Cancel", ResponseType::Cancel),
+                    ("Choose folder", ResponseType::Accept),
+                ],
+            );
+            dialog.set_modal(true);
+            dialog.set_destroy_with_parent(true);
+            dialog.set_local_only(true);
+            dialog.set_select_multiple(false);
+            dialog.set_create_folders(false);
+            dialog.set_show_hidden(false);
+            dialog.set_default_response(ResponseType::Cancel);
+            let response_sink = completion.clone();
+            dialog.connect_response(move |dialog, response| {
+                // Literal native selection only; never a renderer filename,
+                // URI, typed approval boolean or arbitrary IPC path.
+                let result = if response == ResponseType::Accept {
+                    dialog
+                        .filename()
+                        .map(Some)
+                        .ok_or("native project picker unavailable")
+                } else {
+                    Ok(None)
+                };
+                dialog.hide();
+                response_sink.resolve(result);
+                dialog.close();
+            });
+            dialog.connect_destroy(move |_| completion.resolve(Ok(None)));
+            dialog.show_all();
+        })
+        .is_err()
+    {
+        sink.resolve(Err("native project picker unavailable"));
     }
 }
 
@@ -1236,6 +1334,79 @@ mod tests {
         assert!(recovery.0.contains("outcome is unknown"));
         assert!(recovery.0.contains("does not cancel a remote request"));
         assert!(!recovery.0.contains("Destination:"));
+    }
+
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    #[test]
+    fn project_prompt_is_explicit_local_scope_and_distinct_from_model_consent() {
+        use std::path::Path;
+        let scope = pixh_project::CurrentWorkspace {
+            workspace_id: 17,
+            workspace_epoch: 3,
+            revision: 22,
+        };
+        let prompt =
+            ConsentText::project_read_only(Path::new("/home/fixture/项目/source"), scope).unwrap();
+        assert_eq!(prompt.1.title(), "Pixh - Allow local project reading");
+        assert_eq!(prompt.1.affirmative(), "Allow read-only access");
+        assert!(prompt.0.contains("Folder: /home/fixture/项目/source"));
+        assert!(prompt.0.contains("Workspace: 17 (epoch 3, revision 22)"));
+        assert!(
+            prompt
+                .0
+                .contains("Read-only for this workspace and session")
+        );
+        assert!(
+            prompt
+                .0
+                .contains("No file changes, commands, background indexing, or upload to a model")
+        );
+        assert!(prompt.0.contains("Revoke the folder access or close Pixh"));
+        for invalid in [
+            "relative",
+            "/home/fixture/a\nb",
+            "/home/fixture/a\u{202e}b",
+            "/home/fixture/a\u{0000}b",
+        ] {
+            assert!(ConsentText::project_read_only(Path::new(invalid), scope).is_none());
+        }
+        for invalid in [
+            pixh_project::CurrentWorkspace {
+                workspace_id: 0,
+                ..scope
+            },
+            pixh_project::CurrentWorkspace {
+                workspace_epoch: 0,
+                ..scope
+            },
+            pixh_project::CurrentWorkspace {
+                revision: 9_007_199_254_740_992,
+                ..scope
+            },
+        ] {
+            assert!(
+                ConsentText::project_read_only(Path::new("/home/fixture/project"), invalid)
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    #[test]
+    fn project_picker_receipt_is_one_shot_and_selection_is_not_approval() {
+        type FolderCompletion = Completion<Result<Option<std::path::PathBuf>, &'static str>>;
+        let _request: fn(&WebviewWindow, ParentValidator, FolderCompletion) =
+            request_project_folder;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = DecisionSink::new(Box::new(move |value| tx.send(value).unwrap()));
+        let duplicate = sink.clone();
+        sink.resolve(Ok(None));
+        duplicate.resolve(Ok(Some(std::path::PathBuf::from("/home/fixture/project"))));
+        assert_eq!(
+            rx.recv().unwrap(),
+            Ok::<Option<std::path::PathBuf>, &'static str>(None)
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

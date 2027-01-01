@@ -1,0 +1,651 @@
+//! Native-only volatile project host. Ordinary builds do not register it.
+//! Explicit Linux candidate uses protected native choose/approval; the
+//! renderer never supplies paths. Test-only synthetic chooser is separate.
+use pixh_project::{
+    AccessRequest, CurrentWorkspace, DirectoryListing, EntryKind, Error as ProjectError,
+    MAX_PATH_BYTES, MAX_PATH_COMPONENTS, ProjectGrant, TextFile,
+};
+use pixh_store::HostSnapshot;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const MAX_REVISION: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostError {
+    Refused,
+    ScopeChanged,
+    Busy,
+    Unavailable,
+    UnsupportedPlatform,
+    UnsafePath,
+    Changed,
+    TooLarge,
+    TooManyEntries,
+    NonText,
+}
+
+impl From<ProjectError> for HostError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::InvalidScope | ProjectError::InvalidPath => Self::Refused,
+            ProjectError::ScopeMismatch => Self::ScopeChanged,
+            ProjectError::UnsafePath => Self::UnsafePath,
+            ProjectError::Changed => Self::Changed,
+            ProjectError::TooLarge => Self::TooLarge,
+            ProjectError::TooManyEntries => Self::TooManyEntries,
+            ProjectError::NonText | ProjectError::NotTextFile => Self::NonText,
+            ProjectError::UnsupportedPlatform => Self::UnsupportedPlatform,
+            ProjectError::NotDirectory | ProjectError::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
+/// Call only inside native code from a genuine, owned OS dialog selection
+/// plus explicit user approval of read-only use. The actual native adapter
+/// must also prove the chosen root is not a broad user/system location,
+/// private app profile, or forbidden mounted alias. This type is not
+/// serializable/deserializable and must never be constructed from IPC.
+#[cfg(all(test, not(feature = "native-project-product")))]
+pub(crate) struct NativeApprovedSelection {
+    path: PathBuf,
+}
+
+#[cfg(all(test, not(feature = "native-project-product")))]
+impl NativeApprovedSelection {
+    pub(crate) fn from_confirmed_native_picker(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+#[cfg(all(test, not(feature = "native-project-product")))]
+pub(crate) enum NativePickerResult {
+    Denied,
+    Approved(NativeApprovedSelection),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ScopeRequest {
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GrantRequest {
+    grant_id: String,
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PathRequest {
+    grant_id: String,
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+    components: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ScopeKey {
+    workspace_id: u64,
+    workspace_epoch: u64,
+    expected_revision: u64,
+}
+
+fn positive_decimal(value: &str) -> Option<u64> {
+    if value.is_empty() || value.len() > 20 || value.starts_with('0') {
+        return None;
+    }
+    let parsed = value.parse::<u64>().ok()?;
+    (parsed != 0 && parsed.to_string() == value).then_some(parsed)
+}
+
+fn scope_key(workspace: &str, epoch: &str, revision: u64) -> Result<ScopeKey, HostError> {
+    if revision > MAX_REVISION {
+        return Err(HostError::Refused);
+    }
+    Ok(ScopeKey {
+        workspace_id: positive_decimal(workspace).ok_or(HostError::Refused)?,
+        workspace_epoch: positive_decimal(epoch).ok_or(HostError::Refused)?,
+        expected_revision: revision,
+    })
+}
+
+// Validate bounded fields before cloning/deserializing the native request
+// value. Strict DTOs independently reject unknown/missing keys. This is
+// not a generic request transport or filesystem-authority decoder.
+fn decode<T: DeserializeOwned>(value: &Value, grant: bool, path: bool) -> Result<T, HostError> {
+    let object = value.as_object().ok_or(HostError::Refused)?;
+    let expected = 3 + usize::from(grant) + usize::from(path);
+    if object.len() != expected {
+        return Err(HostError::Refused);
+    }
+    for key in ["workspaceId", "workspaceEpoch"] {
+        if object
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(|s| positive_decimal(s).is_none())
+        {
+            return Err(HostError::Refused);
+        }
+    }
+    if object
+        .get("expectedRevision")
+        .and_then(Value::as_u64)
+        .is_none_or(|r| r > MAX_REVISION)
+    {
+        return Err(HostError::Refused);
+    }
+    if grant
+        && object
+            .get("grantId")
+            .and_then(Value::as_str)
+            .is_none_or(|s| positive_decimal(s).is_none())
+    {
+        return Err(HostError::Refused);
+    }
+    if path {
+        let components = object
+            .get("components")
+            .and_then(Value::as_array)
+            .ok_or(HostError::Refused)?;
+        if components.len() > MAX_PATH_COMPONENTS {
+            return Err(HostError::Refused);
+        }
+        let mut total = components.len().saturating_sub(1);
+        for part in components {
+            let text = part.as_str().ok_or(HostError::Refused)?;
+            if text.is_empty() || text.len() > 255 {
+                return Err(HostError::Refused);
+            }
+            total = total.checked_add(text.len()).ok_or(HostError::Refused)?;
+        }
+        if total > MAX_PATH_BYTES {
+            return Err(HostError::Refused);
+        }
+    }
+    serde_json::from_value(value.clone()).map_err(|_| HostError::Refused)
+}
+
+impl ScopeRequest {
+    pub(crate) fn decode(value: &Value) -> Result<Self, HostError> {
+        decode(value, false, false)
+    }
+
+    fn key(&self) -> Result<ScopeKey, HostError> {
+        scope_key(
+            &self.workspace_id,
+            &self.workspace_epoch,
+            self.expected_revision,
+        )
+    }
+}
+
+impl GrantRequest {
+    pub(crate) fn decode(value: &Value) -> Result<Self, HostError> {
+        decode(value, true, false)
+    }
+
+    fn key(&self) -> Result<ScopeKey, HostError> {
+        scope_key(
+            &self.workspace_id,
+            &self.workspace_epoch,
+            self.expected_revision,
+        )
+    }
+
+    fn id(&self) -> Result<u64, HostError> {
+        positive_decimal(&self.grant_id).ok_or(HostError::Refused)
+    }
+}
+
+impl PathRequest {
+    pub(crate) fn decode(value: &Value) -> Result<Self, HostError> {
+        decode(value, true, true)
+    }
+
+    fn key(&self) -> Result<ScopeKey, HostError> {
+        scope_key(
+            &self.workspace_id,
+            &self.workspace_epoch,
+            self.expected_revision,
+        )
+    }
+
+    fn id(&self) -> Result<u64, HostError> {
+        positive_decimal(&self.grant_id).ok_or(HostError::Refused)
+    }
+}
+
+// Only the actual native host's CatalogActor snapshot is trusted. Do not
+// deserialize a renderer snapshot and call this as an authorization check.
+fn checked_scope(
+    snapshot: &HostSnapshot,
+    requested: ScopeKey,
+) -> Result<CurrentWorkspace, HostError> {
+    let workspace = requested.workspace_id.to_string();
+    let epoch = requested.workspace_epoch.to_string();
+    if snapshot.schema != 1
+        || snapshot.revision != requested.expected_revision
+        || snapshot.selected_workspace_id.as_deref() != Some(workspace.as_str())
+    {
+        return Err(HostError::ScopeChanged);
+    }
+    let mut matching = snapshot.workspaces.iter().filter(|row| row.id == workspace);
+    let row = matching.next().ok_or(HostError::ScopeChanged)?;
+    if matching.next().is_some() || row.workspace_epoch != epoch {
+        return Err(HostError::ScopeChanged);
+    }
+    Ok(CurrentWorkspace {
+        workspace_id: requested.workspace_id,
+        workspace_epoch: requested.workspace_epoch,
+        revision: requested.expected_revision,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GrantScope {
+    grant_id: String,
+    workspace_id: String,
+    workspace_epoch: String,
+    revision: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GrantDescriptor {
+    #[serde(flatten)]
+    scope: GrantScope,
+    display_name: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum ChooseReceipt {
+    Denied,
+    Granted {
+        #[serde(flatten)]
+        grant: GrantDescriptor,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum RevokeReceipt {
+    Revoked {
+        #[serde(flatten)]
+        scope: GrantScope,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum EntryType {
+    Directory,
+    File,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct EntryWire {
+    name: String,
+    kind: EntryType,
+    bytes: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ListReceipt {
+    #[serde(flatten)]
+    scope: GrantScope,
+    entries: Vec<EntryWire>,
+    excluded: usize,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TextReceipt {
+    #[serde(flatten)]
+    scope: GrantScope,
+    bytes: usize,
+    text: String,
+}
+
+struct ActiveGrant {
+    id: u64,
+    workspace_id: u64,
+    workspace_epoch: u64,
+    display_name: String,
+    handle: ProjectGrant,
+}
+
+impl ActiveGrant {
+    fn matches_scope(&self, scope: CurrentWorkspace) -> bool {
+        self.workspace_id == scope.workspace_id && self.workspace_epoch == scope.workspace_epoch
+    }
+
+    fn scope(&self, current: CurrentWorkspace) -> GrantScope {
+        GrantScope {
+            grant_id: self.id.to_string(),
+            workspace_id: self.workspace_id.to_string(),
+            workspace_epoch: self.workspace_epoch.to_string(),
+            revision: current.revision,
+        }
+    }
+
+    fn descriptor(&self, current: CurrentWorkspace) -> GrantDescriptor {
+        GrantDescriptor {
+            scope: self.scope(current),
+            display_name: self.display_name.clone(),
+        }
+    }
+
+    fn access(&self, current: CurrentWorkspace) -> AccessRequest {
+        AccessRequest {
+            grant_id: self.id,
+            workspace_id: self.workspace_id,
+            workspace_epoch: self.workspace_epoch,
+            expected_revision: current.revision,
+        }
+    }
+}
+
+struct Session {
+    // One active volatile grant, replaced only by a fresh native approval.
+    // Switching scope blocks access; an approved new grant replaces old
+    // ownership. No hidden regrant/import on restart.
+    active: Option<ActiveGrant>,
+    next_id: Option<u64>,
+}
+
+/// Volatile host-local authority, not another catalog writer. The model/team
+/// host must retain and shut down this owner before releasing its sole actual
+/// profile lease. No operations queued behind an active native picker or file
+/// read. A future host adapter must use a bounded worker, not the UI thread.
+pub(crate) struct ProjectHost {
+    session: Mutex<Session>,
+    closing: AtomicBool,
+}
+
+impl ProjectHost {
+    /// Production must seed from native OS randomness (nonzero, enough
+    /// remaining counter space); tests may use a fixed fixture seed. No
+    /// renderer input or persisted grant ID survives a process restart.
+    pub(crate) fn new(first_grant_id: u64) -> Result<Self, HostError> {
+        if first_grant_id == 0 || first_grant_id == u64::MAX {
+            return Err(HostError::Refused);
+        }
+        Ok(Self {
+            session: Mutex::new(Session {
+                active: None,
+                next_id: Some(first_grant_id),
+            }),
+            closing: AtomicBool::new(false),
+        })
+    }
+
+    fn ensure_open(&self) -> Result<(), HostError> {
+        if self.closing.load(Ordering::Acquire) {
+            Err(HostError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Session>, HostError> {
+        self.ensure_open()?;
+        let session = self.session.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => HostError::Busy,
+            TryLockError::Poisoned(_) => HostError::Unavailable,
+        })?;
+        self.ensure_open()?;
+        Ok(session)
+    }
+
+    fn current_scope(
+        &self,
+        key: ScopeKey,
+        snapshot: &mut impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<CurrentWorkspace, HostError> {
+        self.ensure_open()?;
+        let actual = snapshot()?;
+        self.ensure_open()?;
+        checked_scope(&actual, key)
+    }
+
+    #[cfg(all(test, not(feature = "native-project-product")))]
+    pub(crate) fn choose(
+        &self,
+        request: ScopeRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+        native_pick: impl FnOnce(CurrentWorkspace) -> Result<NativePickerResult, HostError>,
+    ) -> Result<ChooseReceipt, HostError> {
+        let key = request.key()?;
+        let mut session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        // No native dialog on an unsupported backend. This is still not a
+        // production capability; Linux kernel support is verified by grant.
+        if !cfg!(target_os = "linux") {
+            return Err(HostError::UnsupportedPlatform);
+        }
+        let selection = native_pick(selected)?;
+        let rechecked = self.current_scope(key, &mut snapshot)?;
+        match selection {
+            NativePickerResult::Denied => Ok(ChooseReceipt::Denied),
+            NativePickerResult::Approved(approved) => {
+                let id = session.next_id.ok_or(HostError::Unavailable)?;
+                session.next_id = id.checked_add(1);
+                // Never recycle even an attempted grant id.
+                let handle = ProjectGrant::from_native_selection(id, rechecked, &approved.path)?;
+                let display_name = approved
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(HostError::Refused)?
+                    .to_owned();
+                // No root path crosses the renderer boundary. A stale OS
+                // approval/open does not replace a previously approved grant.
+                let current = self.current_scope(key, &mut snapshot)?;
+                let active = ActiveGrant {
+                    id,
+                    workspace_id: current.workspace_id,
+                    workspace_epoch: current.workspace_epoch,
+                    display_name,
+                    handle,
+                };
+                let grant = active.descriptor(current);
+                self.ensure_open()?;
+                session.active = Some(active);
+                Ok(ChooseReceipt::Granted { grant })
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    pub(crate) fn choose_protected(
+        &self,
+        request: ScopeRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+        policy: std::sync::Arc<pixh_project::ProtectedRootPolicy>,
+        native_pick: impl FnOnce() -> Result<Option<PathBuf>, HostError>,
+        native_approve: impl FnOnce(&std::path::Path, CurrentWorkspace) -> Result<bool, HostError>,
+    ) -> Result<ChooseReceipt, HostError> {
+        let key = request.key()?;
+        let mut session = self.lock()?;
+        self.current_scope(key, &mut snapshot)?;
+        if !policy.available() {
+            return Err(HostError::Unavailable);
+        }
+        let picked = native_pick()?;
+        let current = self.current_scope(key, &mut snapshot)?;
+        let Some(path) = picked else {
+            return Ok(ChooseReceipt::Denied);
+        };
+        let id = session.next_id.ok_or(HostError::Unavailable)?;
+        session.next_id = id.checked_add(1);
+        // Capture the actual approved-candidate root handle BEFORE asking for
+        // permission. No list/read/descriptor publication while unapproved.
+        let handle = ProjectGrant::from_protected_native_candidate(id, current, &path, policy)?;
+        let display_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(HostError::Refused)?
+            .to_owned();
+        let current = self.current_scope(key, &mut snapshot)?;
+        if !native_approve(&path, current)? {
+            self.current_scope(key, &mut snapshot)?;
+            return Ok(ChooseReceipt::Denied);
+        }
+        self.current_scope(key, &mut snapshot)?;
+        handle.revalidate_native_candidate()?;
+        let current = self.current_scope(key, &mut snapshot)?;
+        let active = ActiveGrant {
+            id,
+            workspace_id: current.workspace_id,
+            workspace_epoch: current.workspace_epoch,
+            display_name,
+            handle,
+        };
+        let grant = active.descriptor(current);
+        self.ensure_open()?;
+        session.active = Some(active);
+        Ok(ChooseReceipt::Granted { grant })
+    }
+
+    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    pub(crate) fn is_open(&self) -> bool {
+        self.ensure_open().is_ok()
+    }
+
+    pub(crate) fn current(
+        &self,
+        request: ScopeRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<Option<GrantDescriptor>, HostError> {
+        let key = request.key()?;
+        let session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        let grant = session
+            .active
+            .as_ref()
+            .filter(|active| active.matches_scope(selected))
+            .map(|active| active.descriptor(selected));
+        self.current_scope(key, &mut snapshot)?;
+        Ok(grant)
+    }
+
+    fn active(
+        session: &Session,
+        id: u64,
+        selected: CurrentWorkspace,
+    ) -> Result<&ActiveGrant, HostError> {
+        session
+            .active
+            .as_ref()
+            .filter(|active| active.id == id && active.matches_scope(selected))
+            .ok_or(HostError::Refused)
+    }
+
+    pub(crate) fn list(
+        &self,
+        request: PathRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<ListReceipt, HostError> {
+        let key = request.key()?;
+        let id = request.id()?;
+        let session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        let active = Self::active(&session, id, selected)?;
+        let DirectoryListing { entries, excluded } =
+            active
+                .handle
+                .list(selected, active.access(selected), &request.components)?;
+        let current = self.current_scope(key, &mut snapshot)?;
+        if entries
+            .iter()
+            .any(|entry| entry.bytes.is_some_and(|bytes| bytes > MAX_REVISION))
+        {
+            return Err(HostError::TooLarge);
+        }
+        let scope = active.scope(current);
+        Ok(ListReceipt {
+            scope,
+            entries: entries
+                .into_iter()
+                .map(|entry| EntryWire {
+                    name: entry.name,
+                    kind: match entry.kind {
+                        EntryKind::Directory => EntryType::Directory,
+                        EntryKind::File => EntryType::File,
+                    },
+                    bytes: entry.bytes,
+                })
+                .collect(),
+            excluded,
+        })
+    }
+
+    pub(crate) fn read(
+        &self,
+        request: PathRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<TextReceipt, HostError> {
+        let key = request.key()?;
+        let id = request.id()?;
+        let session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        let active = Self::active(&session, id, selected)?;
+        let TextFile { bytes, text } =
+            active
+                .handle
+                .read_text(selected, active.access(selected), &request.components)?;
+        // Discard actual bytes if the selected scope/revision changed during
+        // filesystem IO. No stale or cross-workspace text response.
+        let current = self.current_scope(key, &mut snapshot)?;
+        Ok(TextReceipt {
+            scope: active.scope(current),
+            bytes,
+            text,
+        })
+    }
+
+    pub(crate) fn revoke(
+        &self,
+        request: GrantRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<RevokeReceipt, HostError> {
+        let key = request.key()?;
+        let id = request.id()?;
+        let mut session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        let scope = Self::active(&session, id, selected)?.scope(selected);
+        self.current_scope(key, &mut snapshot)?;
+        // Drop the real owned handle. If subsequent readback is unavailable,
+        // no fake receipt: current() can later reconcile, no automatic grant.
+        drop(session.active.take());
+        self.current_scope(key, &mut snapshot)?;
+        Ok(RevokeReceipt::Revoked { scope })
+    }
+
+    /// Called only by native owner on shutdown, off the UI thread, before
+    /// dropping the catalog owner/lease. Actual active IO is joined by the
+    /// session lock; inability to finish is not reported as clean shutdown.
+    pub(crate) fn shutdown(&self) -> Result<(), HostError> {
+        self.closing.store(true, Ordering::Release);
+        let mut session = self.session.lock().map_err(|_| HostError::Unavailable)?;
+        drop(session.active.take());
+        session.next_id = None;
+        Ok(())
+    }
+}

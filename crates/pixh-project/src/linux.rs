@@ -184,10 +184,252 @@ fn open_root(path: &Path) -> Result<File, Error> {
     Ok(root)
 }
 
+/// Native current-account policy for the first ordinary Linux chooser.
+/// No environment-supplied home, mount aliases, broad home/system roots,
+/// custom application profile locations, or group/world-writable projects.
+/// A production host must retain this policy and never use the unrestricted
+/// fixture-oriented ProjectGrant constructor for renderer-accessible grants.
+pub struct ProtectedRootPolicy {
+    anchor: File,
+    anchor_path: PathBuf,
+    home: PathBuf,
+    app: PathBuf,
+    home_id: Stamp,
+    app_id: Stamp,
+    uid: u32,
+}
+
+fn trusted_relative(anchor: &Path, path: &Path) -> Result<CString, Error> {
+    let tail = path.strip_prefix(anchor).map_err(|_| Error::UnsafePath)?;
+    let mut exact = anchor.to_owned();
+    let mut relative = PathBuf::new();
+    for component in tail.components() {
+        let Component::Normal(name) = component else {
+            return Err(Error::UnsafePath);
+        };
+        exact.push(name);
+        relative.push(name);
+    }
+    if relative.as_os_str().is_empty()
+        || exact.as_os_str() != path.as_os_str()
+        || relative.as_os_str().as_bytes().len() > 4096
+    {
+        return Err(Error::UnsafePath);
+    }
+    CString::new(relative.as_os_str().as_bytes()).map_err(|_| Error::UnsafePath)
+}
+
+fn owned_directory(file: &File, uid: u32) -> Result<Stamp, Error> {
+    let meta = metadata(file)?;
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(Error::UnsafePath);
+    }
+    Ok(Stamp::from(&meta))
+}
+
+fn passwd_home() -> Result<(u32, PathBuf), Error> {
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || uid != unsafe { libc::getuid() } {
+        return Err(Error::UnsafePath);
+    }
+    let mut passwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0u8; 16384];
+    let mut result = std::ptr::null_mut();
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            passwd.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result != passwd.as_mut_ptr() {
+        return Err(Error::Unavailable);
+    }
+    let passwd = unsafe { passwd.assume_init() };
+    if passwd.pw_uid != uid {
+        return Err(Error::UnsafePath);
+    }
+    // getpwuid_r returns strings in caller storage. Check the actual offset
+    // and terminating byte before constructing a path from bounded bytes.
+    let offset = (passwd.pw_dir as usize)
+        .checked_sub(buffer.as_ptr() as usize)
+        .ok_or(Error::Unavailable)?;
+    let bytes = buffer.get(offset..).ok_or(Error::Unavailable)?;
+    let end = bytes
+        .iter()
+        .position(|b| *b == 0)
+        .ok_or(Error::Unavailable)?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]));
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir)
+        || components.next() != Some(Component::Normal(std::ffi::OsStr::new("home")))
+    {
+        return Err(Error::UnsafePath);
+    }
+    let Some(Component::Normal(name)) = components.next() else {
+        return Err(Error::UnsafePath);
+    };
+    if components.next().is_some()
+        || !name.to_str().is_some_and(valid_component)
+        || Path::new("/home").join(name).as_os_str() != path.as_os_str()
+    {
+        return Err(Error::UnsafePath);
+    }
+    Ok((uid, path))
+}
+
+impl ProtectedRootPolicy {
+    /// Native kernel RNG for volatile grant IDs. Failure is unavailable; no
+    /// environment-derived, predictable or renderer-provided fallback.
+    pub fn session_seed() -> Result<u64, Error> {
+        let mut bytes = [0u8; 8];
+        let count = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        if count != bytes.len() as isize {
+            return Err(Error::Unavailable);
+        }
+        let seed = u64::from_ne_bytes(bytes) & (u64::MAX >> 1);
+        if seed == 0 {
+            return Err(Error::Unavailable);
+        }
+        Ok(seed)
+    }
+
+    pub fn available(&self) -> bool {
+        self.check_profile().is_ok()
+    }
+
+    /// Construct only after the actual native HostProfile exists. Strict
+    /// default-profile layout is intentional; XDG custom profiles, symlinked
+    /// home/mounts and nonstandard layouts are unavailable in this first slice.
+    pub fn current_user(app_root: &Path) -> Result<Self, Error> {
+        let (uid, home) = passwd_home()?;
+        let anchor = File::open("/").map_err(classify)?;
+        let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(anchor.as_raw_fd(), filesystem.as_mut_ptr()) } != 0 {
+            return Err(Error::Unavailable);
+        }
+        let filesystem = unsafe { filesystem.assume_init() };
+        // First slice covers ordinary local ext2/3/4, XFS and Btrfs only.
+        // Network, userspace, overlay and unknown root filesystem types fail
+        // closed; no claim of bounded local IO on an unverified root mount.
+        if !matches!(filesystem.f_type as u64, 0xef53 | 0x58465342 | 0x9123683e) {
+            return Err(Error::UnsupportedPlatform);
+        }
+        Self::from_paths(anchor, PathBuf::from("/"), home, app_root.to_owned(), uid)
+    }
+
+    // Private so the ordinary host cannot pass arbitrary home/anchor paths.
+    // Tests use only their newly created owned scratch hierarchy.
+    fn from_paths(
+        anchor: File,
+        anchor_path: PathBuf,
+        home: PathBuf,
+        app: PathBuf,
+        uid: u32,
+    ) -> Result<Self, Error> {
+        if app.as_os_str() != home.join(".local/share/com.ojbkxc.pixh").as_os_str() {
+            return Err(Error::UnsafePath);
+        }
+        let h = open_relative(
+            &anchor,
+            &trusted_relative(&anchor_path, &home)?,
+            PATH_FLAGS | libc::O_DIRECTORY,
+            CHILD_RESOLVE,
+        )?;
+        let home_id = owned_directory(&h, uid)?;
+        let mut p = home.clone();
+        let mut app_id = home_id;
+        for part in [".local", "share", "com.ojbkxc.pixh"] {
+            p.push(part);
+            let handle = open_relative(
+                &anchor,
+                &trusted_relative(&anchor_path, &p)?,
+                PATH_FLAGS | libc::O_DIRECTORY,
+                CHILD_RESOLVE,
+            )?;
+            app_id = owned_directory(&handle, uid)?;
+        }
+        let policy = Self {
+            anchor,
+            anchor_path,
+            home,
+            app,
+            home_id,
+            app_id,
+            uid,
+        };
+        policy.check_profile()?;
+        Ok(policy)
+    }
+
+    fn open_exact(&self, path: &Path) -> Result<File, Error> {
+        open_relative(
+            &self.anchor,
+            &trusted_relative(&self.anchor_path, path)?,
+            PATH_FLAGS | libc::O_DIRECTORY,
+            CHILD_RESOLVE,
+        )
+    }
+
+    fn check_profile(&self) -> Result<(), Error> {
+        let home = self.open_exact(&self.home)?;
+        if !self
+            .home_id
+            .same_identity(owned_directory(&home, self.uid)?)
+        {
+            return Err(Error::Changed);
+        }
+        for prefix in [self.home.join(".local"), self.home.join(".local/share")] {
+            owned_directory(&self.open_exact(&prefix)?, self.uid)?;
+        }
+        let app = self.open_exact(&self.app)?;
+        if !self.app_id.same_identity(owned_directory(&app, self.uid)?) {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
+    fn open_selected(&self, path: &Path) -> Result<File, Error> {
+        self.check_profile()?;
+        let tail = path
+            .strip_prefix(&self.home)
+            .map_err(|_| Error::UnsafePath)?;
+        if path.starts_with(&self.app) || self.app.starts_with(path) {
+            return Err(Error::UnsafePath);
+        }
+        let mut exact = self.home.clone();
+        let mut latest = None;
+        for (i, component) in tail.components().enumerate() {
+            let Component::Normal(name) = component else {
+                return Err(Error::UnsafePath);
+            };
+            if i >= super::MAX_PATH_COMPONENTS || !name.to_str().is_some_and(valid_component) {
+                return Err(Error::UnsafePath);
+            }
+            exact.push(name);
+            let handle = self.open_exact(&exact)?;
+            let id = owned_directory(&handle, self.uid)?;
+            if id.same_identity(self.home_id) || id.same_identity(self.app_id) {
+                return Err(Error::UnsafePath);
+            }
+            latest = Some(handle);
+        }
+        if exact.as_os_str() != path.as_os_str() {
+            return Err(Error::UnsafePath);
+        }
+        let owned = latest.ok_or(Error::UnsafePath)?;
+        self.check_profile()?;
+        Ok(owned)
+    }
+}
+
 pub(super) struct Root {
     selected_path: PathBuf,
     owned: File,
     identity: Stamp,
+    policy: Option<std::sync::Arc<ProtectedRootPolicy>>,
 }
 
 impl Root {
@@ -198,13 +440,34 @@ impl Root {
             selected_path: path.to_owned(),
             owned,
             identity,
+            policy: None,
         };
         result.check_root()?;
         Ok(result)
     }
 
-    fn check_root(&self) -> Result<(), Error> {
-        let current = open_root(&self.selected_path).map_err(|error| {
+    pub(super) fn open_protected(
+        path: &Path,
+        policy: std::sync::Arc<ProtectedRootPolicy>,
+    ) -> Result<Self, Error> {
+        let owned = policy.open_selected(path)?;
+        let identity = Stamp::from(&metadata(&owned)?);
+        let root = Self {
+            selected_path: path.to_owned(),
+            owned,
+            identity,
+            policy: Some(policy),
+        };
+        root.check_root()?;
+        Ok(root)
+    }
+
+    pub(super) fn check_root(&self) -> Result<(), Error> {
+        let current = match &self.policy {
+            Some(policy) => policy.open_selected(&self.selected_path),
+            None => open_root(&self.selected_path),
+        }
+        .map_err(|error| {
             if error == Error::UnsupportedPlatform {
                 error
             } else {
@@ -503,5 +766,72 @@ mod tests {
         fs::create_dir(&child).unwrap();
         fs::write(child.join("data.txt"), "replacement").unwrap();
         assert_eq!(root.verify_same_path(&relative, stamp), Err(Error::Changed));
+    }
+
+    #[test]
+    fn protected_native_candidate_rejects_broad_alias_and_replacement() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let path = std::env::temp_dir().join(format!(
+            "pixh-protected-policy-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let home = scratch.0.join("home/user");
+        let app = home.join(".local/share/com.ojbkxc.pixh");
+        let project = home.join("projects/work");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("note.txt"), "original").unwrap();
+        fs::create_dir(home.join("other")).unwrap();
+        symlink(&app, home.join("alias")).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let policy = std::sync::Arc::new(
+            ProtectedRootPolicy::from_paths(
+                File::open(&scratch.0).unwrap(),
+                scratch.0.clone(),
+                home.clone(),
+                app.clone(),
+                uid,
+            )
+            .unwrap(),
+        );
+        for bad in [
+            &scratch.0,
+            &home,
+            &app,
+            &home.join(".local"),
+            &home.join("alias"),
+        ] {
+            assert!(Root::open_protected(bad, policy.clone()).is_err());
+        }
+        fs::set_permissions(home.join("other"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(Root::open_protected(&home.join("other"), policy.clone()).is_err());
+        let root = Root::open_protected(&project, policy.clone()).unwrap();
+        assert_eq!(
+            root.read_text(&["note.txt".into()]).unwrap().text,
+            "original"
+        );
+        // Actual candidate handle exists before the native affirmative phase.
+        fs::rename(&project, home.join("projects/moved")).unwrap();
+        fs::create_dir(&project).unwrap();
+        assert_eq!(root.check_root(), Err(Error::Changed));
+        let next = Root::open_protected(&project, policy.clone()).unwrap();
+        fs::rename(&app, home.join(".local/share/moved")).unwrap();
+        fs::create_dir(&app).unwrap();
+        assert_eq!(next.check_root(), Err(Error::Changed));
+        // Non-default profile and arbitrary home roots cannot use production
+        // current_user; only this private fixture constructor accepts anchor.
+        assert!(
+            ProtectedRootPolicy::from_paths(
+                File::open(&scratch.0).unwrap(),
+                scratch.0.clone(),
+                home.clone(),
+                home.join("other"),
+                uid
+            )
+            .is_err()
+        );
     }
 }
