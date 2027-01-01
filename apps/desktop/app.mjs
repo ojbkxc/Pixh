@@ -31,7 +31,7 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
-let transcriptView, teamCatalogView, providerView;
+let transcriptView, teamCatalogView, providerView, nativeHistoryView;
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -138,7 +138,7 @@ function openNav() {
   $("sidebar").setAttribute("aria-modal", "true");
   $("main").inert = true;
   $("open-nav").setAttribute("aria-expanded", "true");
-  $("new-chat").focus();
+  ($("native-history").hidden?$("new-chat"):$("native-history-search")).focus();
 }
 
 narrow.addEventListener("change", () => {
@@ -175,6 +175,10 @@ function updateNavigationLabels(){
   const local=document.querySelector('[data-view="chat"]'),chat=document.querySelector('[data-view="native-chat"]');
   if(local)local.textContent=native?"本地笔记":"对话";
   if(chat)chat.textContent=native?"对话":"工作区对话";
+  $("new-chat").querySelector("span").textContent=native?"新建本地笔记":"新对话";
+  $("history-heading").textContent=native?"本地笔记历史":"对话历史";
+  $("local-history-search-label").textContent=native?"搜索本地笔记":"搜索对话";
+  $("history-search").placeholder=native?"搜索本地笔记…":"搜索对话…";
   $("heading").textContent={chat:native?"本地笔记":"对话","native-chat":native?"对话":"工作区对话",team:"团队任务",settings:"设置"}[view];
 }
 function show(next, focus = true) {
@@ -189,6 +193,7 @@ function show(next, focus = true) {
   }
   updateNavigationLabels();
   closeNav(false);
+  nativeHistoryView?.update();
   transcriptView?.update();
   teamCatalogView?.update();
   providerView?.update();
@@ -336,6 +341,7 @@ function render() {
 
 function renderNative(){
   updateNavigationLabels();
+  nativeHistoryView?.update();
   transcriptView?.update();
   teamCatalogView?.update();
   providerView?.update();
@@ -398,6 +404,89 @@ async function nativeOperation(work,{mutation=false,label="原生状态",afterSu
   try{snapshot=await work();bridgeUncertain=false;afterSuccess?.();$("connection").textContent="原生状态已读取";if(mutation)notify("原生状态已刷新，请以任务状态为准。")}
   catch{if(mutation){bridgeUncertain=true;notify(label+"结果未确认，不自动重试。")}else{snapshot=null;$("connection").textContent="原生状态未确认"}}
   finally{bridgeBusy=false;renderNative()}
+}
+/** Native sidebar: each workspace owns exactly one durable chat/team scope.
+ * Local browser notes remain independent; never infer native IDs from names. */
+function createNativeHistoryView(){
+  const area=$("native-history"),title=$("native-history-title"),search=$("native-history-search"),list=$("native-history-list"),create=$("native-history-create"),submit=$("native-history-submit"),status=$("native-history-status");
+  let pending=null,message="",lastRender=null;
+  const available=s=>s?.capabilities?.modelSetup===true&&s.capabilities.transcript===true&&workspaceManagementAllowed(s);
+  const navigationLocked=()=>bridgeBusy||bridgeUncertain;
+  const locked=()=>navigationLocked()||!!transcriptView?.hasActiveModel();
+  const matching=s=>s.workspaces.filter(w=>w.title.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())).slice().reverse();
+  function update(){
+    const s=snapshot;area.hidden=!available(s);
+    if(area.hidden){$("sidebar").removeAttribute("data-native-history");return}
+    $("sidebar").setAttribute("data-native-history","");
+    const lockedNow=locked();
+    title.disabled=lockedNow||!!pending;search.disabled=false;
+    try{workspaceTitle(title.value);submit.disabled=lockedNow||!!pending||s.workspaces.length>=1000}catch{submit.disabled=true}
+    status.textContent=pending?"新建工作区结果尚未核验。只读取历史，不会重复创建。":message||"每个工作区有独立的原生对话和团队记录。";
+    const signature=[s,search.value,navigationLocked(),view];
+    if(lastRender?.every((v,i)=>v===signature[i]))return;
+    lastRender=signature;
+    const focused=list.contains(document.activeElement)?document.activeElement.id:null;
+    list.replaceChildren();
+    const visible=matching(s);
+    if(!visible.length)list.append(el("li",search.value.trim()?"没有匹配的工作区名称。":"暂无工作区对话","history-empty"));
+    for(const w of visible){
+      const row=el("li",undefined,"history-row"),button=el("button",w.title,"history-select");
+      button.type="button";button.id="native-history-open-"+w.id;
+      button.setAttribute("aria-label","打开工作区对话 "+w.title+" · #"+w.id);
+      if(w.id===s.selectedWorkspaceId&&view==="native-chat"){row.dataset.active="true";button.setAttribute("aria-current","true")}
+      button.disabled=navigationLocked();button.onclick=()=>open(w.id,w.workspaceEpoch);row.append(button);list.append(row);
+    }
+    if(focused){const next=$(focused);if(next&&!next.disabled)next.focus();else search.focus()}
+  }
+  async function open(id,epoch){
+    const s=snapshot;
+    if(!available(s)||navigationLocked()||!s.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
+    if(s.selectedWorkspaceId!==id){
+      await nativeOperation(()=>bridge.selectWorkspace(s,id),{mutation:true,label:"打开工作区对话"});
+      if(bridgeUncertain||snapshot?.selectedWorkspaceId!==id||!snapshot.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
+    }
+    show("native-chat");await transcriptView?.refresh();
+  }
+  search.oninput=update;
+  search.onkeydown=e=>{if(e.key==="Escape"&&search.value){e.stopPropagation();search.value="";update()}};
+  title.oninput=update;
+  create.onsubmit=async e=>{
+    e.preventDefault();
+    const s=snapshot;
+    if(!available(s)||locked()||pending||submit.disabled)return;
+    let name;try{name=workspaceTitle(title.value)}catch{return}
+    pending={before:s,name};message="";
+    let created=null;
+    await nativeOperation(async()=>{
+      created=await bridge.createWorkspaceForChat(s,name);
+      pending=null;title.value="新对话";
+      // Creation is confirmed independently. Even if selection is uncertain,
+      // retain the actual newly created scope; never create it twice.
+      snapshot=created.snapshot;
+      message="工作区已创建，请打开其原生对话。";
+      return bridge.selectWorkspace(created.snapshot,created.workspace.id);
+    },{mutation:true,label:"新建工作区对话"});
+    if(created&&!bridgeUncertain&&snapshot?.selectedWorkspaceId===created.workspace.id){
+      message="";show("native-chat");await transcriptView?.refresh();
+    }
+  };
+  $("native-history-refresh").onclick=async()=>{
+    if(!bridge||bridgeBusy)return;
+    await nativeOperation(async()=>{
+      const next=await bridge.snapshot();
+      if(pending){
+        const known=new Map(pending.before.workspaces.map(w=>[w.id,w]));
+        const added=next.workspaces.filter(w=>!known.has(w.id));
+        if(next.revision===pending.before.revision+1&&next.workspaces.length===known.size+1&&added.length===1&&added[0].title===pending.name&&next.selectedWorkspaceId===pending.before.selectedWorkspaceId&&next.workspaces.every(w=>!known.has(w.id)||(known.get(w.id).workspaceEpoch===w.workspaceEpoch&&known.get(w.id).title===w.title))){
+          // Readback establishes one new row; do not automatically select or
+          // attribute any additional revisions to the lost acknowledgement.
+          pending=null;title.value="新对话";message="发现新的工作区记录，请手动打开核对。";
+        }
+      }
+      return next;
+    });
+  };
+  return {update};
 }
 function mutateNative(kind,id){
   if(!snapshot||bridgeBusy||bridgeUncertain)return;
@@ -1039,6 +1128,7 @@ $("export").onclick = () => {
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();
+nativeHistoryView=createNativeHistoryView();
 render();
 show(view, false);
 if (bridge) refreshNative(true);

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes} from "./bridge.mjs";
+import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes,workspaceTitle,workspaceManagementAllowed} from "./bridge.mjs";
 
 const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2};
 const snapshot={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Desk"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true}};
@@ -102,10 +102,10 @@ function section(start,end){
 function fakeNodes(){
   const nodes=new Map();
   function make(){
-    return {value:"",textContent:"",hidden:false,disabled:false,style:{},children:[],
+    return {value:"",textContent:"",hidden:false,disabled:false,style:{},dataset:{},children:[],
       append(...items){this.children.push(...items)},
       replaceChildren(){this.children=[]},
-      setAttribute(){},contains(){return false},focus(){},click(){return this.onclick?.()}};
+      setAttribute(){},removeAttribute(){},contains(){return false},focus(){},click(){return this.onclick?.()}};
   }
   return {make,get(id){if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)}};
 }
@@ -382,4 +382,65 @@ test("global nonclosed task prevents runtime enable despite selected recovery li
   assert.equal(nodes.get("provider-enable").disabled,true);
   assert.match(nodes.get("provider-status").textContent,/仍有未结束/);
   await nodes.get("provider-enable").onclick();assert.equal(attempts,0);
+});
+
+const historySnapshot={...snapshot,capabilities:{...snapshot.capabilities,workspaces:true},workspaces:[{id:"1",workspaceEpoch:"7",title:"Same name"}]};
+test("native chat create requires a unique exact new scope, not a matching title or later revision",async()=>{
+  const s=historySnapshot,good={...s,revision:3,workspaces:[...s.workspaces,{id:"2",workspaceEpoch:"8",title:"Same name"}]};
+  let next=good;const calls=[];
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return c==="get_snapshot"?next:undefined}});
+  assert.deepEqual(await b.createWorkspaceForChat(s,"Same name"),{snapshot:good,workspace:good.workspaces[1]});
+  assert.deepEqual(calls,[["create_workspace",{title:"Same name",expectedRevision:2}],["get_snapshot",{}]]);
+  for(const bad of [{...good,revision:4},{...good,selectedWorkspaceId:"2"},{...good,workspaces:[...good.workspaces,{id:"3",workspaceEpoch:"9",title:"Same name"}]}]){
+    next=bad;await assert.rejects(b.createWorkspaceForChat(s,"Same name"));
+  }
+  const old={...s,capabilities:{...s.capabilities,modelSetup:false}};
+  const count=calls.length;await assert.rejects(b.createWorkspaceForChat(old,"Same name"));assert.equal(calls.length,count);
+});
+function nativeHistoryFixture(scenario){
+  let current=structuredClone(historySnapshot),creates=0,selects=0,refreshes=0;const nodes=fakeNodes(),calls=[],views=[];
+  const bridge=createBridge({invoke:async(c,p)=>{
+    calls.push([c,p]);
+    if(c==="get_snapshot")return structuredClone(current);
+    if(c==="create_workspace"){
+      creates++;assert.equal(p.expectedRevision,current.revision);
+      if(scenario==="unknown-before")throw Error("lost acknowledgement");
+      current.revision++;current.workspaces.push({id:"2",workspaceEpoch:"8",title:p.title});
+      if(scenario==="unknown-after")throw Error("lost acknowledgement");
+      return;
+    }
+    if(c==="select_workspace"){
+      selects++;assert.equal(p.workspaceId,"2");assert.equal(p.workspaceEpoch,"8");assert.equal(p.expectedRevision,current.revision);
+      if(scenario==="select-unknown")throw Error("lost selection");
+      current.revision++;current.selectedWorkspaceId="2";return;
+    }
+    throw Error("unexpected mutation");
+  }});
+  const scope={snapshot:structuredClone(current),bridge,bridgeBusy:false,bridgeUncertain:false,view:"chat",document:{activeElement:null},
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},workspaceTitle,workspaceManagementAllowed,
+    show(next){scope.view=next;views.push(next)},transcriptView:{hasActiveModel:()=>false,async refresh(){refreshes++}}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","/** Native sidebar:")+section("function createNativeHistoryView(){","function mutateNative(")+"\nconst fixtureHistory=createNativeHistoryView();function renderNative(){fixtureHistory.update()}renderNative();",scope);
+  const row=id=>nodes.get("native-history-list").children.flatMap(r=>r.children).find(b=>b.id==="native-history-open-"+id);
+  return {scope,nodes,calls,views,row,counts:()=>[creates,selects,refreshes],async create(){nodes.get("native-history-title").value="Same name";nodes.get("native-history-title").oninput();await nodes.get("native-history-create").onsubmit({preventDefault(){}})},refresh:()=>nodes.get("native-history-refresh").onclick()};
+}
+test("native history creates once then opens exact new workspace; title search is local only",async()=>{
+  const f=nativeHistoryFixture("success");await f.create();
+  assert.deepEqual(f.counts(),[1,1,1]);assert.equal(f.scope.snapshot.selectedWorkspaceId,"2");
+  assert.deepEqual(f.views,["native-chat"]);assert.ok(f.row("1"));assert.ok(f.row("2"));
+  f.nodes.get("native-history-search").value="unmatched";f.nodes.get("native-history-search").oninput();
+  assert.equal(f.row("2"),undefined);assert.deepEqual(f.counts(),[1,1,1]);
+  f.nodes.get("native-history-search").value="same";f.nodes.get("native-history-search").oninput();
+  assert.ok(f.row("1"));assert.ok(f.row("2"));
+});
+test("native history lost create acknowledgement only refreshes; known creation never repeats after selection error",async()=>{
+  for(const scenario of ["unknown-before","unknown-after","select-unknown"]){
+    const f=nativeHistoryFixture(scenario);await f.create();
+    assert.equal(f.counts()[0],1);
+    await f.refresh();
+    assert.equal(f.counts()[0],1);assert.equal(f.counts()[2],0);
+    if(scenario==="unknown-before"){assert.equal(f.nodes.get("native-history-submit").disabled,true);await f.create();assert.equal(f.counts()[0],1)}
+    else{assert.ok(f.row("2"));assert.equal(f.scope.snapshot.selectedWorkspaceId,"1")}
+    assert.equal(f.counts()[1],scenario==="select-unknown"?1:0);
+  }
 });

@@ -361,6 +361,17 @@ export function createBridge(host){
       const title=workspaceTitle(value),known=new Set(s.workspaces.map(w=>w.id));
       return mutate(s,"create_workspace",{title},next=>next.workspaces.some(w=>!known.has(w.id)&&w.title===title));
     },
+    // Sidebar create+open needs a unique actual new scope, not a title guess.
+    async createWorkspaceForChat(s,value){
+      s=validateSnapshot(s);
+      if(!workspaceManagementAllowed(s)||s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)throw Error("workspace chat unavailable");
+      const title=workspaceTitle(value),known=new Map(s.workspaces.map(w=>[w.id,w]));
+      await invoke("create_workspace",{title,expectedRevision:s.revision});
+      const next=await snapshot(),added=next.workspaces.filter(w=>!known.has(w.id));
+      if(next.revision!==s.revision+1||next.workspaces.length!==s.workspaces.length+1||added.length!==1||added[0].title!==title||
+        next.selectedWorkspaceId!==s.selectedWorkspaceId||next.workspaces.some(w=>known.has(w.id)&&(known.get(w.id).workspaceEpoch!==w.workspaceEpoch||known.get(w.id).title!==w.title)))throw Error("new workspace scope unconfirmed");
+      return {snapshot:next,workspace:added[0]};
+    },
     async selectWorkspace(s,id){
       s=validateSnapshot(s);
       if(!selectAllowed(s,id))throw Error("workspace selection unavailable");
