@@ -4,6 +4,8 @@
 mod execution_binding;
 #[cfg(feature = "native-profile-activation")]
 pub mod profile_activation;
+#[cfg(feature = "native-team-execution-rehearsal")]
+pub mod team_rehearsal;
 #[cfg(feature = "native-worker")]
 pub mod worker;
 

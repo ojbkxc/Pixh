@@ -1832,3 +1832,275 @@ fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
     no_request(&listen);
     reopened.shutdown().unwrap();
 }
+
+#[cfg(feature = "native-team-execution-rehearsal")]
+fn team_fixture(
+    scratch: &Scratch,
+) -> (
+    CatalogActor,
+    pixh_store::team_domain::Scope,
+    pixh_store::team_domain::TaskId,
+    pixh_store::team_domain::TaskId,
+    u64,
+) {
+    use pixh_store::{
+        TeamAction,
+        team_domain::{Command as T, MemberKind, Scope, TaskKind},
+    };
+    let scope = Scope {
+        workspace: scope().workspace,
+        epoch: scope().epoch,
+    };
+    let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    actor
+        .create_workspace(0, scope.workspace, scope.epoch, "Private team fixture", 2)
+        .unwrap();
+    actor.select_workspace(1, Some(scope.workspace)).unwrap();
+    actor.enable_team_catalog(2).unwrap();
+    let member = actor
+        .mutate_team(
+            scope,
+            2,
+            TeamAction::CreateMember {
+                kind: MemberKind::AgentSeat,
+                name: "Fixture seat".into(),
+                role_label: "Reviewer".into(),
+            },
+        )
+        .unwrap()
+        .snapshot
+        .members[0]
+        .id;
+    let first = actor
+        .mutate_team(
+            scope,
+            3,
+            TeamAction::CreateTask {
+                kind: TaskKind::PlannedExecution,
+                title: "First synthetic task".into(),
+                description: "Local fixture".into(),
+                dependencies: vec![],
+            },
+        )
+        .unwrap()
+        .snapshot
+        .tasks[0]
+        .task
+        .clone();
+    let tasks = actor
+        .mutate_team(
+            scope,
+            4,
+            TeamAction::CreateTask {
+                kind: TaskKind::PlannedExecution,
+                title: "Dependent synthetic task".into(),
+                description: "Local fixture".into(),
+                dependencies: vec![first.id],
+            },
+        )
+        .unwrap()
+        .snapshot
+        .tasks;
+    let second = tasks
+        .iter()
+        .find(|r| r.task.id != first.id)
+        .unwrap()
+        .task
+        .clone();
+    actor
+        .mutate_team(
+            scope,
+            5,
+            TeamAction::Change(T::Assign {
+                task: first.id,
+                expected_assignment_revision: first.assignment_revision,
+                member: Some(member),
+            }),
+        )
+        .unwrap();
+    actor
+        .mutate_team(
+            scope,
+            6,
+            TeamAction::Change(T::Assign {
+                task: second.id,
+                expected_assignment_revision: second.assignment_revision,
+                member: Some(member),
+            }),
+        )
+        .unwrap();
+    actor.enable_team_queue_fixture(7).unwrap();
+    (actor, scope, first.id, second.id, 7)
+}
+
+#[cfg(feature = "native-team-execution-rehearsal")]
+#[tokio::test(flavor = "current_thread")]
+async fn actual_private_team_request_persists_result_and_review_unlocks_dependency() {
+    use pixh_core::Review;
+    use pixh_provider::transport::Cancellation;
+    use pixh_runtime::team_rehearsal::{execute_confirmed_fixture, prepare_fixture};
+    use pixh_store::{TeamFencedTarget, TeamSettlement};
+    let scratch = Scratch::new();
+    let (actor, scope, first, second, rev) = team_fixture(&scratch);
+    let listen = listener();
+    let (registry, profile) = profile(&listen);
+    assert!(prepare_fixture(&actor, &registry, scope, second, rev, profile.version).is_err());
+    no_request(&listen);
+    let draft = prepare_fixture(&actor, &registry, scope, first, rev, profile.version).unwrap();
+    assert_eq!(draft.queued_revision(), rev + 1);
+    let queued = actor
+        .team_execution_read_fixture(scope, rev + 1, first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(queued.run.phase, RunPhase::Queued);
+    assert!(queued.run.fence.is_none());
+    no_request(&listen);
+    let task = serve_once(&listen, move |mut socket| {
+        let request = read_post(&mut socket);
+        assert_eq!(request["model"], "fixture-model");
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["n"], 1);
+        let message = request["messages"][0]["content"].as_str().unwrap();
+        let context: Value = serde_json::from_str(message).unwrap();
+        assert_eq!(context["taskTitle"], "First synthetic task");
+        assert_eq!(context["dependencies"], json!([]));
+        respond(&mut socket, &full_response("Actual synthetic team result"));
+    });
+    let done = execute_confirmed_fixture(&transport(), &Cancellation::new(), draft)
+        .await
+        .unwrap();
+    task.join().unwrap();
+    no_request(&listen);
+    assert_eq!(done.run.phase, RunPhase::Closed);
+    assert_eq!(done.run.review, Review::Unreviewed);
+    assert!(done.termination.is_none());
+    let result = done.result.as_ref().unwrap();
+    assert_eq!(result.body, "Actual synthetic team result");
+    assert_eq!(done.run.result_id, Some(result.id));
+    assert!(
+        prepare_fixture(
+            &actor,
+            &registry,
+            scope,
+            second,
+            done.revision,
+            profile.version
+        )
+        .is_err()
+    );
+    no_request(&listen);
+    let reviewed = actor
+        .team_settle_fixture(
+            done.revision,
+            TeamSettlement::Review {
+                target: TeamFencedTarget::from_binding(&done.binding, done.run.fence.unwrap()),
+                result: result.id,
+                accept: true,
+            },
+        )
+        .unwrap();
+    assert!(reviewed.intent.is_none());
+    let accepted = actor
+        .team_execution_read_fixture(scope, reviewed.revision, first)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(accepted.run.review, Review::Accepted(_)));
+    assert_eq!(
+        accepted.result.as_ref().unwrap().body,
+        "Actual synthetic team result"
+    );
+    let second_draft = prepare_fixture(
+        &actor,
+        &registry,
+        scope,
+        second,
+        reviewed.revision,
+        profile.version,
+    )
+    .unwrap();
+    let second_rev = second_draft.queued_revision();
+    let second_key = second_draft.binding().key;
+    drop(second_draft);
+    no_request(&listen);
+    let canceled = actor
+        .team_queue_cancel_fixture(second_rev, second_key)
+        .unwrap();
+    assert!(canceled.intent.is_none());
+    actor.shutdown().unwrap();
+    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    let readback = reopened
+        .team_execution_read_fixture(scope, canceled.revision, first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(readback.result, accepted.result);
+    assert_eq!(readback.run.review, accepted.run.review);
+    assert!(!reopened.team_catalog_setup_state().unwrap().team_enabled);
+    no_request(&listen);
+    reopened.shutdown().unwrap();
+}
+
+#[cfg(feature = "native-team-execution-rehearsal")]
+#[tokio::test(flavor = "current_thread")]
+async fn actual_private_team_incomplete_response_is_unknown_no_dependency_or_retry() {
+    use pixh_provider::transport::Cancellation;
+    use pixh_runtime::team_rehearsal::{execute_confirmed_fixture, prepare_fixture};
+    let scratch = Scratch::new();
+    let (actor, scope, first, second, rev) = team_fixture(&scratch);
+    let listen = listener();
+    let (registry, profile) = profile(&listen);
+    let draft = prepare_fixture(&actor, &registry, scope, first, rev, profile.version).unwrap();
+    no_request(&listen);
+    let task = serve_once(&listen, move |mut socket| {
+        let request = read_post(&mut socket);
+        assert_eq!(request["model"], "fixture-model");
+        respond(
+            &mut socket,
+            &format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"partial"}}]})
+            ),
+        );
+    });
+    let ended = execute_confirmed_fixture(&transport(), &Cancellation::new(), draft)
+        .await
+        .unwrap();
+    task.join().unwrap();
+    assert_eq!(ended.run.phase, RunPhase::Closed);
+    assert_eq!(
+        ended.termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    assert!(ended.result.is_none() && ended.run.result_id.is_none());
+    assert!(
+        prepare_fixture(
+            &actor,
+            &registry,
+            scope,
+            second,
+            ended.revision,
+            profile.version
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_fixture(
+            &actor,
+            &registry,
+            scope,
+            first,
+            ended.revision,
+            profile.version
+        )
+        .is_err()
+    );
+    no_request(&listen);
+    actor.shutdown().unwrap();
+    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    let status = reopened
+        .team_execution_read_fixture(scope, ended.revision, first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(status, ended);
+    no_request(&listen);
+    reopened.shutdown().unwrap();
+}

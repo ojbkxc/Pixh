@@ -175,7 +175,7 @@ impl HostService {
             OpenMode::Ordinary => CatalogStore::open(profile)?,
             OpenMode::Body => CatalogStore::open_mode(profile, true)?,
             OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
             OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
         };
         #[cfg(feature = "provider-profile-metadata")]
@@ -498,7 +498,7 @@ impl HostService {
         }
         Ok(())
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn enable_team_queue_fixture(
         &mut self,
         auth: &HostAuthority,
@@ -511,7 +511,7 @@ impl HostService {
         self.store
             .enable_catalog_schema(expected, OpenMode::TeamQueue)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn team_queue_fixture(
         &mut self,
         auth: &HostAuthority,
@@ -553,7 +553,7 @@ impl HostService {
         }
         Ok((receipt, binding))
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn team_arm_fixture(
         &mut self,
         auth: &HostAuthority,
@@ -609,7 +609,7 @@ impl HostService {
         }
         Ok(receipt)
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn team_queue_read_fixture(
         &self,
         auth: &HostAuthority,
@@ -637,7 +637,66 @@ impl HostService {
         }
         Ok(desk.team_runs.get(task).cloned())
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn team_execution_read_fixture(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<team_dispatch::ExecutionReadback>, StoreError> {
+        let binding = self.team_queue_read_fixture(auth, scope, expected, task)?;
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        let readback = desk
+            .team_runs
+            .read_execution(&desk.workspace, expected, task)?;
+        if readback.as_ref().map(|x| &x.binding) != binding.as_ref() {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(readback)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn team_settle_fixture(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        settlement: team_dispatch::Settlement,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        if self.capabilities.runtime || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        // A fresh ordinary lease may close an unresolved prior live run only
+        // as RemoteOutcomeUnknown. It cannot assert NotAttempted or success.
+        if !self.team_enabled
+            && !matches!(
+                &settlement,
+                team_dispatch::Settlement::End {
+                    reason: ModelEndReason::RemoteOutcomeUnknown,
+                    ..
+                }
+            )
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let receipt = self.store.execute(
+            None,
+            expected,
+            |_| Ok(Record::TeamSettlement(settlement)),
+            true,
+        )?;
+        if receipt.disposition != Disposition::Committed || receipt.intent.is_some() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(receipt)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn team_queue_cancel_fixture(
         &mut self,
         auth: &HostAuthority,
@@ -1087,9 +1146,9 @@ enum Message {
         model::End,
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     EnableTeamQueueFixture(u64, SyncSender<Result<(), StoreError>>),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueueFixture(
         u64,
         team_dispatch::TaskExpectation,
@@ -1097,21 +1156,34 @@ enum Message {
         [u8; 32],
         SyncSender<Result<(CommitReceipt, team_dispatch::Binding), StoreError>>,
     ),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamArmFixture(
         u64,
         team_dispatch::ArmRecord,
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueueReadFixture(
         pixh_team::Scope,
         u64,
         pixh_team::TaskId,
         SyncSender<Result<Option<team_dispatch::Binding>, StoreError>>,
     ),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueueCancelFixture(u64, RunKey, SyncSender<Result<CommitReceipt, StoreError>>),
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    TeamExecutionReadFixture(
+        pixh_team::Scope,
+        u64,
+        pixh_team::TaskId,
+        SyncSender<Result<Option<team_dispatch::ExecutionReadback>, StoreError>>,
+    ),
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    TeamSettleFixture(
+        u64,
+        team_dispatch::Settlement,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
     TeamRead(
         pixh_team::Scope,
         u64,
@@ -1187,12 +1259,12 @@ impl CatalogActor {
                                 Message::Snapshot(reply) => {
                                     let _ = reply.send(service.snapshot(&auth));
                                 }
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                                 Message::EnableTeamQueueFixture(expected, reply) => {
                                     let _ = reply
                                         .send(service.enable_team_queue_fixture(&auth, expected));
                                 }
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                                 Message::TeamQueueFixture(
                                     expected,
                                     task,
@@ -1204,19 +1276,32 @@ impl CatalogActor {
                                         &auth, expected, task, selection, hash,
                                     ));
                                 }
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                                 Message::TeamArmFixture(expected, record, reply) => {
                                     let _ = reply
                                         .send(service.team_arm_fixture(&auth, expected, record));
                                 }
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                                 Message::TeamQueueReadFixture(scope, expected, task, reply) => {
                                     let _ = reply.send(
                                         service
                                             .team_queue_read_fixture(&auth, scope, expected, task),
                                     );
                                 }
-                                #[cfg(test)]
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                                Message::TeamExecutionReadFixture(scope, expected, task, reply) => {
+                                    let _ =
+                                        reply.send(service.team_execution_read_fixture(
+                                            &auth, scope, expected, task,
+                                        ));
+                                }
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                                Message::TeamSettleFixture(expected, settlement, reply) => {
+                                    let _ = reply.send(
+                                        service.team_settle_fixture(&auth, expected, settlement),
+                                    );
+                                }
+                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                                 Message::TeamQueueCancelFixture(expected, key, reply) => {
                                     let _ = reply.send(
                                         service.team_queue_cancel_fixture(&auth, expected, key),
@@ -1484,14 +1569,14 @@ impl CatalogActor {
         ))?;
         receive(rx)
     }
-    #[cfg(test)]
-    pub(super) fn enable_team_queue_fixture(&self, expected: u64) -> Result<(), StoreError> {
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn enable_team_queue_fixture(&self, expected: u64) -> Result<(), StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::EnableTeamQueueFixture(expected, tx))?;
         receive(rx)
     }
-    #[cfg(test)]
-    pub(super) fn team_queue_fixture(
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn team_queue_fixture(
         &self,
         expected: u64,
         task: team_dispatch::TaskExpectation,
@@ -1504,8 +1589,8 @@ impl CatalogActor {
         ))?;
         receive(rx)
     }
-    #[cfg(test)]
-    pub(super) fn team_arm_fixture(
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn team_arm_fixture(
         &self,
         expected: u64,
         record: team_dispatch::ArmRecord,
@@ -1514,8 +1599,8 @@ impl CatalogActor {
         self.send(Message::TeamArmFixture(expected, record, tx))?;
         receive(rx)
     }
-    #[cfg(test)]
-    pub(super) fn team_queue_read_fixture(
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn team_queue_read_fixture(
         &self,
         scope: pixh_team::Scope,
         expected: u64,
@@ -1525,8 +1610,29 @@ impl CatalogActor {
         self.send(Message::TeamQueueReadFixture(scope, expected, task, tx))?;
         receive(rx)
     }
-    #[cfg(test)]
-    pub(super) fn team_queue_cancel_fixture(
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn team_execution_read_fixture(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<team_dispatch::ExecutionReadback>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamExecutionReadFixture(scope, expected, task, tx))?;
+        receive(rx)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn team_settle_fixture(
+        &self,
+        expected: u64,
+        settlement: team_dispatch::Settlement,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamSettleFixture(expected, settlement, tx))?;
+        receive(rx)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    pub fn team_queue_cancel_fixture(
         &self,
         expected: u64,
         key: RunKey,

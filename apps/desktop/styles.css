@@ -279,6 +279,7 @@ nav { display: grid; gap: 3px; }
   opacity: 0;
   font-size: 1.125rem;
 }
+.history-pin[aria-pressed="true"] { color: var(--text); opacity: 1; }
 .history-row:hover .history-action, .history-row:focus-within .history-action { opacity: 1; }
 .history-action:hover:not(:disabled) { background: var(--line); color: var(--text); }
 .sidebar-foot {

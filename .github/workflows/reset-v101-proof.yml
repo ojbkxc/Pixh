@@ -1,0 +1,146 @@
+name: Pixh independent reset signed proof
+
+# Separately approved outgoing custody, read-only; never publish or delete.
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: 'Independent signed reset proof only'
+        required: true
+        type: choice
+        options: [new-reset-v1.0.1]
+      plan_b64:
+        description: 'Canonical reviewed candidate collect plan, base64'
+        required: true
+        type: string
+      plan_sha256:
+        description: 'Approved candidate plan SHA-256'
+        required: true
+        type: string
+      selection_sha256:
+        description: 'Approved candidate selection SHA-256'
+        required: true
+        type: string
+      signed_set_sha256:
+        description: 'Approved exact signed manifest SHA-256'
+        required: true
+        type: string
+      publish_recipient_sha256:
+        description: 'Approved outgoing proof recipient fingerprint'
+        required: true
+        type: string
+      updater_key_fingerprint:
+        description: 'Approved Pixh detached-signature public key fingerprint'
+        required: true
+        type: string
+      signer_ids:
+        description: 'Exact signer run ID:job ID:encrypted artifact ID'
+        required: true
+        type: string
+      proof_commit:
+        description: 'Reviewed proof workflow commit, exact selected main SHA'
+        required: true
+        type: string
+      approve_proof:
+        description: 'Explicitly request separate protected proof approval'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pixh-reset-independent-proof
+  cancel-in-progress: false
+
+jobs:
+  proof:
+    name: Independently verify fresh reset signed bytes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: pixh-production-publishing
+    env:
+      PIXH_RESET_PROOF_INTENT: ${{ inputs.intent }}
+      PIXH_RESET_PROOF_COMMIT: ${{ inputs.proof_commit }}
+      PIXH_RESET_COLLECT_PLAN_SHA256: ${{ inputs.plan_sha256 }}
+      PIXH_RESET_SELECTION_SHA256: ${{ inputs.selection_sha256 }}
+      PIXH_RESET_SIGNED_SET_SHA256: ${{ inputs.signed_set_sha256 }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+      PIXH_RESET_PROOF_APPROVED: ${{ inputs.approve_proof }}
+      PIXH_RESET_PROOF_ENVIRONMENT: pixh-production-publishing
+    steps:
+      - name: Verify owner read-only proof intent
+        shell: bash
+        env:
+          SIGNER_IDS: ${{ inputs.signer_ids }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$CI" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = ojbkxc/Pixh/.github/workflows/reset-v101-proof.yml@refs/heads/main
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$GITHUB_SHA" = "$PIXH_RESET_PROOF_COMMIT"
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$PIXH_RESET_PROOF_INTENT" = new-reset-v1.0.1
+          test "$PIXH_RESET_PROOF_APPROVED" = true
+          [[ "$SIGNER_IDS" =~ ^[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}$ ]]
+          IFS=: read -r rid jid aid <<< "$SIGNER_IDS"
+          printf 'PIXH_RESET_SIGNER_RUN_ID=%s\nPIXH_RESET_SIGNER_JOB_ID=%s\nPIXH_RESET_SIGNED_ARTIFACT_ID=%s\n' "$rid" "$jid" "$aid" >> "$GITHUB_ENV"
+      - name: Checkout reviewed proof workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.proof_commit }}
+      - name: Verify explicit candidate selection plan
+        id: plan
+        shell: bash
+        env:
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64,os,sys
+          from pathlib import Path
+          sys.path.insert(0,"release")
+          from reset_candidate_collect import validate_plan
+          value=os.environ["PLAN_B64"]
+          assert len(value)<=44000
+          raw=base64.b64decode(value,validate=True)
+          assert base64.b64encode(raw).decode("ascii")==value
+          plan=validate_plan(raw,os.environ["PIXH_RESET_COLLECT_PLAN_SHA256"])
+          with (Path(os.environ["RUNNER_TEMP"])/"pixh-reset-proof-plan.json").open("xb") as stream:stream.write(raw)
+          with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8",newline="\n") as f:
+              f.write("source="+plan["sourceCommit"]+"\n")
+          PY
+      - name: Checkout exact reviewed candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ steps.plan.outputs.source }}
+      - name: Prepare pinned independent proof tools and public key
+        env:
+          PIXH_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
+        run: python release/reset_independent_proof.py setup
+      - name: Reauthenticate exact candidate and signer ciphertext provenance
+        env:
+          PIXH_RESET_COLLECT_READ_TOKEN: ${{ github.token }}
+        run: python release/reset_independent_proof.py collect
+      - name: Decrypt only exact selected signed ciphertext
+        env:
+          PIXH_PUBLISH_AGE_IDENTITY: ${{ secrets.PIXH_PUBLISH_AGE_IDENTITY }}
+        run: python release/reset_independent_proof.py decrypt
+      - name: Independently verify all four signed artifacts and checksum
+        run: python release/reset_independent_proof.py verify

@@ -41,6 +41,9 @@ ARTIFACT_MARKER = "PIXH_ENCRYPTED_ARTIFACT_V1 "
 AGE_VERSION = "v1.4.0"
 MAX_CIPHER = 130 * 1024 * 1024
 MAX_ARCHIVE = MAX_CIPHER + 1024 * 1024
+# Explicit new reset signed-set transport bound; legacy defaults unchanged.
+MAX_RESET_SIGNED_CIPHER = 514 * 1024 * 1024
+MAX_RESET_SIGNED_ARCHIVE = MAX_RESET_SIGNED_CIPHER + 1024 * 1024
 MAX_CONTROL = 4 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 OID = re.compile(r"[0-9a-f]{40}\Z")
@@ -193,15 +196,16 @@ class ActionsRead:
     def json(self, path):
         return strict_json(self.read(path))
 
-    def archive(self, artifact_id, dest, size, digest):
-        require(positive(artifact_id) and positive(size) and size <= MAX_ARCHIVE and sha(digest),
+    def archive(self, artifact_id, dest, size, digest, *, max_archive=MAX_ARCHIVE):
+        require(type(max_archive) is int and max_archive in (MAX_ARCHIVE,MAX_RESET_SIGNED_ARCHIVE)
+                and positive(artifact_id) and positive(size) and size <= max_archive and sha(digest),
                 "archive-expected")
         h = hashlib.sha256()
         total = 0
         with self.response(f"/actions/artifacts/{artifact_id}/zip", blob=True) as r, dest.open("xb") as f:
             while chunk := r.read(65536):
                 total += len(chunk)
-                require(total <= size and total <= MAX_ARCHIVE, "archive-overflow")
+                require(total <= size and total <= max_archive, "archive-overflow")
                 h.update(chunk)
                 f.write(chunk)
         require((total, h.hexdigest()) == (size, digest), "archive-digest")
@@ -341,10 +345,11 @@ def exact_artifacts(obj, ctx, records, intent=INTENT):
     return result
 
 
-def unpack_ciphertext(archive, dest, env):
+def unpack_ciphertext(archive, dest, env, *, max_cipher=MAX_CIPHER):
     """One ordinary .age member only; bounded streaming, no extractall."""
+    require(type(max_cipher) is int and max_cipher in (MAX_CIPHER,MAX_RESET_SIGNED_CIPHER), "zip-policy")
     size, _ = file_digest(archive)
-    require(22 <= size <= MAX_ARCHIVE, "zip-size")
+    require(22 <= size <= max_cipher+1024*1024, "zip-size")
     with archive.open("rb") as f, zipfile.ZipFile(f) as z:
         info = z.infolist()
         require(len(info) == 1 and not z.comment, "zip-members")
@@ -355,8 +360,8 @@ def unpack_ciphertext(archive, dest, env):
                 and not (i.external_attr & 0x410)
                 and i.flag_bits & ~(0x8|0x800) == 0 and i.header_offset == 0
                 and i.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED)
-                and 0 < i.compress_size <= MAX_CIPHER
-                and i.file_size == env["ciphertextBytes"] <= MAX_CIPHER
+                and 0 < i.compress_size <= max_cipher
+                and i.file_size == env["ciphertextBytes"] <= max_cipher
                 and i.file_size <= 2*i.compress_size,
                 "zip-member-shape")
         # Reject prefixes/trailers/hidden local records and multi-disk or ZIP64

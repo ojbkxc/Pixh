@@ -151,7 +151,11 @@ impl TranscriptWrite {
     }
 }
 
-fn read_body(conn: &Connection, request: RequestId, length: u64) -> Result<Vec<u8>, StoreError> {
+pub(super) fn read_body(
+    conn: &Connection,
+    request: RequestId,
+    length: u64,
+) -> Result<Vec<u8>, StoreError> {
     let request_id = request.get().to_string();
     let sql_length = sql_int(length)?;
     let body = conn

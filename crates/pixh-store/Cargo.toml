@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+team-execution-rehearsal = []
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

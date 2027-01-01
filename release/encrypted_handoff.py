@@ -97,9 +97,10 @@ def safe_name(name):
             and str(PurePosixPath(name)) == name, "invalid archive member")
 
 
-def pack_exact(files, archive, limit):
+def pack_exact(files, archive, limit, *, max_members=21):
     """Canonical ZIP_STORED of a small explicit list; no arbitrary tree."""
-    require(type(files) is dict and 0 < len(files) <= 21, "invalid archive file count")
+    require(type(max_members) is int and max_members in (21,22)
+            and type(files) is dict and 0 < len(files) <= max_members, "invalid archive file count")
     proofs = {}
     total = 0
     for name, path in files.items():
@@ -121,11 +122,12 @@ def pack_exact(files, archive, limit):
     return digest(archive, limit)
 
 
-def unpack_exact(archive, expected, destination, limit):
+def unpack_exact(archive, expected, destination, limit, *, max_members=21):
     """Reject all extra/duplicate/link/compressed/path-traversal entries.
     Do not use extractall; only write previously reviewed relative names.
     """
-    require(type(expected) is set and 0 < len(expected) <= 21, "invalid expected entries")
+    require(type(max_members) is int and max_members in (21,22)
+            and type(expected) is set and 0 < len(expected) <= max_members, "invalid expected entries")
     for name in expected:
         safe_name(name)
     digest(archive, limit)
@@ -156,7 +158,7 @@ def unpack_exact(archive, expected, destination, limit):
 
 
 def encrypt_files(*, files, ciphertext, recipient, recipient_sha256, age, age_sha256,
-                  limit):
+                  limit, max_members=21):
     no_identity_env()
     require(RECIPIENT.fullmatch(recipient) and SHA.fullmatch(recipient_sha256)
             and hashlib.sha256(recipient.encode("ascii")).hexdigest() == recipient_sha256,
@@ -168,7 +170,7 @@ def encrypt_files(*, files, ciphertext, recipient, recipient_sha256, age, age_sh
     with tempfile.TemporaryDirectory(prefix="pixh-age-encrypt-") as scratch:
         work = Path(scratch).resolve()
         archive = work / "payload.zip"
-        archive_before = pack_exact(files, archive, limit)
+        archive_before = pack_exact(files, archive, limit, max_members=max_members)
         encrypted = work / "payload.age"
         result = subprocess.run([str(age), "-r", recipient, "-o", str(encrypted), str(archive)],
             cwd=work, env=age_env(), stdin=subprocess.DEVNULL,

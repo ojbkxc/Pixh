@@ -1,7 +1,7 @@
 //! Exact provider request identity shared by native model and future team
 //! owners. A successful comparison never grants consent, admits a run, or
 //! authenticates a renderer. PreparedExecution remains move-only.
-#[cfg(test)]
+#[cfg(any(test, feature = "native-team-execution-rehearsal"))]
 use pixh_provider::registry::execution::PreparedExecution;
 use pixh_provider::registry::{
     ModelId, ProfileVersion, ProviderRegistry, execution::CompletionEvidence,
@@ -26,7 +26,7 @@ fn matches_identity(
 /// Candidate shared pre-arm check. Test-only until the actual team actor and
 /// native worker are connected. Getters prove identity, not registry
 /// incarnation or approval; that requires the live worker's own challenge.
-#[cfg(test)]
+#[cfg(any(test, feature = "native-team-execution-rehearsal"))]
 pub(crate) fn matches_prepared(
     selection: &ModelSelection,
     expected_request_sha256: [u8; 32],

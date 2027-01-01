@@ -13,6 +13,7 @@ export function validateWorkspace(s){
   const ids=new Set(),validId=x=>bounded(x,80)&&x.length>0&&!ids.has(x)&&!!ids.add(x);
   for(const c of s.conversations){
     if(!obj(c)||!validId(c.id)||!bounded(c.title,80)||!Array.isArray(c.messages)||c.messages.length>5000)throw Error("invalid conversation");
+    if (own(c, "pinned") && typeof c.pinned !== "boolean") throw Error("invalid pin");
     for(const m of c.messages)if(!obj(m)||!validId(m.id)||m.kind!=="local-note"||!bounded(m.text,20000)||!bounded(m.createdAt,40))throw Error("invalid message");
   }
   for(const t of s.tasks)if(!obj(t)||!validId(t.id)||!bounded(t.title,160)||!bounded(t.owner,80)||!TASK_STATES.includes(t.status))throw Error("invalid task");
@@ -23,7 +24,24 @@ export function addConversation(s,makeId=id){const c={id:makeId(),title:"新对�
 export function selectConversation(s,key){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");return {...s,active:key};}
 export function renameConversation(s,key,title){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");const nextTitle=text(title,80);return {...s,conversations:s.conversations.map(c=>c.id===key?{...c,title:nextTitle}:c)};}
 export function deleteConversation(s,key){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");const next=s.conversations.filter(c=>c.id!==key);const active=s.active===key?(next[0]?.id??null):s.active;return {...s,active,conversations:next};}
-export function filterConversations(conversations,query){const needle=typeof query==="string"?query.trim().toLowerCase():"";if(!needle)return conversations;return conversations.filter(c=>c.title.toLowerCase().includes(needle)||c.messages.some(m=>m.text.toLowerCase().includes(needle)));}
+export function toggleConversationPin(s, key) {
+  if (!s.conversations.some(c => c.id === key)) throw Error("unknown conversation");
+  return {...s, conversations: s.conversations.map(c =>
+    c.id === key ? {...c, pinned: !c.pinned} : c)};
+}
+
+export function filterConversations(conversations, query) {
+  // This is a view over creation order. Unpinning restores the original order.
+  const needle = typeof query === "string" ? query.trim().toLowerCase() : "";
+  const pinned = [], others = [];
+  for (const c of conversations) {
+    if (needle && !c.title.toLowerCase().includes(needle) &&
+        !c.messages.some(m => m.text.toLowerCase().includes(needle))) continue;
+    (c.pinned ? pinned : others).push(c);
+  }
+  return pinned.concat(others);
+}
+
 export function appendLocalNote(s,value,makeId=id,clock=now){
   const body=text(value,20000);
   if(s.active===null)s=addConversation(s,makeId);

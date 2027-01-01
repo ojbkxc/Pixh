@@ -1,0 +1,177 @@
+name: Pixh fresh reset signing proof
+
+# Source-only protected signer; never publish, delete, move or create a ref.
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: 'Fresh reset signing only, preserves both existing releases'
+        required: true
+        type: choice
+        options: [new-reset-v1.0.1]
+      plan_b64:
+        description: 'Canonical reviewed candidate collect plan, base64'
+        required: true
+        type: string
+      plan_sha256:
+        description: 'Approved candidate collect plan SHA-256'
+        required: true
+        type: string
+      selection_sha256:
+        description: 'Approved exact four-target producer provenance SHA-256'
+        required: true
+        type: string
+      signer_commit:
+        description: 'Reviewed signer workflow commit, exact selected main SHA'
+        required: true
+        type: string
+      publish_recipient_sha256:
+        description: 'Approved distinct outgoing PQ proof recipient fingerprint'
+        required: true
+        type: string
+      updater_key_fingerprint:
+        description: 'Approved independent Pixh detached signature public key fingerprint'
+        required: true
+        type: string
+      approve_sign:
+        description: 'Explicitly request protected signing approval only'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pixh-reset-signing-proof
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    name: Sign and independently verify fresh reset candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: pixh-production-signing
+    env:
+      PIXH_RESET_SIGNING_INTENT: ${{ inputs.intent }}
+      PIXH_RESET_SIGNER_COMMIT: ${{ inputs.signer_commit }}
+      PIXH_RESET_COLLECT_PLAN_SHA256: ${{ inputs.plan_sha256 }}
+      PIXH_RESET_SELECTION_SHA256: ${{ inputs.selection_sha256 }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+      PIXH_RESET_SIGN_AFTER_APPROVAL: ${{ inputs.approve_sign }}
+      PIXH_SIGNING_READY: ${{ vars.PIXH_SIGNING_READY }}
+      PIXH_RESET_SIGNING_ENVIRONMENT: pixh-production-signing
+    steps:
+      - name: Verify owner signing workflow intent
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$CI" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = ojbkxc/Pixh/.github/workflows/reset-v101-signing.yml@refs/heads/main
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$GITHUB_SHA" = "$PIXH_RESET_SIGNER_COMMIT"
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$PIXH_RESET_SIGNING_INTENT" = new-reset-v1.0.1
+          test "$PIXH_RESET_SIGN_AFTER_APPROVAL" = true
+          test "$PIXH_SIGNING_READY" = true
+          [[ "$PIXH_RESET_COLLECT_PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PIXH_RESET_SELECTION_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PIXH_PUBLISH_RECIPIENT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PIXH_UPDATER_KEY_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
+      - name: Checkout reviewed signer workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ inputs.signer_commit }}
+      - name: Verify explicit candidate selection plan
+        id: plan
+        shell: bash
+        env:
+          PLAN_B64: ${{ inputs.plan_b64 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import base64,os,sys
+          from pathlib import Path
+          sys.path.insert(0,"release")
+          from reset_candidate_collect import validate_plan
+          value=os.environ["PLAN_B64"]
+          assert len(value)<=44000
+          raw=base64.b64decode(value,validate=True)
+          assert base64.b64encode(raw).decode("ascii")==value
+          plan=validate_plan(raw,os.environ["PIXH_RESET_COLLECT_PLAN_SHA256"])
+          path=Path(os.environ["RUNNER_TEMP"])/"pixh-reset-collect-plan.json"
+          with path.open("xb") as stream:stream.write(raw)
+          with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf-8",newline="\n") as f:
+              f.write("source="+plan["sourceCommit"]+"\n")
+          PY
+      - name: Checkout exact reviewed candidate source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ steps.plan.outputs.source }}
+      - name: Prepare independently pinned signer tools and public policy
+        shell: bash
+        env:
+          PIXH_UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_UPDATER_PUBLIC_KEY }}
+          PIXH_PUBLISH_RECIPIENT: ${{ vars.PIXH_PUBLISH_AGE_RECIPIENT }}
+        run: python release/reset_protected_signer.py setup
+      - name: Collect exact approved reset ciphertext artifacts
+        shell: bash
+        env:
+          PIXH_RESET_COLLECT_READ_TOKEN: ${{ github.token }}
+        run: python release/reset_protected_signer.py collect
+      - name: Decrypt only selected ciphertext in protected custody
+        shell: bash
+        env:
+          PIXH_HANDOFF_AGE_IDENTITY: ${{ secrets.PIXH_HANDOFF_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          for t in linux-x64 macos-arm64 macos-x64 windows-x64; do
+            python release/reset_protected_signer.py decrypt --target "$t"
+          done
+      - name: Verify all four exact decrypted team product candidates
+        run: python release/reset_protected_signer.py unsigned
+      - name: Sign exact installers with independent Pixh updater key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for t in linux-x64 macos-arm64 macos-x64 windows-x64; do
+            python release/reset_protected_signer.py sign --target "$t"
+          done
+      - name: Independently verify exact signed set and encrypt proof
+        run: python release/reset_protected_signer.py final
+      - name: Upload encrypted signed proof only
+        id: encrypted_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-reset-signed-encrypted-v1.0.1-${{ github.run_id }}-1
+          path: ${{ runner.temp }}/pixh-reset-signed-ciphertext/pixh-reset-v1.0.1-signed.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: false
+          include-hidden-files: false
+      - name: Record encrypted signed proof artifact identity
+        shell: bash
+        env:
+          PIXH_ARTIFACT_ID: ${{ steps.encrypted_upload.outputs.artifact-id }}
+          PIXH_ARTIFACT_DIGEST: ${{ steps.encrypted_upload.outputs.artifact-digest }}
+          PIXH_ARTIFACT_NAME: pixh-reset-signed-encrypted-v1.0.1-${{ github.run_id }}-1
+        run: python release/reset_protected_signer.py record

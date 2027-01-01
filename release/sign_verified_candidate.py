@@ -144,13 +144,31 @@ def require_not_exists(path):
 def sign_verified_candidate(*, asset, receipt_path, platform, expected_source,
                             signer, signer_sha256, public_key, key_fingerprint,
                             verifier, verifier_sha256, version=VERSION):
+    # Historical public entrypoint: retain its exact workflow/stage validator.
+    return _sign_validated_candidate(asset=asset,receipt_path=receipt_path,platform=platform,
+              expected_source=expected_source,signer=signer,signer_sha256=signer_sha256,
+              public_key=public_key,key_fingerprint=key_fingerprint,verifier=verifier,
+              verifier_sha256=verifier_sha256,version=version,stage_validator=validate_stage)
+
+
+def _sign_validated_candidate(*,asset,receipt_path,platform,expected_source,signer,signer_sha256,
+                              public_key,key_fingerprint,verifier,verifier_sha256,version,
+                              stage_validator,signer_secrets=None):
+    """Internal primitive, never exposed as a caller-selected CLI validator.
+
+    Each reviewed protected mode supplies its own strict admission. The one-shot
+    key is removed before any stage validation/child process, as historically.
+    """
     require_version(version)
-    secrets = take_signer_secrets()
+    secrets = take_signer_secrets() if signer_secrets is None else signer_secrets
     try:
+        require(type(secrets) is dict and set(secrets)=={KEY,PASSWORD}
+                and bool(secrets[KEY]) and not any(k.upper().startswith("TAURI_SIGNING_") for k in os.environ),
+                "one-shot signer secret custody")
         require(all(isinstance(x, str) and SHA.fullmatch(x)
                     for x in (signer_sha256, key_fingerprint, verifier_sha256)),
                 "approved tool and key fingerprints required")
-        context, name, expected, receipt_hash = validate_stage(
+        context, name, expected, receipt_hash = stage_validator(
             receipt_path, platform, expected_source, version)
         require(asset.name == name and digest(asset, MAX_ASSET) == expected,
                 "canonical asset digest mismatch")

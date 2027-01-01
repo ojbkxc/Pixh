@@ -24,18 +24,18 @@ const APP_ID: i64 = 0x50495848;
 const VERSION: i64 = 2;
 const BODY_VERSION: i64 = 3;
 const TEAM_VERSION: i64 = 4;
-#[cfg(test)]
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
 const TEAM_QUEUE_VERSION: i64 = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Ordinary,
     Body,
     Team,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueue,
 }
 fn has_team_schema(version: i64) -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if version == TEAM_QUEUE_VERSION {
         return true;
     }
@@ -420,7 +420,7 @@ fn stage_team_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     }
     Ok(())
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
 fn stage_team_queue_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     if schema_version(tx)? != TEAM_VERSION {
         return Err(StoreError::MigrationRequired);
@@ -437,7 +437,7 @@ fn stage_team_queue_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if mode == OpenMode::TeamQueue {
         return Err(StoreError::InvalidInput);
     }
@@ -497,7 +497,7 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                 OpenMode::Ordinary => VERSION,
                 OpenMode::Body => BODY_VERSION,
                 OpenMode::Team => TEAM_VERSION,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
             },
         )?;
@@ -534,7 +534,7 @@ struct Desk {
     models: BTreeMap<RunId, ModelBinding>,
     model_ends: BTreeMap<RunId, ModelEndReason>,
     team: pixh_team::TeamCatalog,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     team_runs: team_dispatch::TeamRunBindings,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -561,11 +561,13 @@ enum Record {
     ModelComplete(model::Completion),
     ModelEnd(model::End),
     Team(team::TeamWrite),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueue(team_dispatch::QueueRecord),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamArm(team_dispatch::ArmRecord),
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    TeamSettlement(team_dispatch::Settlement),
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueueCancel {
         workspace_revision: u64,
         key: RunKey,
@@ -576,6 +578,8 @@ impl Record {
         match self {
             Self::Transcript(write) => write.body_bytes(),
             Self::ModelComplete(done) => done.write.body_bytes(),
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+            Self::TeamSettlement(done) => done.body_bytes(),
             _ => None,
         }
     }
@@ -636,11 +640,13 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::ModelComplete(completion) => completion.encode(&mut out),
         Record::ModelEnd(end) => end.encode(&mut out),
         Record::Team(write) => write.encode(&mut out),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamQueue(write) => write.encode(&mut out),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamArm(write) => write.encode(&mut out),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
+        Record::TeamSettlement(write) => write.encode(&mut out),
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamQueueCancel {
             workspace_revision,
             key,
@@ -702,15 +708,19 @@ fn decode_record(
         }
         8 if has_body_schema(version) => Record::ModelEnd(model::End::decode(raw)?),
         9 if has_team_schema(version) => Record::Team(team::TeamWrite::decode(raw)?),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
         10 if version == TEAM_QUEUE_VERSION => {
             Record::TeamQueue(team_dispatch::QueueRecord::decode(raw)?)
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
+        13..=16 if version == TEAM_QUEUE_VERSION => {
+            Record::TeamSettlement(team_dispatch::Settlement::decode(raw, conn, request)?)
+        }
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
         12 if version == TEAM_QUEUE_VERSION => {
             Record::TeamArm(team_dispatch::ArmRecord::decode(raw)?)
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "team-execution-rehearsal"))]
         11 if version == TEAM_QUEUE_VERSION && raw.len() == 33 => Record::TeamQueueCancel {
             workspace_revision: u64_at(raw, 1)?,
             key: RunKey {
@@ -761,7 +771,7 @@ impl Catalog {
                         transcript: Vec::new(),
                         models: BTreeMap::new(),
                         model_ends: BTreeMap::new(),
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "team-execution-rehearsal"))]
                         team_runs: team_dispatch::TeamRunBindings::default(),
                         team: pixh_team::TeamCatalog::new(pixh_team::Scope {
                             workspace: *workspace,
@@ -782,7 +792,7 @@ impl Catalog {
                 command,
             } => {
                 model::reject_generic_core(&next, *command)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 if next
                     .desks
                     .get(&command.key().workspace)
@@ -802,13 +812,13 @@ impl Catalog {
             Record::Team(write) => {
                 // Staged queue has no amendment/retry path. Conservatively
                 // freeze team mutations while any retained binding exists.
-                #[cfg(test)]
+                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 if next.desks.values().any(|d| !d.team_runs.is_empty()) {
                     return Err(StoreError::Core(CoreError::InvalidPhase));
                 }
                 changed = team::apply(&mut next, write)?;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
             Record::TeamQueue(write) => {
                 let key = write.binding.key;
                 if next.selected != Some(key.workspace)
@@ -851,7 +861,20 @@ impl Catalog {
                 desk.team_runs = bindings;
                 desk.workspace = workspace;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+            Record::TeamSettlement(record) => {
+                let key = record.target().key;
+                if next.selected != Some(key.workspace) {
+                    return Err(StoreError::InvalidInput);
+                }
+                let desk = next
+                    .desks
+                    .get_mut(&key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                desk.team_runs
+                    .settle(&mut desk.workspace, request, record)?;
+            }
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
             Record::TeamArm(record) => {
                 if next.selected != Some(record.key.workspace) {
                     return Err(StoreError::InvalidInput);
@@ -869,7 +892,7 @@ impl Catalog {
                 desk.workspace = workspace;
                 intent = Some(launch);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
             Record::TeamQueueCancel {
                 workspace_revision,
                 key,
@@ -981,7 +1004,7 @@ impl Catalog {
             RunId::new(high.checked_add(1).ok_or(StoreError::Bound)?).ok_or(StoreError::Bound)?;
         self.core_record(Command::Queue(desk.workspace.key(run)))
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn team_queue_record(
         &self,
         expected: u64,
@@ -1209,10 +1232,13 @@ fn plan_tx(
     {
         return Err(StoreError::MigrationRequired);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if matches!(
         record,
-        Record::TeamQueue(_) | Record::TeamQueueCancel { .. } | Record::TeamArm(_)
+        Record::TeamQueue(_)
+            | Record::TeamQueueCancel { .. }
+            | Record::TeamArm(_)
+            | Record::TeamSettlement(_)
     ) && version != TEAM_QUEUE_VERSION
     {
         return Err(StoreError::MigrationRequired);
@@ -1342,7 +1368,7 @@ fn transact(
 const PRE_RUNTIME_BACKUP: &str = "catalog-v2.pre-runtime-backup.sqlite3";
 const PRE_TEAM_V2_BACKUP: &str = "catalog-v2.pre-team-backup.sqlite3";
 const PRE_TEAM_V3_BACKUP: &str = "catalog-v3.pre-team-backup.sqlite3";
-#[cfg(test)]
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
 const PRE_TEAM_QUEUE_V4_BACKUP: &str = "catalog-v4.pre-team-queue-backup.sqlite3";
 
 fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
@@ -1611,7 +1637,7 @@ impl CatalogStore {
         let target_version = match target {
             OpenMode::Body => BODY_VERSION,
             OpenMode::Team => TEAM_VERSION,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "team-execution-rehearsal"))]
             OpenMode::TeamQueue => TEAM_QUEUE_VERSION,
             OpenMode::Ordinary => return Err(StoreError::InvalidInput),
         };
@@ -1654,7 +1680,7 @@ impl CatalogStore {
                     (OpenMode::Body, VERSION) => PRE_RUNTIME_BACKUP,
                     (OpenMode::Team, VERSION) => PRE_TEAM_V2_BACKUP,
                     (OpenMode::Team, BODY_VERSION) => PRE_TEAM_V3_BACKUP,
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "team-execution-rehearsal"))]
                     (OpenMode::TeamQueue, TEAM_VERSION) => PRE_TEAM_QUEUE_V4_BACKUP,
                     _ => return Err(StoreError::UnsupportedSchema),
                 };
@@ -1665,7 +1691,7 @@ impl CatalogStore {
                 if target == OpenMode::Team {
                     stage_team_migration(&tx)?;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 if target == OpenMode::TeamQueue {
                     stage_team_queue_migration(&tx)?;
                 }
@@ -5486,5 +5512,12 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
 mod team_dispatch;
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
+pub use team_dispatch::{
+    ArmRecord as TeamArmRecord, Binding as TeamExecutionBinding,
+    ExecutionReadback as TeamExecutionReadback, FencedTarget as TeamFencedTarget,
+    Settlement as TeamSettlement, TaskExpectation as TeamTaskExpectation, TeamResult,
+    request_context_digest as team_request_context_digest,
+};

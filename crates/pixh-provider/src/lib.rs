@@ -92,6 +92,8 @@ pub struct Decoder {
     framer: Framer,
     choices: BTreeMap<u32, bool>,
     usage_seen: bool,
+    response_id: Option<String>,
+    model: Option<String>,
 }
 
 // Raw SSE buffers may contain reasoning, refusals or provider metadata.
@@ -110,6 +112,8 @@ impl Default for Decoder {
             framer: Framer::new(NameMode::Ignore),
             choices: BTreeMap::new(),
             usage_seen: false,
+            response_id: None,
+            model: None,
         }
     }
 }
@@ -146,6 +150,8 @@ impl Decoder {
                     &mut self.state,
                     &mut self.choices,
                     &mut self.usage_seen,
+                    &mut self.response_id,
+                    &mut self.model,
                     &mut emit,
                 )
             });
@@ -176,6 +182,8 @@ fn dispatch(
     state: &mut State,
     choice_state: &mut BTreeMap<u32, bool>,
     usage_state: &mut bool,
+    response_id_state: &mut Option<String>,
+    model_state: &mut Option<String>,
     emit: &mut impl FnMut(Event),
 ) -> Result<bool, DecodeError> {
     if data == b"[DONE]" {
@@ -191,6 +199,20 @@ fn dispatch(
     let object = value.as_object().ok_or(DecodeError::InvalidChunk)?;
     if object.get("error").is_some_and(|v| !v.is_null()) {
         return Err(DecodeError::ProviderError);
+    }
+    // Some compatible endpoints omit metadata on usage or delta records.
+    // When present it must identify one response for the entire stream.
+    let response_id = optional_str(&value, "id")?;
+    let model = optional_str(&value, "model")?;
+    for (prior, current) in [
+        (response_id_state.as_deref(), response_id),
+        (model_state.as_deref(), model),
+    ] {
+        if let Some(label) = current
+            && (label.trim().is_empty() || prior.is_some_and(|p| p != label))
+        {
+            return Err(DecodeError::InvalidChunk);
+        }
     }
     let choices = object
         .get("choices")
@@ -267,6 +289,12 @@ fn dispatch(
     }
     for &(index, finished) in &updates[..choices.len()] {
         choice_state.insert(index, finished);
+    }
+    if response_id_state.is_none() {
+        *response_id_state = response_id.map(str::to_owned);
+    }
+    if model_state.is_none() {
+        *model_state = model.map(str::to_owned);
     }
     *usage_state = usage_seen;
     for event in events {
@@ -531,6 +559,48 @@ mod tests {
         }
         let mut d = Decoder::new();
         assert_eq!(d.feed(b":\xff\n", |_| {}), Err(DecodeError::InvalidUtf8));
+    }
+
+    #[test]
+    fn reject_mixed_completion_id_or_model_before_emitting_a_finish() {
+        for changed in [
+            serde_json::json!({"id":"different"}),
+            serde_json::json!({"model":"other"}),
+            serde_json::json!({"id":42}),
+            serde_json::json!({"model":" "}),
+        ] {
+            let mut decoder = Decoder::new();
+            let mut events = Vec::new();
+            decoder.feed(
+                b"data: {\"id\":\"private-id\",\"model\":\"private-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"}}]}\n\n",
+                |event| events.push(event),
+            ).unwrap();
+            assert!(!format!("{decoder:?}").contains("private"));
+            let mut chunk = changed;
+            chunk["choices"] =
+                serde_json::json!([{"index":0,"delta":{"content":"wrong"},"finish_reason":"stop"}]);
+            let frame = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            assert_eq!(
+                decoder.feed(frame.as_bytes(), |event| events.push(event)),
+                Err(DecodeError::InvalidChunk)
+            );
+            assert!(matches!(events.as_slice(), [Event::Delta(_)]));
+            assert_eq!(decoder.state(), State::Failed);
+        }
+    }
+
+    #[test]
+    fn optional_completion_identity_survives_metadata_free_records() {
+        let frame = concat!(
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n",
+            "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"id\":\"r\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (decoder, events) = all_chunks(frame.as_bytes().chunks(3));
+        assert_eq!(decoder.state(), State::Completed);
+        assert!(matches!(events.last(), Some(Event::Done)));
     }
 
     #[test]

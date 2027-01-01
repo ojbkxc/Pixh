@@ -117,6 +117,48 @@ try{
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
   }
+  // Pin and unpin an inactive conversation without changing the active draft.
+  {
+    const page = await browser.newPage({viewport:{width:320, height:640}});
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    await prompt.fill("第一条");
+    await prompt.press("Enter");
+    await page.keyboard.press("Control+Shift+o");
+    await prompt.fill("第二条");
+    await prompt.press("Enter");
+    await prompt.fill("待补充");
+    await page.locator("#open-nav").click();
+    const pin = page.getByRole("button", {name:"置顶对话 第一条", exact:true});
+    const titles = () => page.locator(".history-select").allTextContents();
+    await pin.click();
+    assert.ok(await pin.evaluate(el => el === document.activeElement));
+    assert.deepEqual(await titles(), ["第一条", "第二条"]);
+    assert.equal(await prompt.inputValue(), "待补充");
+    assert.equal(await page.locator(".history-select[aria-current]").textContent(), "第二条");
+    await page.reload();
+    await page.locator("#open-nav").click();
+    assert.equal(await pin.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(await titles(), ["第一条", "第二条"]);
+    await pin.press("Enter");
+    assert.deepEqual(await titles(), ["第二条", "第一条"]);
+    assert.ok(await page.locator("#history").evaluate(el => el.scrollWidth <= el.clientWidth));
+    const activeMessage = await page.locator("#messages article").elementHandle();
+    const search = page.locator("#history-search");
+    await search.fill("条");
+    await search.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "第一条");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "history-search");
+    await search.fill("第一");
+    assert.ok(await activeMessage.evaluate(el => el.isConnected));
+    await search.press("Enter");
+    assert.equal(await page.locator("#messages article").evaluate(el => el.firstChild.data), "第一条");
+    assert.ok(await page.locator("#sidebar").isHidden());
+    await page.close();
+    console.log("PIXH persistent conversation pins and keyboard search PASS");
+  }
   // Branch a local note on a narrow screen. A rejected write must leave the
   // draft and history intact, and a committed branch must survive a reload.
   {
@@ -129,7 +171,10 @@ try{
       await prompt.fill(text);
       await prompt.press("Enter");
     }
-    await prompt.fill("留在原对话的草稿");
+    const draft = "留在原对话的草稿\n".repeat(8);
+    await prompt.fill(draft);
+    await prompt.evaluate(el => el.setSelectionRange(2, 4));
+    const height = await prompt.evaluate(el => el.offsetHeight);
     const fork = page.getByRole("button", {name: "从第 2 条消息创建分支"});
     await page.evaluate(() => {
       const original = Storage.prototype.setItem;
@@ -140,15 +185,18 @@ try{
     });
     await fork.click();
     assert.equal(await page.locator(".history-row").count(), 1);
-    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    assert.equal(await prompt.inputValue(), draft);
     await fork.press("Enter");
     assert.equal(await prompt.inputValue(), "");
     assert.deepEqual(await texts(), ["原记录", "分支起点"]);
     await prompt.fill("仅分支");
     await prompt.press("Enter");
     await page.locator("#open-nav").click();
+    await page.locator('[data-view="settings"]').click();
+    await page.locator("#open-nav").click();
     await page.getByRole("button", {name:"打开对话 原记录", exact:true}).click();
-    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    assert.deepEqual(await prompt.evaluate(el => [el.offsetHeight, el.selectionStart, el.selectionEnd]), [height, 2, 4]);
+    assert.equal(await prompt.inputValue(), draft);
     assert.deepEqual(await texts(), ["原记录", "分支起点", "仅原对话"]);
     await page.locator("#open-nav").click();
     await page.getByRole("button", {name:"打开对话 分支 · 原记录", exact:true}).click();

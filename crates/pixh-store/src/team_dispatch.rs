@@ -8,31 +8,381 @@ use pixh_team::{MemberId, MemberKind, Scope, Status, TaskId, TaskKind, TeamCatal
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct TaskExpectation {
-    pub(super) scope: Scope,
-    pub(super) task: TaskId,
-    pub(super) task_revision: u64,
-    pub(super) assignment_revision: u64,
-    pub(super) dependency_revision: u64,
-    pub(super) member: MemberId,
-    pub(super) member_revision: u64,
+pub struct TaskExpectation {
+    pub scope: Scope,
+    pub task: TaskId,
+    pub task_revision: u64,
+    pub assignment_revision: u64,
+    pub dependency_revision: u64,
+    pub member: MemberId,
+    pub member_revision: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Binding {
-    pub(super) task: TaskExpectation,
-    pub(super) key: RunKey,
-    pub(super) authorized_revision: u64,
+pub struct Binding {
+    pub task: TaskExpectation,
+    pub key: RunKey,
+    pub authorized_revision: u64,
     // The existing validated model selection includes the transcript/context
     // digest. Neither this field nor request_sha256 proves host consent.
-    pub(super) selection: ModelSelection,
-    pub(super) request_sha256: [u8; 32],
+    pub selection: ModelSelection,
+    pub request_sha256: [u8; 32],
+}
+
+impl Binding {
+    pub fn selection_sha256(&self) -> [u8; 32] {
+        self.selection.digest()
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct TeamRunBindings(BTreeMap<TaskId, Binding>);
+pub(super) struct TeamRunBindings(
+    BTreeMap<TaskId, Binding>,
+    BTreeMap<TaskId, TeamResult>,
+    BTreeMap<TaskId, super::ModelEndReason>,
+);
+
+use super::{Connection, Digest, MAX_REPLY_BODY_BYTES, ModelEndReason, RequestId, Sha256};
+use pixh_core::{DispatchFence, ResultId, Review, ReviewId, RunView};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FencedTarget {
+    pub key: RunKey,
+    pub task: TaskId,
+    pub fence: DispatchFence,
+    pub selection_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+}
+impl FencedTarget {
+    pub fn from_binding(binding: &Binding, fence: DispatchFence) -> Self {
+        Self {
+            key: binding.key,
+            task: binding.task.task,
+            fence,
+            selection_sha256: binding.selection.digest(),
+            request_sha256: binding.request_sha256,
+        }
+    }
+    fn encode(self, out: &mut Vec<u8>) {
+        for n in [
+            self.key.workspace.get(),
+            self.key.epoch.get(),
+            self.key.run.get(),
+            self.task.get(),
+            self.fence.get(),
+        ] {
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        out.extend_from_slice(&self.selection_sha256);
+        out.extend_from_slice(&self.request_sha256);
+    }
+    fn decode(raw: &[u8]) -> Result<Self, StoreError> {
+        if raw.len() < 105 {
+            return Err(StoreError::CorruptState);
+        }
+        let n = |i: usize| super::u64_at(raw, 1 + i * 8);
+        Ok(Self {
+            key: RunKey {
+                workspace: pixh_core::WorkspaceId::new(n(0)?).ok_or(StoreError::CorruptState)?,
+                epoch: pixh_core::WorkspaceEpoch::new(n(1)?).ok_or(StoreError::CorruptState)?,
+                run: pixh_core::RunId::new(n(2)?).ok_or(StoreError::CorruptState)?,
+            },
+            task: TaskId::new(n(3)?).ok_or(StoreError::CorruptState)?,
+            fence: DispatchFence::from_persisted(n(4)?).ok_or(StoreError::CorruptState)?,
+            selection_sha256: raw[41..73]
+                .try_into()
+                .map_err(|_| StoreError::CorruptState)?,
+            request_sha256: raw[73..105]
+                .try_into()
+                .map_err(|_| StoreError::CorruptState)?,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Settlement {
+    Complete {
+        target: FencedTarget,
+        body: String,
+    },
+    End {
+        target: FencedTarget,
+        reason: ModelEndReason,
+    },
+    Review {
+        target: FencedTarget,
+        result: ResultId,
+        accept: bool,
+    },
+    Cancel {
+        target: FencedTarget,
+    },
+}
+impl std::fmt::Debug for Settlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamSettlement")
+            .field("target", &self.target())
+            .finish_non_exhaustive()
+    }
+}
+fn valid_body(body: &str) -> Result<(), StoreError> {
+    if body.len() > MAX_REPLY_BODY_BYTES {
+        return Err(StoreError::Bound);
+    }
+    if body.trim().is_empty() || body.contains('\0') {
+        return Err(StoreError::InvalidInput);
+    }
+    Ok(())
+}
+impl Settlement {
+    pub(super) fn target(&self) -> FencedTarget {
+        match self {
+            Self::Complete { target, .. }
+            | Self::End { target, .. }
+            | Self::Review { target, .. }
+            | Self::Cancel { target } => *target,
+        }
+    }
+    pub(super) fn body_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Complete { body, .. } => Some(body.as_bytes()),
+            _ => None,
+        }
+    }
+    pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        out.push(match self {
+            Self::Complete { .. } => 13,
+            Self::End { .. } => 14,
+            Self::Review { .. } => 15,
+            Self::Cancel { .. } => 16,
+        });
+        self.target().encode(out);
+        match self {
+            Self::Complete { body, .. } => {
+                out.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                out.extend_from_slice(&Sha256::digest(body.as_bytes()));
+            }
+            Self::End { reason, .. } => out.push(match reason {
+                ModelEndReason::NotAttempted => 1,
+                ModelEndReason::RemoteOutcomeUnknown => 2,
+            }),
+            Self::Review { result, accept, .. } => {
+                out.extend_from_slice(&result.get().to_le_bytes());
+                out.push(u8::from(*accept));
+            }
+            Self::Cancel { .. } => {}
+        }
+    }
+    pub(super) fn decode(
+        raw: &[u8],
+        conn: &Connection,
+        request: RequestId,
+    ) -> Result<Self, StoreError> {
+        let target = FencedTarget::decode(raw)?;
+        match raw[0] {
+            13 if raw.len() == 145 => {
+                let n = super::u64_at(raw, 105)?;
+                if n == 0 || n > MAX_REPLY_BODY_BYTES as u64 {
+                    return Err(StoreError::CorruptState);
+                }
+                let bytes = super::transcript::read_body(conn, request, n)?;
+                if Sha256::digest(&bytes)[..] != raw[113..145] {
+                    return Err(StoreError::CorruptState);
+                }
+                let body = String::from_utf8(bytes).map_err(|_| StoreError::CorruptState)?;
+                valid_body(&body).map_err(|_| StoreError::CorruptState)?;
+                Ok(Self::Complete { target, body })
+            }
+            14 if raw.len() == 106 => Ok(Self::End {
+                target,
+                reason: match raw[105] {
+                    1 => ModelEndReason::NotAttempted,
+                    2 => ModelEndReason::RemoteOutcomeUnknown,
+                    _ => return Err(StoreError::CorruptState),
+                },
+            }),
+            15 if raw.len() == 114 => Ok(Self::Review {
+                target,
+                result: ResultId::new(super::u64_at(raw, 105)?).ok_or(StoreError::CorruptState)?,
+                accept: match raw[113] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(StoreError::CorruptState),
+                },
+            }),
+            16 if raw.len() == 105 => Ok(Self::Cancel { target }),
+            _ => Err(StoreError::CorruptState),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TeamResult {
+    pub id: ResultId,
+    pub body: String,
+}
+impl std::fmt::Debug for TeamResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamResult")
+            .field("id", &self.id)
+            .field("bytes", &self.body.len())
+            .finish()
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionReadback {
+    pub revision: u64,
+    pub workspace_revision: u64,
+    pub binding: Binding,
+    pub run: RunView,
+    pub result: Option<TeamResult>,
+    pub termination: Option<ModelEndReason>,
+}
+impl TeamRunBindings {
+    pub(super) fn read_execution(
+        &self,
+        workspace: &Workspace,
+        revision: u64,
+        task: TaskId,
+    ) -> Result<Option<ExecutionReadback>, StoreError> {
+        let Some(binding) = self.get(task) else {
+            return Ok(None);
+        };
+        Ok(Some(ExecutionReadback {
+            revision,
+            workspace_revision: workspace.revision(),
+            binding: binding.clone(),
+            run: *workspace.get(binding.key)?,
+            result: self.1.get(&task).cloned(),
+            termination: self.2.get(&task).copied(),
+        }))
+    }
+
+    fn accepted(&self, workspace: &Workspace, task: TaskId) -> bool {
+        self.get(task)
+            .zip(self.1.get(&task))
+            .is_some_and(|(binding, result)| {
+                workspace.get(binding.key).is_ok_and(|run| {
+                    run.phase == RunPhase::Closed
+                        && run.result_id == Some(result.id)
+                        && matches!(run.review, Review::Accepted(_))
+                        && !run.cancel_requested
+                })
+            })
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        workspace: &mut Workspace,
+        request: RequestId,
+        settlement: &Settlement,
+    ) -> Result<(), StoreError> {
+        let target = settlement.target();
+        let binding = self.get(target.task).ok_or(StoreError::InvalidInput)?;
+        if binding.key != target.key
+            || binding.selection.digest() != target.selection_sha256
+            || binding.request_sha256 != target.request_sha256
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        let run = *workspace.get(target.key)?;
+        if run.fence != Some(target.fence) {
+            return Err(StoreError::Core(pixh_core::Error::WrongFence));
+        }
+        let step = |workspace: &mut Workspace, command: Command| -> Result<(), StoreError> {
+            let p = workspace.propose(workspace.revision(), command)?;
+            if !p.changed() || p.intent().is_some() {
+                return Err(StoreError::Core(pixh_core::Error::InvalidPhase));
+            }
+            *workspace = p.into_next();
+            Ok(())
+        };
+        match settlement {
+            Settlement::Complete { body, .. } => {
+                valid_body(body)?;
+                if run.phase != RunPhase::DispatchUncertain
+                    || run.cancel_requested
+                    || self.1.contains_key(&target.task)
+                    || self.2.contains_key(&target.task)
+                {
+                    return Err(StoreError::Core(pixh_core::Error::InvalidPhase));
+                }
+                let id = ResultId::new(request.get()).ok_or(StoreError::CorruptState)?;
+                step(
+                    workspace,
+                    Command::ConfirmExit {
+                        key: target.key,
+                        fence: target.fence,
+                    },
+                )?;
+                step(
+                    workspace,
+                    Command::RecordResult {
+                        key: target.key,
+                        fence: target.fence,
+                        result: id,
+                    },
+                )?;
+                self.1.insert(
+                    target.task,
+                    TeamResult {
+                        id,
+                        body: body.clone(),
+                    },
+                );
+            }
+            Settlement::End { reason, .. } => {
+                if run.phase != RunPhase::DispatchUncertain
+                    || self.1.contains_key(&target.task)
+                    || self.2.contains_key(&target.task)
+                {
+                    return Err(StoreError::Core(pixh_core::Error::InvalidPhase));
+                }
+                let command = match reason {
+                    ModelEndReason::NotAttempted => Command::ConfirmNoEffect {
+                        key: target.key,
+                        fence: target.fence,
+                    },
+                    ModelEndReason::RemoteOutcomeUnknown => Command::ConfirmExit {
+                        key: target.key,
+                        fence: target.fence,
+                    },
+                };
+                step(workspace, command)?;
+                self.2.insert(target.task, *reason);
+            }
+            Settlement::Review { result, accept, .. } => {
+                if self.1.get(&target.task).map(|r| r.id) != Some(*result)
+                    || run.cancel_requested
+                    || run.review != Review::Unreviewed
+                {
+                    return Err(StoreError::Core(pixh_core::Error::InvalidPhase));
+                }
+                let reviewer = ReviewId::new(request.get()).ok_or(StoreError::CorruptState)?;
+                step(
+                    workspace,
+                    Command::ReviewResult {
+                        key: target.key,
+                        result: *result,
+                        reviewer,
+                        accept: *accept,
+                    },
+                )?;
+            }
+            Settlement::Cancel { .. } => {
+                if run.phase != RunPhase::DispatchUncertain || run.cancel_requested {
+                    return Err(StoreError::Core(pixh_core::Error::InvalidPhase));
+                }
+                step(workspace, Command::RequestCancel(target.key))?;
+            }
+        }
+        Ok(())
+    }
+}
 
 fn exact_task(
+    bindings: &TeamRunBindings,
+    workspace: &Workspace,
     team: &TeamCatalog,
     current_revision: u64,
     expected_revision: u64,
@@ -51,8 +401,13 @@ fn exact_task(
         .ok_or(StoreError::InvalidInput)?;
     let task = &row.task;
     if task.kind != TaskKind::PlannedExecution
-        || row.status != Status::ExecutionPrerequisitesMet
-        || !row.blocked_by.is_empty()
+        || !(row.status == Status::ExecutionPrerequisitesMet
+            || (row.status == Status::DependencyBlocked
+                && !row.blocked_by.is_empty()
+                && row
+                    .blocked_by
+                    .iter()
+                    .all(|id| bindings.accepted(workspace, *id))))
         || task.assignee != Some(expected.member)
         || task.modified_revision != expected.task_revision
         || task.assignment_revision != expected.assignment_revision
@@ -102,7 +457,14 @@ impl TeamRunBindings {
             return Err(StoreError::InvalidInput);
         }
         binding.selection.validate()?;
-        exact_task(team, current_revision, expected_revision, expected)?;
+        exact_task(
+            self,
+            workspace,
+            team,
+            current_revision,
+            expected_revision,
+            expected,
+        )?;
         // Reuse the actual core capacity, scope, run-ID and revision guards.
         let proposal =
             workspace.propose(expected_workspace_revision, Command::Queue(binding.key))?;
@@ -139,7 +501,14 @@ impl TeamRunBindings {
         {
             return Err(StoreError::InvalidInput);
         }
-        exact_task(team, current_revision, expected_revision, &binding.task)?;
+        exact_task(
+            self,
+            workspace,
+            team,
+            current_revision,
+            expected_revision,
+            &binding.task,
+        )?;
         let run = workspace.get(binding.key)?;
         if run.phase != RunPhase::Queued || run.fence.is_some() || run.cancel_requested {
             return Err(StoreError::InvalidInput);
@@ -248,13 +617,13 @@ impl TeamRunBindings {
 /// These hashes are not consent tokens. No caller may construct a production
 /// record from renderer data, a recovered queue, or an unapproved request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ArmRecord {
-    pub(super) key: RunKey,
-    pub(super) task: TaskId,
-    pub(super) approval_revision: u64,
-    pub(super) workspace_revision: u64,
-    pub(super) selection_sha256: [u8; 32],
-    pub(super) request_sha256: [u8; 32],
+pub struct ArmRecord {
+    pub key: RunKey,
+    pub task: TaskId,
+    pub approval_revision: u64,
+    pub workspace_revision: u64,
+    pub selection_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
 }
 
 impl ArmRecord {
@@ -347,6 +716,7 @@ impl TeamRunBindings {
 
     /// Journal reconstruction cannot grant any execution authority. The
     /// deterministic next workspace is the only returned state.
+    #[cfg(test)]
     pub(super) fn replay_arm(
         &self,
         team: &TeamCatalog,
@@ -359,6 +729,28 @@ impl TeamRunBindings {
     }
 }
 
+/// Domain-separated digest of exact task routing facts and UTF-8 context.
+/// Caller constructs context only from pinned actor readback in the private
+/// native rehearsal; a digest is not authorization.
+pub fn request_context_digest(task: &TaskExpectation, text: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"PIXH-team-request-context-v1\0");
+    for n in [
+        task.scope.workspace.get(),
+        task.scope.epoch.get(),
+        task.task.get(),
+        task.task_revision,
+        task.assignment_revision,
+        task.dependency_revision,
+        task.member.get(),
+        task.member_revision,
+        text.len() as u64,
+    ] {
+        h.update(n.to_le_bytes());
+    }
+    h.update(text.as_bytes());
+    h.finalize().into()
+}
 #[cfg(test)]
 mod tests {
     use super::*;

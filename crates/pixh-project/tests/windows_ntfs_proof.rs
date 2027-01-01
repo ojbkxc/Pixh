@@ -462,16 +462,32 @@ fn actual_local_ntfs_handle_relative_static_proof() {
     ] {
         assert!(child(&root, escape, false).is_none());
     }
-    // While held with no share-delete, this ordinary directory must not be
-    // renamed. This does NOT establish concurrent reparse conversion safety.
-    assert!(fs::rename(project.join("nested"), project.join("moved")).is_err());
-    drop(nested);
+    // Actual hosted NTFS demonstrated that this attribute-only handle does
+    // NOT deny rename just because FILE_SHARE_DELETE is absent. Exercise that
+    // mutation while retaining the original directory object, not a pathname.
+    let retained_id = identity(&nested);
     fs::rename(project.join("nested"), project.join("moved")).unwrap();
+    assert_eq!(identity(&nested), retained_id);
+    assert!(verified_child(&root, "nested", volume, true).is_none());
     fs::create_dir(project.join("nested")).unwrap();
     fs::write(project.join("nested").join("inside.txt"), "new identity").unwrap();
     let replacement = verified_child(&root, "nested", volume, true).unwrap();
     let old = verified_child(&root, "moved", volume, true).unwrap();
-    assert_ne!(identity(&replacement), identity(&old));
+    assert_eq!(identity(&nested), retained_id);
+    assert_eq!(identity(&old), retained_id);
+    assert_ne!(identity(&replacement), retained_id);
+    // A future grant must reopen the expected component and match the held
+    // identity BEFORE granting data access. The original path is stale even
+    // though the replacement is an otherwise safe ordinary directory.
+    assert!(
+        verified_child(&root, "nested", volume, true)
+            .filter(|candidate| identity(candidate) == retained_id)
+            .is_none()
+    );
+    assert_eq!(
+        file_read(&nested, "inside.txt", volume).as_deref(),
+        Some("inside")
+    );
     assert_eq!(
         file_read(&replacement, "inside.txt", volume).as_deref(),
         Some("new identity")
@@ -493,6 +509,6 @@ fn actual_local_ntfs_handle_relative_static_proof() {
         ),
         Err(pixh_project::Error::UnsupportedPlatform)
     ));
-    drop((replacement, old, hard, root));
+    drop((replacement, old, nested, hard, root));
     drop(junction);
 }

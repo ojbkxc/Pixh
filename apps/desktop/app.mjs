@@ -12,6 +12,7 @@ import {
   forkConversation,
   deleteConversation,
   filterConversations,
+  toggleConversationPin,
   appendLocalNote,
   addTask,
   setTaskStatus,
@@ -65,14 +66,16 @@ const noteDrafts = new Map();
 function switchConversation(next) {
   const previous = state.active;
   const input = $("prompt");
-  const text = input.value;
+  const {value, selectionStart, selectionEnd} = input;
   if (!commit(next)) return false;
   if (previous !== state.active && previous !== null) {
-    if (text) noteDrafts.set(previous, text);
+    if (value) noteDrafts.set(previous, {value, selectionStart, selectionEnd});
     else noteDrafts.delete(previous);
-    input.value = noteDrafts.get(state.active) ?? "";
+    const restored = noteDrafts.get(state.active);
+    input.value = restored?.value ?? "";
+    if (restored) input.setSelectionRange(restored.selectionStart, restored.selectionEnd);
     noteDrafts.delete(state.active);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
+    resizePrompt();
   }
   return true;
 }
@@ -364,6 +367,7 @@ function show(next, focus = true) {
   for (const p of document.querySelectorAll("[data-panel]")) {
     p.hidden = p.id !== next;
   }
+  if (next === "chat") resizePrompt();
   updateNavigationLabels();
   closeNav(false);
   nativeHistoryView?.update();
@@ -417,9 +421,7 @@ function editHistoryTitle(row, conversation, opener) {
       field.focus();
       return;
     }
-    const index = filterConversations(state.conversations, searchQuery)
-      .findIndex(c => c.id === conversation.id);
-    ($("history").querySelectorAll(".history-select")[index] ?? $("history-search")).focus();
+    focusHistoryRow(conversation.id, ".history-select");
   };
   form.append(field, save, cancel);
   row.replaceChildren(form);
@@ -427,7 +429,12 @@ function editHistoryTitle(row, conversation, opener) {
   field.select();
 }
 
-function render() {
+function focusHistoryRow(id, selector) {
+  const row = [...$("history").children].find(li => li.dataset.conversation === id);
+  (row?.querySelector(selector) ?? $("history-search")).focus();
+}
+
+function renderHistory() {
   const history = $("history");
   history.replaceChildren();
   const visible = filterConversations(state.conversations, searchQuery);
@@ -444,6 +451,7 @@ function render() {
         ? c.title + "（同名对话 " + ordinal + "/" + titleCounts.get(c.title) + "）"
         : c.title;
       const li = el("li", undefined, "history-row");
+      li.dataset.conversation = c.id;
       if (c.id === state.active) li.dataset.active = "true";
 
       const openBtn = el("button", c.title, "history-select");
@@ -452,6 +460,15 @@ function render() {
       if (c.id === state.active) openBtn.setAttribute("aria-current", "true");
       openBtn.onclick = () => {
         if (switchConversation(selectConversation(state, c.id))) show("chat");
+      };
+
+      const pin = el("button", c.pinned ? "★" : "☆", "history-action history-pin");
+      pin.type = "button";
+      pin.title = c.pinned ? "取消置顶" : "置顶";
+      pin.setAttribute("aria-label", "置顶对话 " + accessibleTitle);
+      pin.setAttribute("aria-pressed", String(!!c.pinned));
+      pin.onclick = () => {
+        if (commit(toggleConversationPin(state, c.id))) focusHistoryRow(c.id, ".history-pin");
       };
 
       const rename = el("button", "✎", "history-action history-rename");
@@ -474,11 +491,14 @@ function render() {
         (next ?? $("history-search")).focus();
       };
 
-      li.append(openBtn, rename, delBtn);
+      li.append(openBtn, pin, rename, delBtn);
       history.append(li);
     }
   }
+}
 
+function render() {
+  renderHistory();
   const conversation = state.conversations.find((c) => c.id === state.active);
   const messages = $("messages");
   messages.replaceChildren();
@@ -750,8 +770,8 @@ function createCommandPalette(){
       // Identity is pinned to a current row, not selected using the title.
       add("native:"+w.id+":"+w.workspaceEpoch,w.title,"工作区 #"+w.id,()=>nativeHistoryView.open(w.id,w.workspaceEpoch),"workspace");
     }
-    for(const [i,c] of state.conversations.entries()){
-      add("note:"+c.id,c.title,"本地笔记 "+(i+1),()=>{
+    for(const [i,c] of filterConversations(state.conversations,"").entries()){
+      add("note:"+c.id,c.title,"本地笔记 "+(i+1)+(c.pinned?" · 置顶":""),()=>{
         if(state.conversations.some(row=>row.id===c.id)&&switchConversation(selectConversation(state,c.id)))show("chat");
       },"note chat");
     }
@@ -1741,19 +1761,41 @@ $("new-chat").onclick = () => {
   }
 };
 
-$("history-search").addEventListener("input", (e) => {
-  searchQuery = e.target.value;
-  render();
-});
+function filterHistory() {
+  searchQuery = $("history-search").value;
+  // Filtering should leave the active message nodes, scroll position and
+  // native views untouched, even with thousands of saved messages.
+  renderHistory();
+  updateNavigationLabels();
+}
+$("history-search").addEventListener("input", filterHistory);
 
 $("history-search").addEventListener("keydown", (e) => {
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
   if (e.key === "Escape" && e.target.value) {
     e.preventDefault();
     e.stopPropagation();
-    searchQuery = "";
     e.target.value = "";
-    render();
+    filterHistory();
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter") {
+    const rows = $("history").querySelectorAll(".history-select");
+    if (!rows.length) return;
+    e.preventDefault();
+    if (e.key === "Enter") {
+      if (!e.repeat) rows[0].click();
+    } else {
+      rows[e.key === "ArrowUp" ? rows.length - 1 : 0].focus();
+    }
   }
+});
+
+$("history").addEventListener("keydown", (e) => {
+  if (!e.target.matches(".history-select") || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();
+  const rows = [...$("history").querySelectorAll(".history-select")];
+  const next = rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1);
+  (rows[next] ?? $("history-search")).focus();
 });
 
 $("composer").onsubmit = (e) => {
@@ -1771,11 +1813,17 @@ $("composer").onsubmit = (e) => {
   }
 };
 
-$("prompt").addEventListener("input", (e) => {
-  const p = e.target;
+function resizePrompt() {
+  if ($("chat").hidden) return;
+  const p = $("prompt");
+  if (!p.value) {
+    p.style.height = "";
+    return;
+  }
   p.style.height = "auto";
   p.style.height = Math.min(p.scrollHeight, window.innerHeight * 0.36) + "px";
-});
+}
+$("prompt").addEventListener("input", resizePrompt);
 
 $("prompt").addEventListener("keydown", (e) => {
   if (e.isComposing) return;
