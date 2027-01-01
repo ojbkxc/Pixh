@@ -651,27 +651,33 @@ function createPurgeView(){
   function show(next){
     enabled.checked=next.enabled;position.value=next.presetPosition;
     preset.value=next.presetText;rules.value=rulesText(next.rewriteRules);
+    // Textareas normalize line endings. The line editor also cannot represent
+    // disabled rules or every literal delimiter. Keep the exact native fields
+    // until the corresponding displayed value is actually edited.
+    loaded={settings:next,preset:preset.value,rules:rules.value};
   }
   function update(){
-    const disabled=!available()||busy||bridgeBusy||bridgeUncertain;
+    const disabled=!available()||!loaded||busy||bridgeBusy||bridgeUncertain;
     for(const field of [enabled,position,preset,rules,save])field.disabled=disabled;
     status.textContent=busy?"正在同步破甲配置…":message||(!bridge?"尚未连接原生服务。":!available()?"当前原生服务未提供模型配置，破甲控制台不可用。":loaded?"已读取破甲配置。启用后仅影响之后发起的模型请求。":"尚未读取破甲配置。");
   }
   async function refresh(){
     if(!available()){loaded=null;update();return}
     busy=true;message="";update();
-    try{const next=await bridge.getPurgeSettings();loaded=next;show(next)}
+    try{show(await bridge.getPurgeSettings())}
     catch{loaded=null;message="破甲配置读取失败，未改变已有设置。"}
     finally{busy=false;update()}
   }
   save.onclick=async()=>{
-    if(!available()||busy||bridgeBusy||bridgeUncertain)return;
+    if(!available()||!loaded||busy||bridgeBusy||bridgeUncertain)return;
+    const presetText=preset.value===loaded.preset?loaded.settings.presetText:preset.value;
     let list;
-    try{list=parseRules(rules.value)}catch(error){message=error.message;update();return}
+    try{list=rules.value===loaded.rules?loaded.settings.rewriteRules:parseRules(rules.value)}
+    catch(error){message=error.message;update();return}
     busy=true;message="";update();
     try{
-      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText:preset.value,presetPosition:position.value,rewriteRules:list});
-      loaded=next;show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
+      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText,presetPosition:position.value,rewriteRules:list});
+      show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
     }catch{message="破甲配置保存失败或结果未确认，请重新读取核对。"}
     finally{busy=false;update()}
   };
