@@ -82,6 +82,31 @@ class WindowsPreflightPolicyTests(unittest.TestCase):
 
 
 class ProvisionTests(unittest.TestCase):
+    def test_fixed_phase_diagnostic_never_emits_exception_payload(self):
+        import contextlib,io,ssl,subprocess
+        from team_execution_windows_provision import main, failure_category, failure_code, check_status
+        from unittest.mock import patch
+        for error,category in (
+                (subprocess.TimeoutExpired(["private-secret"],25),"SUBPROCESS_TIMEOUT"),
+                (ssl.SSLError("private-secret"),"TLS_OTHER"),
+                (PermissionError("private-secret"),"PERMISSION"),
+                (ValueError("private-secret"),"VALUE_REFUSED"),
+                (RuntimeError("private-secret"),"RUNTIME")):
+            def refused(stage):
+                stage("AUTHENTICODE")
+                raise error
+            with self.subTest(category=category),patch("team_execution_windows_provision.provision",side_effect=refused):
+                with contextlib.redirect_stdout(io.StringIO()) as output,self.assertRaises(SystemExit):
+                    main()
+                raw=output.getvalue()
+                self.assertIn("PIXH_WINDOWS_TEAM_DRIVER_FAILURE_PHASE=AUTHENTICODE:"+category,raw)
+                self.assertNotIn("private-secret",raw)
+                self.assertEqual(failure_category(error),category)
+                self.assertNotIn("private-secret",failure_code(error))
+        check_status(200)
+        for status,code in ((302,"redirect-refused"),(404,"not-found"),(403,"forbidden"),(500,"unavailable")):
+            with self.subTest(status=status),self.assertRaisesRegex(ValueError,code):check_status(status)
+
     def test_only_exact_vendor_version(self):
         from team_execution_windows_provision import vendor_path
         self.assertEqual(vendor_path("159.0.4402.78"),"/159.0.4402.78/edgedriver_win64.zip")
