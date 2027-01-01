@@ -1136,6 +1136,7 @@ mod tests {
             },
             Duration::from_secs(1),
             WorkerGeneration::Fixture,
+            None,
         )
         .unwrap();
         let handle = worker.handle();
