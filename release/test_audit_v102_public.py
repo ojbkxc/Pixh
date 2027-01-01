@@ -165,6 +165,7 @@ class Contracts(unittest.TestCase):
         c.routes.update({k:v for k,v in Fake(old_m,{}).routes.items() if k and
                          not k.startswith("/contents")})
         def synthetic_verify(**kwargs):
+            self.assertEqual(kwargs["version"],"1.0.2")
             name=kwargs["expected_basename"]
             return {"schema":"pixh-tauri-detached-signature-v1","version":"1.0.2","asset":name,
                     "assetSha256":m["assets"][name]["sha256"],
@@ -186,6 +187,22 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gate.audit(c,m,Path(scratch).resolve(),None,None,verify)
             self.assertEqual(verify.call_count,1)
+
+    def test_cli_imports_actual_legacy_default_without_requiring_global_version(self):
+        import verify_detached_signature as verifier
+        self.assertEqual(verifier.VERSION,"1.0.1")
+        m,_=fixture()
+        with tempfile.TemporaryDirectory() as scratch:
+            root=Path(scratch).resolve()
+            plan=root/"plan.json";raw=gate.canonical(m);plan.write_bytes(raw)
+            pub=root/"pub";pub.write_bytes(b"synthetic")
+            exe=root/"minisign";exe.write_bytes(b"synthetic")
+            argv=["audit", "--expected",str(plan),"--expected-sha256",gate.sha(raw),
+                  "--public-key",str(pub),"--verifier",str(exe)]
+            with mock.patch("sys.argv",argv),mock.patch.dict("os.environ",{},clear=True),mock.patch.object(gate,"audit",return_value={}) as audit,mock.patch("builtins.print"):
+                gate.main()
+                audit.assert_called_once()
+                self.assertIs(audit.call_args.args[-1],verifier.verify_detached_signature)
 
     def test_closed_redirect_and_exact_get_only(self):
         for url in ("http://github.com/fixture","https://evil.test/fixture",

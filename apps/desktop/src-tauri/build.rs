@@ -4,6 +4,11 @@ fn main() {
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
     let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
     let model_runtime = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_RUNTIME").is_some();
+    let team_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_PRODUCT").is_some();
+    assert!(
+        !team_product || model_runtime,
+        "native-team-product requires native-model-runtime"
+    );
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
     if model_runtime {
         assert!(
@@ -14,14 +19,19 @@ fn main() {
                 && std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_none(),
             "native-model-runtime must not be combined with private smoke features"
         );
+        let expected_overlay = if team_product {
+            include_str!("tauri.team-product-overlay.json")
+        } else {
+            include_str!("tauri.model-runtime-overlay.json")
+        };
         assert_eq!(
             overlay.trim(),
-            include_str!("tauri.model-runtime-overlay.json").trim(),
-            "native-model-runtime requires the exact product feature overlay"
+            expected_overlay.trim(),
+            "native model/team product requires its exact feature overlay"
         );
     } else {
         assert!(
-            !overlay.contains("pixh-model"),
+            !overlay.contains("pixh-model") && !overlay.contains("pixh-team-product"),
             "model runtime capability requires native-model-runtime"
         );
     }
@@ -71,12 +81,14 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-changed=tauri.model-runtime-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.team-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.transcript-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.runtime-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-catalog-smoke-overlay.json");
-    let commands: &'static [&'static str] = if model_runtime {
-        &[
+    macro_rules! model_manifest_commands {
+        ($($extra:literal),*) => {
+            &[
             "get_snapshot",
             "queue_run",
             "request_cancel",
@@ -85,15 +97,32 @@ fn main() {
             "read_transcript",
             "append_user_message",
             "get_provider_profiles",
+            "get_purge_settings",
+            "set_purge_settings",
             "enable_model_runtime",
             "create_provider_profile",
             "activate_provider_profile",
+            "forget_provider_credential",
+            "set_provider_profile_state",
             "send_model_message",
             "read_model_run_status",
             "cancel_model_run",
             "prior_model_recovery_candidates",
-            "close_prior_model_run",
-        ]
+            "close_prior_model_run", $($extra),*]
+        };
+    }
+    let commands: &'static [&'static str] = if model_runtime {
+        if team_product {
+            model_manifest_commands!(
+                "get_team_catalog_setup",
+                "enable_team_catalog",
+                "get_team_catalog_capabilities",
+                "read_team_catalog",
+                "edit_team_catalog"
+            )
+        } else {
+            model_manifest_commands!()
+        }
     } else if team_webview_smoke {
         &[
             "get_snapshot",

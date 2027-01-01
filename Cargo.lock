@@ -2463,6 +2463,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pixh-project"
+version = "1.0.2"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "pixh-provider"
 version = "1.0.2"
 dependencies = [
@@ -2507,6 +2514,16 @@ name = "pixh-team"
 version = "1.0.2"
 dependencies = [
  "pixh-core",
+]
+
+[[package]]
+name = "pixh-tool-broker"
+version = "1.0.2"
+dependencies = [
+ "pixh-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

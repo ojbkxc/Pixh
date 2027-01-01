@@ -5,7 +5,7 @@
   "identifier": "com.ojbkxc.pixh",
   "build": {
     "frontendDist": [
-      "../index.html", "../styles.css", "../pixh.png", "../app.mjs", "../bridge.mjs", "../state.mjs"
+      "../index.html", "../styles.css", "../pixh.png", "../app.mjs", "../bridge.mjs", "../state.mjs", "../team-manual-lifecycle.mjs", "../markdown.mjs"
     ]
   },
   "app": {

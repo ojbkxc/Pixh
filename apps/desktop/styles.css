@@ -643,6 +643,8 @@ details[open] summary svg { transform: rotate(180deg); }
 #provider-controls button { justify-self: start; }
 #provider-controls label { margin: 6px 0 0; }
 #provider-list { padding-left: 20px; }
+.provider-profile-row { overflow-wrap: anywhere; }
+.provider-profile-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-block: 5px; }
 #settings button { margin-bottom: 6px; }
 
 /* Native team catalog is separate from the browser-local manual task board. */
@@ -903,3 +905,52 @@ details[open] summary svg { transform: rotate(180deg); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
 }
+
+
+/* The native workspace chat list is distinct from browser-local notes. */
+#native-history:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 0 0 auto;
+  max-height: 48dvh;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--separator);
+}
+#native-history-create {display: grid; gap: 5px; min-width: 0;}
+#native-history input {width: 100%; min-width: 0; box-sizing: border-box;}
+#native-history-list {min-height: 72px; max-height: 18dvh;}
+#native-history-status {margin: 0; padding: 2px 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere;}
+#native-history .compose-btn {white-space: normal;}
+#sidebar[data-native-history] {overflow-y: auto;}
+#sidebar[data-native-history] > #history {min-height: 72px;}
+
+/* Display-only Markdown: no raw markup or fetched resources. */
+.markdown-body { min-width: 0; overflow-wrap: anywhere; }
+.markdown-body h3, .markdown-body h4, .markdown-body h5, .markdown-body h6 { margin: .7em 0 .35em; line-height: 1.4; }
+.markdown-body ul, .markdown-body ol { margin: .35em 0; padding-inline-start: 1.5em; }
+.markdown-body blockquote { border-inline-start: 2px solid var(--separator); margin: .35em 0; padding-inline-start: .8em; color: var(--muted); }
+.markdown-code { min-width: 0; max-width: 100%; border: 1px solid var(--separator); background: var(--surface); border-radius: 12px; overflow: hidden; margin: .5em 0; }
+.markdown-code-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); padding: 4px 10px; font-size: .8rem; }
+.markdown-code pre { margin: 0; padding: 10px; max-width: 100%; overflow-x: auto; white-space: pre; }
+.markdown-code code { font-family: ui-monospace, monospace; }
+
+/* Navigation palette is a native modal: background controls are inert. */
+#command-palette { width: min(520px, calc(100vw - 24px)); max-height: min(650px, calc(100dvh - 24px)); padding: 14px; border: 1px solid var(--separator); border-radius: 16px; background: var(--surface); color: var(--text); }
+#command-palette::backdrop { background: #0007; }
+.command-header { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.command-header h2 { font-size: 1.05rem; margin: 0; }
+#command-query { width: 100%; padding: 10px; border: 1px solid var(--separator); border-radius: 8px; }
+#command-status { margin: 7px 0; color: var(--muted); font-size: .8rem; }
+#command-results { list-style: none; padding: 0; margin: 0; max-height: 44dvh; overflow-y: auto; }
+.command-option { min-height: 40px; display: flex; flex-direction: column; justify-content: center; padding: 7px 10px; border-radius: 8px; cursor: pointer; overflow-wrap: anywhere; }
+.command-option[aria-selected="true"], .command-option:hover { background: var(--hover); }
+.command-option small { color: var(--muted); font-size: .75rem; }
+#command-palette .section-hint { margin: 8px 0 0; }
+@media(max-width:720px),(pointer:coarse) { .command-option { min-height: 48px; } }
+
+.transcript-model-context:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; min-width: 0; }
+#transcript-model-selection { flex: 1 1 160px; min-width: 0; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+#transcript-model-context button { flex: 0 0 auto; font-size: .85rem; }

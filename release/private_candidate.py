@@ -247,10 +247,16 @@ def main():
     parser.add_argument("--platform", required=True, choices=POLICY)
     parser.add_argument("--normal-launch", action="store_true")
     parser.add_argument("--system-install", action="store_true", help="explicit isolated hosted-runner install gate")
-    parser.add_argument("--model-runtime-product", action="store_true", help="require exact same-job native model feature build receipt")
+    product_flags=parser.add_mutually_exclusive_group()
+    product_flags.add_argument("--model-runtime-product", action="store_true", help="require exact same-job native model feature build receipt")
+    product_flags.add_argument("--reset-team-product", action="store_true", help="require exact fresh-reset native team product build receipt")
     args = parser.parse_args()
+    from private_product_build import reset_requested, reset_context
+    require(args.reset_team_product is reset_requested(os.environ),"candidate-reset-product-mode")
+    product_requested=args.model_runtime_product or args.reset_team_product
+    require(not args.reset_team_product or args.system_install,"reset-product-requires-system-install")
     require(not args.system_install or args.normal_launch, "system-install-requires-normal-launch")
-    require(not args.model_runtime_product or args.normal_launch, "product-requires-normal-launch")
+    require(not product_requested or args.normal_launch, "product-requires-normal-launch")
     platform = args.platform
     host_os, arch, triple, bundle = POLICY[platform]
     source = os.environ["GITHUB_SHA"]
@@ -274,9 +280,10 @@ def main():
     before = file_digest(native)
     assert_arch(native, platform)
     product = None
-    if args.model_runtime_product:
+    if product_requested:
         from private_product_build import verify_product_build
         product = verify_product_build(platform, native, source, tree, before)
+        require(reset_context(product) is args.reset_team_product,"candidate-product-receipt-mode")
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
     # Bundle only the normal release executable, not the dedicated smoke feature binary.
@@ -333,7 +340,7 @@ def main():
         if args.normal_launch:
             from private_normal_launch import verify_normal_launch
             normal = verify_normal_launch(payload, platform, work, ident, before,
-                                          product_runtime=args.model_runtime_product)
+                                          product_runtime=product_requested)
         candidate_receipt = {"status":"verified-unsigned-candidate-byte-inspection","candidate":record,
                              "nativeSha256":before[1],"sourceTree":tree,
                              "runId":os.environ["GITHUB_RUN_ID"],"runAttempt":os.environ["GITHUB_RUN_ATTEMPT"],

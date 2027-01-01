@@ -366,7 +366,7 @@ def audit(c,m,work,public_key,verifier,verify):
             public_key=public_key,verifier=verifier,expected_basename=name,
             expected_asset_sha256=m["assets"][name]["sha256"],
             expected_key_fingerprint=m["publicKeyFingerprint"],
-            expected_verifier_sha256=m["verifierSha256"])
+            expected_verifier_sha256=m["verifierSha256"],version="1.0.2")
         check(proof.get("schema")=="pixh-tauri-detached-signature-v1"
               and proof.get("detachedSignatureVerified") is True and proof.get("version")=="1.0.2"
               and proof.get("asset")==name and proof.get("assetSha256")==m["assets"][name]["sha256"]
@@ -408,11 +408,9 @@ def main():
          "ACTIONS_RUNTIME_TOKEN","ACTIONS_ID_TOKEN_REQUEST_TOKEN") for k in os.environ),
         "audit-no-secret-or-publisher-environment")
     m=expected_plan(small(args.expected,16384),args.expected_sha256)
-    # This module intentionally requires the independently reviewed v1.0.2
-    # verification helper after the version lane updates it. No monkeypatching
-    # a version, accepting unsigned proof, or substituting a key.
-    from verify_detached_signature import VERSION, verify_detached_signature
-    check(VERSION=="1.0.2","audit-verifier-version")
+    # The shared verifier keeps its historical v1.0.1 default. This audit
+    # supplies the exact v1.0.2 policy explicitly at every verification call.
+    from verify_detached_signature import verify_detached_signature
     ordinary(args.public_key);ordinary(args.verifier)
     with tempfile.TemporaryDirectory(prefix="pixh-public-v102-audit-") as temp:
         result=audit(Anonymous(),m,Path(temp).resolve(strict=True),

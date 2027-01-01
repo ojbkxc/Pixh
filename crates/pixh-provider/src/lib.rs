@@ -4,6 +4,9 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+use sse::{Framer, NameMode};
+mod sse;
+
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
 pub const MAX_CHOICES: usize = 64;
@@ -86,11 +89,7 @@ pub enum Event {
 
 pub struct Decoder {
     state: State,
-    line: Vec<u8>,
-    data: Vec<u8>,
-    has_data: bool,
-    first_line: bool,
-    skip_lf: bool,
+    framer: Framer,
     choices: BTreeMap<u32, bool>,
     usage_seen: bool,
 }
@@ -108,11 +107,7 @@ impl Default for Decoder {
     fn default() -> Self {
         Self {
             state: State::Active,
-            line: Vec::new(),
-            data: Vec::new(),
-            has_data: false,
-            first_line: true,
-            skip_lf: false,
+            framer: Framer::new(NameMode::Ignore),
             choices: BTreeMap::new(),
             usage_seen: false,
         }
@@ -133,7 +128,7 @@ impl Decoder {
     pub fn cancel(&mut self) {
         if self.state == State::Active {
             self.state = State::Cancelled;
-            self.clear_buffers();
+            self.framer.clear();
         }
     }
 
@@ -143,10 +138,20 @@ impl Decoder {
         if matches!(self.state, State::Failed | State::Cancelled) {
             return Err(DecodeError::Closed);
         }
-        let result = self.feed_inner(bytes, &mut emit);
+        let result = self
+            .framer
+            .feed(bytes, self.state == State::Completed, |_, data| {
+                dispatch(
+                    data,
+                    &mut self.state,
+                    &mut self.choices,
+                    &mut self.usage_seen,
+                    &mut emit,
+                )
+            });
         if result.is_err() {
             self.state = State::Failed;
-            self.clear_buffers();
+            self.framer.clear();
         }
         result
     }
@@ -158,180 +163,110 @@ impl Decoder {
             State::Completed => Ok(()),
             State::Active => {
                 self.state = State::Failed;
-                self.clear_buffers();
+                self.framer.clear();
                 Err(DecodeError::Incomplete)
             }
             State::Cancelled | State::Failed => Err(DecodeError::Closed),
         }
     }
+}
 
-    fn clear_buffers(&mut self) {
-        self.line.clear();
-        self.data.clear();
-        self.has_data = false;
+fn dispatch(
+    data: &[u8],
+    state: &mut State,
+    choice_state: &mut BTreeMap<u32, bool>,
+    usage_state: &mut bool,
+    emit: &mut impl FnMut(Event),
+) -> Result<bool, DecodeError> {
+    if data == b"[DONE]" {
+        if choice_state.is_empty() || choice_state.values().any(|done| !done) {
+            return Err(DecodeError::Incomplete);
+        }
+        *state = State::Completed;
+        emit(Event::Done);
+        return Ok(true);
     }
 
-    fn feed_inner(
-        &mut self,
-        bytes: &[u8],
-        emit: &mut impl FnMut(Event),
-    ) -> Result<(), DecodeError> {
-        for &byte in bytes {
-            if self.skip_lf {
-                self.skip_lf = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
-            if self.state == State::Completed {
-                if !matches!(byte, b'\r' | b'\n' | b' ' | b'\t') {
-                    return Err(DecodeError::TrailingData);
-                }
-                continue;
-            }
-            match byte {
-                b'\r' | b'\n' => {
-                    self.skip_lf = byte == b'\r';
-                    self.line_complete(emit)?;
-                }
-                _ => {
-                    if self.line.len() == MAX_LINE_BYTES {
-                        return Err(DecodeError::LineTooLong);
-                    }
-                    self.line.push(byte);
-                }
-            }
-        }
-        Ok(())
+    let value: Value = serde_json::from_slice(data).map_err(|_| DecodeError::InvalidJson)?;
+    let object = value.as_object().ok_or(DecodeError::InvalidChunk)?;
+    if object.get("error").is_some_and(|v| !v.is_null()) {
+        return Err(DecodeError::ProviderError);
     }
-
-    fn line_complete(&mut self, emit: &mut impl FnMut(Event)) -> Result<(), DecodeError> {
-        let mut line = self.line.as_slice();
-        if self.first_line {
-            self.first_line = false;
-            if line.starts_with(&[0xef, 0xbb, 0xbf]) {
-                line = &line[3..];
-            }
-        }
-        // Check every complete line, including comments/ignored fields.
-        std::str::from_utf8(line).map_err(|_| DecodeError::InvalidUtf8)?;
-        if line.is_empty() {
-            if self.has_data {
-                self.dispatch(emit)?;
-                self.data.clear();
-                self.has_data = false;
-            }
-        } else if line == b"data" || line.starts_with(b"data:") {
-            let mut value = if line == b"data" { &[][..] } else { &line[5..] };
-            if value.first() == Some(&b' ') {
-                value = &value[1..];
-            }
-            let extra = usize::from(self.has_data);
-            if self.data.len() + extra + value.len() > MAX_EVENT_BYTES {
-                return Err(DecodeError::EventTooLong);
-            }
-            if self.has_data {
-                self.data.push(b'\n');
-            }
-            self.data.extend_from_slice(value);
-            self.has_data = true;
-        }
-        self.line.clear();
-        Ok(())
+    let choices = object
+        .get("choices")
+        .and_then(Value::as_array)
+        .ok_or(DecodeError::InvalidChunk)?;
+    if choices.len() > MAX_CHOICES {
+        return Err(DecodeError::InvalidChunk);
     }
-
-    fn dispatch(&mut self, emit: &mut impl FnMut(Event)) -> Result<(), DecodeError> {
-        if self.data == b"[DONE]" {
-            if self.choices.is_empty() || self.choices.values().any(|done| !done) {
-                return Err(DecodeError::Incomplete);
-            }
-            self.state = State::Completed;
-            emit(Event::Done);
-            return Ok(());
-        }
-
-        let value: Value =
-            serde_json::from_slice(&self.data).map_err(|_| DecodeError::InvalidJson)?;
-        let object = value.as_object().ok_or(DecodeError::InvalidChunk)?;
-        if object.get("error").is_some_and(|v| !v.is_null()) {
-            return Err(DecodeError::ProviderError);
-        }
-        let choices = object
-            .get("choices")
-            .and_then(Value::as_array)
-            .ok_or(DecodeError::InvalidChunk)?;
-        if choices.len() > MAX_CHOICES {
+    // Stage bounded choice updates on the stack. The common one-choice
+    // token record needs neither a cloned stream map nor a duplicate-set
+    // allocation. Commit only after validation of the complete record.
+    let mut updates = [(0, false); MAX_CHOICES];
+    let mut total_choices = choice_state.len();
+    let mut events = Vec::new();
+    for (slot, choice) in choices.iter().enumerate() {
+        let index = index_at(choice)?;
+        if updates[..slot].iter().any(|&(seen, _)| seen == index) {
             return Err(DecodeError::InvalidChunk);
         }
-        // Stage bounded choice updates on the stack. The common one-choice
-        // token record needs neither a cloned stream map nor a duplicate-set
-        // allocation. Commit only after validation of the complete record.
-        let mut updates = [(0, false); MAX_CHOICES];
-        let mut total_choices = self.choices.len();
-        let mut events = Vec::new();
-        for (slot, choice) in choices.iter().enumerate() {
-            let index = index_at(choice)?;
-            if updates[..slot].iter().any(|&(seen, _)| seen == index) {
-                return Err(DecodeError::InvalidChunk);
-            }
-            match self.choices.get(&index) {
-                Some(true) => return Err(DecodeError::DuplicateFinish),
-                Some(false) => {}
-                None => {
-                    total_choices += 1;
-                    if total_choices > MAX_CHOICES {
-                        return Err(DecodeError::InvalidChunk);
-                    }
+        match choice_state.get(&index) {
+            Some(true) => return Err(DecodeError::DuplicateFinish),
+            Some(false) => {}
+            None => {
+                total_choices += 1;
+                if total_choices > MAX_CHOICES {
+                    return Err(DecodeError::InvalidChunk);
                 }
             }
-            updates[slot] = (index, false);
-            let delta = parse_delta(index, choice.get("delta").ok_or(DecodeError::InvalidChunk)?)?;
-            if delta.role.is_some()
-                || delta.content.is_some()
-                || delta.refusal
-                || delta.reasoning
-                || !delta.tools.is_empty()
-            {
-                events.push(Event::Delta(delta));
-            }
-            if let Some(reason) = optional_str(choice, "finish_reason")? {
-                let reason = match reason {
-                    "" => return Err(DecodeError::InvalidChunk),
-                    "stop" => FinishReason::Stop,
-                    "length" => FinishReason::Length,
-                    "content_filter" => FinishReason::ContentFilter,
-                    "tool_calls" => FinishReason::ToolCalls,
-                    "function_call" => FinishReason::FunctionCall,
-                    _ => FinishReason::Other,
-                };
-                updates[slot].1 = true;
-                events.push(Event::Finish { index, reason });
-            }
         }
-        let mut usage_seen = self.usage_seen;
-        if let Some(usage) = object.get("usage").filter(|v| !v.is_null()) {
-            if usage_seen {
-                return Err(DecodeError::DuplicateUsage);
-            }
-            usage_seen = true;
-            events.push(Event::Usage(Usage {
-                prompt_tokens: count_at(usage, "prompt_tokens")?,
-                completion_tokens: count_at(usage, "completion_tokens")?,
-                total_tokens: count_at(usage, "total_tokens")?,
-            }));
+        updates[slot] = (index, false);
+        let delta = parse_delta(index, choice.get("delta").ok_or(DecodeError::InvalidChunk)?)?;
+        if delta.role.is_some()
+            || delta.content.is_some()
+            || delta.refusal
+            || delta.reasoning
+            || !delta.tools.is_empty()
+        {
+            events.push(Event::Delta(delta));
         }
-        if choices.is_empty() && events.is_empty() {
-            return Err(DecodeError::InvalidChunk);
+        if let Some(reason) = optional_str(choice, "finish_reason")? {
+            let reason = match reason {
+                "" => return Err(DecodeError::InvalidChunk),
+                "stop" => FinishReason::Stop,
+                "length" => FinishReason::Length,
+                "content_filter" => FinishReason::ContentFilter,
+                "tool_calls" => FinishReason::ToolCalls,
+                "function_call" => FinishReason::FunctionCall,
+                _ => FinishReason::Other,
+            };
+            updates[slot].1 = true;
+            events.push(Event::Finish { index, reason });
         }
-        for &(index, finished) in &updates[..choices.len()] {
-            self.choices.insert(index, finished);
-        }
-        self.usage_seen = usage_seen;
-        for event in events {
-            emit(event);
-        }
-        Ok(())
     }
+    let mut usage_seen = *usage_state;
+    if let Some(usage) = object.get("usage").filter(|v| !v.is_null()) {
+        if usage_seen {
+            return Err(DecodeError::DuplicateUsage);
+        }
+        usage_seen = true;
+        events.push(Event::Usage(Usage {
+            prompt_tokens: count_at(usage, "prompt_tokens")?,
+            completion_tokens: count_at(usage, "completion_tokens")?,
+            total_tokens: count_at(usage, "total_tokens")?,
+        }));
+    }
+    if choices.is_empty() && events.is_empty() {
+        return Err(DecodeError::InvalidChunk);
+    }
+    for &(index, finished) in &updates[..choices.len()] {
+        choice_state.insert(index, finished);
+    }
+    *usage_state = usage_seen;
+    for event in events {
+        emit(event);
+    }
+    Ok(false)
 }
 
 fn index_at(value: &Value) -> Result<u32, DecodeError> {
@@ -561,7 +496,7 @@ mod tests {
             Err(DecodeError::Closed)
         );
         assert_eq!(d.eof(), Err(DecodeError::Closed));
-        assert!(d.data.is_empty() && d.line.is_empty());
+        assert!(d.framer.buffers_empty());
     }
 
     #[test]
@@ -666,7 +601,20 @@ mod tests {
             d.feed(&line, |_| {}).unwrap();
         }
         assert_eq!(d.feed(&line, |_| {}), Err(DecodeError::EventTooLong));
-        assert!(d.data.is_empty());
+        assert!(d.framer.buffers_empty());
+    }
+
+    #[test]
+    fn legacy_openai_does_not_interpret_event_name_fields() {
+        let mut d = Decoder::new();
+        let mut events = Vec::new();
+        let bytes = b"event: arbitrary-old-name\nevent: second\n: comment\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\nevent: unused\n\ndata: [DONE]\n\n";
+        d.feed(bytes, |event| events.push(event)).unwrap();
+        d.eof().unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Delta(_), Event::Finish { .. }, Event::Done]
+        ));
     }
 
     #[test]
@@ -694,3 +642,5 @@ mod endpoint_admission;
 pub mod profile;
 pub mod registry;
 pub mod transport;
+
+pub mod anthropic;

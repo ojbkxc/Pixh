@@ -159,8 +159,11 @@ impl NativeHost {
     /// capability. The actor remains authoritative for every journal field;
     /// no renderer object is accepted and no other field can be altered.
     pub(crate) fn snapshot_wire(&self) -> Result<serde_json::Value, &'static str> {
+        let snapshot = self.snapshot()?;
+        #[cfg(feature = "native-team-product")]
+        let team_enabled = self.model.team_capability_at(snapshot.revision)?;
         let mut value =
-            serde_json::to_value(self.snapshot()?).map_err(|_| "native snapshot unavailable")?;
+            serde_json::to_value(snapshot).map_err(|_| "native snapshot unavailable")?;
         let capabilities = value
             .get_mut("capabilities")
             .and_then(serde_json::Value::as_object_mut)
@@ -191,6 +194,42 @@ impl NativeHost {
             .is_some()
         {
             return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
+            .insert("modelDisconnect".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
+            .insert(
+                "modelProfileLifecycle".to_owned(),
+                serde_json::Value::Bool(true),
+            )
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-team-product")]
+        {
+            if capabilities
+                .insert("teamSetup".to_owned(), serde_json::Value::Bool(true))
+                .is_some()
+            {
+                return Err("native snapshot capability collision");
+            }
+            if team_enabled {
+                for key in ["teamCatalog", "teamManualLifecycle"] {
+                    if capabilities
+                        .insert(key.to_owned(), serde_json::Value::Bool(true))
+                        .is_some()
+                    {
+                        return Err("native snapshot capability collision");
+                    }
+                }
+            }
         }
         Ok(value)
     }
@@ -656,7 +695,33 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("modelRecovery");
+            assert_eq!(wire["capabilities"]["modelDisconnect"], true);
+            assert_eq!(wire["capabilities"]["modelProfileLifecycle"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelDisconnect");
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelProfileLifecycle");
         }
+        #[cfg(not(feature = "native-model-runtime"))]
+        assert!(wire["capabilities"].get("modelDisconnect").is_none());
+        #[cfg(not(feature = "native-model-runtime"))]
+        assert!(wire["capabilities"].get("modelProfileLifecycle").is_none());
+        #[cfg(feature = "native-team-product")]
+        {
+            assert_eq!(wire["capabilities"]["teamSetup"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("teamSetup");
+        }
+        #[cfg(not(feature = "native-team-product"))]
+        assert!(wire["capabilities"].get("teamSetup").is_none());
+        assert!(wire["capabilities"].get("teamCatalog").is_none());
+        assert!(wire["capabilities"].get("teamManualLifecycle").is_none());
         assert_eq!(restored, serde_json::to_value(initial).unwrap());
         assert!(host.create_workspace("   ", 2).is_err());
         assert!(host.create_workspace(&"😀".repeat(129), 2).is_err());

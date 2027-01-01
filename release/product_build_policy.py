@@ -1,0 +1,99 @@
+"""Fixed build-policy selection for reviewed Pixh product release intents.
+
+Pure policy only. Callers must authenticate the workflow/dispatch and bind the
+tracked version, source, tree and run before invoking this policy. An overlay
+or receipt cannot choose its own feature set.
+"""
+from dataclasses import dataclass
+import hashlib
+import json
+
+OLD_REPLACEMENT_INTENT = "encrypt-replacement-v1.0.1"
+NEW_V102_INTENT = "publish-new-v1.0.2"
+RESET_V101_INTENT = "new-reset-v1.0.1"
+
+_MODEL_CAPABILITIES = ("pixh-main", "pixh-transcript", "pixh-model")
+_TEAM_CAPABILITIES = (*_MODEL_CAPABILITIES, "pixh-team-product")
+_TEAM_ASSETS = (
+    "../index.html", "../styles.css", "../pixh.png", "../app.mjs",
+    "../bridge.mjs", "../state.mjs", "../team-manual-lifecycle.mjs", "../markdown.mjs",
+)
+
+
+@dataclass(frozen=True)
+class ProductPolicy:
+    version: str
+    intent: str
+    features: str
+    overlay: str
+    receipt: str
+    capabilities: tuple
+    frontend_assets: tuple | None
+
+    def expected_overlay(self):
+        result = {"app": {"security": {"capabilities": list(self.capabilities)}}}
+        if self.frontend_assets is not None:
+            result["build"] = {"frontendDist": list(self.frontend_assets)}
+        return result
+
+
+def _model(version, intent):
+    return ProductPolicy(
+        version, intent, "native-model-runtime,tauri/custom-protocol",
+        "apps/desktop/src-tauri/tauri.model-runtime-overlay.json",
+        "pixh-native-model-build-v1.json", _MODEL_CAPABILITIES, None,
+    )
+
+
+_POLICIES = {
+    ("1.0.1", OLD_REPLACEMENT_INTENT): _model("1.0.1", OLD_REPLACEMENT_INTENT),
+    ("1.0.2", NEW_V102_INTENT): _model("1.0.2", NEW_V102_INTENT),
+    ("1.0.1", RESET_V101_INTENT): ProductPolicy(
+        "1.0.1", RESET_V101_INTENT, "native-team-product,tauri/custom-protocol",
+        "apps/desktop/src-tauri/tauri.team-product-overlay.json",
+        "pixh-native-team-reset-build-v1.json", _TEAM_CAPABILITIES, _TEAM_ASSETS,
+    ),
+}
+
+
+def resolve_product_policy(version, intent):
+    if type(version) is not str or type(intent) is not str:
+        raise ValueError("product-policy-scope")
+    try:
+        return _POLICIES[(version, intent)]
+    except KeyError:
+        raise ValueError("product-policy-scope") from None
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("product-overlay-duplicate-key")
+        result[key] = value
+    return result
+
+
+def verified_overlay(policy, raw, tracked):
+    """Admit exact raw checked-out overlay bytes against independently read Git bytes.
+
+    This function does not authenticate the Git read or a receipt. The caller
+    must independently verify exact authorized source/checkout and ordinary
+    file custody. Return text plus SHA256, not a feature authorization.
+    """
+    if type(policy) is not ProductPolicy or policy != resolve_product_policy(
+        policy.version, policy.intent
+    ):
+        raise ValueError("product-policy-scope")
+    if type(raw) is not bytes or type(tracked) is not bytes or not 0 < len(raw) <= 4096:
+        raise ValueError("product-overlay-size")
+    if raw != tracked:
+        raise ValueError("product-overlay-git-blob")
+    try:
+        source = raw.decode("utf-8")
+        parsed = json.loads(source, object_pairs_hook=_unique_object)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError("product-overlay-invalid") from exc
+    if parsed != policy.expected_overlay():
+        raise ValueError("product-overlay-invalid")
+    return source, hashlib.sha256(raw).hexdigest()

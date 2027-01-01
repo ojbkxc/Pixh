@@ -1,0 +1,11 @@
+[package]
+name = "pixh-project"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Read-only, scope-bound native project grants with handle-relative containment"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"

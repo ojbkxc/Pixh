@@ -149,6 +149,22 @@ impl TeamWrite {
                 n(out, task.get());
                 n(out, *expected_task_revision);
             }
+            TeamCommand::StartHumanTask {
+                task,
+                expected_task_revision,
+            } => {
+                out.push(8);
+                n(out, task.get());
+                n(out, *expected_task_revision);
+            }
+            TeamCommand::CancelHumanTask {
+                task,
+                expected_task_revision,
+            } => {
+                out.push(9);
+                n(out, task.get());
+                n(out, *expected_task_revision);
+            }
         }
     }
     pub(super) fn decode(raw: &[u8]) -> Result<Self, StoreError> {
@@ -235,6 +251,14 @@ impl TeamWrite {
                 }
             }
             7 => TeamCommand::CompleteHumanTask {
+                task: r.task()?,
+                expected_task_revision: r.n()?,
+            },
+            8 => TeamCommand::StartHumanTask {
+                task: r.task()?,
+                expected_task_revision: r.n()?,
+            },
+            9 => TeamCommand::CancelHumanTask {
                 task: r.task()?,
                 expected_task_revision: r.n()?,
             },
@@ -566,11 +590,23 @@ mod tests {
                 task: task(2),
                 expected_task_revision: 12,
             },
+            TeamCommand::StartHumanTask {
+                task: task(2),
+                expected_task_revision: 11,
+            },
+            TeamCommand::CancelHumanTask {
+                task: task(2),
+                expected_task_revision: 12,
+            },
         ];
-        for command in records {
+        for (index, command) in records.into_iter().enumerate() {
             let record = TeamWrite::new(scope(), command).unwrap();
             let mut bytes = vec![];
             record.encode(&mut bytes);
+            // The existing record tag and operation numbers 1..7 are stable;
+            // the new manual lifecycle uses only appended numbers 8 and 9.
+            assert_eq!(bytes[0], TAG);
+            assert_eq!(bytes[17], u8::try_from(index + 1).unwrap());
             assert_eq!(TeamWrite::decode(&bytes).unwrap(), record);
             assert!(TeamWrite::decode(&bytes[..bytes.len() - 1]).is_err());
             let mut trailing = bytes.clone();

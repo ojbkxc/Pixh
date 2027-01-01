@@ -24,7 +24,10 @@ if str(RELEASE_DIR) not in sys.path:
 from private_candidate import ROOT, LIMIT, command, file_digest, require  # noqa: E402
 from target_policy import POLICY, RUNNERS, ARTIFACT_EXTENSIONS
 from repo_identity import same_repository
-from private_product_build import FEATURES, OVERLAY, EXPECTED_OVERLAY, build_record
+from private_product_build import (FEATURES, OVERLAY, EXPECTED_OVERLAY, build_record,
+    reset_requested, reset_context, reset_product_admission, policy_for_context)
+from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
+    WORKFLOW_PATH as RESET_WORKFLOW_PATH)
 from staging_install_preflight import SYSTEM_FIELDS  # noqa: E402
 
 SEMVER_PATTERN = re.compile(r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
@@ -32,6 +35,7 @@ TAG_PATTERN = re.compile(r"^v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0
 COMMIT_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 PRODUCT_RECEIPT_SCOPE = "same-workflow-product-installed-receipts-not-attestation"
+RESET_PRODUCT_RECEIPT_SCOPE = "same-workflow-reset-team-product-installed-receipts-not-attestation"
 PRODUCT_FLAGS = ("productStartupNoMigration", "productStartupNoProviderMetadata")
 POSITIVE_PATTERN = re.compile(r"^[1-9][0-9]*$")
 NORMAL_FLAGS = (
@@ -220,7 +224,16 @@ def require_product_workflow_context(env, version, source, tree):
             and env.get("GITHUB_JOB") in ("build", "sign", "publish", "execute_publication")
             and env.get("GITHUB_WORKFLOW_SHA") == source,
             "release-product-workflow-context")
-    if version == "1.0.1":
+    if reset_requested(env):
+        require(version=="1.0.1" and env.get("GITHUB_JOB")=="build"
+                and env.get("GITHUB_WORKFLOW")==RESET_WORKFLOW
+                and env.get("GITHUB_WORKFLOW_REF")=="ojbkxc/Pixh/"+RESET_WORKFLOW_PATH+"@refs/heads/main"
+                and env.get("GITHUB_ACTOR")=="ojbkxc" and env.get("GITHUB_ACTOR_ID")=="48278853"
+                and env.get("GITHUB_TRIGGERING_ACTOR")=="ojbkxc"
+                and env.get("PIXH_RESET_INTENT")==RESET_INTENT
+                and env.get("PIXH_EXPECTED_SOURCE")==source and env.get("PIXH_EXPECTED_TREE")==tree,
+                "release-product-reset-workflow-context")
+    elif version == "1.0.1":
         require(env.get("GITHUB_WORKFLOW") == "Pixh release candidate verification"
                 and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main",
                 "release-product-legacy-workflow-context")
@@ -255,6 +268,10 @@ def trusted_product_context(root=ROOT):
             and POSITIVE_PATTERN.fullmatch(run_id) and POSITIVE_PATTERN.fullmatch(attempt),
             "release-product-source-context")
     require_product_workflow_context(os.environ, load_identity(root)["version"], source, tree)
+    if reset_requested(os.environ):
+        admission=reset_product_admission(root,source,tree,command_fn=command)
+        return {k:admission[k] for k in ("sourceCommit","sourceTree","runId","runAttempt",
+                  "target","overlaySha256","intent","version","baselineSha256","recipientSha256")}
     overlay = Path(root) / OVERLAY
     size, sha = file_digest(overlay)
     require(size <= 4096, "release-product-overlay-size")
@@ -272,9 +289,11 @@ def validate_product_installed(identity, receipt, system, platform, context):
     Neither this JSON pair nor a missing private job lookup is authentication,
     signature verification, legal compliance, or publication authorization.
     """
+    reset=reset_context(context)
+    keys={"sourceCommit","sourceTree","runId","runAttempt","overlaySha256"}
+    if reset:keys.update(("target","intent","version","baselineSha256","recipientSha256"))
     require(type(receipt) is dict and type(system) is dict
-            and type(context) is dict and set(context) == {
-                "sourceCommit","sourceTree","runId","runAttempt","overlaySha256"}
+            and type(context) is dict and set(context)==keys
             and all(isinstance(value,str) for value in context.values())
             and COMMIT_PATTERN.fullmatch(context["sourceCommit"])
             and COMMIT_PATTERN.fullmatch(context["sourceTree"])
@@ -282,6 +301,9 @@ def validate_product_installed(identity, receipt, system, platform, context):
             and POSITIVE_PATTERN.fullmatch(context["runAttempt"])
             and SHA256_PATTERN.fullmatch(context["overlaySha256"]),
             "release-product-context")
+    if reset:
+        require(context["target"]==platform and identity["version"]==context["version"]=="1.0.1",
+                "release-product-reset-target-version")
     expected_asset, expected_bytes, expected_sha = validate_receipt(
         identity, receipt, platform, expected_commit=context["sourceCommit"])
     require(receipt.get("scope") == "private-extracted-normal-executable"
@@ -300,10 +322,13 @@ def validate_product_installed(identity, receipt, system, platform, context):
             "release-product-build-shape")
     job_context = {k: context[k] for k in ("sourceCommit","sourceTree","runId","runAttempt")}
     job_context["target"] = platform
+    if reset:
+        job_context.update({k:context[k] for k in ("intent","version","baselineSha256","recipientSha256")})
+    policy=policy_for_context(job_context)
     expected_build = build_record(job_context, context["overlaySha256"],
                                   native.get("baselineNativeSha256"),
                                   (native["nativeBytes"], receipt["nativeSha256"]))
-    require(native == expected_build and native["features"] == FEATURES,
+    require(native == expected_build and native["features"] == (policy.features if policy else FEATURES),
             "release-product-build-binding")
     notice = receipt["noticeResources"]
     inventory = notice.get("inventorySha256")
@@ -373,7 +398,8 @@ def stage_asset(platform, receipt_path, out_dir, receipt_out, target_dir=None, r
             identity, receipt, system, platform, product_context)
         # Preserve both original logical receipts; this wrapper is not an
         # authenticated private job pair or authorization to publish.
-        staged_receipt = {"scope":PRODUCT_RECEIPT_SCOPE,
+        staged_receipt = {"scope":RESET_PRODUCT_RECEIPT_SCOPE if reset_context(product_context)
+                                   else PRODUCT_RECEIPT_SCOPE,
                           "candidateReceipt":receipt,"systemReceipt":system}
     _, _, _, bundle = POLICY[platform]
     extension = identity["artifactExtensions"][platform]
@@ -497,6 +523,8 @@ def finalize_release(
     *,
     product_context=None,
 ):
+    require(not reset_context(product_context) and not reset_requested(os.environ),
+            "release-reset-finalize-forbidden")
     info = check_tag(tag, root)
     identity = load_identity(root)
     require(isinstance(commit, str) and COMMIT_PATTERN.fullmatch(commit) is not None, "release-invalid-commit")
@@ -583,7 +611,9 @@ def main(argv=None):
     p_stage.add_argument("--out-dir", required=True)
     p_stage.add_argument("--receipt-out", required=True)
     p_stage.add_argument("--target-dir")
-    p_stage.add_argument("--require-product-installed", action="store_true")
+    quality=p_stage.add_mutually_exclusive_group()
+    quality.add_argument("--require-product-installed", action="store_true")
+    quality.add_argument("--require-reset-team-product-installed", action="store_true")
 
     p_fin = sub.add_parser("finalize")
     p_fin.add_argument("--tag", required=True)
@@ -602,8 +632,14 @@ def main(argv=None):
         result = build_matrix(args.selection)
     elif args.cmd == "stage-asset":
         target_dir = Path(args.target_dir) if args.target_dir else None
+        require(args.require_reset_team_product_installed is reset_requested(os.environ),
+                "release-reset-stage-mode")
+        context=(trusted_product_context() if (args.require_product_installed or
+                     args.require_reset_team_product_installed) else None)
+        require(reset_context(context) is args.require_reset_team_product_installed,
+                "release-reset-stage-context")
         result = stage_asset(args.platform, args.receipt, args.out_dir, args.receipt_out, target_dir,
-                             product_context=trusted_product_context() if args.require_product_installed else None)
+                             product_context=context)
     else:
         result = finalize_release(
             args.tag,

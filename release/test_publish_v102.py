@@ -28,6 +28,7 @@ class Server:
         self.old_id=p.OLD_RELEASE_ID;self.expected_body=p.BODY
         self.main_sha=self.ctx["sourceCommit"];self.main_sequence=[];self.compare_override=None
         self.verify_job_override=None;self.compare_calls=[]
+        self.post_publish_view=None
     def now(self):return self.clock
     def sleep(self,s):self.clock+=s
     def out(self,v,status=200):return Response(p.canonical(v),status)
@@ -116,6 +117,9 @@ class Server:
             if auth and self.list_delay and self.uploaded is not None:
                 self.list_delay-=1
                 return self.out(dict(self.release,assets=[dict(a,digest=None) if a["id"]==self.uploaded["id"] else a for a in self.assets]))
+            if self.post_publish_view is not None and not self.release["draft"]:
+                value=self.post_publish_view(auth,rel=="/releases/tags/"+p.TAG,dict(self.release))
+                return self.out(value)
             return self.out(self.release)
         if rel=="/releases/333/assets" and method=="POST":
             self.t.assertTrue(self.release["draft"])
@@ -170,8 +174,9 @@ class PublisherTests(unittest.TestCase):
                        "automaticUpdaterVerified":False,"publicationAuthorized":False,"targets":rows}
         self.manifest_sha=p.sha(p.canonical(self.manifest))
         self.records=p.prepare_records(temp,self.ctx,self.manifest,self.manifest_sha)
-    def run_case(self,fail=None,delay=0,public_delay=0):
+    def run_case(self,fail=None,delay=0,public_delay=0,post_publish_view=None):
         server=Server(self);server.fail=fail;server.digest_delay=delay;server.public_delay=public_delay
+        server.post_publish_view=post_publish_view
         diagnostics=[]
         backend=p.LiveBackend("synthetic-token",self.ctx,progress=diagnostics.append,now=server.now,sleep=server.sleep)
         with patch.object(backend.opener,"open",side_effect=server.open):
@@ -215,6 +220,87 @@ class PublisherTests(unittest.TestCase):
         r,s,d=self.run_case("publish-unknown",public_delay=2)
         self.assertTrue(r["publicationVerified"])
         self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+    def test_public_readback_waits_for_exact_stale_draft_without_replay(self):
+        for auth_expected,by_tag_expected in ((True,False),(False,False),(False,True)):
+            with self.subTest(auth=auth_expected,by_tag=by_tag_expected):
+                stale=[True]
+                def view(auth,by_tag,value):
+                    if stale[0] and (auth,by_tag)==(auth_expected,by_tag_expected):
+                        stale[0]=False
+                        value["draft"]=True
+                    return value
+                r,s,d=self.run_case(post_publish_view=view)
+                self.assertTrue(r["publicationVerified"])
+                self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+                self.assertEqual(sum(x["category"]=="PUBLIC_VISIBILITY_PENDING" for x in d),1)
+                self.assertEqual(len([x for x in s.events if "/releases/download/" in x[1]]),9)
+
+    def test_public_readback_exact_stale_draft_timeout_never_replays(self):
+        def stale(auth,by_tag,value):
+            if not auth:value["draft"]=True
+            return value
+        r,s,d=self.run_case(post_publish_view=stale)
+        self.assertFalse(r["publicationVerified"])
+        self.assertEqual(r["lastStage"],"PUBLIC_READBACK")
+        self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+        self.assertEqual([x["reason"] for x in d if x["category"]=="NEW_RELEASE_STOP"],["PUBLIC_VISIBILITY_TIMEOUT"])
+        self.assertFalse(any("/releases/download/" in x[1] for x in s.events))
+
+    def test_public_readback_rejects_any_mismatch_even_with_stale_draft(self):
+        cases=(("id",444,"NEW_RELEASE_IDENTITY"),
+               ("tag_name","foreign","NEW_RELEASE_TAG"),
+               ("target_commitish","f"*40,"NEW_RELEASE_TARGET"),
+               ("name","other","NEW_RELEASE_NAME"),
+               ("body",p.BODY.replace("\n","\r\n"),"NEW_RELEASE_BODY"),
+               ("draft","true","NEW_RELEASE_DRAFT_STATE"),
+               ("prerelease",True,"NEW_RELEASE_PRERELEASE_STATE"),
+               ("assets",None,"NEW_RELEASE_ASSET_SHAPE"),
+               ("assets",[],"NEW_RELEASE_ASSET_COUNT"))
+        for field,wrong,reason in cases:
+            for auth_expected,by_tag_expected,scope in ((True,False,"authenticated-by-id"),(False,False,"anonymous-by-id"),(False,True,"anonymous-by-tag")):
+                with self.subTest(field=field,scope=scope):
+                    def view(auth,by_tag,value):
+                        if (auth,by_tag)==(auth_expected,by_tag_expected):
+                            value["draft"]=True
+                            value[field]=wrong
+                        return value
+                    r,s,d=self.run_case(post_publish_view=view)
+                    self.assertFalse(r["publicationVerified"])
+                    self.assertEqual(r["lastStage"],"PUBLIC_READBACK")
+                    self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+                    stops=[x["reason"] for x in d if x["category"]=="NEW_RELEASE_STOP"]
+                    self.assertEqual(stops,[reason])
+                    refused=[(x["view"],x["reason"]) for x in d if x["category"]=="PUBLIC_RELEASE_METADATA_REFUSED"]
+                    self.assertEqual(refused,[(scope,reason)])
+                    self.assertFalse(any("/releases/download/" in x[1] for x in s.events))
+    def test_public_readback_stale_draft_with_wrong_asset_never_waits(self):
+        for field,wrong,reason in (("id",99999,"ASSET_IDENTITY_MISMATCH"),
+                                    ("digest",None,"ASSET_DIGEST_MISMATCH"),
+                                    ("digest","sha256:"+"f"*64,"ASSET_DIGEST_MISMATCH")):
+            with self.subTest(field=field,wrong=wrong):
+                def view(auth,by_tag,value):
+                    if not auth and by_tag:
+                        value["draft"]=True
+                        value["assets"]=[dict(value["assets"][0],**{field:wrong}),*value["assets"][1:]]
+                    return value
+                r,s,d=self.run_case(post_publish_view=view)
+                self.assertFalse(r["publicationVerified"])
+                self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+                self.assertEqual([x["reason"] for x in d if x["category"]=="NEW_RELEASE_STOP"],[reason])
+                self.assertFalse(any(x["category"]=="PUBLIC_VISIBILITY_PENDING" for x in d))
+                self.assertFalse(any("/releases/download/" in x[1] for x in s.events))
+
+    def test_public_readback_final_draft_regression_refuses(self):
+        observed=[0]
+        def view(auth,by_tag,value):
+            observed[0]+=1
+            if observed[0]>3:value["draft"]=True
+            return value
+        r,s,d=self.run_case(post_publish_view=view)
+        self.assertFalse(r["publicationVerified"])
+        self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+        self.assertEqual(len([x for x in s.events if "/releases/download/" in x[1]]),9)
+        self.assertEqual([x["reason"] for x in d if x["category"]=="NEW_RELEASE_STOP"],["NEW_RELEASE_DRAFT_STATE"])
     def test_checksum_and_reverify(self):
         self.assertEqual(len(self.records),9)
         raw=self.records[p.CHECKSUM].path.read_text()

@@ -1,6 +1,9 @@
 //! Explicit product-only model setup and execution adapter. One catalog actor
 //! owns the whole profile; secrets are move-only and volatile. No automatic
 //! activation, migration, retries, or renderer-supplied consent.
+#[cfg(feature = "native-team-product")]
+pub(crate) mod team_host;
+
 use crate::{
     host::{MAX_REVISION, NativeHost, id, scope},
     native_consent::{self, ConsentDisplay, ConsentText, DestinationPolicy, NativeDecision},
@@ -21,8 +24,8 @@ use pixh_runtime::{
 };
 use pixh_store::{
     ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
-    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderVersion, RequestId, StoreError,
-    TranscriptScope, purge::PurgeSettings,
+    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderSnapshot, ProviderVersion,
+    RequestId, StoreError, TranscriptScope, purge::PurgeSettings,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +56,9 @@ struct Session {
     // An unconfirmed admission/configuration must not be replaced/replayed
     // by a subsequent renderer operation in this session.
     uncertain: bool,
+    // Only this exact positive durable profile state can settle an ambiguous
+    // lifecycle acknowledgement. No other uncertainty is cleared by a read.
+    profile_change_unknown: Option<ProviderSnapshot>,
     // A failed recovery receipt can still represent a committed closure.
     // Keep the exact old identity until read-only proof of that closure,
     // never resend the native action to resolve an unknown result.
@@ -203,15 +209,19 @@ impl ModelHost {
         Ok(json!({"status":"enabled", "revision":after.revision, "transcriptBody":true}))
     }
     fn profiles(&self) -> Result<Value, &'static str> {
-        let session = self.lock()?;
+        let mut session = self.lock()?;
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
         let state = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
+        // Report sticky native session uncertainty, not a guess derived from
+        // whether a saved profile or active key is visible. Prior-session
+        // recovery has its own exact durable readback and is not this signal.
         // Do not open/create the provider metadata DB as a side effect of
         // ordinary startup or a disabled settings read.
         if !state.runtime_enabled {
             return Ok(
                 json!({"runtimeEnabled":false, "transcriptBody":state.body_storage,
+                "sessionUncertain":session.uncertain,
                 "catalogRevision":null, "profiles":[], "activeProfileId":null, "activeProfileRevision":null}),
             );
         }
@@ -220,6 +230,14 @@ impl ModelHost {
         }
         let snapshot = actor.provider_snapshot().map_err(|_| UNAVAILABLE)?;
         safe_revision(snapshot.revision)?;
+        if session.uncertain
+            && session.worker.is_none()
+            && session.recovery_unknown.is_none()
+            && session.profile_change_unknown.as_ref() == Some(&snapshot)
+        {
+            session.profile_change_unknown = None;
+            session.uncertain = false;
+        }
         let active = session.worker.as_ref().map(|worker| worker.summary());
         let active_version = active.map(|s| s.version);
         let mut profiles = Vec::with_capacity(snapshot.profiles.len());
@@ -250,6 +268,7 @@ impl ModelHost {
         }
         Ok(
             json!({"runtimeEnabled":true, "transcriptBody":true, "catalogRevision":snapshot.revision,
+            "sessionUncertain":session.uncertain,
             "profiles":profiles, "activeProfileId":active_version.map(|v|v.id().get().to_string()),
             "activeProfileRevision":active_version.map(|v|v.revision())}),
         )
@@ -271,7 +290,7 @@ impl ModelHost {
         actor: &CatalogActor,
         session: &Session,
         expected: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<ProviderSnapshot, &'static str> {
         safe_revision(expected)?;
         if session.uncertain
             || !actor
@@ -295,7 +314,7 @@ impl ModelHost {
         {
             return Err(REFUSED);
         }
-        Ok(())
+        Ok(snapshot)
     }
     fn stop_worker(session: &mut Session) -> Result<(), &'static str> {
         if let Some(worker) = session.worker.take()
@@ -474,6 +493,182 @@ impl ModelHost {
             self.purge.clone(),
         )
     }
+    // A disconnected provider is still saved but has no active session or
+    // credential. Re-activation requires a new setup approval and key input.
+    fn disconnect_target(
+        actor: &CatalogActor,
+        session: &Session,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<String, &'static str> {
+        Self::guard_change(actor, session, expected)?;
+        if session.recovery_unknown.is_some() {
+            return Err(REFUSED);
+        }
+        let worker = session.worker.as_ref().ok_or(REFUSED)?;
+        let active = worker.profile_version();
+        if active.id().get() != version.id
+            || active.revision() != version.revision
+            || worker.catalog_revision() != expected
+        {
+            return Err(REFUSED);
+        }
+        let metadata = actor
+            .enabled_provider_metadata(expected, version)
+            .map_err(|_| REFUSED)?;
+        if metadata.model() != worker.summary().model.as_str() {
+            return Err(UNKNOWN);
+        }
+        Ok(metadata.model().to_owned())
+    }
+
+    fn disconnect_after_approval(
+        actor: &CatalogActor,
+        session: &mut Session,
+        expected: u64,
+        version: ProviderVersion,
+        approved_model: &str,
+    ) -> Result<Value, &'static str> {
+        // The exact target is rechecked after the native dialog. No mutation
+        // of the durable provider catalog and no provider request is issued.
+        if Self::disconnect_target(actor, session, expected, version)? != approved_model {
+            return Err(REFUSED);
+        }
+        Self::stop_worker(session)?;
+        // The joined worker drops its owned registry and zeroizing key. Do
+        // not claim durable metadata vanished; read-only confirmation keeps
+        // the same profile and catalog revision available for reactivation.
+        let current = actor.enabled_provider_metadata(expected, version);
+        if !current.is_ok_and(|metadata| metadata.model() == approved_model) {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        Ok(json!({"status":"disconnected", "catalogRevision":expected,
+            "profileId":version.id.to_string(), "profileRevision":version.revision}))
+    }
+
+    fn disconnect(
+        &self,
+        window: &WebviewWindow,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<Value, &'static str> {
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let model = Self::disconnect_target(actor, &session, expected, version)?;
+        let text = ConsentText::disconnect(version.id, version.revision, expected, &model)
+            .ok_or(REFUSED)?;
+        if !self.decision(window, text)? {
+            return Ok(json!({"status":"denied"}));
+        }
+        Self::disconnect_after_approval(actor, &mut session, expected, version, &model)
+    }
+
+    fn profile_state_scope(
+        actor: &CatalogActor,
+        session: &Session,
+        expected: u64,
+    ) -> Result<ProviderSnapshot, &'static str> {
+        if session.recovery_unknown.is_some() || session.profile_change_unknown.is_some() {
+            return Err(REFUSED);
+        }
+        let snapshot = Self::guard_change(actor, session, expected)?;
+        if let Some(worker) = session.worker.as_ref() {
+            let active = worker.profile_version();
+            let version = ProviderVersion {
+                id: active.id().get(),
+                revision: active.revision(),
+            };
+            if worker.catalog_revision() != expected
+                || !snapshot.profiles.iter().any(|row| {
+                    row.version == version
+                        && row.state == ProfileState::Enabled
+                        && row.model == worker.summary().model.as_str()
+                })
+            {
+                return Err(REFUSED);
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn change_profile_state(
+        &self,
+        expected: u64,
+        version: ProviderVersion,
+        next: ProfileState,
+        confirm: impl FnOnce(ConsentText) -> Result<bool, &'static str>,
+    ) -> Result<Value, &'static str> {
+        safe_revision(expected.checked_add(1).ok_or(REFUSED)?)?;
+        safe_revision(version.revision.checked_add(1).ok_or(REFUSED)?)?;
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let before = Self::profile_state_scope(actor, &session, expected)?;
+        let mut after = before.clone();
+        let row = after
+            .profiles
+            .iter_mut()
+            .find(|row| row.version == version)
+            .ok_or(REFUSED)?;
+        if row.state == ProfileState::Removed || row.state == next {
+            return Err(REFUSED);
+        }
+        let text = ConsentText::provider_state(row, next, expected, session.worker.is_some())
+            .ok_or(REFUSED)?;
+        row.version.revision += 1;
+        row.state = next;
+        after.revision += 1;
+        let next_version = row.version;
+        if !confirm(text)? {
+            return Ok(json!({"status":"denied"}));
+        }
+        if self.closing.load(Ordering::Acquire)
+            || Self::profile_state_scope(actor, &session, expected)? != before
+        {
+            return Err(REFUSED);
+        }
+        // Every durable profile change advances the catalog generation. Even
+        // an unrelated profile invalidates the active worker's exact catalog
+        // fence. Retire/join it and drop its credential before the mutation.
+        Self::stop_worker(&mut session)?;
+        if self.closing.load(Ordering::Acquire)
+            || !Self::profile_state_scope(actor, &session, expected)
+                .is_ok_and(|snapshot| snapshot == before)
+        {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        let receipt = actor.set_provider_profile_state(expected, version, next);
+        match receipt {
+            Err(
+                StoreError::RevisionConflict
+                | StoreError::InvalidInput
+                | StoreError::CapabilitiesDisabled
+                | StoreError::Bound
+                | StoreError::QueueFull,
+            ) => return Err(REFUSED),
+            Ok(receipt)
+                if receipt.catalog_revision == after.revision
+                    && receipt.version == next_version
+                    && receipt.state == next
+                    && actor
+                        .provider_snapshot()
+                        .is_ok_and(|snapshot| snapshot == after) => {}
+            _ => {
+                session.uncertain = true;
+                session.profile_change_unknown = Some(after);
+                return Err(UNKNOWN);
+            }
+        }
+        Ok(
+            json!({"status":"state-changed","catalogRevision":after.revision,
+            "profileId":next_version.id.to_string(),"profileRevision":next_version.revision,
+            "state":state_name(next)}),
+        )
+    }
+
     fn send(&self, window: &WebviewWindow, payload: SendPayload) -> Result<Value, &'static str> {
         let mut session = self.lock()?;
         let owned = self.actor()?;
@@ -1031,6 +1226,37 @@ struct ActivatePayload {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DisconnectPayload {
+    expected_catalog_revision: u64,
+    profile_id: String,
+    profile_revision: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StateChange {
+    Enabled,
+    Disabled,
+    Removed,
+}
+impl From<StateChange> for ProfileState {
+    fn from(value: StateChange) -> Self {
+        match value {
+            StateChange::Enabled => Self::Enabled,
+            StateChange::Disabled => Self::Disabled,
+            StateChange::Removed => Self::Removed,
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StatePayload {
+    expected_catalog_revision: u64,
+    profile_id: String,
+    profile_revision: u64,
+    state: StateChange,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendPayload {
     workspace_id: String,
     workspace_epoch: String,
@@ -1213,6 +1439,52 @@ pub(crate) async fn activate_provider_profile(
     .map_err(|_| UNKNOWN)?
 }
 #[tauri::command]
+pub(crate) async fn forget_provider_credential(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: DisconnectPayload = parse(
+        &request,
+        &["expectedCatalogRevision", "profileId", "profileRevision"],
+    )?;
+    let version = provider_version(&payload.profile_id, payload.profile_revision)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        owner.disconnect(&window, payload.expected_catalog_revision, version)
+    })
+    .await
+    .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn set_provider_profile_state(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: StatePayload = parse(
+        &request,
+        &[
+            "expectedCatalogRevision",
+            "profileId",
+            "profileRevision",
+            "state",
+        ],
+    )?;
+    let version = provider_version(&payload.profile_id, payload.profile_revision)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        owner.change_profile_state(
+            payload.expected_catalog_revision,
+            version,
+            payload.state.into(),
+            |text| owner.decision(&window, text),
+        )
+    })
+    .await
+    .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
 pub(crate) async fn send_model_message(
     window: WebviewWindow,
     host: State<'_, NativeHost>,
@@ -1333,6 +1605,181 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[cfg(feature = "native-team-product")]
+    #[test]
+    fn native_team_product_explicit_local_consent_and_same_actor_readback() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let host = NativeHost::open(&app).unwrap();
+        let before = host.model.team_setup().unwrap();
+        assert_eq!(
+            before,
+            json!({"revision":2,"bodyStorage":false,"teamStorage":false,
+            "teamEnabled":false,"runtimeEnabled":false})
+        );
+        let wire = host.snapshot_wire().unwrap();
+        assert_eq!(wire["capabilities"]["teamSetup"], true);
+        assert!(wire["capabilities"].get("teamCatalog").is_none());
+        assert!(wire["capabilities"].get("teamManualLifecycle").is_none());
+        assert!(host.model.team_capabilities().is_err());
+        let request = || {
+            serde_json::from_value(json!({
+                "workspaceId":"1","workspaceEpoch":"1","expectedRevision":2
+            }))
+            .unwrap()
+        };
+        let edit = |revision, value: Value| {
+            serde_json::from_value(json!({
+                "scope":{"workspaceId":"1","workspaceEpoch":"1","expectedRevision":revision},
+                "edit":value
+            }))
+            .unwrap()
+        };
+        assert!(host.model.read_team_catalog(request()).is_err());
+        assert!(
+            host.model
+                .edit_team_catalog(edit(
+                    2,
+                    json!({"type":"create-member","kind":"human",
+            "name":"Reviewer","roleLabel":"Review"})
+                ))
+                .is_err()
+        );
+        assert!(
+            host.model
+                .enable_team_with_decision(1, |_| panic!("stale request must not prompt"))
+                .is_err()
+        );
+        let denied = host
+            .model
+            .enable_team_with_decision(2, |_| Ok(false))
+            .unwrap();
+        assert_eq!(
+            denied,
+            json!({"status":"denied","revision":2,"bodyStorage":false,
+            "teamStorage":false,"teamEnabled":false})
+        );
+        assert_eq!(host.model.team_setup().unwrap(), before);
+        assert!(
+            !app.join("profile-v1/catalog-v2.pre-team-backup.sqlite3")
+                .exists()
+        );
+
+        // Only a native unit fixture controls this decision seam. It tests
+        // durable actor admission, not an actual OS dialog or renderer approval.
+        let allowed = host
+            .model
+            .enable_team_with_decision(2, |_| Ok(true))
+            .unwrap();
+        assert_eq!(
+            allowed,
+            json!({"status":"enabled","revision":2,"bodyStorage":true,
+            "teamStorage":true,"teamEnabled":true})
+        );
+        assert!(
+            app.join("profile-v1/catalog-v2.pre-team-backup.sqlite3")
+                .is_file()
+        );
+        assert_eq!(
+            host.snapshot_wire().unwrap()["capabilities"]["teamCatalog"],
+            true
+        );
+        assert_eq!(
+            host.snapshot_wire().unwrap()["capabilities"]["teamManualLifecycle"],
+            true
+        );
+        let scoped = host.model.team_capabilities().unwrap();
+        assert_eq!(
+            scoped,
+            json!({"schema":1,"workspaceId":"1","workspaceEpoch":"1",
+            "revision":2,"capabilities":{"teamCatalog":true,"teamManualLifecycle":true,
+            "teamExecution":false,"teamReview":false}})
+        );
+        let created = host
+            .model
+            .edit_team_catalog(edit(
+                2,
+                json!({"type":"create-member","kind":"human",
+            "name":"Reviewer","roleLabel":"Review"}),
+            ))
+            .unwrap();
+        assert_eq!(created["snapshot"]["revision"], 3);
+        assert_eq!(host.model.team_setup().unwrap()["runtimeEnabled"], false);
+        assert!(!app.join("profile-v1/provider-profiles-v1.sqlite3").exists());
+        assert!(host.snapshot().unwrap().runs.is_empty());
+        host.model.shutdown().unwrap();
+        // Ordinary restart never implicitly admits the durable v4 team state.
+        let reopened = NativeHost::open(&app).unwrap();
+        assert_eq!(
+            reopened.model.team_setup().unwrap(),
+            json!({"revision":3,"bodyStorage":true,
+            "teamStorage":true,"teamEnabled":false,"runtimeEnabled":false})
+        );
+        assert!(
+            reopened.snapshot_wire().unwrap()["capabilities"]
+                .get("teamCatalog")
+                .is_none()
+        );
+        assert!(reopened.model.team_capabilities().is_err());
+        reopened
+            .model
+            .enable_team_with_decision(3, |_| Ok(true))
+            .unwrap();
+        let read = reopened
+            .model
+            .read_team_catalog(
+                serde_json::from_value(json!({
+                    "workspaceId":"1","workspaceEpoch":"1","expectedRevision":3
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(read, created["snapshot"]);
+        reopened.model.shutdown().unwrap();
+    }
+
+    #[cfg(feature = "native-team-product")]
+    #[test]
+    fn native_team_consent_refuses_runtime_first_and_changed_global_cas() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let host = NativeHost::open(&app).unwrap();
+        let changed = host.model.enable_team_with_decision(2, |_| {
+            // Explicit trusted synthetic intervening local edit during the
+            // modal; it must prevent the old affirmative decision migrating.
+            host.append_user_message("1", "1", 2, "fixed synthetic note")
+                .unwrap();
+            Ok(true)
+        });
+        assert!(changed.is_err());
+        assert_eq!(
+            host.model.team_setup().unwrap(),
+            json!({"revision":3,"bodyStorage":false,
+            "teamStorage":false,"teamEnabled":false,"runtimeEnabled":false})
+        );
+        assert!(
+            !app.join("profile-v1/catalog-v2.pre-team-backup.sqlite3")
+                .exists()
+        );
+        // Trusted actor call is only the independent native-runtime fixture;
+        // no worker/credential/model/network operation.
+        host.model
+            .with_catalog(|actor| {
+                actor
+                    .enable_model_runtime(3)
+                    .map(|_| ())
+                    .map_err(|_| "fixture migration")
+            })
+            .unwrap();
+        assert!(
+            host.model
+                .enable_team_with_decision(3, |_| panic!("runtime-first must not prompt"))
+                .is_err()
+        );
+        assert_eq!(host.model.team_setup().unwrap()["teamEnabled"], false);
+        host.model.shutdown().unwrap();
+    }
+
     #[test]
     fn ordinary_startup_and_disabled_profile_read_do_not_activate_or_create_metadata() {
         let scratch = Scratch::new();
@@ -1346,7 +1793,7 @@ mod tests {
         let disabled = host.model.profiles().unwrap();
         assert_eq!(
             disabled,
-            json!({"runtimeEnabled":false,"transcriptBody":false,
+            json!({"runtimeEnabled":false,"transcriptBody":false,"sessionUncertain":false,
             "catalogRevision":null,"profiles":[],"activeProfileId":null,"activeProfileRevision":null})
         );
         assert!(!host.model.runtime_enabled().unwrap());
@@ -1500,6 +1947,7 @@ mod tests {
         // Only simulate missing acknowledgement custody, never a second
         // model or recovery mutation from the read route.
         host.model.lock().unwrap().recovery_unknown = Some(prior.clone());
+        assert_eq!(host.model.profiles().unwrap()["sessionUncertain"], false);
         assert_eq!(
             host.model.recovery_candidates(request(revision)).unwrap(),
             current
@@ -1548,6 +1996,561 @@ mod tests {
         host.model.shutdown().unwrap();
     }
 
+    fn activate_disconnect_fixture(host: &NativeHost) -> (u64, ProviderVersion) {
+        let owned = host.model.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        let setup = actor.model_runtime_setup_state().unwrap();
+        actor.enable_model_runtime(setup.revision).unwrap();
+        let before = actor.provider_snapshot().unwrap();
+        let meta = ApprovedProviderMetadata::confirmed_by_host(
+            "https://example.com/v1/chat/completions",
+            "fixture-model",
+            ProfileMode::BearerRequired,
+        )
+        .unwrap();
+        let created = actor
+            .create_provider_profile(before.revision, meta)
+            .unwrap();
+        let enabled = actor
+            .set_provider_profile_state(
+                created.catalog_revision,
+                created.version,
+                ProfileState::Enabled,
+            )
+            .unwrap();
+        let mut session = host.model.lock().unwrap();
+        // Test-only direct activation: no actual OS decision or provider
+        // dispatch is claimed. Production enters only via native setup.
+        let receipt = ModelHost::activate(
+            actor,
+            &mut session,
+            enabled.catalog_revision,
+            enabled.version,
+            ActivationCredential::from_native_input(Some("fixture-not-a-real-key".into())),
+            host.model.purge.clone(),
+        )
+        .unwrap();
+        let expected = receipt["catalogRevision"].as_u64().unwrap();
+        let version = provider_version(
+            receipt["profileId"].as_str().unwrap(),
+            receipt["profileRevision"].as_u64().unwrap(),
+        )
+        .unwrap();
+        (expected, version)
+    }
+
+    #[test]
+    fn disconnect_joins_active_worker_and_preserves_saved_profile_without_key() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let (expected, version) = activate_disconnect_fixture(&host);
+        let active = host.model.profiles().unwrap();
+        assert_eq!(active["activeProfileId"], version.id.to_string());
+        assert_eq!(active["profiles"][0]["credentialStatus"], "ready");
+        let mut session = host.model.lock().unwrap();
+        let owned = host.model.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        let catalog_before = actor.provider_snapshot().unwrap();
+        let old_handle = session.worker.as_ref().unwrap().handle();
+        assert!(old_handle.profiles().is_ok());
+        assert!(ModelHost::disconnect_target(actor, &session, expected - 1, version).is_err());
+        assert!(
+            ModelHost::disconnect_target(
+                actor,
+                &session,
+                expected,
+                ProviderVersion {
+                    id: version.id,
+                    revision: version.revision - 1,
+                },
+            )
+            .is_err()
+        );
+        session.uncertain = true;
+        assert!(ModelHost::disconnect_target(actor, &session, expected, version).is_err());
+        session.uncertain = false;
+        let (workspace, epoch) = scope("1", "1", 2).unwrap();
+        // Inject only a recoverable prior-ack marker in the isolated fixture;
+        // the normal active session never offers this state to the renderer.
+        session.recovery_unknown = Some(PriorModelRecoveryCandidate {
+            key: RunKey {
+                workspace,
+                epoch,
+                run: RunId::new(99).unwrap(),
+            },
+            user_message: RequestId::new(98).unwrap(),
+            profile_id: version.id,
+            profile_revision: version.revision,
+            cancel_requested: false,
+            revision: 2,
+        });
+        assert!(ModelHost::disconnect_target(actor, &session, expected, version).is_err());
+        assert!(session.worker.is_some());
+        session.recovery_unknown = None;
+        assert!(
+            ModelHost::disconnect_after_approval(
+                actor,
+                &mut session,
+                expected,
+                version,
+                "foreign-model",
+            )
+            .is_err()
+        );
+        assert!(session.worker.is_some());
+        // Direct test of the exact post-approval continuation, not of OS UI.
+        let receipt = ModelHost::disconnect_after_approval(
+            actor,
+            &mut session,
+            expected,
+            version,
+            "fixture-model",
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "disconnected");
+        assert_eq!(receipt["catalogRevision"], expected);
+        assert!(session.worker.is_none());
+        assert!(matches!(old_handle.profiles(), Err(WorkerError::Closed)));
+        assert!(!session.uncertain);
+        assert!(ModelHost::disconnect_target(actor, &session, expected, version).is_err());
+        let catalog_after = actor.provider_snapshot().unwrap();
+        assert_eq!(catalog_before.revision, catalog_after.revision);
+        assert_eq!(catalog_after.profiles[0].version.id, version.id);
+        assert_eq!(catalog_after.profiles[0].version.revision, version.revision);
+        assert_eq!(catalog_after.profiles[0].state, ProfileState::Enabled);
+        drop(owned);
+        drop(session);
+        let disconnected = host.model.profiles().unwrap();
+        assert_eq!(disconnected["activeProfileId"], Value::Null);
+        assert_eq!(disconnected["activeProfileRevision"], Value::Null);
+        assert_eq!(disconnected["profiles"][0]["credentialStatus"], "missing");
+        assert!(!disconnected.to_string().contains("fixture-not-a-real-key"));
+        host.model.shutdown().unwrap();
+    }
+
+    #[test]
+    fn disconnect_refuses_changed_metadata_after_exact_target_precheck() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let (expected, version) = activate_disconnect_fixture(&host);
+        let mut session = host.model.lock().unwrap();
+        let owned = host.model.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        let model = ModelHost::disconnect_target(actor, &session, expected, version).unwrap();
+        // Test-only actor mutation simulates a stale metadata generation
+        // between target snapshot and approved continuation.
+        let metadata = ApprovedProviderMetadata::confirmed_by_host(
+            "https://example.com/v1/chat/completions",
+            "other-fixture-model",
+            ProfileMode::Anonymous,
+        )
+        .unwrap();
+        let changed = actor.create_provider_profile(expected, metadata).unwrap();
+        assert_eq!(changed.catalog_revision, expected + 1);
+        assert!(
+            ModelHost::disconnect_after_approval(actor, &mut session, expected, version, &model,)
+                .is_err()
+        );
+        assert!(session.worker.is_some());
+        assert!(!session.uncertain);
+        drop(owned);
+        drop(session);
+        host.model.shutdown().unwrap();
+    }
+
+    #[test]
+    fn provider_readback_reports_sticky_session_uncertainty_without_inventing_state() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let host = NativeHost::open(&app).unwrap();
+        assert_eq!(host.model.profiles().unwrap()["sessionUncertain"], false);
+        {
+            let mut session = host.model.lock().unwrap();
+            // Simulate the conservative native post-error marker; no model
+            // request or provider credentials are involved in this branch.
+            session.uncertain = true;
+        }
+        for _ in 0..2 {
+            let readback = host.model.profiles().unwrap();
+            assert_eq!(readback["sessionUncertain"], true);
+            assert_eq!(readback["runtimeEnabled"], false);
+            assert_eq!(readback["catalogRevision"], Value::Null);
+            assert_eq!(readback["profiles"], json!([]));
+        }
+        host.model.shutdown().unwrap();
+        let profile = HostProfile::open(&app).unwrap();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            assert!(
+                !profile
+                    .root()
+                    .join(format!("provider-profiles-v1.sqlite3{suffix}"))
+                    .exists()
+            );
+        }
+        drop(profile);
+        let reopened = NativeHost::open(&app).unwrap();
+        assert_eq!(
+            reopened.model.profiles().unwrap()["sessionUncertain"],
+            false
+        );
+        let (expected, version) = activate_disconnect_fixture(&reopened);
+        let known = reopened.model.profiles().unwrap();
+        assert_eq!(known["sessionUncertain"], false);
+        assert_eq!(known["profiles"][0]["credentialStatus"], "ready");
+        {
+            let mut session = reopened.model.lock().unwrap();
+            session.uncertain = true;
+            let owned = reopened.model.actor().unwrap();
+            let actor = owned.as_ref().unwrap();
+            assert!(ModelHost::disconnect_target(actor, &session, expected, version).is_err());
+        }
+        let mut expected_readback = known;
+        expected_readback["sessionUncertain"] = true.into();
+        for _ in 0..2 {
+            let readback = reopened.model.profiles().unwrap();
+            assert_eq!(readback, expected_readback);
+            assert!(!readback.to_string().contains("fixture-not-a-real-key"));
+        }
+        reopened.model.shutdown().unwrap();
+    }
+
+    #[test]
+    fn disconnect_refuses_unresolved_durable_run() {
+        use pixh_store::ModelSelection;
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let (expected, version) = activate_disconnect_fixture(&host);
+        host.append_user_message("1", "1", 2, "fixture user")
+            .unwrap();
+        let transcript = host.read_transcript("1", "1", 3, 0, 10).unwrap();
+        let user = request_id(&transcript.entries[0].id).unwrap();
+        let owned = host.model.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        let (workspace, epoch) = scope("1", "1", 3).unwrap();
+        let scope = TranscriptScope { workspace, epoch };
+        let context = actor.read_model_context(scope, user, 3).unwrap();
+        let admitted = actor
+            .admit_model_run(
+                3,
+                scope,
+                user,
+                ModelSelection {
+                    profile_id: version.id,
+                    profile_revision: version.revision,
+                    model: "fixture-model".into(),
+                    context_sha256: context.sha256,
+                },
+            )
+            .unwrap();
+        assert!(admitted.intent.is_some());
+        let session = host.model.lock().unwrap();
+        assert!(ModelHost::disconnect_target(actor, &session, expected, version).is_err());
+        assert!(session.worker.is_some());
+        drop(session);
+        drop(owned);
+        host.model.shutdown().unwrap();
+    }
+
+    #[test]
+    fn provider_state_change_requires_consent_and_stops_exact_idle_worker() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let owner = &host.model;
+        let version = ProviderVersion { id: 1, revision: 1 };
+        assert!(
+            owner
+                .change_profile_state(0, version, ProfileState::Enabled, |_| panic!(
+                    "disabled runtime must not prompt"
+                ))
+                .is_err()
+        );
+        let owned = owner.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        actor
+            .enable_model_runtime(actor.snapshot().unwrap().revision)
+            .unwrap();
+        let draft = || {
+            ApprovedProviderMetadata::confirmed_by_host(
+                "https://example.invalid/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::BearerRequired,
+            )
+            .unwrap()
+        };
+        let created = actor.create_provider_profile(0, draft()).unwrap();
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let other = actor.create_provider_profile(2, draft()).unwrap();
+        {
+            let mut session = owner.lock().unwrap();
+            ModelHost::activate(
+                actor,
+                &mut session,
+                3,
+                enabled.version,
+                ActivationCredential::from_native_input(Some("synthetic-memory-only".into())),
+                owner.purge.clone(),
+            )
+            .unwrap();
+        }
+        drop(owned);
+        let before = owner.profiles().unwrap();
+        assert_eq!(before["catalogRevision"], 4);
+        assert_eq!(before["profiles"][0]["credentialStatus"], "ready");
+        assert_eq!(
+            owner
+                .change_profile_state(4, other.version, ProfileState::Enabled, |_| Ok(false))
+                .unwrap(),
+            json!({"status":"denied"})
+        );
+        assert_eq!(owner.profiles().unwrap(), before);
+        assert!(
+            owner
+                .change_profile_state(3, other.version, ProfileState::Enabled, |_| panic!(
+                    "stale revision must not prompt"
+                ))
+                .is_err()
+        );
+        let receipt = owner
+            .change_profile_state(4, other.version, ProfileState::Enabled, |_| Ok(true))
+            .unwrap(); // synthetic native owner decision, no OS dialog.
+        assert_eq!(
+            receipt,
+            json!({"status":"state-changed", "catalogRevision":5,
+            "profileId":other.version.id.to_string(),"profileRevision":2,"state":"enabled"})
+        );
+        let after = owner.profiles().unwrap();
+        assert_eq!(after["catalogRevision"], 5);
+        assert!(after["activeProfileId"].is_null());
+        assert!(after["activeProfileRevision"].is_null());
+        assert_eq!(after["profiles"][0]["credentialStatus"], "missing");
+        assert!(!after.to_string().contains("synthetic"));
+        assert!(owner.lock().unwrap().worker.is_none());
+        let other_enabled = ProviderVersion {
+            id: other.version.id,
+            revision: 2,
+        };
+        assert!(
+            owner
+                .change_profile_state(5, other_enabled, ProfileState::Enabled, |_| panic!(
+                    "same state must not prompt"
+                ))
+                .is_err()
+        );
+        let disabled = owner
+            .change_profile_state(5, other_enabled, ProfileState::Disabled, |_| Ok(true))
+            .unwrap();
+        assert_eq!(disabled["profileRevision"], 3);
+        let removed = owner
+            .change_profile_state(
+                6,
+                ProviderVersion {
+                    id: other.version.id,
+                    revision: 3,
+                },
+                ProfileState::Removed,
+                |_| Ok(true),
+            )
+            .unwrap();
+        assert_eq!(removed["profileRevision"], 4);
+        assert!(
+            owner
+                .change_profile_state(
+                    7,
+                    ProviderVersion {
+                        id: other.version.id,
+                        revision: 4
+                    },
+                    ProfileState::Enabled,
+                    |_| panic!("removed state is terminal")
+                )
+                .is_err()
+        );
+        // Simulate an uncertain acknowledgement of the exact expected positive
+        // state. A read of an older state never clears or retries the mutation.
+        let mut expected = owner
+            .with_catalog(|actor| actor.provider_snapshot().map_err(|_| UNKNOWN))
+            .unwrap();
+        let actual = expected.clone();
+        expected.revision += 1;
+        expected.profiles[0].version.revision += 1;
+        expected.profiles[0].state = ProfileState::Disabled;
+        {
+            let mut session = owner.lock().unwrap();
+            session.uncertain = true;
+            session.profile_change_unknown = Some(expected.clone());
+        }
+        let _ = owner.profiles().unwrap();
+        assert!(owner.lock().unwrap().uncertain);
+        assert!(
+            owner
+                .change_profile_state(
+                    7,
+                    actual.profiles[0].version,
+                    ProfileState::Disabled,
+                    |_| panic!("unknown acknowledgement cannot be retried")
+                )
+                .is_err()
+        );
+        owner
+            .with_catalog(|actor| {
+                actor
+                    .set_provider_profile_state(
+                        7,
+                        actual.profiles[0].version,
+                        ProfileState::Disabled,
+                    )
+                    .map_err(|_| UNKNOWN)
+            })
+            .unwrap();
+        assert_eq!(owner.profiles().unwrap()["catalogRevision"], 8);
+        assert!(!owner.lock().unwrap().uncertain);
+        assert!(owner.lock().unwrap().profile_change_unknown.is_none());
+        owner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn provider_state_change_refuses_unresolved_model_without_prompt() {
+        use pixh_store::ModelSelection;
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let owner = &host.model;
+        let owned = owner.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        actor
+            .enable_model_runtime(actor.snapshot().unwrap().revision)
+            .unwrap();
+        let created = actor
+            .create_provider_profile(
+                0,
+                ApprovedProviderMetadata::confirmed_by_host(
+                    "https://example.invalid/v1/chat/completions",
+                    "fixture-model",
+                    ProfileMode::Anonymous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let (workspace, epoch) = scope("1", "1", actor.snapshot().unwrap().revision).unwrap();
+        let scope = TranscriptScope { workspace, epoch };
+        let user = actor
+            .append_user_message_body_local(
+                actor.snapshot().unwrap().revision,
+                scope,
+                "synthetic user",
+            )
+            .unwrap();
+        let context = actor
+            .read_model_context(scope, user.request_id, user.revision)
+            .unwrap();
+        actor
+            .admit_model_run(
+                user.revision,
+                scope,
+                user.request_id,
+                ModelSelection {
+                    profile_id: enabled.version.id,
+                    profile_revision: enabled.version.revision,
+                    model: "fixture-model".into(),
+                    context_sha256: context.sha256,
+                },
+            )
+            .unwrap(); // durable synthetic admission only, no provider request.
+        drop(owned);
+        assert!(
+            owner
+                .change_profile_state(2, enabled.version, ProfileState::Disabled, |_| panic!(
+                    "unresolved model must not prompt"
+                ))
+                .is_err()
+        );
+        owner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn profile_state_refuses_drift_after_consent_and_never_clears_other_unknowns() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let owner = &host.model;
+        let owned = owner.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        actor
+            .enable_model_runtime(actor.snapshot().unwrap().revision)
+            .unwrap();
+        let draft = || {
+            ApprovedProviderMetadata::confirmed_by_host(
+                "https://example.invalid/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap()
+        };
+        let first = actor.create_provider_profile(0, draft()).unwrap();
+        let second = actor.create_provider_profile(1, draft()).unwrap();
+        drop(owned);
+        // Trusted synthetic catalog mutation while the approval callback is
+        // outstanding. The stale approval must never alter the first row.
+        assert!(
+            owner
+                .change_profile_state(2, first.version, ProfileState::Enabled, |_| {
+                    owner.with_catalog(|actor| {
+                        actor
+                            .set_provider_profile_state(2, second.version, ProfileState::Enabled)
+                            .map_err(|_| UNKNOWN)
+                    })?;
+                    Ok(true)
+                })
+                .is_err()
+        );
+        let actual = owner
+            .with_catalog(|actor| actor.provider_snapshot().map_err(|_| UNKNOWN))
+            .unwrap();
+        assert_eq!(actual.revision, 3);
+        assert_eq!(actual.profiles[0].version, first.version);
+        assert_eq!(actual.profiles[0].state, ProfileState::Disabled);
+        assert_eq!(actual.profiles[1].state, ProfileState::Enabled);
+        let (workspace, epoch) = scope("1", "1", 2).unwrap();
+        {
+            let mut session = owner.lock().unwrap();
+            session.uncertain = true;
+            session.profile_change_unknown = Some(actual.clone());
+            session.recovery_unknown = Some(PriorModelRecoveryCandidate {
+                key: RunKey {
+                    workspace,
+                    epoch,
+                    run: RunId::new(99).unwrap(),
+                },
+                user_message: RequestId::new(98).unwrap(),
+                profile_id: first.version.id,
+                profile_revision: first.version.revision,
+                cancel_requested: false,
+                revision: 2,
+            });
+        }
+        // Even exact profile readback must not clear an unrelated recovery
+        // uncertainty or permit a new mutation while it remains.
+        assert_eq!(owner.profiles().unwrap()["sessionUncertain"], true);
+        assert!(owner.lock().unwrap().profile_change_unknown.is_some());
+        assert!(
+            owner
+                .change_profile_state(3, first.version, ProfileState::Enabled, |_| {
+                    panic!("unresolved recovery must not prompt")
+                })
+                .is_err()
+        );
+        {
+            let mut session = owner.lock().unwrap();
+            session.profile_change_unknown = None;
+            session.recovery_unknown = None;
+        }
+        assert_eq!(owner.profiles().unwrap()["sessionUncertain"], true);
+        owner.shutdown().unwrap();
+    }
+
     #[test]
     fn strict_payload_requires_every_key_and_rejects_renderer_approval() {
         let keys = [
@@ -1567,6 +2570,26 @@ mod tests {
         excess["approved"] = true.into();
         assert!(parse_value::<CreatePayload>(&excess, &keys).is_err());
         assert!(parse_value::<Empty>(&json!({"approved":true}), &[]).is_err());
+        let disconnect_keys = ["expectedCatalogRevision", "profileId", "profileRevision"];
+        let disconnect = json!({"expectedCatalogRevision":3, "profileId":"1", "profileRevision":3});
+        assert!(parse_value::<DisconnectPayload>(&disconnect, &disconnect_keys).is_ok());
+        let mut spoof = disconnect;
+        spoof["approved"] = true.into();
+        assert!(parse_value::<DisconnectPayload>(&spoof, &disconnect_keys).is_err());
+        let state_keys = [
+            "expectedCatalogRevision",
+            "profileId",
+            "profileRevision",
+            "state",
+        ];
+        let state = json!({"expectedCatalogRevision":3,"profileId":"1","profileRevision":3,"state":"removed"});
+        assert!(parse_value::<StatePayload>(&state, &state_keys).is_ok());
+        let mut spoof = state.clone();
+        spoof["approved"] = true.into();
+        assert!(parse_value::<StatePayload>(&spoof, &state_keys).is_err());
+        let mut invalid = state;
+        invalid["state"] = "activated".into();
+        assert!(parse_value::<StatePayload>(&invalid, &state_keys).is_err());
         let recovery_keys = [
             "workspaceId",
             "workspaceEpoch",

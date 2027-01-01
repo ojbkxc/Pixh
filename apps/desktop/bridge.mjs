@@ -1,3 +1,4 @@
+import {manualLifecycleProjection,manualLifecycleStatus,manualTaskMutable,manualTransitionPayload,manualTransitionReceiptMatches} from "./team-manual-lifecycle.mjs";
 /**
  * @typedef {"queued"|"dispatch-uncertain"|"running"|"stopping"|"closed"} Phase
  * @typedef {"none"|"unreviewed"|"accepted"|"rejected"} ResultState
@@ -12,13 +13,13 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
 }
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
 export function workspaceTitle(value){
@@ -93,10 +94,12 @@ export function teamDescription(value){
 function teamScopeMatch(value,scope,rev=scope.expectedRevision){
   return record(value)&&value.workspaceId===scope.workspaceId&&value.workspaceEpoch===scope.workspaceEpoch&&value.revision===rev;
 }
-export function validateTeamCapabilities(value,scope){
-  if(!scope||!teamScopeMatch(value,scope)||value.schema!==1||!record(value.capabilities)||value.capabilities.teamCatalog!==true||value.capabilities.teamExecution!==false||value.capabilities.teamReview!==false)teamError();
+export function validateTeamCapabilities(value,scope,manualEnabled=false){
+  if(!scope||!teamScopeMatch(value,scope)||value.schema!==1||!record(value.capabilities)||value.capabilities.teamCatalog!==true||value.capabilities.teamExecution!==false||value.capabilities.teamReview!==false||
+    ("teamManualLifecycle" in value.capabilities&&typeof value.capabilities.teamManualLifecycle!=="boolean")||
+    (value.capabilities.teamManualLifecycle===true)!==manualEnabled)teamError();
 }
-export function validateTeamCatalog(value,scope,rev=scope.expectedRevision){
+export function validateTeamCatalog(value,scope,rev=scope.expectedRevision,manualEnabled=false){
   if(!teamScopeMatch(value,scope,rev)||!validRevision(rev)||!Array.isArray(value.members)||value.members.length>128||!Array.isArray(value.tasks)||value.tasks.length>1024)teamError();
   const version=x=>validRevision(x)&&x>0&&x<=rev;
   const ids=new Set(),members=new Map(),tasks=new Map();
@@ -112,12 +115,12 @@ export function validateTeamCatalog(value,scope,rev=scope.expectedRevision){
     teamDescription(t.description);
     if(t.assignee!==null&&(!members.has(t.assignee)||members.get(t.assignee).kind!==(t.kind==="human-manual"?"human":"agent-seat")))teamError();
     const dependencies=dependencyIds(t.dependencies),blockedBy=dependencyIds(t.blockedBy);
-    tasks.set(t.id,{id:t.id,kind:t.kind,title:t.title,description:t.description,assignee:t.assignee,assignmentRevision:t.assignmentRevision,dependencies,dependencyRevision:t.dependencyRevision,modifiedRevision:t.modifiedRevision,manualCompletedRevision:t.manualCompletedRevision,status:t.status,blockedBy});
+    tasks.set(t.id,{id:t.id,kind:t.kind,title:t.title,description:t.description,assignee:t.assignee,assignmentRevision:t.assignmentRevision,dependencies,dependencyRevision:t.dependencyRevision,modifiedRevision:t.modifiedRevision,manualCompletedRevision:t.manualCompletedRevision,status:t.status,blockedBy,...manualLifecycleProjection(t,manualEnabled,rev)});
   }
   for(const t of tasks.values()){
     if(t.dependencies.some(id=>id===t.id||!tasks.has(id)))teamError();
     const blocked=t.dependencies.filter(id=>tasks.get(id).manualCompletedRevision===null);
-    const status=t.manualCompletedRevision!==null?"manual-completed":blocked.length?"dependency-blocked":t.assignee===null?"unassigned":t.kind==="human-manual"?"ready-manual":"execution-prerequisites-met";
+    const status=manualLifecycleStatus(t,blocked);
     if(t.status!==status||JSON.stringify(t.blockedBy)!==JSON.stringify(blocked)||(t.manualCompletedRevision!==null&&(t.assignee===null||blocked.length)))teamError();
   }
   // Bounded iterative graph validation, no recursive renderer stack growth.
@@ -141,14 +144,15 @@ export function teamCatalogIndex(catalog){
   }
   return {members:firstById(catalog.members),tasks:firstById(catalog.tasks)};
 }
-export function teamEditPayload(edit,catalog){
+export function teamEditPayload(edit,catalog,manualEnabled=false){
   const {type}=edit,{members,tasks}=teamCatalogIndex(catalog);
   const member=members.get(edit.memberId),task=tasks.get(edit.taskId),taskId=task?.id;
   const deps=()=>{if(!Array.isArray(edit.dependencies)||edit.dependencies.length>64||new Set(edit.dependencies).size!==edit.dependencies.length||edit.dependencies.some(d=>d===taskId||!tasks.has(d)))teamError();return [...edit.dependencies].sort((a,b)=>BigInt(a)<BigInt(b)?-1:BigInt(a)>BigInt(b)?1:0)};
   if(type==="create-member"&&["human","agent-seat"].includes(edit.kind))return {type,kind:edit.kind,name:teamLabel(edit.name,80),roleLabel:teamLabel(edit.roleLabel,80)};
   if(type==="edit-member"&&member)return {type,memberId:member.id,expectedConfigRevision:member.configRevision,name:teamLabel(edit.name,80),roleLabel:teamLabel(edit.roleLabel,80)};
   if(type==="create-task"&&["human-manual","planned-execution"].includes(edit.kind))return {type,kind:edit.kind,title:teamLabel(edit.title,160),description:teamDescription(edit.description),dependencies:deps()};
-  if(!task||task.manualCompletedRevision!==null)teamError();
+  if(["start-human-task","cancel-human-task"].includes(type))return manualTransitionPayload(edit,task,manualEnabled);
+  if(!task||!manualTaskMutable(task))teamError();
   if(type==="edit-task")return {type,taskId:task.id,expectedTaskRevision:task.modifiedRevision,title:teamLabel(edit.title,160),description:teamDescription(edit.description)};
   if(type==="assign"&&(edit.memberId===null||member?.kind===(task.kind==="human-manual"?"human":"agent-seat")))return {type,taskId:task.id,expectedAssignmentRevision:task.assignmentRevision,memberId:edit.memberId};
   if(type==="set-dependencies"){
@@ -158,9 +162,9 @@ export function teamEditPayload(edit,catalog){
   }
   teamError();
 }
-export function validateTeamReceipt(receipt,scope,previous,edit){
+export function validateTeamReceipt(receipt,scope,previous,edit,manualEnabled=false){
   if(!record(receipt)||!validId(receipt.requestId)||!["committed","no-change"].includes(receipt.disposition))teamError();
-  const rev=scope.expectedRevision+(receipt.disposition==="committed"?1:0),next=validateTeamCatalog(receipt.snapshot,scope,rev);
+  const rev=scope.expectedRevision+(receipt.disposition==="committed"?1:0),next=validateTeamCatalog(receipt.snapshot,scope,rev,manualEnabled);
   if(receipt.disposition==="no-change"&&JSON.stringify(previous)!==JSON.stringify(next))teamError();
   const member=next.members.find(m=>m.id===edit.memberId),task=next.tasks.find(t=>t.id===edit.taskId);
   const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -170,7 +174,9 @@ export function validateTeamReceipt(receipt,scope,previous,edit){
     "create-task":()=>receipt.disposition==="committed"&&next.tasks.length===previous.tasks.length+1&&next.tasks.some(t=>t.id===String(rev)&&t.kind===edit.kind&&t.title===edit.title&&t.description===edit.description&&equal(t.dependencies,edit.dependencies)),
     "edit-task":()=>task?.title===edit.title&&task.description===edit.description,
     "assign":()=>task?.assignee===edit.memberId,
-    "set-dependencies":()=>!!task&&equal(task.dependencies,edit.dependencies)
+    "set-dependencies":()=>!!task&&equal(task.dependencies,edit.dependencies),
+    "start-human-task":()=>manualTransitionReceiptMatches(previous,next,edit,receipt.disposition,manualEnabled),
+    "cancel-human-task":()=>manualTransitionReceiptMatches(previous,next,edit,receipt.disposition,manualEnabled)
   }[edit.type];
   if(!matched?.())teamError();
   return {requestId:receipt.requestId,disposition:receipt.disposition,snapshot:next};
@@ -178,10 +184,31 @@ export function validateTeamReceipt(receipt,scope,previous,edit){
 const modelError=()=>{throw Error("invalid native model response")};
 const exact=(value,keys)=>record(value)&&Object.keys(value).length===keys.length&&keys.every(k=>Object.hasOwn(value,k));
 const positiveRevision=x=>validRevision(x)&&x>0;
+export function validateTeamSetup(value,s){
+  if(s?.capabilities?.teamSetup!==true||
+    !exact(value,["revision","bodyStorage","teamStorage","teamEnabled","runtimeEnabled"])||
+    value.revision!==s.revision||
+    !["bodyStorage","teamStorage","teamEnabled","runtimeEnabled"].every(k=>typeof value[k]==="boolean")||
+    (value.teamStorage&&!value.bodyStorage)||(value.teamEnabled&&!value.teamStorage)||
+    (value.runtimeEnabled&&!value.bodyStorage)||value.runtimeEnabled!==s.capabilities.runtime||
+    value.teamEnabled!==(s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle===true))teamError();
+  return {...value};
+}
+function teamEnableReceipt(value,known){
+  if(!exact(value,["status","revision","bodyStorage","teamStorage","teamEnabled"])||
+    !["denied","enabled"].includes(value.status)||value.revision!==known.revision||
+    !["bodyStorage","teamStorage","teamEnabled"].every(k=>typeof value[k]==="boolean")||
+    (value.status==="enabled"&&(!value.bodyStorage||!value.teamStorage||!value.teamEnabled))||
+    (value.status==="denied"&&(value.bodyStorage!==known.bodyStorage||value.teamStorage!==known.teamStorage||value.teamEnabled!==false)))teamError();
+  return {...value};
+}
 const modelName=x=>typeof x==="string"&&/^[A-Za-z0-9._:/-]{1,128}$/.test(x);
 const profileMode=x=>["anonymous","bearer-required"].includes(x);
-export function validateProviderProfiles(value){
-  if(!exact(value,["runtimeEnabled","transcriptBody","catalogRevision","profiles","activeProfileId","activeProfileRevision"])||
+export function validateProviderProfiles(value,requireSessionUncertain){
+  const hasSession=record(value)&&Object.hasOwn(value,"sessionUncertain");
+  if((requireSessionUncertain!==undefined&&hasSession!==requireSessionUncertain)||
+    (hasSession&&typeof value.sessionUncertain!=="boolean")||
+    !exact(value,["runtimeEnabled","transcriptBody","catalogRevision","profiles","activeProfileId","activeProfileRevision",...(hasSession?["sessionUncertain"]:[])])||
     typeof value.runtimeEnabled!=="boolean"||typeof value.transcriptBody!=="boolean"||!Array.isArray(value.profiles)||value.profiles.length>1024)modelError();
   if(!value.runtimeEnabled){
     if(value.catalogRevision!==null||value.profiles.length||value.activeProfileId!==null||value.activeProfileRevision!==null)modelError();
@@ -201,10 +228,10 @@ export function validateProviderProfiles(value){
     if(p.credentialStatus!==expected)modelError();
   }
   return {runtimeEnabled:value.runtimeEnabled,transcriptBody:value.transcriptBody,catalogRevision:value.catalogRevision,profiles,
-    activeProfileId:value.activeProfileId,activeProfileRevision:value.activeProfileRevision};
+    activeProfileId:value.activeProfileId,activeProfileRevision:value.activeProfileRevision,...(hasSession?{sessionUncertain:value.sessionUncertain}:{})};
 }
 export function activeModelProfile(value){
-  return value?.runtimeEnabled===true?value.profiles.find(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"&&
+  return value?.runtimeEnabled===true&&value.sessionUncertain!==true?value.profiles.find(p=>p.id===value.activeProfileId&&p.revision===value.activeProfileRevision&&p.state==="enabled"&&
     (p.mode==="anonymous"?p.credentialStatus==="anonymous":p.credentialStatus==="ready"))??null:null;
 }
 function credentialInput(mode,value){
@@ -307,16 +334,28 @@ export function createBridge(host){
   }
   return {
     snapshot,
+    async teamCatalogSetup(s){
+      s=validateSnapshot(s);if(s.capabilities.teamSetup!==true)teamError();
+      return validateTeamSetup(await invoke("get_team_catalog_setup",{}),s);
+    },
+    async enableTeamCatalog(s,known){
+      s=validateSnapshot(s);known=validateTeamSetup(known,s);
+      if(known.teamEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
+      return teamEnableReceipt(await invoke("enable_team_catalog",{expectedRevision:s.revision}),known);
+    },
     async readTeamCatalog(s){
       s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope)teamError();
-      validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope);
-      return validateTeamCatalog(await invoke("read_team_catalog",scope),scope);
+      const manual=s.capabilities.teamManualLifecycle===true;
+      validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope,manual);
+      return validateTeamCatalog(await invoke("read_team_catalog",scope),scope,scope.expectedRevision,manual);
     },
     async editTeamCatalog(s,view,edit){
-      s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope)teamError();
-      const known=validateTeamCatalog(view,scope),payload=teamEditPayload(edit,known);
-      validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope);
-      return validateTeamReceipt(await invoke("edit_team_catalog",{scope,edit:payload}),scope,known,payload);
+      s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope||
+        (s.capabilities.teamSetup===true&&s.runs.some(r=>r.phase!=="closed")))teamError();
+      const manual=s.capabilities.teamManualLifecycle===true;
+      const known=validateTeamCatalog(view,scope,scope.expectedRevision,manual),payload=teamEditPayload(edit,known,manual);
+      validateTeamCapabilities(await invoke("get_team_catalog_capabilities",{}),scope,manual);
+      return validateTeamReceipt(await invoke("edit_team_catalog",{scope,edit:payload}),scope,known,payload,manual);
     },
     async readTranscript(s,after=0,limit=100,prior=[],body=false){
       s=validateSnapshot(s);const scope=transcriptScope(s);
@@ -330,7 +369,12 @@ export function createBridge(host){
       const receipt=await invoke("append_user_message",{workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision,text:transcriptText(text,body)});
       return validateTranscriptReceipt(receipt,s);
     },
-    async providerProfiles(s){s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();return validateProviderProfiles(await invoke("get_provider_profiles",{}))},
+    async providerProfiles(s){
+      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
+      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true);
+      if(actual.runtimeEnabled!==s.capabilities.runtime)modelError();
+      return actual;
+    },
     async getPurgeSettings(){
       const value=await invoke("get_purge_settings",{});
       if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
@@ -347,17 +391,40 @@ export function createBridge(host){
     },
     async createProviderProfile(known,endpoint,model,mode,credential){
       known=validateProviderProfiles(known);
-      if(!known.runtimeEnabled||!modelName(model)||!profileMode(mode))modelError();
+      if(!known.runtimeEnabled||known.sessionUncertain===true||!modelName(model)||!profileMode(mode))modelError();
       return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint:providerEndpoint(endpoint),model,mode,credential:credentialInput(mode,credential)}),known);
     },
     async activateProviderProfile(known,profileId,profileRevision,credential){
       known=validateProviderProfiles(known);
       const profile=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision&&p.state==="enabled");
-      if(!known.runtimeEnabled||!profile)modelError();
+      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile)modelError();
       return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential:credentialInput(profile.mode,credential)}),known,profile);
     },
+    async setProviderProfileState(s,known,profileId,profileRevision,state){
+      s=validateSnapshot(s);known=validateProviderProfiles(known,true);
+      const p=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision);
+      if(s.capabilities.modelProfileLifecycle!==true||!s.capabilities.runtime||!known.runtimeEnabled||known.sessionUncertain||
+        s.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))||
+        !p||p.state==="removed"||p.state===state||!["enabled","disabled","removed"].includes(state)||
+        !validRevision(known.catalogRevision+1)||!positiveRevision(p.revision+1))modelError();
+      const value=await invoke("set_provider_profile_state",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,state});
+      if(exact(value,["status"])&&value.status==="denied")return {status:"denied"};
+      if(!exact(value,["status","catalogRevision","profileId","profileRevision","state"])||value.status!=="state-changed"||
+        value.catalogRevision!==known.catalogRevision+1||value.profileId!==profileId||value.profileRevision!==profileRevision+1||value.state!==state)modelError();
+      return {...value};
+    },
+    async disconnectProvider(s,known){
+      s=validateSnapshot(s);known=validateProviderProfiles(known,s.capabilities.modelDisconnect===true);
+      const profile=activeModelProfile(known);
+      if(s.capabilities.modelSetup!==true||s.capabilities.runtime!==true||s.capabilities.modelDisconnect!==true||!profile)modelError();
+      const value=await invoke("forget_provider_credential",{expectedCatalogRevision:known.catalogRevision,profileId:profile.id,profileRevision:profile.revision});
+      if(exact(value,["status"])&&value.status==="denied")return {status:"denied"};
+      if(!exact(value,["status","catalogRevision","profileId","profileRevision"])||value.status!=="disconnected"||
+        value.catalogRevision!==known.catalogRevision||value.profileId!==profile.id||value.profileRevision!==profile.revision)modelError();
+      return {...value};
+    },
     async sendModelMessage(s,userMessageId,known){
-      s=validateSnapshot(s);const scope=modelScope(s),profile=activeModelProfile(validateProviderProfiles(known));
+      s=validateSnapshot(s);const scope=modelScope(s),profile=activeModelProfile(validateProviderProfiles(known,s.capabilities.modelDisconnect===true));
       if(!validId(userMessageId)||!profile)modelError();
       return admissionReceipt(await invoke("send_model_message",{...scope,userMessageId,profileId:profile.id,profileRevision:profile.revision}),s,userMessageId);
     },
@@ -387,6 +454,17 @@ export function createBridge(host){
       if(!workspaceManagementAllowed(s))throw Error("workspace creation unavailable");
       const title=workspaceTitle(value),known=new Set(s.workspaces.map(w=>w.id));
       return mutate(s,"create_workspace",{title},next=>next.workspaces.some(w=>!known.has(w.id)&&w.title===title));
+    },
+    // Sidebar create+open needs a unique actual new scope, not a title guess.
+    async createWorkspaceForChat(s,value){
+      s=validateSnapshot(s);
+      if(!workspaceManagementAllowed(s)||s.capabilities.modelSetup!==true||s.capabilities.transcript!==true||s.runs.some(r=>r.phase!=="closed")||s.workspaces.length>=1000||s.revision>=Number.MAX_SAFE_INTEGER)throw Error("workspace chat unavailable");
+      const title=workspaceTitle(value),known=new Map(s.workspaces.map(w=>[w.id,w]));
+      await invoke("create_workspace",{title,expectedRevision:s.revision});
+      const next=await snapshot(),added=next.workspaces.filter(w=>!known.has(w.id));
+      if(next.revision!==s.revision+1||next.workspaces.length!==s.workspaces.length+1||added.length!==1||added[0].title!==title||
+        next.capabilities.modelSetup!==true||next.capabilities.transcript!==true||!workspaceManagementAllowed(next)||next.selectedWorkspaceId!==s.selectedWorkspaceId||next.workspaces.some(w=>known.has(w.id)&&(known.get(w.id).workspaceEpoch!==w.workspaceEpoch||known.get(w.id).title!==w.title)))throw Error("new workspace scope unconfirmed");
+      return {snapshot:next,workspace:added[0]};
     },
     async selectWorkspace(s,id){
       s=validateSnapshot(s);

@@ -1,5 +1,5 @@
 //! Original pure team-catalog projection. Stage A records membership,
-//! assignments, dependency intent and explicit human completion only.
+//! assignments, dependency intent and explicit human work tracking only.
 //! It grants no worker, transport, process, dispatch or review authority.
 //! The owning catalog actor supplies the authoritative global revision and
 //! atomically persists a proposed change before exposing its projection.
@@ -88,9 +88,12 @@ pub struct Task {
     pub dependency_revision: u64,
     pub modified_revision: u64,
     pub manual_completed_revision: Option<u64>,
+    /// Explicit local human status; not an agent process or remote execution.
+    pub manual_started_revision: Option<u64>,
+    pub manual_canceled_revision: Option<u64>,
 }
 
-/// Only these states exist in phase A. ExecutionPrerequisitesMet does not promise
+/// Local manual tracking and planned execution intent. ExecutionPrerequisitesMet does not promise
 /// scheduler capacity, configured runtime, admission, or any external effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
@@ -99,6 +102,8 @@ pub enum Status {
     ReadyManual,
     ExecutionPrerequisitesMet,
     ManualCompleted,
+    ManualInProgress,
+    ManualCanceled,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,6 +158,16 @@ pub enum Command {
         expected_dependency_revision: u64,
         dependencies: Vec<TaskId>,
     },
+    /// Explicitly begin local human work; nothing is dispatched.
+    StartHumanTask {
+        task: TaskId,
+        expected_task_revision: u64,
+    },
+    /// Terminal local cancellation is not completion and cannot unblock dependents.
+    CancelHumanTask {
+        task: TaskId,
+        expected_task_revision: u64,
+    },
     /// The trusted host authenticates explicit human completion. No renderer
     /// or command may mark an execution-kind task completed in this phase.
     CompleteHumanTask {
@@ -178,6 +193,9 @@ pub enum Error {
     DuplicateDependency,
     DependencyCycle,
     CompletedTask,
+    ManualTaskInProgress,
+    ManualTaskCanceled,
+    ManualLifecycleUnavailable,
     DependencyBlocked,
     AssignmentRequired,
     ExecutionCompletionUnavailable,
@@ -364,6 +382,10 @@ impl TeamCatalog {
             .collect::<Vec<_>>();
         let status = if task.manual_completed_revision.is_some() {
             Status::ManualCompleted
+        } else if task.manual_canceled_revision.is_some() {
+            Status::ManualCanceled
+        } else if task.manual_started_revision.is_some() {
+            Status::ManualInProgress
         } else if !blocked_by.is_empty() {
             Status::DependencyBlocked
         } else if task.assignee.is_none() {
@@ -392,6 +414,10 @@ impl TeamCatalog {
     fn require_mutable(task: &Task) -> Result<(), Error> {
         if task.manual_completed_revision.is_some() {
             Err(Error::CompletedTask)
+        } else if task.manual_canceled_revision.is_some() {
+            Err(Error::ManualTaskCanceled)
+        } else if task.manual_started_revision.is_some() {
+            Err(Error::ManualTaskInProgress)
         } else {
             Ok(())
         }
@@ -516,6 +542,8 @@ impl TeamCatalog {
                     dependency_revision: revision,
                     modified_revision: revision,
                     manual_completed_revision: None,
+                    manual_started_revision: None,
+                    manual_canceled_revision: None,
                 };
                 self.tasks.insert(id, task);
             }
@@ -584,6 +612,57 @@ impl TeamCatalog {
                 row.dependency_revision = revision;
                 row.modified_revision = revision;
             }
+            Command::StartHumanTask {
+                task,
+                expected_task_revision,
+            } => {
+                let row = self.task(task)?;
+                if row.modified_revision != expected_task_revision {
+                    return Err(Error::ResourceRevisionConflict);
+                }
+                if row.kind != TaskKind::HumanManual {
+                    return Err(Error::ManualLifecycleUnavailable);
+                }
+                if row.manual_completed_revision.is_some() {
+                    return Err(Error::CompletedTask);
+                }
+                if row.manual_canceled_revision.is_some() {
+                    return Err(Error::ManualTaskCanceled);
+                }
+                if row.manual_started_revision.is_some() {
+                    return Ok(false);
+                }
+                if row.assignee.is_none() {
+                    return Err(Error::AssignmentRequired);
+                }
+                if self.view(row).status != Status::ReadyManual {
+                    return Err(Error::DependencyBlocked);
+                }
+                let row = self.task_mut(task)?;
+                row.manual_started_revision = Some(revision);
+                row.modified_revision = revision;
+            }
+            Command::CancelHumanTask {
+                task,
+                expected_task_revision,
+            } => {
+                let row = self.task(task)?;
+                if row.modified_revision != expected_task_revision {
+                    return Err(Error::ResourceRevisionConflict);
+                }
+                if row.kind != TaskKind::HumanManual {
+                    return Err(Error::ManualLifecycleUnavailable);
+                }
+                if row.manual_completed_revision.is_some() {
+                    return Err(Error::CompletedTask);
+                }
+                if row.manual_canceled_revision.is_some() {
+                    return Ok(false);
+                }
+                let row = self.task_mut(task)?;
+                row.manual_canceled_revision = Some(revision);
+                row.modified_revision = revision;
+            }
             Command::CompleteHumanTask {
                 task,
                 expected_task_revision,
@@ -598,10 +677,18 @@ impl TeamCatalog {
                 if row.manual_completed_revision.is_some() {
                     return Ok(false);
                 }
+                if row.manual_canceled_revision.is_some() {
+                    return Err(Error::ManualTaskCanceled);
+                }
                 if row.assignee.is_none() {
                     return Err(Error::AssignmentRequired);
                 }
-                if self.view(row).status != Status::ReadyManual {
+                let view = self.view(row);
+                // Direct trusted completion remains valid for prior journal
+                // history. Explicitly started work uses the same exact proof.
+                if !matches!(view.status, Status::ReadyManual | Status::ManualInProgress)
+                    || !view.blocked_by.is_empty()
+                {
                     return Err(Error::DependencyBlocked);
                 }
                 let row = self.task_mut(task)?;
@@ -901,6 +988,154 @@ mod tests {
         assert_eq!(f.read().tasks[3].blocked_by, vec![tid(3)]);
         assert_eq!(f.read().tasks[2].task.manual_completed_revision, None);
     }
+    #[test]
+    fn manual_start_and_cancel_are_durable_state_not_execution() {
+        let mut f = Fixture::new();
+        f.commit(member(1, MemberKind::Human));
+        f.commit(member(2, MemberKind::AgentSeat));
+        f.commit(task(1, TaskKind::HumanManual, vec![]));
+        f.commit(task(2, TaskKind::HumanManual, vec![tid(1)]));
+        f.commit(task(3, TaskKind::PlannedExecution, vec![]));
+        f.denied(
+            Command::StartHumanTask {
+                task: tid(1),
+                expected_task_revision: f.read().tasks[0].task.modified_revision,
+            },
+            Error::AssignmentRequired,
+        );
+        f.assign(1, 1);
+        f.assign(2, 1);
+        f.assign(3, 2);
+        let rows = f.read().tasks;
+        f.denied(
+            Command::StartHumanTask {
+                task: tid(2),
+                expected_task_revision: rows[1].task.modified_revision,
+            },
+            Error::DependencyBlocked,
+        );
+        f.denied(
+            Command::StartHumanTask {
+                task: tid(3),
+                expected_task_revision: rows[2].task.modified_revision,
+            },
+            Error::ManualLifecycleUnavailable,
+        );
+        f.denied(
+            Command::CancelHumanTask {
+                task: tid(3),
+                expected_task_revision: rows[2].task.modified_revision,
+            },
+            Error::ManualLifecycleUnavailable,
+        );
+        let previous = rows[0].task.modified_revision;
+        f.commit(Command::StartHumanTask {
+            task: tid(1),
+            expected_task_revision: previous,
+        });
+        let started = f.read().tasks[0].task.clone();
+        assert_eq!(started.manual_started_revision, Some(f.rev));
+        assert_eq!(started.manual_completed_revision, None);
+        assert_eq!(f.read().tasks[0].status, Status::ManualInProgress);
+        assert_eq!(f.read().tasks[1].blocked_by, vec![tid(1)]);
+        f.denied(
+            Command::CancelHumanTask {
+                task: tid(1),
+                expected_task_revision: previous,
+            },
+            Error::ResourceRevisionConflict,
+        );
+        f.denied(
+            Command::Assign {
+                task: tid(1),
+                expected_assignment_revision: started.assignment_revision,
+                member: None,
+            },
+            Error::ManualTaskInProgress,
+        );
+        f.denied(
+            Command::SetDependencies {
+                task: tid(1),
+                expected_dependency_revision: started.dependency_revision,
+                dependencies: vec![],
+            },
+            Error::ManualTaskInProgress,
+        );
+        let same_rev = f.rev;
+        f.commit(Command::StartHumanTask {
+            task: tid(1),
+            expected_task_revision: started.modified_revision,
+        });
+        assert_eq!(f.rev, same_rev);
+        f.commit(Command::CancelHumanTask {
+            task: tid(1),
+            expected_task_revision: started.modified_revision,
+        });
+        let canceled = f.read().tasks[0].task.clone();
+        assert_eq!(canceled.manual_canceled_revision, Some(f.rev));
+        assert_eq!(
+            canceled.manual_started_revision,
+            started.manual_started_revision
+        );
+        assert_eq!(canceled.manual_completed_revision, None);
+        assert_eq!(f.read().tasks[0].status, Status::ManualCanceled);
+        assert_eq!(f.read().tasks[1].status, Status::DependencyBlocked);
+        f.denied(
+            Command::CompleteHumanTask {
+                task: tid(1),
+                expected_task_revision: canceled.modified_revision,
+            },
+            Error::ManualTaskCanceled,
+        );
+        f.denied(
+            Command::StartHumanTask {
+                task: tid(1),
+                expected_task_revision: canceled.modified_revision,
+            },
+            Error::ManualTaskCanceled,
+        );
+        let rev = f.rev;
+        f.commit(Command::CancelHumanTask {
+            task: tid(1),
+            expected_task_revision: canceled.modified_revision,
+        });
+        assert_eq!(f.rev, rev);
+    }
+
+    #[test]
+    fn started_human_completion_and_cancel_before_start_remain_distinct() {
+        let mut f = Fixture::new();
+        f.commit(member(1, MemberKind::Human));
+        f.commit(task(1, TaskKind::HumanManual, vec![]));
+        f.commit(task(2, TaskKind::HumanManual, vec![tid(1)]));
+        f.commit(task(3, TaskKind::HumanManual, vec![]));
+        f.assign(1, 1);
+        f.assign(2, 1);
+        let rev = f.read().tasks[0].task.modified_revision;
+        f.commit(Command::StartHumanTask {
+            task: tid(1),
+            expected_task_revision: rev,
+        });
+        let rev = f.read().tasks[0].task.modified_revision;
+        f.commit(Command::CompleteHumanTask {
+            task: tid(1),
+            expected_task_revision: rev,
+        });
+        let tasks = f.read().tasks;
+        assert_eq!(tasks[0].status, Status::ManualCompleted);
+        assert_eq!(tasks[0].task.manual_started_revision, Some(rev));
+        assert_eq!(tasks[0].task.manual_completed_revision, Some(f.rev));
+        assert_eq!(tasks[1].status, Status::ReadyManual);
+        f.commit(Command::CancelHumanTask {
+            task: tid(3),
+            expected_task_revision: tasks[2].task.modified_revision,
+        });
+        let tasks = f.read().tasks;
+        assert_eq!(tasks[2].status, Status::ManualCanceled);
+        assert_eq!(tasks[2].task.manual_started_revision, None);
+        assert_eq!(tasks[2].task.manual_canceled_revision, Some(f.rev));
+    }
+
     #[test]
     fn bounded_text_and_canonical_dependency_noop() {
         let mut f = Fixture::new();

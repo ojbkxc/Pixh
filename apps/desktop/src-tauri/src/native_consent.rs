@@ -52,6 +52,12 @@ enum ConsentKind {
     Enable,
     #[cfg(feature = "native-model-runtime")]
     Recovery,
+    #[cfg(feature = "native-model-runtime")]
+    Disconnect,
+    #[cfg(feature = "native-model-runtime")]
+    ProfileState,
+    #[cfg(feature = "native-team-product")]
+    TeamEnable,
 }
 
 pub(crate) struct ConsentText(String, ConsentKind);
@@ -65,6 +71,12 @@ impl ConsentKind {
             Self::Enable => "Pixh - Enable model runtime",
             #[cfg(feature = "native-model-runtime")]
             Self::Recovery => "Pixh - End prior local model task",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Disconnect => "Pixh - Disconnect provider",
+            #[cfg(feature = "native-model-runtime")]
+            Self::ProfileState => "Pixh - Change provider configuration",
+            #[cfg(feature = "native-team-product")]
+            Self::TeamEnable => "Pixh - Enable native team catalog",
         }
     }
     #[cfg(not(windows))]
@@ -77,6 +89,12 @@ impl ConsentKind {
             Self::Enable => "Enable for this session",
             #[cfg(feature = "native-model-runtime")]
             Self::Recovery => "End local task",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Disconnect => "Disconnect",
+            #[cfg(feature = "native-model-runtime")]
+            Self::ProfileState => "Confirm change",
+            #[cfg(feature = "native-team-product")]
+            Self::TeamEnable => "Enable local team catalog",
         }
     }
 }
@@ -252,6 +270,83 @@ impl ConsentText {
             ),
             ConsentKind::Enable,
         )
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn disconnect(
+        profile: u64,
+        revision: u64,
+        catalog_revision: u64,
+        model: &str,
+    ) -> Option<Self> {
+        if profile == 0 || revision == 0 || !valid_model(model) {
+            return None;
+        }
+        Some(Self(
+            format!(
+                "Disconnect this active provider?\n\nProfile: {profile} / revision {revision}\nProvider catalog revision: {catalog_revision}\nModel: {model}\n\nPixh will end the idle local provider session and forget its in-memory credential. Saved provider configuration and conversations remain. No request is sent or retried; reconnecting requires fresh native approval and credential input if required."
+            ),
+            ConsentKind::Disconnect,
+        ))
+    }
+    #[cfg(feature = "native-team-product")]
+    pub(crate) fn enable_team(body_storage: bool, team_storage: bool, revision: u64) -> Self {
+        let migration = if team_storage {
+            "The existing team catalog can be reopened for this session without a schema upgrade."
+        } else if body_storage {
+            "Pixh will create and verify a private backup, then upgrade the local catalog for team records."
+        } else {
+            "Pixh will create and verify a private backup, then upgrade the local catalog for long messages and team records."
+        };
+        Self(
+            format!(
+                "Enable local team catalog for this Pixh session?\n\nCatalog revision: {revision}\n{migration}\nExisting conversations remain local. This does not enable model runtime, launch an agent, execute a task, or contact an external provider. Enabling must be repeated after restart."
+            ),
+            ConsentKind::TeamEnable,
+        )
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn provider_state(
+        row: &pixh_store::ProviderSummary,
+        next: pixh_store::ProfileState,
+        catalog_revision: u64,
+        active_worker: bool,
+    ) -> Option<Self> {
+        use pixh_store::ProfileState;
+        if row.version.id == 0
+            || row.version.revision == 0
+            || !valid_model(&row.model)
+            || row.state == ProfileState::Removed
+            || row.state == next
+        {
+            return None;
+        }
+        let name = |state| match state {
+            ProfileState::Enabled => "enabled",
+            ProfileState::Disabled => "disabled",
+            ProfileState::Removed => "removed",
+        };
+        let worker = if active_worker {
+            "The current model session will be stopped and its in-memory credential forgotten. Activate a configuration explicitly again to send."
+        } else {
+            "There is no active model session."
+        };
+        let removal = if next == ProfileState::Removed {
+            "Removal is irreversible for this configuration. The saved destination is cleared; historic records and backups are not erased. Create a new configuration to replace it."
+        } else {
+            "This only changes local configuration state, not activation."
+        };
+        Some(Self(
+            format!(
+                "Change this saved provider configuration?\n\nProfile: {} / revision {}\nModel: {}\nProvider catalog revision: {}\nState: {} -> {}\n\n{removal}\n{worker}\nNo model request will be sent.",
+                row.version.id,
+                row.version.revision,
+                row.model,
+                catalog_revision,
+                name(row.state),
+                name(next)
+            ),
+            ConsentKind::ProfileState,
+        ))
     }
     #[cfg(feature = "native-model-runtime")]
     pub(crate) fn recovery(workspace: u64, epoch: u64, run: u64, user: u64, revision: u64) -> Self {
@@ -478,6 +573,90 @@ mod tests {
             content_bytes: 8,
         }
     }
+    #[cfg(feature = "native-model-runtime")]
+    #[test]
+    fn provider_state_change_is_local_and_discloses_session_retirement() {
+        use pixh_store::{ProfileMode, ProfileState, ProviderSummary, ProviderVersion};
+
+        let mut row = ProviderSummary {
+            version: ProviderVersion { id: 7, revision: 3 },
+            state: ProfileState::Enabled,
+            mode: ProfileMode::BearerRequired,
+            model: "fixture-model".into(),
+        };
+        let disable = ConsentText::provider_state(&row, ProfileState::Disabled, 11, true).unwrap();
+        assert_eq!(disable.1.title(), "Pixh - Change provider configuration");
+        #[cfg(not(windows))]
+        assert_eq!(disable.1.affirmative(), "Confirm change");
+        assert_eq!(
+            disable.0,
+            concat!(
+                "Change this saved provider configuration?\n\n",
+                "Profile: 7 / revision 3\nModel: fixture-model\n",
+                "Provider catalog revision: 11\nState: enabled -> disabled\n\n",
+                "This only changes local configuration state, not activation.\n",
+                "The current model session will be stopped and its in-memory credential forgotten. Activate a configuration explicitly again to send.\n",
+                "No model request will be sent."
+            )
+        );
+        let removal = ConsentText::provider_state(&row, ProfileState::Removed, 11, true).unwrap();
+        assert!(removal.0.contains("State: enabled -> removed"));
+        assert!(removal.0.contains("Removal is irreversible"));
+        assert!(removal.0.contains("saved destination is cleared"));
+        assert!(
+            removal
+                .0
+                .contains("historic records and backups are not erased")
+        );
+        assert!(removal.0.contains("in-memory credential forgotten"));
+        assert!(removal.0.contains("No model request will be sent."));
+        assert!(ConsentText::provider_state(&row, ProfileState::Enabled, 11, true).is_none());
+
+        row.state = ProfileState::Disabled;
+        let enable = ConsentText::provider_state(&row, ProfileState::Enabled, 12, false).unwrap();
+        assert!(enable.0.contains("State: disabled -> enabled"));
+        assert!(enable.0.contains("not activation"));
+        assert!(enable.0.contains("There is no active model session."));
+        assert!(enable.0.contains("No model request will be sent."));
+        // The public summary has no endpoint or credential value. Only the
+        // actual state/scope/model and consequences belong in this prompt.
+        for body in [&disable.0, &removal.0, &enable.0] {
+            assert!(!body.contains("Destination:"));
+            assert!(!body.contains("https://"));
+            assert!(!body.contains("Authorization:"));
+            assert!(!body.contains("Bearer "));
+        }
+
+        row.state = ProfileState::Removed;
+        assert!(ConsentText::provider_state(&row, ProfileState::Enabled, 12, false).is_none());
+        row.state = ProfileState::Enabled;
+        row.model = "fixture\nApprove".into();
+        assert!(ConsentText::provider_state(&row, ProfileState::Disabled, 12, false).is_none());
+        row.model = "fixture-model".into();
+        row.version.id = 0;
+        assert!(ConsentText::provider_state(&row, ProfileState::Disabled, 12, false).is_none());
+        row.version.id = 7;
+        row.version.revision = 0;
+        assert!(ConsentText::provider_state(&row, ProfileState::Disabled, 12, false).is_none());
+    }
+
+    #[cfg(feature = "native-team-product")]
+    #[test]
+    fn team_enable_prompt_is_local_and_distinct_from_model_permission() {
+        for (body, team, expected) in [
+            (false, false, "long messages and team records"),
+            (true, false, "local catalog for team records"),
+            (true, true, "without a schema upgrade"),
+        ] {
+            let prompt = ConsentText::enable_team(body, team, 42);
+            assert_eq!(prompt.1.title(), "Pixh - Enable native team catalog");
+            assert!(prompt.0.contains("Catalog revision: 42"));
+            assert!(prompt.0.contains(expected));
+            assert!(prompt.0.contains("does not enable model runtime"));
+            assert!(prompt.0.contains("or contact an external provider"));
+        }
+    }
+
     #[test]
     fn exact_native_result_only() {
         for value in [-1, 1, 2, 3, 4, 5, 7, 1001] {
@@ -605,6 +784,14 @@ mod tests {
         assert!(enable.0.contains("Catalog revision: 8"));
         assert!(!enable.0.contains("Destination:"));
         assert!(ConsentText::enable(true, 8).0.contains("no upgrade"));
+        let disconnect = ConsentText::disconnect(17, 3, 5, "fixture-model").unwrap();
+        assert_eq!(disconnect.1.title(), "Pixh - Disconnect provider");
+        assert!(disconnect.0.contains("forget its in-memory credential"));
+        assert!(disconnect.0.contains("Saved provider configuration"));
+        assert!(disconnect.0.contains("No request is sent or retried"));
+        assert!(ConsentText::disconnect(0, 3, 5, "fixture-model").is_none());
+        assert!(ConsentText::disconnect(17, 0, 5, "fixture-model").is_none());
+        assert!(ConsentText::disconnect(17, 3, 5, "bad\nmodel").is_none());
         let recovery = ConsentText::recovery(1, 2, 3, 4, 5);
         assert_eq!(recovery.1.title(), "Pixh - End prior local model task");
         assert!(recovery.0.contains("Workspace: 1 / epoch 2"));

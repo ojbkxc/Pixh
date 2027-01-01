@@ -15,11 +15,79 @@ import subprocess
 from private_candidate import ROOT, assert_arch, command, file_digest, require
 from repo_identity import same_repository
 from target_policy import POLICY
+from product_build_policy import resolve_product_policy, verified_overlay
+from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
+    WORKFLOW_PATH as RESET_WORKFLOW_PATH, candidate_context, pinned_baseline,
+    canonical as reset_canonical, unique as reset_unique, sha as reset_sha)
 
 FEATURES = "native-model-runtime,tauri/custom-protocol"
 OVERLAY = "apps/desktop/src-tauri/tauri.model-runtime-overlay.json"
 RECEIPT = "pixh-native-model-build-v1.json"
 EXPECTED_OVERLAY = {"app": {"security": {"capabilities": ["pixh-main", "pixh-transcript", "pixh-model"]}}}
+
+
+_BASE_CONTEXT = {"sourceCommit","sourceTree","runId","runAttempt","target"}
+_RESET_CONTEXT = {"intent","version","baselineSha256","recipientSha256"}
+
+
+def reset_requested(env):
+    # A malformed reset workflow or intent must never fall back to the old
+    # model-only product mode, even though both releases use version 1.0.1.
+    return ("PIXH_RESET_INTENT" in env or env.get("PIXH_SIGNING_INTENT")==RESET_INTENT
+            or env.get("GITHUB_WORKFLOW")==RESET_WORKFLOW
+            or RESET_WORKFLOW_PATH in env.get("GITHUB_WORKFLOW_REF",""))
+
+
+def reset_context(context):
+    return type(context) is dict and any(k in context for k in _RESET_CONTEXT)
+
+
+def policy_for_context(context):
+    if not reset_context(context):
+        require(context is None or set(context)==_BASE_CONTEXT,"product-build-context-shape")
+        return None  # preserve historical model-only receipt schema/path
+    require(set(context)==_BASE_CONTEXT | _RESET_CONTEXT
+            and context["intent"]==RESET_INTENT and context["version"]=="1.0.1"
+            and context["baselineSha256"]==reset_sha(reset_canonical(pinned_baseline()))
+            and isinstance(context["recipientSha256"],str)
+            and re.fullmatch(r"[0-9a-f]{64}",context["recipientSha256"]),
+            "product-build-reset-context")
+    return resolve_product_policy(context["version"], context["intent"])
+
+
+def read_reset_file(path, limit):
+    size, digest = file_digest(path)
+    require(size <= limit and not path.is_symlink(),"product-build-reset-file")
+    raw=path.read_bytes()
+    require(len(raw)==size and hashlib.sha256(raw).hexdigest()==digest,
+            "product-build-reset-file-changed")
+    return raw
+
+
+def reset_product_admission(root, source, tree, *, command_fn=command, env=None):
+    """Same trusted reset dispatch/identity/overlay gate at build and export.
+
+    Caller has already verified exact HEAD, clean tracked state and runner.
+    This does not replace the separate authenticated remote baseline preflight.
+    """
+    if env is None:env=os.environ
+    require(reset_requested(env) and env.get("PIXH_RESET_INTENT")==RESET_INTENT
+            and env.get("GITHUB_JOB")=="build",
+            "product-build-reset-workflow")
+    root=Path(root)
+    raw=read_reset_file(root/"release/identity.json",8192)
+    identity=json.loads(raw,object_pairs_hook=reset_unique)
+    tracked=json.loads(command_fn("git","show","HEAD:release/identity.json",cwd=root),
+                       object_pairs_hook=reset_unique)
+    require(identity==tracked,"product-build-reset-identity-blob")
+    policy=resolve_product_policy(identity.get("version"),env.get("PIXH_RESET_INTENT"))
+    overlay=read_reset_file(root/policy.overlay,4096)
+    tracked_overlay=command_fn("git","show","HEAD:"+policy.overlay,cwd=root)
+    event=json.loads(read_reset_file(Path(env["GITHUB_EVENT_PATH"]),256*1024),
+                     object_pairs_hook=reset_unique)
+    admission=candidate_context(env,event,{"commit":source,"tree":tree,"trackedClean":True},
+                    identity,overlay,tracked_overlay,reset_canonical(pinned_baseline()))
+    return admission
 
 
 def source_context(platform):
@@ -42,26 +110,38 @@ def source_context(platform):
     run_id, attempt = (os.environ.get(key, "") for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
     require(all(re.fullmatch(r"[1-9][0-9]*", x) for x in (run_id, attempt)),
             "product-build-run")
-    return {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
-            "runAttempt": attempt, "target": platform}
+    context = {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
+               "runAttempt": attempt, "target": platform}
+    if reset_requested(os.environ):
+        admission=reset_product_admission(ROOT,source,tree,command_fn=command)
+        require(admission["target"]==platform and all(admission[k]==v for k,v in context.items()),
+                "product-build-reset-admission")
+        context.update({k:admission[k] for k in _RESET_CONTEXT})
+        policy_for_context(context)
+    return context
 
 
-def read_overlay():
-    path = ROOT / OVERLAY
+def read_overlay(context=None):
+    policy=policy_for_context(context)
+    overlay_path=policy.overlay if policy else OVERLAY
+    path = ROOT / overlay_path
     size, digest = file_digest(path)
     require(size <= 4096, "product-build-overlay-size")
     raw = path.read_bytes()
-    require(raw == command("git", "show", f"HEAD:{OVERLAY}", cwd=ROOT),
-            "product-build-overlay-git-blob")
-    require(hashlib.sha256(raw).hexdigest() == digest
-            and json.loads(raw) == EXPECTED_OVERLAY, "product-build-overlay")
+    tracked=command("git", "show", f"HEAD:{overlay_path}", cwd=ROOT)
+    require(raw == tracked,"product-build-overlay-git-blob")
+    require(hashlib.sha256(raw).hexdigest() == digest,"product-build-overlay")
+    if policy:
+        return verified_overlay(policy,raw,tracked)
+    require(json.loads(raw) == EXPECTED_OVERLAY,"product-build-overlay")
     return raw.decode("utf-8"), digest
 
 
-def receipt_path():
+def receipt_path(context=None):
+    policy=policy_for_context(context)
     root = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     require(root.is_dir(), "product-build-receipt-root")
-    return root / RECEIPT
+    return root / (policy.receipt if policy else RECEIPT)
 
 
 def native_path(platform):
@@ -72,7 +152,9 @@ def native_path(platform):
 def build_record(context, overlay_sha, baseline, native):
     require(isinstance(baseline, str) and re.fullmatch(r"[0-9a-f]{64}", baseline)
             and baseline != native[1], "product-build-output-not-distinct")
-    return {"schemaVersion": 1, **context, "features": FEATURES,
+    policy=policy_for_context(context)
+    return {"schemaVersion": 2 if policy else 1, **context,
+            "features": policy.features if policy else FEATURES,
             "overlaySha256": overlay_sha, "baselineNativeSha256": baseline,
             "nativeBytes": native[0], "nativeSha256": native[1]}
 
@@ -85,13 +167,13 @@ def verify_product_build(platform, native, source, tree, digest):
             "product-build-candidate-source")
     require(native == native_path(platform) and file_digest(native) == digest,
             "product-build-candidate-binary")
-    _, overlay_sha = read_overlay()
-    path = receipt_path()
+    _, overlay_sha = read_overlay(context)
+    path = receipt_path(context)
     size, receipt_sha = file_digest(path)
     require(size <= 4096, "product-build-receipt-size")
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == receipt_sha, "product-build-receipt-changed")
-    actual = json.loads(raw)
+    actual = json.loads(raw,object_pairs_hook=reset_unique) if reset_context(context) else json.loads(raw)
     require(type(actual) is dict, "product-build-receipt-shape")
     expected = build_record(context, overlay_sha, actual.get("baselineNativeSha256"), digest)
     require(type(actual.get("schemaVersion")) is int and type(actual.get("nativeBytes")) is int
@@ -102,11 +184,14 @@ def verify_product_build(platform, native, source, tree, digest):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", required=True, choices=POLICY)
+    parser.add_argument("--reset-team-product",action="store_true")
     args = parser.parse_args()
     context = source_context(args.platform)
-    path = receipt_path()
+    policy=policy_for_context(context)
+    require(args.reset_team_product is (policy is not None),"product-build-reset-mode")
+    path = receipt_path(context)
     require(not path.exists() and not path.is_symlink(), "product-build-receipt-exists")
-    overlay, overlay_sha = read_overlay()
+    overlay, overlay_sha = read_overlay(context)
     native = native_path(args.platform)
     baseline = file_digest(native)
     assert_arch(native, args.platform)
@@ -117,14 +202,14 @@ def main():
     # All gates use precisely the same feature/overlay; normal product has
     # the original identifier and no smoke configuration. No dialog or live
     # provider call is made by these unit/integration tests.
-    flags = ["--locked", "-p", "pixh-desktop", "--features", FEATURES]
+    flags = ["--locked", "-p", "pixh-desktop", "--features", policy.features if policy else FEATURES]
     for argv in (
         ["cargo", "clippy", *flags, "--all-targets", "--", "-D", "warnings"],
         ["cargo", "test", *flags, "--all-targets"],
         ["cargo", "build", *flags, "--release", "--bin", "pixh"],
     ):
         subprocess.run(argv, cwd=ROOT, env=env, check=True)
-    require(source_context(args.platform) == context and read_overlay()[1] == overlay_sha,
+    require(source_context(args.platform) == context and read_overlay(context)[1] == overlay_sha,
             "product-build-context-changed")
     assert_arch(native, args.platform)
     record = build_record(context, overlay_sha, baseline[1], file_digest(native))

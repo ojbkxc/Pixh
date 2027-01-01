@@ -1,8 +1,9 @@
+import {renderMarkdown} from "./markdown.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes} from "./bridge.mjs";
+import {createBridge,validateSnapshot,validateProviderProfiles,activeModelProfile,validateTranscriptPage,validateModelStatus,validatePriorModelRecovery,transcriptScope,transcriptText,transcriptTextBytes,workspaceTitle,workspaceManagementAllowed} from "./bridge.mjs";
 
 const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2};
 const snapshot={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Desk"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true}};
@@ -102,10 +103,10 @@ function section(start,end){
 function fakeNodes(){
   const nodes=new Map();
   function make(){
-    return {value:"",textContent:"",hidden:false,disabled:false,style:{},children:[],
+    return {value:"",textContent:"",hidden:false,disabled:false,style:{},dataset:{},children:[],
       append(...items){this.children.push(...items)},
       replaceChildren(){this.children=[]},
-      setAttribute(){},contains(){return false},focus(){},click(){return this.onclick?.()}};
+      setAttribute(){},removeAttribute(){},contains(){return false},focus(){},click(){return this.onclick?.()}};
   }
   return {make,get(id){if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)}};
 }
@@ -148,7 +149,7 @@ function modelWorkbench(scenario){
     throw Error("unexpected command");
   }});
   const scope={snapshot:runtimeSnapshot(revision),providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,view:"native-chat",
-    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},renderMarkdown,copyMessageText(){},
     activeModelProfile,transcriptScope,transcriptText,transcriptTextBytes,
     document:{activeElement:null,body:{}},setTimeout:()=>1,clearTimeout(){},
     notify:message=>notices.push(message),
@@ -331,7 +332,7 @@ function recoveryWorkbench(scenario,other=false){
     throw Error("unexpected command "+command);
   }});
   const scope={snapshot:recoverySnap(revision,false,other),providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,view:"native-chat",
-    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},activeModelProfile,transcriptScope,transcriptText,transcriptTextBytes,
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},renderMarkdown,copyMessageText(){},activeModelProfile,transcriptScope,transcriptText,transcriptTextBytes,
     document:{activeElement:null,body:{}},setTimeout:()=>1,clearTimeout(){},notify(){},
     async readProviders(s){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
   vm.createContext(scope);
@@ -382,4 +383,453 @@ test("global nonclosed task prevents runtime enable despite selected recovery li
   assert.equal(nodes.get("provider-enable").disabled,true);
   assert.match(nodes.get("provider-status").textContent,/仍有未结束/);
   await nodes.get("provider-enable").onclick();assert.equal(attempts,0);
+});
+
+test("provider metadata is refused if current native runtime capability disagrees",async()=>{
+  const calls=[];
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return ready}});
+  await assert.rejects(b.providerProfiles(stopped(2)));
+  assert.deepEqual(calls,[["get_provider_profiles",{}]]);
+  const missing=createBridge({invoke:async()=>disabled});
+  await assert.rejects(missing.providerProfiles(snapshot));
+});
+
+function providerWorkbench(initialSnapshot,initialMetadata,scenario){
+  const nodes=fakeNodes(),calls=[],cleared=[];
+  let s=initialSnapshot,metadata=initialMetadata;
+  const bridge=createBridge({invoke:async(c,p)=>{
+    calls.push([c,p]);
+    if(c==="get_snapshot")return s;
+    if(c==="get_provider_profiles")return metadata;
+    if(c==="enable_model_runtime"){
+      s=snap(2);metadata=enabledEmpty;
+      return {status:"enabled",revision:2,transcriptBody:true};
+    }
+    if(c==="create_provider_profile"||c==="activate_provider_profile"){
+      cleared.push(nodes.get("provider-key").value,nodes.get("provider-activate-key").value);
+      if(scenario==="lost")throw Error("synthetic ambiguous mutation");
+      if(scenario==="denial-drift")metadata={...ready,catalogRevision:4};
+      return {status:"denied"};
+    }
+    throw Error("unexpected command");
+  }});
+  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
+    async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
+  const render=()=>vm.runInContext("renderNative()",scope);
+  const create=async()=>{
+    nodes.get("provider-endpoint").value="https://example.invalid/v1/chat/completions";
+    nodes.get("provider-model").value="fixture-model";nodes.get("provider-mode").value="bearer-required";
+    nodes.get("provider-key").value="synthetic-key";
+    await nodes.get("provider-create").onsubmit({preventDefault(){}});
+  };
+  return {nodes,scope,calls,cleared,render,create};
+}
+
+test("settings never permits profile changes from cached active metadata with unavailable or stopped snapshot",async()=>{
+  const w=providerWorkbench(snapshot,ready,"denied");
+  for(const s of [null,stopped(2),{...snapshot,capabilities:{...snapshot.capabilities,modelSetup:false}}]){
+    w.scope.snapshot=s;w.nodes.get("provider-key").value="synthetic-key";
+    w.nodes.get("provider-activate-key").value="synthetic-key";w.render();
+    assert.equal(w.nodes.get("provider-controls").hidden,true);
+    assert.equal(w.nodes.get("provider-create-submit").disabled,true);
+    assert.equal(w.nodes.get("provider-activate-submit").disabled,true);
+    assert.equal(w.nodes.get("provider-enable").disabled,true);
+    assert.equal(w.nodes.get("provider-key").value,"");
+    assert.equal(w.nodes.get("provider-activate-key").value,"");
+    assert.match(w.nodes.get("provider-status").textContent,/尚未核验/);
+    await w.create();
+    await w.nodes.get("provider-activate").onsubmit({preventDefault(){}});
+    await w.nodes.get("provider-enable").onclick();
+  }
+  assert.deepEqual(w.calls,[]);
+});
+
+test("explicit enable reads fresh runtime snapshot before accepting enabled provider metadata",async()=>{
+  const w=providerWorkbench(stopped(2),disabled,"enable");
+  await w.nodes.get("provider-enable").onclick();
+  assert.deepEqual(w.calls.map(([c])=>c),["enable_model_runtime","get_snapshot","get_provider_profiles"]);
+  assert.equal(w.scope.snapshot.capabilities.runtime,true);
+  assert.equal(w.scope.providers.runtimeEnabled,true);
+  assert.equal(w.nodes.get("provider-controls").hidden,false);
+  assert.equal(w.scope.bridgeUncertain,false);
+});
+
+test("provider denial must verify unchanged catalog; lost acknowledgment invalidates prior selection",async()=>{
+  for(const scenario of ["denied","denial-drift","lost"]){
+    const w=providerWorkbench(snapshot,ready,scenario);
+    await w.create();
+    assert.equal(w.calls.filter(([c])=>c==="create_provider_profile").length,1);
+    assert.deepEqual(w.cleared,["",""]);
+    assert.equal(w.nodes.get("provider-key").value,"");
+    if(scenario==="denied"){
+      assert.equal(w.scope.bridgeUncertain,false);assert.deepEqual(w.scope.providers,ready);
+      assert.match(w.nodes.get("provider-status").textContent,/未批准模型配置/);
+    }else{
+      assert.equal(w.scope.bridgeUncertain,true);assert.equal(w.scope.providers,null);
+      assert.equal(w.nodes.get("provider-controls").hidden,true);
+      assert.match(w.nodes.get("provider-status").textContent,/未确认/);
+      await w.create();assert.equal(w.calls.filter(([c])=>c==="create_provider_profile").length,1);
+    }
+  }
+});
+
+test("active native chat exposes explicit model management without auto-invoking setup or send",async()=>{
+  const w=modelWorkbench("success"),button=w.nodes.get("model-open-settings");let nextView=null;
+  w.scope.show=next=>{nextView=next};
+  await w.nodes.get("transcript-refresh").onclick();
+  assert.equal(button.hidden,false);
+  assert.equal(button.textContent,"切换 / 管理模型");
+  assert.equal(button.disabled,false);
+  button.onclick();assert.equal(nextView,"settings");assert.deepEqual(w.counts(),[0,0,0]);
+  await w.draftAndSend();nextView=null;assert.equal(button.disabled,true);
+  button.onclick();assert.equal(nextView,null);assert.deepEqual(w.counts(),[1,1,0]);
+});
+
+test("live runtime with unavailable or contradictory provider metadata cannot silently fall back to sending or saving",async()=>{
+  const w=modelWorkbench("success");
+  await w.nodes.get("transcript-refresh").onclick();
+  for(const metadata of [undefined,null,disabled]){
+    w.scope.providers=metadata;vm.runInContext("renderNative()",w.scope);
+    assert.equal(w.nodes.get("model-send").hidden,true);
+    assert.equal(w.nodes.get("model-send").disabled,true);
+    assert.equal(w.nodes.get("transcript-input").disabled,true);
+    assert.match(w.nodes.get("model-status").textContent,/模型配置尚未核验/);
+    await w.nodes.get("model-send").onclick();assert.deepEqual(w.counts(),[0,0,0]);
+  }
+});
+
+const disconnectSnap={...snapshot,capabilities:{...snapshot.capabilities,modelDisconnect:true}};
+const readySession={...ready,sessionUncertain:false};
+const disconnected={...readySession,activeProfileId:null,activeProfileRevision:null,
+  profiles:[{...profile,credentialStatus:"missing"}]};
+test("native session disconnect requires explicit registered capability and exact current profile receipt",async()=>{
+  const calls=[];let reply={status:"disconnected",catalogRevision:3,profileId:"10",profileRevision:3};
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.equal(validateSnapshot(disconnectSnap).capabilities.modelDisconnect,true);
+  assert.throws(()=>validateSnapshot({...snapshot,capabilities:{...snapshot.capabilities,modelDisconnect:"true"}}));
+  assert.throws(()=>validateSnapshot({...snapshot,capabilities:{...snapshot.capabilities,modelSetup:false,modelDisconnect:true}}));
+  await assert.rejects(b.disconnectProvider(snapshot,ready));
+  await assert.rejects(b.disconnectProvider({...disconnectSnap,capabilities:{...disconnectSnap.capabilities,runtime:false}},readySession));
+  await assert.rejects(b.disconnectProvider(disconnectSnap,disconnected));assert.deepEqual(calls,[]);
+  assert.deepEqual(await b.disconnectProvider(disconnectSnap,readySession),reply);
+  assert.deepEqual(calls,[["forget_provider_credential",{expectedCatalogRevision:3,profileId:"10",profileRevision:3}]]);
+  const good={...reply};
+  for(const bad of [{...good,catalogRevision:4},{...good,profileRevision:4},{...good,profileId:"11"},{...good,credential:"never"}]){
+    reply=bad;await assert.rejects(b.disconnectProvider(disconnectSnap,readySession));
+  }
+  reply={status:"denied"};assert.deepEqual(await b.disconnectProvider(disconnectSnap,readySession),reply);
+});
+
+function disconnectWorkbench(scenario,metadata=readySession,s=disconnectSnap){
+  const nodes=fakeNodes(),calls=[];let actual=metadata,count=0;
+  const bridge=createBridge({invoke:async(c,p)=>{
+    calls.push([c,p]);
+    if(c==="get_snapshot")return s;
+    if(c==="get_provider_profiles")return actual;
+    if(c==="forget_provider_credential"){
+      count++;
+      assert.deepEqual(p,{expectedCatalogRevision:3,profileId:"10",profileRevision:3});
+      assert.equal(nodes.get("provider-key").value,"");assert.equal(nodes.get("provider-activate-key").value,"");
+      if(scenario==="lost")throw Error("synthetic lost disconnect receipt");
+      if(scenario==="denied")return {status:"denied"};
+      if(scenario==="denial-drift"){actual=disconnected;return {status:"denied"}}
+      if(scenario==="mismatch")actual={...disconnected,catalogRevision:4};
+      else actual={...metadata,activeProfileId:null,activeProfileRevision:null,
+        profiles:metadata.profiles.map(row=>({...row,credentialStatus:"missing"}))};
+      return {status:"disconnected",catalogRevision:3,profileId:"10",profileRevision:3};
+    }
+    throw Error("unexpected command");
+  }});
+  const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
+    async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
+  return {nodes,scope,calls,count:()=>count,render:()=>vm.runInContext("renderNative()",scope)};
+}
+test("disconnect control absent without capability or active profile and locked with active task",async()=>{
+  for(const w of [disconnectWorkbench("success",ready,snapshot),disconnectWorkbench("success",disconnected)]){
+    const btn=w.nodes.get("provider-disconnect");
+    assert.equal(btn.hidden,true);assert.equal(btn.disabled,true);
+    await btn.onclick();assert.equal(w.count(),0);assert.deepEqual(w.calls,[]);
+  }
+  const w=disconnectWorkbench("success");w.scope.transcriptView={hasActiveModel:()=>true};w.render();
+  const btn=w.nodes.get("provider-disconnect");assert.equal(btn.hidden,false);assert.equal(btn.disabled,true);
+  await btn.onclick();assert.equal(w.count(),0);assert.deepEqual(w.calls,[]);
+});
+test("real provider renderer verifies session disconnect without deleting profile or retrying uncertain mutation",async()=>{
+  const anonymous={...readySession,profiles:[{...profile,mode:"anonymous",credentialStatus:"anonymous"}]};
+  for(const [scenario,metadata] of [["success",readySession],["success",anonymous],["denied",readySession],["denial-drift",readySession],["lost",readySession],["mismatch",readySession]]){
+    const w=disconnectWorkbench(scenario,metadata),btn=w.nodes.get("provider-disconnect");
+    assert.equal(btn.hidden,false);assert.equal(btn.disabled,false);
+    w.nodes.get("provider-key").value="synthetic draft";
+    w.nodes.get("provider-activate-key").value="synthetic draft";
+    await btn.onclick();assert.equal(w.count(),1);
+    assert.equal(w.nodes.get("provider-key").value,"");assert.equal(w.nodes.get("provider-activate-key").value,"");
+    if(scenario==="success"){
+      assert.equal(w.scope.bridgeUncertain,false);assert.equal(w.scope.providers.catalogRevision,3);
+      assert.equal(w.scope.providers.activeProfileId,null);assert.equal(w.scope.providers.profiles[0].state,"enabled");
+      assert.equal(w.scope.providers.profiles[0].credentialStatus,"missing");
+      assert.equal(btn.hidden,true);assert.match(w.nodes.get("provider-status").textContent,/配置仍保留/);
+    }else if(scenario==="denied"){
+      assert.equal(w.scope.bridgeUncertain,false);assert.deepEqual(w.scope.providers,metadata);
+      assert.equal(btn.hidden,false);assert.match(w.nodes.get("provider-status").textContent,/未批准断开/);
+    }else{
+      assert.equal(w.scope.bridgeUncertain,true);assert.equal(w.scope.providers,null);
+      assert.equal(btn.hidden,true);assert.match(w.nodes.get("provider-status").textContent,/未确认/);
+    }
+    if(scenario!=="denied"){await btn.onclick();assert.equal(w.count(),1)}
+    assert.ok(!w.calls.some(([c])=>c==="send_model_message"||c==="activate_provider_profile"));
+  }
+});
+
+test("new native session-uncertainty schema cannot be absent, malformed or accepted by legacy capability",async()=>{
+  const sticky={...readySession,sessionUncertain:true},calls=[];
+  let reply=readySession;
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.deepEqual(await b.providerProfiles(disconnectSnap),readySession);
+  for(const bad of [ready,{...readySession,sessionUncertain:"false"},{...readySession,sessionUncertain:null}]){
+    reply=bad;await assert.rejects(b.providerProfiles(disconnectSnap));
+  }
+  reply=readySession;await assert.rejects(b.providerProfiles(snapshot));
+  reply=sticky;assert.deepEqual(await b.providerProfiles(disconnectSnap),sticky);
+  assert.equal(activeModelProfile(sticky),null);
+  const before=calls.length;
+  await assert.rejects(b.disconnectProvider(disconnectSnap,sticky));
+  await assert.rejects(b.activateProviderProfile(sticky,"10",3,"synthetic"));
+  await assert.rejects(b.createProviderProfile(sticky,"https://example.invalid/v1/chat/completions","fixture-model","bearer-required","synthetic"));
+  await assert.rejects(b.sendModelMessage(disconnectSnap,"3",sticky));
+  assert.equal(calls.length,before);
+});
+
+function otherTaskSnapshot(phase,capabilities=disconnectSnap.capabilities){
+  return {...disconnectSnap,capabilities,
+    workspaces:[...snapshot.workspaces,{id:"2",workspaceEpoch:"8",title:"Other"}],
+    runs:[{id:"2",workspaceId:"2",workspaceEpoch:"8",phase,cancelRequested:false,resultState:"none"}]};
+}
+test("global native running/stopping/uncertain task blocks every provider mutation even with no renderer-local model",async()=>{
+  for(const phase of ["running","stopping","dispatch-uncertain"]){
+    const w=disconnectWorkbench("success",readySession,otherTaskSnapshot(phase));
+    assert.equal(w.nodes.get("provider-create-submit").disabled,true);
+    assert.equal(w.nodes.get("provider-activate-submit").disabled,true);
+    assert.equal(w.nodes.get("provider-disconnect").disabled,true);
+    assert.match(w.nodes.get("provider-status").textContent,/结束后才能更改/);
+    await w.nodes.get("provider-create").onsubmit({preventDefault(){}});
+    await w.nodes.get("provider-activate").onsubmit({preventDefault(){}});
+    await w.nodes.get("provider-disconnect").onclick();
+    assert.deepEqual(w.calls,[]);
+  }
+  const queued=disconnectWorkbench("success",readySession,otherTaskSnapshot("queued"));
+  assert.equal(queued.nodes.get("provider-create-submit").disabled,false);
+  assert.equal(queued.nodes.get("provider-disconnect").disabled,false);
+});
+test("sticky native session uncertainty survives read-only refresh and does not authorize reconnect or disconnect",async()=>{
+  for(const [s,metadata] of [[disconnectSnap,{...readySession,sessionUncertain:true}],
+    [{...disconnectSnap,capabilities:{...disconnectSnap.capabilities,runtime:false}},{...disabled,sessionUncertain:true}]]){
+    const w=disconnectWorkbench("success",metadata,s);
+    w.scope.bridgeUncertain=true;w.render();
+    await w.nodes.get("provider-refresh").onclick();
+    assert.equal(w.scope.bridgeUncertain,false);
+    assert.equal(w.scope.providers.sessionUncertain,true);
+    assert.match(w.nodes.get("provider-status").textContent,/重启应用/);
+    for(const id of ["provider-create-submit","provider-activate-submit","provider-disconnect","provider-enable"])
+      assert.equal(w.nodes.get(id).disabled,true);
+    await w.nodes.get("provider-create").onsubmit({preventDefault(){}});
+    await w.nodes.get("provider-activate").onsubmit({preventDefault(){}});
+    await w.nodes.get("provider-disconnect").onclick();await w.nodes.get("provider-enable").onclick();
+    assert.deepEqual(w.calls.map(([c])=>c),["get_snapshot","get_provider_profiles"]);
+  }
+});
+test("global busy model send remains disabled and shortcut cannot silently save instead",async()=>{
+  const w=modelWorkbench("success"),input=w.nodes.get("transcript-input"),form=w.nodes.get("transcript-form");
+  let fallbackSaves=0;form.requestSubmit=()=>fallbackSaves++;
+  await w.nodes.get("transcript-refresh").onclick();
+  input.value="Synthetic user";input.oninput();
+  for(const phase of ["running","stopping","dispatch-uncertain"]){
+    w.scope.snapshot=otherTaskSnapshot(phase,snapshot.capabilities);vm.runInContext("renderNative()",w.scope);
+    assert.equal(w.nodes.get("model-send").hidden,false);assert.equal(w.nodes.get("model-send").disabled,true);
+    assert.equal(w.nodes.get("transcript-save").disabled,false);
+    assert.match(w.nodes.get("model-status").textContent,/暂不能发送/);
+    input.onkeydown({key:"Enter",ctrlKey:true,preventDefault(){}});
+    await w.nodes.get("model-send").onclick();
+  }
+  assert.equal(fallbackSaves,0);assert.deepEqual(w.counts(),[0,0,0]);
+  w.scope.snapshot=otherTaskSnapshot("queued",snapshot.capabilities);vm.runInContext("renderNative()",w.scope);
+  assert.equal(w.nodes.get("model-send").disabled,false);
+  w.scope.snapshot=disconnectSnap;w.scope.providers={...readySession,sessionUncertain:true};vm.runInContext("renderNative()",w.scope);
+  assert.equal(w.nodes.get("model-send").hidden,true);assert.equal(w.nodes.get("model-send").disabled,true);
+  assert.match(w.nodes.get("model-status").textContent,/重启应用/);
+  await w.nodes.get("model-send").onclick();assert.deepEqual(w.counts(),[0,0,0]);
+});
+
+const historySnapshot={...snapshot,capabilities:{...snapshot.capabilities,workspaces:true},workspaces:[{id:"1",workspaceEpoch:"7",title:"Same name"}]};
+test("native chat create requires a unique exact new scope, not a matching title or later revision",async()=>{
+  const s=historySnapshot,good={...s,revision:3,workspaces:[...s.workspaces,{id:"2",workspaceEpoch:"8",title:"Same name"}]};
+  let next=good;const calls=[];
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return c==="get_snapshot"?next:undefined}});
+  assert.deepEqual(await b.createWorkspaceForChat(s,"Same name"),{snapshot:good,workspace:good.workspaces[1]});
+  assert.deepEqual(calls,[["create_workspace",{title:"Same name",expectedRevision:2}],["get_snapshot",{}]]);
+  for(const bad of [{...good,revision:4},{...good,selectedWorkspaceId:"2"},{...good,workspaces:[...good.workspaces,{id:"3",workspaceEpoch:"9",title:"Same name"}]}]){
+    next=bad;await assert.rejects(b.createWorkspaceForChat(s,"Same name"));
+  }
+  const old={...s,capabilities:{...s.capabilities,modelSetup:false}};
+  const count=calls.length;await assert.rejects(b.createWorkspaceForChat(old,"Same name"));assert.equal(calls.length,count);
+  const busy={...s,runs:[{id:"9",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"}]};
+  await assert.rejects(b.createWorkspaceForChat(busy,"Same name"));assert.equal(calls.length,count);
+  next={...good,capabilities:{...good.capabilities,modelSetup:false}};await assert.rejects(b.createWorkspaceForChat(s,"Same name"));
+});
+function nativeHistoryFixture(scenario){
+  let current=structuredClone(historySnapshot),creates=0,selects=0,refreshes=0;const nodes=fakeNodes(),calls=[],views=[];
+  const bridge=createBridge({invoke:async(c,p)=>{
+    calls.push([c,p]);
+    if(c==="get_snapshot")return structuredClone(current);
+    if(c==="create_workspace"){
+      creates++;assert.equal(p.expectedRevision,current.revision);
+      if(scenario==="unknown-before")throw Error("lost acknowledgement");
+      current.revision++;current.workspaces.push({id:"2",workspaceEpoch:"8",title:p.title});
+      if(scenario==="unknown-after")throw Error("lost acknowledgement");
+      return;
+    }
+    if(c==="select_workspace"){
+      selects++;assert.equal(p.workspaceId,"2");assert.equal(p.workspaceEpoch,"8");assert.equal(p.expectedRevision,current.revision);
+      if(scenario==="select-unknown")throw Error("lost selection");
+      current.revision++;current.selectedWorkspaceId="2";return;
+    }
+    throw Error("unexpected mutation");
+  }});
+  const scope={snapshot:structuredClone(current),bridge,bridgeBusy:false,bridgeUncertain:false,view:"chat",document:{activeElement:null},
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},workspaceTitle,workspaceManagementAllowed,
+    show(next){scope.view=next;views.push(next)},transcriptView:{hasActiveModel:()=>false,async refresh(){refreshes++}}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","/** Native sidebar:")+section("function createNativeHistoryView(){","function mutateNative(")+"\nconst fixtureHistory=createNativeHistoryView();function renderNative(){fixtureHistory.update()}renderNative();",scope);
+  const row=id=>nodes.get("native-history-list").children.flatMap(r=>r.children).find(b=>b.id==="native-history-open-"+id);
+  return {scope,nodes,calls,views,row,counts:()=>[creates,selects,refreshes],async create(){nodes.get("native-history-title").value="Same name";nodes.get("native-history-title").oninput();await nodes.get("native-history-create").onsubmit({preventDefault(){}})},refresh:()=>nodes.get("native-history-refresh").onclick()};
+}
+test("native history creates once then opens exact new workspace; title search is local only",async()=>{
+  const f=nativeHistoryFixture("success");await f.create();
+  assert.deepEqual(f.counts(),[1,1,1]);assert.equal(f.scope.snapshot.selectedWorkspaceId,"2");
+  assert.deepEqual(f.views,["native-chat"]);assert.ok(f.row("1"));assert.ok(f.row("2"));
+  f.nodes.get("native-history-search").value="unmatched";f.nodes.get("native-history-search").oninput();
+  assert.equal(f.row("2"),undefined);assert.deepEqual(f.counts(),[1,1,1]);
+  f.nodes.get("native-history-search").value="same";f.nodes.get("native-history-search").oninput();
+  assert.ok(f.row("1"));assert.ok(f.row("2"));
+});
+test("native history lost create acknowledgement only refreshes; known creation never repeats after selection error",async()=>{
+  for(const scenario of ["unknown-before","unknown-after","select-unknown"]){
+    const f=nativeHistoryFixture(scenario);await f.create();
+    assert.equal(f.counts()[0],1);
+    await f.refresh();
+    assert.equal(f.counts()[0],1);assert.equal(f.counts()[2],0);
+    if(scenario==="unknown-before"){assert.equal(f.nodes.get("native-history-submit").disabled,true);await f.create();assert.equal(f.counts()[0],1)}
+    else{assert.ok(f.row("2"));assert.equal(f.scope.snapshot.selectedWorkspaceId,"1")}
+    assert.equal(f.counts()[1],scenario==="select-unknown"?1:0);
+  }
+});
+
+const lifecycleSnap={...disconnectSnap,capabilities:{...disconnectSnap.capabilities,modelProfileLifecycle:true}};
+const otherProfile={id:"11",revision:2,model:"other-fixture",mode:"anonymous",state:"disabled",credentialStatus:"missing"};
+const lifecycleKnown={...readySession,profiles:[profile,otherProfile]};
+const lifecycleAfter=(p,state)=>({...lifecycleKnown,catalogRevision:4,activeProfileId:null,activeProfileRevision:null,
+  profiles:lifecycleKnown.profiles.map(row=>({...row,credentialStatus:"missing",...(row.id===p.id?{state,revision:p.revision+1}:{})}))});
+test("profile lifecycle capability and exact versioned consent payload reject invalid scope, state and receipt",async()=>{
+  const calls=[];let reply={status:"state-changed",catalogRevision:4,profileId:"11",profileRevision:3,state:"enabled"};
+  const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.equal(validateSnapshot(lifecycleSnap).capabilities.modelProfileLifecycle,true);
+  assert.throws(()=>validateSnapshot({...lifecycleSnap,capabilities:{...lifecycleSnap.capabilities,modelProfileLifecycle:"true"}}));
+  assert.throws(()=>validateSnapshot({...lifecycleSnap,capabilities:{...lifecycleSnap.capabilities,modelDisconnect:false}}));
+  for(const [s,k,id,rev,state] of [[disconnectSnap,lifecycleKnown,"11",2,"enabled"],
+    [lifecycleSnap,lifecycleKnown,"11",1,"enabled"],[lifecycleSnap,lifecycleKnown,"11",2,"disabled"],
+    [lifecycleSnap,lifecycleKnown,"11",2,"bad"],[otherTaskSnapshot("running",lifecycleSnap.capabilities),lifecycleKnown,"11",2,"enabled"],
+    [lifecycleSnap,{...lifecycleKnown,sessionUncertain:true},"11",2,"enabled"]])await assert.rejects(b.setProviderProfileState(s,k,id,rev,state));
+  assert.deepEqual(calls,[]);
+  const good={...reply};assert.deepEqual(await b.setProviderProfileState(lifecycleSnap,lifecycleKnown,"11",2,"enabled"),good);
+  assert.deepEqual(calls,[["set_provider_profile_state",{expectedCatalogRevision:3,profileId:"11",profileRevision:2,state:"enabled"}]]);
+  for(const bad of [{...good,profileId:"10"},{...good,profileRevision:2},{...good,catalogRevision:5},{...good,state:"removed"},{...good,credential:"never"}]){
+    reply=bad;await assert.rejects(b.setProviderProfileState(lifecycleSnap,lifecycleKnown,"11",2,"enabled"));
+  }
+  reply={status:"denied"};assert.deepEqual(await b.setProviderProfileState(lifecycleSnap,lifecycleKnown,"11",2,"enabled"),reply);
+});
+function lifecycleFixture(scenario,s=lifecycleSnap){
+  const nodes=fakeNodes(),calls=[];let actual=lifecycleKnown;
+  const bridge=createBridge({invoke:async(c,p)=>{
+    calls.push([c,p]);if(c==="get_snapshot")return s;if(c==="get_provider_profiles")return structuredClone(actual);
+    if(c!=="set_provider_profile_state")throw Error("unexpected command");
+    assert.deepEqual(Object.keys(p).sort(),["expectedCatalogRevision","profileId","profileRevision","state"]);
+    assert.equal(nodes.get("provider-key").value,"");assert.equal(nodes.get("provider-activate-key").value,"");
+    const row=actual.profiles.find(r=>r.id===p.profileId);
+    if(scenario==="denied")return {status:"denied"};
+    if(scenario==="lost-before")throw Error("unknown outcome");
+    actual=lifecycleAfter(row,p.state);
+    if(scenario==="lost-after")throw Error("unknown acknowledgement");
+    if(scenario==="peer-drift")actual={...actual,profiles:actual.profiles.map(r=>r.id!==row.id?{...r,revision:r.revision+1}:r)};
+    if(scenario==="denial-drift")return {status:"denied"};
+    return {status:"state-changed",catalogRevision:4,profileId:p.profileId,profileRevision:p.profileRevision+1,state:p.state};
+  }});
+  const scope={snapshot:s,providers:lifecycleKnown,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
+    $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
+    async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
+  vm.createContext(scope);
+  vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
+  const button=id=>nodes.get("provider-list").children.flatMap(r=>r.children.flatMap(c=>c.children??[])).find(b=>b.id===id);
+  const count=()=>calls.filter(([c])=>c==="set_provider_profile_state").length;
+  return {nodes,scope,calls,button,count,render:()=>vm.runInContext("renderNative()",scope),refresh:()=>nodes.get("provider-refresh").onclick()};
+}
+test("native profile lifecycle renderer verifies all rows, removal tombstone, denies without mutation and all credentials retired",async()=>{
+  for(const [scenario,id,target,state] of [["success","provider-state-enabled-11",otherProfile,"enabled"],["success","provider-state-disabled-10",profile,"disabled"],["success","provider-state-removed-10",profile,"removed"],["denied","provider-state-removed-10",profile,"removed"]]){
+    const f=lifecycleFixture(scenario),btn=f.button(id);
+    assert.ok(btn);assert.equal(btn.disabled,false);
+    f.nodes.get("provider-key").value="fixture";f.nodes.get("provider-activate-key").value="fixture";
+    await btn.onclick();assert.equal(f.count(),1);assert.equal(f.scope.bridgeUncertain,false);
+    if(scenario==="denied")assert.deepEqual(f.scope.providers,lifecycleKnown);
+    else {assert.deepEqual(f.scope.providers,lifecycleAfter(target,state));assert.equal(activeModelProfile(f.scope.providers),null);if(state==="removed")assert.equal(f.button(id),undefined)}
+    assert.ok(!f.calls.some(([c])=>c==="send_model_message"||c==="activate_provider_profile"));
+  }
+  assert.equal(lifecycleFixture("success",disconnectSnap).button("provider-state-removed-10"),undefined);
+  const busy=lifecycleFixture("success",otherTaskSnapshot("running",lifecycleSnap.capabilities));
+  assert.equal(busy.button("provider-state-removed-10").disabled,true);
+  await busy.button("provider-state-removed-10").onclick();assert.equal(busy.count(),0);
+});
+test("unknown profile lifecycle outcome stays blocked, exact read-only reconciliation may settle without replay",async()=>{
+  for(const scenario of ["lost-before","lost-after","peer-drift","denial-drift"]){
+    const f=lifecycleFixture(scenario),btn=f.button("provider-state-disabled-10");
+    await btn.onclick();assert.equal(f.count(),1);assert.equal(f.scope.bridgeUncertain,true);
+    await f.refresh();assert.equal(f.count(),1);
+    if(["lost-after","denial-drift"].includes(scenario)){
+      assert.deepEqual(f.scope.providers,lifecycleAfter(profile,"disabled"));assert.match(f.nodes.get("provider-status").textContent,/已核验配置状态变更/);
+    }else{
+      assert.match(f.nodes.get("provider-status").textContent,/尚未核验/);assert.equal(f.nodes.get("provider-create-submit").disabled,true);
+      await btn.onclick();assert.equal(f.count(),1);
+    }
+  }
+});
+
+test("current verified model identity remains visible independently of the last terminal model outcome",async()=>{
+  const w=modelWorkbench("success"),chip=w.nodes.get("transcript-model-selection");
+  await w.draftAndSend();w.finish();await w.nodes.get("model-check").onclick();
+  assert.equal(w.nodes.get("model-status").textContent,"已核验原生模型回复。");
+  assert.equal(chip.textContent,"当前模型：fixture-model · #10 / v3");
+  const other={id:"11",revision:4,model:"new-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"};
+  w.scope.providers={...ready,catalogRevision:4,profiles:[other],activeProfileId:"11",activeProfileRevision:4};
+  vm.runInContext("renderNative()",w.scope);
+  assert.equal(chip.textContent,"当前模型：new-model · #11 / v4");
+  assert.equal(w.nodes.get("model-status").textContent,"已核验原生模型回复。");
+  w.scope.providers=null;vm.runInContext("renderNative()",w.scope);
+  assert.equal(chip.textContent,"模型配置尚未核验");
+  assert.equal(w.nodes.get("model-send").disabled,true);
+  w.scope.snapshot={...w.scope.snapshot,capabilities:{...w.scope.snapshot.capabilities,modelSetup:false}};
+  vm.runInContext("renderNative()",w.scope);assert.equal(w.nodes.get("transcript-model-context").hidden,true);
+  assert.deepEqual(w.counts(),[1,1,0]);
+});
+test("return from model settings opens only exact selected native workspace and read-only transcript refresh",async()=>{
+  const w=disconnectWorkbench("success");let view=null,reads=0;
+  w.scope.show=x=>{view=x};w.scope.transcriptView={hasActiveModel:()=>false,refresh:async()=>{reads++}};
+  w.render();const button=w.nodes.get("provider-open-chat");assert.equal(button.hidden,false);
+  await button.onclick();assert.equal(view,"native-chat");assert.equal(reads,1);assert.deepEqual(w.calls,[]);
+  w.scope.snapshot={...disconnectSnap,selectedWorkspaceId:null};w.render();assert.equal(button.hidden,true);
+  await button.onclick();assert.equal(reads,1);
+  w.scope.snapshot=disconnectSnap;w.scope.bridgeBusy=true;w.render();assert.equal(button.disabled,true);
+  await button.onclick();assert.equal(reads,1);
 });

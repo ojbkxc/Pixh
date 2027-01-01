@@ -1,0 +1,507 @@
+//! Linux-only handle-relative containment. Every path operation uses openat2
+//! resolution against an owned directory descriptor, with NO_XDEV for project
+//! descendants (including bind mounts), no magiclinks and no symlinks.
+use super::{
+    DirectoryListing, Entry, EntryKind, Error, MAX_LIST_ENTRIES, MAX_SCAN_ENTRIES, MAX_TEXT_BYTES,
+    TextFile, valid_component,
+};
+use std::{
+    ffi::CString,
+    fs::{File, Metadata},
+    io::{self, Read},
+    os::{
+        fd::{AsRawFd, FromRawFd, IntoRawFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::{Component, Path, PathBuf},
+    ptr::NonNull,
+};
+
+const NO_XDEV: u64 = 0x01;
+const NO_MAGICLINKS: u64 = 0x02;
+const NO_SYMLINKS: u64 = 0x04;
+const BENEATH: u64 = 0x08;
+const ROOT_RESOLVE: u64 = BENEATH | NO_MAGICLINKS | NO_SYMLINKS;
+const CHILD_RESOLVE: u64 = ROOT_RESOLVE | NO_XDEV;
+const PATH_FLAGS: i32 = libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+
+// Linux UAPI <linux/openat2.h>, three aligned u64 fields. Only mode=0,
+// no creation/write flags. Kernel must support these exact resolution flags.
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+fn classify(error: io::Error) -> Error {
+    match error.raw_os_error() {
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => Error::UnsupportedPlatform,
+        Some(libc::EXDEV | libc::ELOOP) => Error::UnsafePath,
+        Some(libc::ENOENT | libc::ESTALE | libc::EAGAIN) => Error::Changed,
+        Some(libc::ENOTDIR) => Error::NotDirectory,
+        _ => Error::Unavailable,
+    }
+}
+
+fn open_relative(dir: &File, path: &CString, flags: i32, resolve: u64) -> Result<File, Error> {
+    open_relative_fd(dir.as_raw_fd(), path, flags, resolve)
+}
+
+fn open_relative_fd(dir: i32, path: &CString, flags: i32, resolve: u64) -> Result<File, Error> {
+    let how = OpenHow {
+        flags: flags as u64,
+        mode: 0,
+        resolve,
+    };
+    // SAFETY: live owned directory fd; path has no interior NUL; the UAPI
+    // structure is immutable and has the exact ABI size. Success is a fresh
+    // owned descriptor, not a borrowed descriptor or caller-controlled path.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            dir,
+            path.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if result < 0 {
+        return Err(classify(io::Error::last_os_error()));
+    }
+    let fd = i32::try_from(result).map_err(|_| Error::Unavailable)?;
+    // SAFETY: successful openat2 returns ownership of the fresh file descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn relative_name(components: &[String]) -> Result<CString, Error> {
+    let value = if components.is_empty() {
+        ".".into()
+    } else {
+        components.join("/")
+    };
+    CString::new(value).map_err(|_| Error::InvalidPath)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+    len: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+impl Stamp {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            nlink: metadata.nlink(),
+            len: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_ns: metadata.mtime_nsec(),
+            ctime: metadata.ctime(),
+            ctime_ns: metadata.ctime_nsec(),
+        }
+    }
+
+    fn same_identity(self, other: Self) -> bool {
+        self.dev == other.dev
+            && self.ino == other.ino
+            && self.mode == other.mode
+            && self.uid == other.uid
+            && self.gid == other.gid
+    }
+}
+
+fn metadata(file: &File) -> Result<Metadata, Error> {
+    file.metadata().map_err(classify)
+}
+
+/// The native picker authorizes the actual chosen volume; cross-volume
+/// traversal is allowed only while opening that chosen root itself, never
+/// below it. Reject lexical ambiguity and symlinks in any root component.
+fn root_relative(path: &Path) -> Result<CString, Error> {
+    let mut exact = PathBuf::from("/");
+    let mut relative = PathBuf::new();
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(Error::InvalidPath);
+    }
+    let mut count = 0;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(Error::InvalidPath);
+        };
+        let utf8 = name.to_str().ok_or(Error::InvalidPath)?;
+        if !valid_component(utf8) {
+            return Err(Error::InvalidPath);
+        }
+        if count == 0
+            && matches!(
+                utf8,
+                "proc" | "sys" | "dev" | "run" | "etc" | "boot" | "root"
+            )
+        {
+            return Err(Error::UnsafePath);
+        }
+        count += 1;
+        exact.push(name);
+        relative.push(name);
+    }
+    if count < 2
+        || exact.as_os_str() != path.as_os_str()
+        || exact.as_os_str().as_bytes().len() > 4096
+    {
+        return Err(Error::InvalidPath);
+    }
+    CString::new(relative.as_os_str().as_bytes()).map_err(|_| Error::InvalidPath)
+}
+
+fn open_root(path: &Path) -> Result<File, Error> {
+    let relative = root_relative(path)?;
+    let filesystem = File::open("/").map_err(classify)?;
+    let root = open_relative(
+        &filesystem,
+        &relative,
+        PATH_FLAGS | libc::O_DIRECTORY,
+        ROOT_RESOLVE,
+    )?;
+    if !metadata(&root)?.is_dir() {
+        return Err(Error::NotDirectory);
+    }
+    Ok(root)
+}
+
+pub(super) struct Root {
+    selected_path: PathBuf,
+    owned: File,
+    identity: Stamp,
+}
+
+impl Root {
+    pub(super) fn open(path: &Path) -> Result<Self, Error> {
+        let owned = open_root(path)?;
+        let identity = Stamp::from(&metadata(&owned)?);
+        let result = Self {
+            selected_path: path.to_owned(),
+            owned,
+            identity,
+        };
+        result.check_root()?;
+        Ok(result)
+    }
+
+    fn check_root(&self) -> Result<(), Error> {
+        let current = open_root(&self.selected_path).map_err(|error| {
+            if error == Error::UnsupportedPlatform {
+                error
+            } else {
+                Error::Changed
+            }
+        })?;
+        if !self
+            .identity
+            .same_identity(Stamp::from(&metadata(&self.owned)?))
+            || !self
+                .identity
+                .same_identity(Stamp::from(&metadata(&current)?))
+        {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
+    fn path_handle(&self, relative: &CString) -> Result<File, Error> {
+        open_relative(&self.owned, relative, PATH_FLAGS, CHILD_RESOLVE)
+    }
+
+    fn verify_same_path(&self, relative: &CString, stamp: Stamp) -> Result<(), Error> {
+        self.check_root()?;
+        let current = self.path_handle(relative).map_err(|error| {
+            if error == Error::UnsupportedPlatform {
+                error
+            } else {
+                Error::Changed
+            }
+        })?;
+        if Stamp::from(&metadata(&current)?) != stamp {
+            return Err(Error::Changed);
+        }
+        self.check_root()
+    }
+
+    pub(super) fn list(&self, components: &[String]) -> Result<DirectoryListing, Error> {
+        self.check_root()?;
+        let relative = relative_name(components)?;
+        let target = self.path_handle(&relative)?;
+        let target_meta = metadata(&target)?;
+        if target_meta.file_type().is_symlink() {
+            return Err(Error::UnsafePath);
+        }
+        if !target_meta.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let stamp = Stamp::from(&target_meta);
+        let directory = open_relative(&self.owned, &relative, DIR_FLAGS, CHILD_RESOLVE)?;
+        if Stamp::from(&metadata(&directory)?) != stamp {
+            return Err(Error::Changed);
+        }
+        let mut cursor = Directory::new(directory)?;
+        let mut entries = Vec::new();
+        let mut excluded = 0;
+        let mut scanned = 0;
+        while let Some(name) = cursor.next_name()? {
+            if name == b"." || name == b".." {
+                continue;
+            }
+            scanned += 1;
+            if scanned > MAX_SCAN_ENTRIES {
+                return Err(Error::TooManyEntries);
+            }
+            let Ok(name) = std::str::from_utf8(&name) else {
+                excluded += 1;
+                continue;
+            };
+            if !valid_component(name) {
+                excluded += 1;
+                continue;
+            }
+            // No symlink/mount following even to inspect an entry. O_PATH
+            // avoids opening special files for data or triggering devices.
+            let relative_entry = CString::new(name).map_err(|_| Error::InvalidPath)?;
+            let child = match cursor.open_child(&relative_entry) {
+                Ok(child) => child,
+                Err(Error::UnsafePath) => {
+                    excluded += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let child_meta = metadata(&child)?;
+            let (kind, bytes) = if child_meta.is_dir() {
+                (EntryKind::Directory, None)
+            } else if child_meta.is_file() && child_meta.nlink() == 1 {
+                (EntryKind::File, Some(child_meta.len()))
+            } else {
+                excluded += 1;
+                continue;
+            };
+            if entries.len() == MAX_LIST_ENTRIES {
+                // Never present an incomplete listing as complete. A later
+                // paginated protocol may use explicit snapshot/cursor evidence.
+                return Err(Error::TooManyEntries);
+            }
+            entries.push(Entry {
+                name: name.to_owned(),
+                kind,
+                bytes,
+            });
+        }
+        if Stamp::from(&metadata(&target)?) != stamp {
+            return Err(Error::Changed);
+        }
+        self.verify_same_path(&relative, stamp)?;
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        Ok(DirectoryListing { entries, excluded })
+    }
+
+    pub(super) fn read_text(&self, components: &[String]) -> Result<TextFile, Error> {
+        self.check_root()?;
+        let relative = relative_name(components)?;
+        let target = self.path_handle(&relative)?;
+        let target_meta = metadata(&target)?;
+        if target_meta.file_type().is_symlink() {
+            return Err(Error::UnsafePath);
+        }
+        if !target_meta.is_file() {
+            return Err(Error::NotTextFile);
+        }
+        if target_meta.nlink() != 1 {
+            return Err(Error::UnsafePath);
+        }
+        if target_meta.len() > MAX_TEXT_BYTES as u64 {
+            return Err(Error::TooLarge);
+        }
+        let stamp = Stamp::from(&target_meta);
+        // Read exactly the O_PATH-verified regular inode, not a mutable path.
+        // /proc/self/fd is a kernel magiclink for this retained own descriptor;
+        // no project/renderer string enters this trusted reopening path.
+        let file = reopen_regular(&target)?;
+        if Stamp::from(&metadata(&file)?) != stamp {
+            return Err(Error::Changed);
+        }
+        let mut bytes = Vec::with_capacity(stamp.len as usize);
+        (&file)
+            .take(MAX_TEXT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(classify)?;
+        if bytes.len() > MAX_TEXT_BYTES {
+            return Err(Error::TooLarge);
+        }
+        if bytes.len() as u64 != stamp.len
+            || Stamp::from(&metadata(&file)?) != stamp
+            || Stamp::from(&metadata(&target)?) != stamp
+        {
+            return Err(Error::Changed);
+        }
+        self.verify_same_path(&relative, stamp)?;
+        if bytes.contains(&0) {
+            return Err(Error::NonText);
+        }
+        let len = bytes.len();
+        let text = String::from_utf8(bytes).map_err(|_| Error::NonText)?;
+        Ok(TextFile { bytes: len, text })
+    }
+}
+
+// The procfs directory is fixed native infrastructure, never a project
+// path. Verify its filesystem type before using the numeric owned fd link.
+fn reopen_regular(target: &File) -> Result<File, Error> {
+    const PROC_SUPER_MAGIC: libc::c_long = 0x9fa0;
+    let proc = File::open("/proc/self/fd").map_err(classify)?;
+    let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs writes only to the correctly sized output structure
+    // using a live owned procfs directory handle.
+    if unsafe { libc::fstatfs(proc.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+        return Err(classify(io::Error::last_os_error()));
+    }
+    // SAFETY: fstatfs returned success and initialized the output structure.
+    if unsafe { fs.assume_init() }.f_type != PROC_SUPER_MAGIC {
+        return Err(Error::UnsafePath);
+    }
+    let name = CString::new(target.as_raw_fd().to_string()).map_err(|_| Error::Unavailable)?;
+    // SAFETY: the only followed magiclink is generated from the still-open
+    // owned regular O_PATH descriptor, inside verified own procfs fd dir.
+    // No arbitrary path, credential, environment, or renderer bytes enter.
+    let fd = unsafe {
+        libc::openat(
+            proc.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(classify(io::Error::last_os_error()));
+    }
+    // SAFETY: successful openat returns a fresh owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+struct Directory {
+    dir: NonNull<libc::DIR>,
+}
+
+impl Directory {
+    fn new(file: File) -> Result<Self, Error> {
+        let fd = file.into_raw_fd();
+        // SAFETY: transfer this owned directory descriptor to libc. On
+        // failure fdopendir does not consume it, so close exactly once.
+        let dir = unsafe { libc::fdopendir(fd) };
+        if let Some(dir) = NonNull::new(dir) {
+            Ok(Self { dir })
+        } else {
+            let error = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            Err(classify(error))
+        }
+    }
+
+    fn next_name(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        // SAFETY: this cursor exclusively owns DIR, is used synchronously, and
+        // is never shared with another thread. Clear errno to distinguish EOF
+        // from a real traversal error. POSIX returns a NUL-terminated d_name;
+        // copy only from its bounded struct array before the next call.
+        unsafe {
+            *libc::__errno_location() = 0;
+            let entry = libc::readdir(self.dir.as_ptr());
+            if entry.is_null() {
+                let errno = *libc::__errno_location();
+                return if errno == 0 {
+                    Ok(None)
+                } else {
+                    Err(classify(io::Error::from_raw_os_error(errno)))
+                };
+            }
+            let name = &(*entry).d_name;
+            let end = name
+                .iter()
+                .position(|v| *v == 0)
+                .ok_or(Error::Unavailable)?;
+            Ok(Some(name[..end].iter().map(|v| *v as u8).collect()))
+        }
+    }
+
+    fn open_child(&self, child: &CString) -> Result<File, Error> {
+        // SAFETY: dirfd borrows the already-owned DIR descriptor. It is not
+        // transferred; openat2 creates only a fresh O_PATH child descriptor.
+        let raw = unsafe { libc::dirfd(self.dir.as_ptr()) };
+        if raw < 0 {
+            return Err(Error::Unavailable);
+        }
+        open_relative_fd(raw, child, PATH_FLAGS, CHILD_RESOLVE)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // SAFETY: unique owned non-null DIR, closedir consumes its fd exactly once.
+        unsafe { libc::closedir(self.dir.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn actual_revalidation_never_accepts_a_replaced_leaf_or_parent() {
+        let path = std::env::temp_dir().join(format!(
+            "pixh-project-handle-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let child = scratch.0.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("data.txt"), "original").unwrap();
+        let root = Root::open(&scratch.0).unwrap();
+        let relative = relative_name(&["child".into(), "data.txt".into()]).unwrap();
+        let initial = root.path_handle(&relative).unwrap();
+        let stamp = Stamp::from(&metadata(&initial).unwrap());
+        fs::rename(child.join("data.txt"), child.join("moved.txt")).unwrap();
+        fs::write(child.join("data.txt"), "replacement").unwrap();
+        assert_eq!(root.verify_same_path(&relative, stamp), Err(Error::Changed));
+        let replacement = root.path_handle(&relative).unwrap();
+        let stamp = Stamp::from(&metadata(&replacement).unwrap());
+        fs::rename(&child, scratch.0.join("moved-child")).unwrap();
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("data.txt"), "replacement").unwrap();
+        assert_eq!(root.verify_same_path(&relative, stamp), Err(Error::Changed));
+    }
+}

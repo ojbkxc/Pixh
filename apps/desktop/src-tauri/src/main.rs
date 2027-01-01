@@ -10,6 +10,8 @@ mod native_origin;
 mod rehearsal_custody;
 #[cfg(feature = "native-smoke")]
 mod smoke;
+#[cfg(feature = "native-team-product")]
+mod team_catalog;
 use host::NativeHost;
 use native_origin::{allowed_main, local_asset_url};
 use tauri::{Manager, State, WebviewWindow};
@@ -197,6 +199,8 @@ fn model_bridge() -> String {
                 command === 'enable_model_runtime' ? ['expectedRevision'] :
                 command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential'] :
                 command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
+                command === 'forget_provider_credential' ? ['expectedCatalogRevision','profileId','profileRevision'] :
+                command === 'set_provider_profile_state' ? ['expectedCatalogRevision','profileId','profileRevision','state'] :
                 command === 'send_model_message' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision','profileId','profileRevision'] :
                 command === 'read_model_run_status' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision'] :
                 command === 'cancel_model_run' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] :
@@ -208,6 +212,23 @@ fn model_bridge() -> String {
         "model bridge anchor changed"
     );
     BRIDGE.replace(TAIL, replacement)
+}
+
+#[cfg(feature = "native-team-product")]
+fn team_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let team_replacement = r#" :
+                command === 'get_team_catalog_setup' ? [] :
+                command === 'enable_team_catalog' ? ['expectedRevision'] :
+                command === 'get_team_catalog_capabilities' ? [] :
+                command === 'read_team_catalog' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'edit_team_catalog' ? ['scope','edit'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "team bridge anchor changed"
+    );
+    script.replace(TAIL, team_replacement)
 }
 
 #[cfg(feature = "native-smoke")]
@@ -232,7 +253,9 @@ fn main() {
     }
     let builder = tauri::Builder::default();
     #[cfg(feature = "native-model-runtime")]
-    let builder = builder.invoke_handler(tauri::generate_handler![
+    macro_rules! model_native_handlers {
+        ($($extra:path),*) => {
+            tauri::generate_handler![
         get_snapshot,
         queue_run,
         request_cancel,
@@ -246,12 +269,25 @@ fn main() {
         model_host::enable_model_runtime,
         model_host::create_provider_profile,
         model_host::activate_provider_profile,
+        model_host::forget_provider_credential,
+        model_host::set_provider_profile_state,
         model_host::send_model_message,
         model_host::read_model_run_status,
         model_host::cancel_model_run,
         model_host::prior_model_recovery_candidates,
-        model_host::close_prior_model_run
-    ]);
+        model_host::close_prior_model_run, $($extra),*]
+        };
+    }
+    #[cfg(all(feature = "native-model-runtime", not(feature = "native-team-product")))]
+    let builder = builder.invoke_handler(model_native_handlers!());
+    #[cfg(feature = "native-team-product")]
+    let builder = builder.invoke_handler(model_native_handlers!(
+        model_host::team_host::get_team_catalog_setup,
+        model_host::team_host::enable_team_catalog,
+        model_host::team_host::get_team_catalog_capabilities,
+        model_host::team_host::read_team_catalog,
+        model_host::team_host::edit_team_catalog
+    ));
     #[cfg(not(feature = "native-model-runtime"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         get_snapshot,
@@ -270,6 +306,8 @@ fn main() {
         app.manage(host);
         #[cfg(feature = "native-model-runtime")]
         let script = model_bridge();
+        #[cfg(feature = "native-team-product")]
+        let script = team_bridge(script);
         #[cfg(not(feature = "native-model-runtime"))]
         let script = BRIDGE;
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

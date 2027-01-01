@@ -1,0 +1,24 @@
+{
+  "build": {
+    "frontendDist": [
+      "../index.html",
+      "../styles.css",
+      "../pixh.png",
+      "../app.mjs",
+      "../bridge.mjs",
+      "../state.mjs",
+      "../team-manual-lifecycle.mjs",
+      "../markdown.mjs"
+    ]
+  },
+  "app": {
+    "security": {
+      "capabilities": [
+        "pixh-main",
+        "pixh-transcript",
+        "pixh-model",
+        "pixh-team-product"
+      ]
+    }
+  }
+}

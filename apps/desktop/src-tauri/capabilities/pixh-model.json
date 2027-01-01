@@ -4,9 +4,13 @@
   "windows": ["main"],
   "permissions": [
     "allow-get-provider-profiles",
+    "allow-get-purge-settings",
+    "allow-set-purge-settings",
     "allow-enable-model-runtime",
     "allow-create-provider-profile",
     "allow-activate-provider-profile",
+    "allow-forget-provider-credential",
+    "allow-set-provider-profile-state",
     "allow-send-model-message",
     "allow-read-model-run-status",
     "allow-cancel-model-run",

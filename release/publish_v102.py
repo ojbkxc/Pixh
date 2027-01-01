@@ -453,12 +453,17 @@ class LiveBackend:
                          auth=not public,missing=public,deadline=deadline)
 
     def release_metadata(self,r,draft,records,assets,pending_id=None):
-        require(type(r) is dict and r.get("id")==self.release_id and r.get("tag_name")==TAG
-                and self.target_commitish in (self.context["sourceCommit"],"main")
-                and r.get("target_commitish")==self.target_commitish
-                and r.get("name")=="Pixh "+TAG and r.get("body")==self.release_body
-                and r.get("draft") is draft and r.get("prerelease") is False
-                and type(r.get("assets")) is list and len(r["assets"])==len(assets),"NEW_RELEASE_STATE")
+        require(type(r) is dict,"NEW_RELEASE_RESPONSE_SHAPE")
+        require(type(r.get("id")) is int and r["id"]==self.release_id,"NEW_RELEASE_IDENTITY")
+        require(r.get("tag_name")==TAG,"NEW_RELEASE_TAG")
+        require(self.target_commitish in (self.context["sourceCommit"],"main")
+                and r.get("target_commitish")==self.target_commitish,"NEW_RELEASE_TARGET")
+        require(r.get("name")=="Pixh "+TAG,"NEW_RELEASE_NAME")
+        require(r.get("body")==self.release_body,"NEW_RELEASE_BODY")
+        require(type(draft) is bool and r.get("draft") is draft,"NEW_RELEASE_DRAFT_STATE")
+        require(r.get("prerelease") is False,"NEW_RELEASE_PRERELEASE_STATE")
+        require(type(r.get("assets")) is list,"NEW_RELEASE_ASSET_SHAPE")
+        require(len(r["assets"])==len(assets),"NEW_RELEASE_ASSET_COUNT")
         names=set();pending=False
         for row in r["assets"]:
             require(type(row) is dict and row.get("name") in assets and row["name"] not in names,"FOREIGN_ASSET")
@@ -537,29 +542,47 @@ class LiveBackend:
         # Irreversible fence: caller must only read after this attempt.
         self.json("/releases/"+str(self.release_id),"PATCH",{"draft":False,"make_latest":"true"})
 
+    def observe_public_metadata(self,r,view,records,assets,*,settling):
+        # The only tolerated propagation state after the one publish attempt
+        # is an absent anonymous view or a fully exact release still marked
+        # draft. No different metadata, missing asset, digest or other state
+        # is accepted, including during settlement.
+        require(view in ("authenticated-by-id","anonymous-by-id","anonymous-by-tag"),
+                "PUBLIC_VIEW_SCOPE")
+        try:
+            if settling and view!="authenticated-by-id" and r is None:return False
+            self.release_metadata(r,r.get("draft") if settling and type(r) is dict else False,records,assets)
+            return r["draft"] is False
+        except Refused as e:
+            # Only fixed classifications from release_metadata/known_asset.
+            # Never log remote fields, body text, headers or credentials.
+            self.log("PUBLIC_RELEASE_METADATA_REFUSED",view=view,reason=str(e))
+            raise
+
     def public_verify(self,assets,records):
         deadline=self.now()+POLL_SECONDS
         for index in range(POLL_COUNT):
             require(self.now()<deadline,"PUBLIC_VISIBILITY_TIMEOUT")
-            # Exact auth state may still be a draft while commit propagates.
-            auth=self.release(deadline=deadline)
-            require(type(auth) is dict and type(auth.get("draft")) is bool,"PUBLIC_AUTH_STATE")
-            self.release_metadata(auth,auth["draft"],records,assets)
+            auth=self.observe_public_metadata(self.release(deadline=deadline),
+                    "authenticated-by-id",records,assets,settling=True)
             self.verify_tag(deadline=deadline)
-            views=(self.release(public=True,deadline=deadline),
-                   self.release(public=True,by_tag=True,deadline=deadline))
-            for r in views:
-                if r is not None:self.release_metadata(r,False,records,assets)
-            if auth["draft"] is False and all(r is not None for r in views):
+            by_id=self.observe_public_metadata(self.release(public=True,deadline=deadline),
+                    "anonymous-by-id",records,assets,settling=True)
+            by_tag=self.observe_public_metadata(self.release(public=True,by_tag=True,deadline=deadline),
+                    "anonymous-by-tag",records,assets,settling=True)
+            if auth and by_id and by_tag:
                 self.verify_tag(public=True,deadline=deadline)
                 break
-            self.log("PUBLIC_VISIBILITY_PENDING",observation=index+1)
+            self.log("PUBLIC_VISIBILITY_PENDING",observation=index+1,
+                     authenticatedPublished=auth,anonymousIdPublished=by_id,anonymousTagPublished=by_tag)
             if index+1<POLL_COUNT:self.sleep(min(POLL_INTERVAL,max(0,deadline-self.now())))
         else:raise Refused("PUBLIC_VISIBILITY_TIMEOUT")
         self.verify_repo(public=True)
         for a in assets.values():self.exact_download(a,public=True)
-        self.verify_release(assets,False,records,public=True)
-        self.release_metadata(self.release(public=True,by_tag=True),False,records,assets)
+        # Strict final checks after downloads. No pending states accepted here.
+        self.observe_public_metadata(self.release(public=True),"anonymous-by-id",records,assets,settling=False)
+        self.verify_tag(public=True)
+        self.observe_public_metadata(self.release(public=True,by_tag=True),"anonymous-by-tag",records,assets,settling=False)
 
 
 def execute(backend,records,signed_set_sha256):

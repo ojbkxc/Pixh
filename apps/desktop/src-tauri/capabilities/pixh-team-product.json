@@ -1,0 +1,14 @@
+{
+  "identifier": "pixh-team-product",
+  "description": "Explicit local team catalog consent and native scoped read/edit; no agent execution or review authority.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-team-catalog-setup",
+    "allow-enable-team-catalog",
+    "allow-get-team-catalog-capabilities",
+    "allow-read-team-catalog",
+    "allow-edit-team-catalog"
+  ]
+}

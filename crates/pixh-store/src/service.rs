@@ -17,6 +17,15 @@ impl Default for HostCapabilities {
         }
     }
 }
+/// Local team schema and session admission are separate. A reopened v4
+/// catalog remains readable but team command authority is not automatic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeamCatalogSetupState {
+    pub revision: u64,
+    pub body_storage: bool,
+    pub team_storage: bool,
+    pub team_enabled: bool,
+}
 /// Native session state. Body storage is durable; runtime permission is not.
 #[cfg(feature = "provider-profile-metadata")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +175,8 @@ impl HostService {
             OpenMode::Ordinary => CatalogStore::open(profile)?,
             OpenMode::Body => CatalogStore::open_mode(profile, true)?,
             OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
+            #[cfg(test)]
+            OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
         };
         #[cfg(feature = "provider-profile-metadata")]
         let prior_model_recovery = if mode == OpenMode::Ordinary && !capabilities.runtime {
@@ -423,6 +434,57 @@ impl HostService {
         self.model_runtime_authority(auth)?;
         ProviderCatalog::read_existing_enabled(&self.store, expected, version)
     }
+    fn team_catalog_setup_state(
+        &self,
+        auth: &HostAuthority,
+    ) -> Result<TeamCatalogSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        let version = schema_version(&self.store.conn)?;
+        verify_schema(&self.store.conn, version)?;
+        if metadata(&self.store.conn)? != self.store.head
+            || self.store.state.revision != self.store.head.revision
+            || (self.team_enabled && !has_team_schema(version))
+        {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(TeamCatalogSetupState {
+            revision: self.store.state.revision,
+            body_storage: has_body_schema(version),
+            team_storage: has_team_schema(version),
+            team_enabled: self.team_enabled,
+        })
+    }
+    fn enable_team_catalog(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<TeamCatalogSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        // Admit/migrate team first in a session, then allow a separate
+        // native runtime grant on the same v4 actor. Never begin a schema
+        // migration while a runtime worker may already own a request.
+        if self.capabilities.runtime {
+            if !self.team_enabled {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            let actual = self.team_catalog_setup_state(auth)?;
+            if actual.revision != expected {
+                return Err(StoreError::RevisionConflict);
+            }
+            return Ok(actual);
+        }
+        self.store.enable_team_catalog_schema(expected)?;
+        let actual = self.team_catalog_setup_state(auth)?;
+        if !actual.team_storage || actual.revision != expected {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        self.team_enabled = true;
+        Ok(TeamCatalogSetupState {
+            team_enabled: true,
+            ..actual
+        })
+    }
     fn teams(&self) -> Result<(), StoreError> {
         if !self.capabilities.teams {
             return Err(StoreError::CapabilitiesDisabled);
@@ -435,6 +497,119 @@ impl HostService {
             return Err(StoreError::CapabilitiesDisabled);
         }
         Ok(())
+    }
+    #[cfg(test)]
+    fn enable_team_queue_fixture(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<(), StoreError> {
+        self.team_authority(auth)?;
+        if self.capabilities.runtime {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.store
+            .enable_catalog_schema(expected, OpenMode::TeamQueue)
+    }
+    #[cfg(test)]
+    fn team_queue_fixture(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        task: team_dispatch::TaskExpectation,
+        selection: ModelSelection,
+        request_sha256: [u8; 32],
+    ) -> Result<(CommitReceipt, team_dispatch::Binding), StoreError> {
+        self.team_authority(auth)?;
+        if self.capabilities.runtime {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::MigrationRequired);
+        }
+        let scope = task.scope;
+        let mut admitted = None;
+        let receipt = self.store.execute(
+            None,
+            expected,
+            |catalog| {
+                let record =
+                    catalog.team_queue_record(expected, task, selection, request_sha256)?;
+                let Record::TeamQueue(write) = &record else {
+                    return Err(StoreError::CorruptState);
+                };
+                admitted = Some(write.binding.clone());
+                Ok(record)
+            },
+            true,
+        )?;
+        let binding = admitted.ok_or(StoreError::CorruptState)?;
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || self.team_queue_read_fixture(auth, scope, receipt.revision, binding.task.task)?
+                != Some(binding.clone())
+        {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok((receipt, binding))
+    }
+    #[cfg(test)]
+    fn team_queue_read_fixture(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<team_dispatch::Binding>, StoreError> {
+        // Test-only prior queue read, deliberately available after a fresh
+        // ordinary lease with no team/runtime reactivation. No remote effect.
+        self.verify_authority(auth)?;
+        self.teams()?;
+        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::MigrationRequired);
+        }
+        let state = &self.store.state;
+        if state.revision != expected || state.selected != Some(scope.workspace) {
+            return Err(StoreError::RevisionConflict);
+        }
+        let desk = state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.workspace.epoch() != scope.epoch {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(desk.team_runs.get(task).cloned())
+    }
+    #[cfg(test)]
+    fn team_queue_cancel_fixture(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        // Explicit test-only local cancellation, including a reopened queued
+        // binding. There is no armed worker, so core can close locally.
+        self.verify_authority(auth)?;
+        self.teams()?;
+        if self.capabilities.runtime || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.store.execute(
+            None,
+            expected,
+            |catalog| {
+                let desk = catalog
+                    .desks
+                    .get(&key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                Ok(Record::TeamQueueCancel {
+                    workspace_revision: desk.workspace.revision(),
+                    key,
+                })
+            },
+            true,
+        )
     }
     fn team_read(
         &self,
@@ -453,6 +628,19 @@ impl HostService {
         action: TeamAction,
     ) -> Result<TeamCommit, StoreError> {
         self.team_authority(auth)?;
+        // Local team edits advance the shared global revision. Until model
+        // settlement can safely revalidate an unrelated CAS change, do not
+        // race any nonclosed run in a runtime-enabled session. Readback is
+        // still available; a definitively refused edit never reaches the log.
+        if self.capabilities.runtime
+            && self.store.state.desks.values().any(|desk| {
+                desk.workspace
+                    .list()
+                    .any(|run| run.phase != RunPhase::Closed)
+            })
+        {
+            return Err(StoreError::Core(CoreError::InvalidPhase));
+        }
         let receipt = self.store.execute(
             None,
             expected,
@@ -736,6 +924,8 @@ const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
     Snapshot(SyncSender<Result<HostSnapshot, StoreError>>),
+    TeamSetup(SyncSender<Result<TeamCatalogSetupState, StoreError>>),
+    EnableTeamCatalog(u64, SyncSender<Result<TeamCatalogSetupState, StoreError>>),
     #[cfg(feature = "provider-profile-metadata")]
     RuntimeSetup(SyncSender<Result<ModelRuntimeSetupState, StoreError>>),
     #[cfg(feature = "provider-profile-metadata")]
@@ -841,6 +1031,25 @@ enum Message {
         model::End,
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
+    #[cfg(test)]
+    EnableTeamQueueFixture(u64, SyncSender<Result<(), StoreError>>),
+    #[cfg(test)]
+    TeamQueueFixture(
+        u64,
+        team_dispatch::TaskExpectation,
+        ModelSelection,
+        [u8; 32],
+        SyncSender<Result<(CommitReceipt, team_dispatch::Binding), StoreError>>,
+    ),
+    #[cfg(test)]
+    TeamQueueReadFixture(
+        pixh_team::Scope,
+        u64,
+        pixh_team::TaskId,
+        SyncSender<Result<Option<team_dispatch::Binding>, StoreError>>,
+    ),
+    #[cfg(test)]
+    TeamQueueCancelFixture(u64, RunKey, SyncSender<Result<CommitReceipt, StoreError>>),
     TeamRead(
         pixh_team::Scope,
         u64,
@@ -915,6 +1124,43 @@ impl CatalogActor {
                             match msg {
                                 Message::Snapshot(reply) => {
                                     let _ = reply.send(service.snapshot(&auth));
+                                }
+                                #[cfg(test)]
+                                Message::EnableTeamQueueFixture(expected, reply) => {
+                                    let _ = reply
+                                        .send(service.enable_team_queue_fixture(&auth, expected));
+                                }
+                                #[cfg(test)]
+                                Message::TeamQueueFixture(
+                                    expected,
+                                    task,
+                                    selection,
+                                    hash,
+                                    reply,
+                                ) => {
+                                    let _ = reply.send(service.team_queue_fixture(
+                                        &auth, expected, task, selection, hash,
+                                    ));
+                                }
+                                #[cfg(test)]
+                                Message::TeamQueueReadFixture(scope, expected, task, reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .team_queue_read_fixture(&auth, scope, expected, task),
+                                    );
+                                }
+                                #[cfg(test)]
+                                Message::TeamQueueCancelFixture(expected, key, reply) => {
+                                    let _ = reply.send(
+                                        service.team_queue_cancel_fixture(&auth, expected, key),
+                                    );
+                                }
+                                Message::TeamSetup(reply) => {
+                                    let _ = reply.send(service.team_catalog_setup_state(&auth));
+                                }
+                                Message::EnableTeamCatalog(expected, reply) => {
+                                    let _ =
+                                        reply.send(service.enable_team_catalog(&auth, expected));
                                 }
                                 #[cfg(feature = "provider-profile-metadata")]
                                 Message::RuntimeSetup(reply) => {
@@ -1169,6 +1415,62 @@ impl CatalogActor {
             version,
             tx,
         ))?;
+        receive(rx)
+    }
+    #[cfg(test)]
+    pub(super) fn enable_team_queue_fixture(&self, expected: u64) -> Result<(), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::EnableTeamQueueFixture(expected, tx))?;
+        receive(rx)
+    }
+    #[cfg(test)]
+    pub(super) fn team_queue_fixture(
+        &self,
+        expected: u64,
+        task: team_dispatch::TaskExpectation,
+        selection: ModelSelection,
+        hash: [u8; 32],
+    ) -> Result<(CommitReceipt, team_dispatch::Binding), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamQueueFixture(
+            expected, task, selection, hash, tx,
+        ))?;
+        receive(rx)
+    }
+    #[cfg(test)]
+    pub(super) fn team_queue_read_fixture(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<team_dispatch::Binding>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamQueueReadFixture(scope, expected, task, tx))?;
+        receive(rx)
+    }
+    #[cfg(test)]
+    pub(super) fn team_queue_cancel_fixture(
+        &self,
+        expected: u64,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamQueueCancelFixture(expected, key, tx))?;
+        receive(rx)
+    }
+    pub fn team_catalog_setup_state(&self) -> Result<TeamCatalogSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamSetup(tx))?;
+        receive(rx)
+    }
+    /// Trusted native consent only. The same sole actor upgrades local storage;
+    /// no provider metadata, model runtime, dispatch or review authority.
+    pub fn enable_team_catalog(
+        &self,
+        expected_global_revision: u64,
+    ) -> Result<TeamCatalogSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::EnableTeamCatalog(expected_global_revision, tx))?;
         receive(rx)
     }
     /// Read authoritative team catalog only for selected scope, exact

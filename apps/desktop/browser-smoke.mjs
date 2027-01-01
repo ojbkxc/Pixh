@@ -4,7 +4,7 @@ import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
 const playwrightModule=process.env.PIXH_TEST_PLAYWRIGHT_MODULE||"playwright";
 const {chromium}=await import(playwrightModule);
-const asset=new Map([["/","index.html"],["/index.html","index.html"],["/styles.css","styles.css"],["/pixh.png","pixh.png"],["/app.mjs","app.mjs"],["/state.mjs","state.mjs"],["/bridge.mjs","bridge.mjs"]]);
+const asset=new Map([["/","index.html"],["/index.html","index.html"],["/styles.css","styles.css"],["/pixh.png","pixh.png"],["/app.mjs","app.mjs"],["/state.mjs","state.mjs"],["/bridge.mjs","bridge.mjs"],["/team-manual-lifecycle.mjs","team-manual-lifecycle.mjs"],["/markdown.mjs","markdown.mjs"]]);
 const type={png:"image/png",html:"text/html; charset=utf-8",css:"text/css; charset=utf-8",mjs:"text/javascript; charset=utf-8"};
 const server=createServer(async(req,res)=>{const file=asset.get(req.url);if(req.method!=="GET"||!file){res.writeHead(404).end();return}try{const body=await readFile(new URL(file,import.meta.url));res.writeHead(200,{"content-type":type[file.split(".").at(-1)],"cache-control":"no-store"}).end(body)}catch{res.writeHead(500).end()}});
 await new Promise((ok,fail)=>{server.once("error",fail);server.listen(0,"127.0.0.1",ok)});
@@ -229,5 +229,292 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.equal(await page.evaluate(()=>window.__teamMock.s.runs.length),0);await context.close();
     console.log("PIXH synthetic native team catalog PASS (not native execution)",width);
+  }
+  // Ordinary team opt-in fixture: real renderer and keyboard, synthetic IPC
+  // only. No native migration/dialog, provider request or worker execution.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800},colorScheme:width===390?"dark":"light"});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:5,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team product"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:false,teams:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true}};
+      const member={id:"3",kind:"human",name:"Reviewer",roleLabel:"Manual",configRevision:3};
+      const t={id:"4",kind:"human-manual",title:"Review",description:"",assignee:"3",assignmentRevision:5,dependencies:[],dependencyRevision:4,modifiedRevision:5,manualCompletedRevision:null,status:"ready-manual",blockedBy:[]};
+      const planned={...t,id:"5",kind:"planned-execution",title:"Plan only",assignee:null,status:"dependency-blocked",dependencies:["4"],blockedBy:["4"]};
+      const catalog={workspaceId:"1",workspaceEpoch:"7",revision:5,members:[member],tasks:[t,planned]};
+      const calls=[];window.__teamProduct={calls,s};
+      const setup=()=>({revision:s.revision,bodyStorage:s.capabilities.teamCatalog===true,teamStorage:s.capabilities.teamCatalog===true,
+        teamEnabled:s.capabilities.teamCatalog===true,runtimeEnabled:false});
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:s.capabilities.teamCatalog===true,sessionUncertain:false,
+          catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:s.revision,entries:[],nextAfterRevision:null};
+        if(c==="get_team_catalog_setup")return setup();
+        if(c==="enable_team_catalog"){
+          if(s.capabilities.teamCatalog||p.expectedRevision!==5||Object.keys(p).length!==1)throw Error("bad synthetic enable");
+          s.capabilities.teamCatalog=true;s.capabilities.teamManualLifecycle=true;
+          const {runtimeEnabled,...receipt}=setup();return {status:"enabled",...receipt};
+        }
+        if(!s.capabilities.teamCatalog)throw Error("team capability disabled");
+        if(c==="get_team_catalog_capabilities")return {schema:1,workspaceId:"1",workspaceEpoch:"7",revision:s.revision,
+          capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"){
+          if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong read scope");
+          return structuredClone(catalog);
+        }
+        if(c!=="edit_team_catalog"||p.scope.workspaceId!=="1"||p.scope.workspaceEpoch!=="7"||p.scope.expectedRevision!==s.revision||
+          p.edit.taskId!=="4"||p.edit.expectedTaskRevision!==t.modifiedRevision)throw Error("wrong edit scope");
+        const rev=++s.revision;catalog.revision=rev;t.modifiedRevision=rev;
+        if(p.edit.type==="start-human-task"&&rev===6){t.manualStartedRevision=rev;t.status="manual-in-progress"}
+        else if(p.edit.type==="cancel-human-task"&&rev===7){t.manualCanceledRevision=rev;t.status="manual-canceled"}
+        else throw Error("unexpected synthetic edit");
+        return {requestId:String(rev),disposition:"committed",snapshot:structuredClone(catalog)};
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));
+    await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    assert.equal(await page.locator("#team-setup").isVisible(),true);
+    assert.equal(await page.locator("#team-setup-enable").isVisible(),false);
+    assert.equal(await page.locator("#team-catalog").isVisible(),false);
+    await page.locator("#team-setup-refresh").click();await page.locator("#team-setup-enable").waitFor();
+    await page.locator("#team-setup-enable").focus();await page.keyboard.press("Enter");
+    await page.getByText("原生团队目录已启用。请读取所选工作区目录。",{exact:true}).waitFor();
+    await page.locator("#catalog-refresh").click();
+    const waitRev=async rev=>page.waitForFunction(value=>document.getElementById("catalog-status").textContent===value,"原生目录已核验 · 版本 "+rev);
+    await waitRev(5);
+    assert.equal(await page.locator("#catalog-start-human-task-5").count(),0);
+    await page.locator("#catalog-start-human-task-4").focus();await page.keyboard.press("Enter");
+    await page.getByText("记录人工任务已开始",{exact:true}).waitFor();
+    assert.equal(await page.locator("#catalog-save").evaluate(e=>document.activeElement===e),true);
+    await page.keyboard.press("Enter");await waitRev(6);
+    await page.getByText("人工任务 · 人工进行中（本地记录）",{exact:true}).waitFor();
+    assert.equal(await page.locator("#catalog-edit-task-4").isDisabled(),true);
+    await page.locator("#catalog-cancel-human-task-4").click();
+    await page.getByRole("button",{name:"确认取消",exact:true}).click();await waitRev(7);
+    await page.getByText("人工任务 · 人工已取消（依赖仍未满足）",{exact:true}).waitFor();
+    await page.getByText("计划执行任务 · 等待依赖",{exact:true}).waitFor();
+    assert.equal(await page.locator("#catalog-cancel-human-task-4").count(),0);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    const writes=await page.evaluate(()=>window.__teamProduct.calls.filter(x=>x.c==="enable_team_catalog"||x.c==="edit_team_catalog"||x.c==="queue_run"||x.c==="send_model_message"));
+    assert.deepEqual(writes,[{c:"enable_team_catalog",p:{expectedRevision:5}},
+      {c:"edit_team_catalog",p:{scope:{workspaceId:"1",workspaceEpoch:"7",expectedRevision:5},edit:{type:"start-human-task",taskId:"4",expectedTaskRevision:5}}},
+      {c:"edit_team_catalog",p:{scope:{workspaceId:"1",workspaceEpoch:"7",expectedRevision:6},edit:{type:"cancel-human-task",taskId:"4",expectedTaskRevision:6}}}]);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();
+    console.log("PIXH synthetic ordinary team opt-in/manual lifecycle PASS (not native execution)",width);
+  }
+  // Native sidebar history: real browser navigation/keyboard with a scoped
+  // synthetic host; browser notes remain separate and no model is called.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Same name"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true}};
+      const calls=[];window.__history={s,calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript"){
+          const w=s.workspaces.find(w=>w.id===s.selectedWorkspaceId);
+          if(p.workspaceId!==w.id||p.workspaceEpoch!==w.workspaceEpoch||p.expectedRevision!==s.revision)throw Error("wrong scope");
+          return {workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,revision:s.revision,entries:w.id==="1"?[{id:"10",revision:1,role:"user",replyTo:null,text:"Only in old workspace"}]:[],nextAfterRevision:null};
+        }
+        if(c==="create_workspace"&&p.expectedRevision===2&&p.title==="Same name"){
+          s.workspaces.push({id:"2",workspaceEpoch:"8",title:p.title});s.revision++;return;
+        }
+        if(c==="select_workspace"&&p.expectedRevision===s.revision&&s.workspaces.some(w=>w.id===p.workspaceId&&w.workspaceEpoch===p.workspaceEpoch)){
+          s.selectedWorkspaceId=p.workspaceId;s.revision++;return;
+        }
+        throw Error("unexpected native request");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));
+    await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.locator("#transcript-entries article").filter({hasText:"Only in old workspace"}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();
+    assert.equal(await page.locator("#native-history").isVisible(),true);
+    if(width<=720)assert.equal(await page.evaluate(()=>document.activeElement.id),"native-history-search");
+    await page.locator("#native-history-search").fill("no match");
+    await page.getByText("没有匹配的工作区名称。",{exact:true}).waitFor();
+    await page.locator("#native-history-search").press("Escape");
+    assert.equal(await page.locator("#native-history-search").inputValue(),"");
+    await page.locator("#native-history-title").fill("Same name");
+    await page.locator("#native-history-submit").click();
+    await page.waitForFunction(()=>window.__history.s.selectedWorkspaceId==="2"&&document.getElementById("native-history-open-2")?.getAttribute("aria-current")==="true");
+    await page.getByText("此工作区尚无原生记录。",{exact:true}).waitFor();assert.equal(await page.locator("#transcript-entries article").filter({hasText:"Only in old workspace"}).count(),0);
+    if(width<=720)await page.locator("#open-nav").click();
+    await page.getByRole("button",{name:"打开工作区对话 Same name · #1",exact:true}).click();
+    await page.locator("#transcript-entries article").filter({hasText:"Only in old workspace"}).waitFor();
+    // Same-title records remain distinct and select only exact id+epoch.
+    const writes=await page.evaluate(()=>window.__history.calls.filter(({c})=>["create_workspace","select_workspace"].includes(c)));
+    assert.deepEqual(writes,[{c:"create_workspace",p:{title:"Same name",expectedRevision:2}},{c:"select_workspace",p:{workspaceId:"2",workspaceEpoch:"8",expectedRevision:3}},{c:"select_workspace",p:{workspaceId:"1",workspaceEpoch:"7",expectedRevision:4}}]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);
+    await context.close();console.log("PIXH synthetic scoped native sidebar history PASS",width);
+  }
+  // Profile lifecycle: only synthetic native consent receipts and real renderer
+  // controls, no credential, no provider request and no automatic reconnect.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Profiles"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true,modelDisconnect:true,modelProfileLifecycle:true}};
+      const data={runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,activeProfileId:"10",activeProfileRevision:3,
+        profiles:[{id:"10",revision:3,model:"primary",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"},{id:"11",revision:2,model:"backup",mode:"anonymous",state:"disabled",credentialStatus:"missing"}]};
+      const calls=[];window.__lifecycle={s,data,calls,deny:true};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return structuredClone(data);
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:2,entries:[],nextAfterRevision:null};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c!=="set_provider_profile_state")throw Error("unexpected native request");
+        const row=data.profiles.find(r=>r.id===p.profileId);
+        if(p.expectedCatalogRevision!==data.catalogRevision||row?.revision!==p.profileRevision||row.state===p.state||Object.keys(p).length!==4)throw Error("wrong CAS");
+        if(window.__lifecycle.deny)return {status:"denied"};
+        row.revision++;row.state=p.state;data.catalogRevision++;
+        data.activeProfileId=null;data.activeProfileRevision=null;for(const r of data.profiles)r.credentialStatus="missing";
+        return {status:"state-changed",catalogRevision:data.catalogRevision,profileId:row.id,profileRevision:row.revision,state:row.state};
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));
+    await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"设置",exact:true}).click();
+    const toggle=page.locator("#provider-state-enabled-11");await toggle.waitFor();assert.equal(await toggle.isEnabled(),true);
+    await toggle.click();await page.getByText("未批准更改配置状态。",{exact:true}).waitFor();assert.equal(await page.locator("#provider-disconnect").isVisible(),true);
+    await page.evaluate(()=>window.__lifecycle.deny=false);await toggle.focus();await page.keyboard.press("Enter");
+    await page.getByText("配置已恢复可用；模型连接未启用，请明确启用配置。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#provider-disconnect").isVisible(),false);
+    await page.locator("#provider-state-disabled-11").click();await page.getByText("配置已停用。模型连接已断开。",{exact:true}).waitFor();
+    await page.locator("#provider-state-removed-11").click();await page.getByText("配置已移除，不可恢复。模型连接已断开。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#provider-state-removed-11").count(),0);
+    const writes=await page.evaluate(()=>window.__lifecycle.calls.filter(({c})=>c==="set_provider_profile_state"));
+    assert.deepEqual(writes.map(({p})=>[p.expectedCatalogRevision,p.profileRevision,p.state]),[[3,2,"enabled"],[3,2,"enabled"],[4,3,"disabled"],[5,4,"removed"]]);
+    assert.ok(await page.evaluate(()=>!window.__lifecycle.calls.some(({c})=>c==="activate_provider_profile"||c==="send_model_message")));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();
+    console.log("PIXH synthetic provider profile lifecycle PASS",width);
+  }
+  // Markdown presentation only: real DOM from synthetic durable final
+  // messages. Malicious content is literal; no HTML/image/link activation.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:3,workspaces:[{id:"1",workspaceEpoch:"7",title:"Markdown fixture"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:false,transcript:true,modelSetup:true}};
+      const text="# Final response\n- <img src=https://example.invalid/secret>\n- [unsafe](javascript:alert(1))\n```text\n"+"X".repeat(2000)+"\n```";
+      window.pixhHost={invoke:async(c,p)=>{
+        if(c==="get_snapshot")return s;
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:true,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:3,entries:[{id:"20",revision:1,role:"user",replyTo:null,text:"Plain original question"},{id:"21",revision:2,role:"assistant",replyTo:"20",text}],nextAfterRevision:null};
+        throw Error("unexpected command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);const entries=page.locator("#transcript-entries");
+    await entries.getByRole("heading",{name:"Final response"}).waitFor();
+    assert.equal(await entries.locator("article").first().evaluate(n=>n.firstChild.nodeValue),"Plain original question");
+    assert.equal(await entries.locator("img,a,script").count(),0);
+    assert.equal(await entries.locator("code").textContent(),"X".repeat(2000));
+    await entries.getByRole("button",{name:"复制代码",exact:true}).focus();
+    assert.equal(await entries.getByRole("button",{name:"复制代码",exact:true}).evaluate(n=>document.activeElement===n),true);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH safe Markdown presentation PASS",width);
+  }
+  // Navigation palette uses actual local actions and scoped native readback,
+  // never dispatches a provider or agent. Keyboard and touch-size layouts.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Same workspace"},{id:"2",workspaceEpoch:"8",title:"Same workspace"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true}};
+      const calls=[];window.__palette={s,calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript"){
+          const w=s.workspaces.find(w=>w.id===s.selectedWorkspaceId);
+          if(p.workspaceId!==w.id||p.workspaceEpoch!==w.workspaceEpoch||p.expectedRevision!==s.revision)throw Error("wrong scope");
+          return {workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,revision:s.revision,entries:[],nextAfterRevision:null};
+        }
+        if(c==="select_workspace"&&p.expectedRevision===s.revision&&s.workspaces.some(w=>w.id===p.workspaceId&&w.workspaceEpoch===p.workspaceEpoch)){
+          s.selectedWorkspaceId=p.workspaceId;s.revision++;return;
+        }
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        throw Error("unexpected native request");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    await page.locator("#command-palette-open").click();
+    const palette=page.getByRole("dialog",{name:"快速导航"}),q=page.locator("#command-query");
+    await palette.waitFor();assert.equal(await q.evaluate(n=>document.activeElement===n),true);
+    await q.fill("nothing matches");await page.getByText("没有匹配的命令或记录。",{exact:true}).waitFor();assert.equal(await page.getByRole("option").count(),0);
+    await q.fill("Same workspace");assert.equal(await palette.getByRole("option").count(),2);
+    await q.press("ArrowDown");assert.equal(await palette.getByRole("option",{selected:true}).textContent(),"Same workspace工作区 #2");
+    await q.press("Enter");await page.waitForFunction(()=>window.__palette.s.selectedWorkspaceId==="2");
+    await page.locator("#transcript-status").getByText("此工作区尚无原生记录。",{exact:true}).waitFor();
+    assert.equal(await palette.isVisible(),false);
+    await page.keyboard.press("Control+Shift+p");await palette.waitFor();await q.fill("本地笔记");await q.press("Enter");
+    await page.locator("#prompt").fill("Palette actual local note");await page.locator("#prompt").press("Control+Enter");
+    await page.getByText("我的记录 · 未发送给模型").waitFor();
+    await page.locator("#command-palette-open").click();await q.fill("Palette actual local note");
+    assert.equal(await palette.getByRole("option").count(),1);await q.press("Enter");await page.locator("#messages article").filter({hasText:"Palette actual local note"}).waitFor();
+    await page.locator("#command-palette-open").click();await q.fill("团队任务");await q.press("Enter");
+    await page.locator("#task-title").fill("Palette actual task");await page.locator("#task-owner").fill("Mary fixture");await page.getByRole("button",{name:"创建任务"}).click();
+    await page.locator("#command-palette-open").click();await q.fill("Palette actual task");await q.press("Enter");
+    assert.equal(await page.getByRole("combobox",{name:"任务状态：Palette actual task · Mary fixture"}).evaluate(n=>document.activeElement===n),true);
+    await page.locator("#command-palette-open").click();await q.press("Escape");
+    assert.equal(await palette.isVisible(),false);assert.equal(await page.evaluate(()=>document.activeElement.id),"command-palette-open");
+    const writes=await page.evaluate(()=>window.__palette.calls.filter(({c})=>!["get_snapshot","get_provider_profiles","read_transcript","get_purge_settings"].includes(c)));
+    assert.deepEqual(writes,[{c:"select_workspace",p:{workspaceId:"2",workspaceEpoch:"8",expectedRevision:2}}]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH actual quick navigation palette PASS (synthetic native scope)",width);
+  }
+  // Model identity is separately visible from terminal response status. The
+  // actual synthetic profile transition is explicitly invoked, never a send.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Current workspace"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true,modelDisconnect:true}};
+      const data={runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,activeProfileId:"10",activeProfileRevision:3,
+        profiles:[{id:"10",revision:3,model:"first-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"},{id:"11",revision:2,model:"second-model",mode:"anonymous",state:"enabled",credentialStatus:"missing"}]};
+      const calls=[];window.__contextModel={s,data,calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return structuredClone(data);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:2,entries:[],nextAfterRevision:null};
+        if(c==="activate_provider_profile"&&p.expectedCatalogRevision===3&&p.profileId==="11"&&p.profileRevision===2&&p.credential===null){
+          data.catalogRevision++;data.activeProfileId="11";data.activeProfileRevision=3;
+          data.profiles[0].credentialStatus="missing";data.profiles[1].credentialStatus="anonymous";data.profiles[1].revision=3;
+          return {status:"activated",catalogRevision:4,profileId:"11",profileRevision:3};
+        }
+        throw Error("unexpected command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);const chip=page.locator("#transcript-model-selection");
+    await page.getByText("当前模型：first-model · #10 / v3",{exact:true}).waitFor();
+    assert.equal(await page.locator("#transcript-scope").textContent(),"Current workspace · #1");
+    await page.locator("#model-open-settings").click();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"provider-choice");
+    await page.locator("#provider-choice").selectOption("11");await page.locator("#provider-activate-submit").click();
+    await page.getByText("模型配置已启用，发送前仍需原生确认。",{exact:true}).waitFor();
+    await page.locator("#provider-open-chat").click();
+    await page.getByText("当前模型：second-model · #11 / v3",{exact:true}).waitFor();
+    assert.equal(await chip.isVisible(),true);assert.equal(await page.locator("#transcript-scope").textContent(),"Current workspace · #1");
+    assert.equal(await page.locator("#model-send").isVisible(),true);
+    const writes=await page.evaluate(()=>window.__contextModel.calls.filter(({c})=>!["get_snapshot","get_provider_profiles","read_transcript","get_purge_settings"].includes(c)));
+    assert.deepEqual(writes,[{c:"activate_provider_profile",p:{expectedCatalogRevision:3,profileId:"11",profileRevision:2,credential:null}}]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH persistent verified model context PASS",width);
   }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

@@ -1,3 +1,5 @@
+import {renderMarkdown} from "./markdown.mjs";
+import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
 import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile } from "./bridge.mjs";
 import {
   validateWorkspace,
@@ -31,7 +33,7 @@ let bridgeUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
-let transcriptView, teamCatalogView, providerView, purgeView;
+let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette;
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -110,7 +112,7 @@ function copyMessageText(text, button) {
 }
 
 function appendMessageMeta(article, label, text) {
-  // Keep article.firstChild as the raw message text node and keep <small> text
+  // Plain-text messages retain article.firstChild as the original text; keep <small> text
   // exact so native transcript observers match without DOM drift.
   const meta = el("div", undefined, "message-meta");
   const copy = el("button", "复制", "copy-btn");
@@ -142,7 +144,7 @@ function setNav(open, restoreFocus = true) {
   }
   $("main").inert = drawer;
   $("open-nav").setAttribute("aria-expanded", String(open));
-  if (restoreFocus) $(open ? "new-chat" : "open-nav").focus();
+  if (restoreFocus) $(open ? ($("native-history").hidden ? "new-chat" : "native-history-search") : "open-nav").focus();
 }
 
 function closeNav(restore = true) {
@@ -204,6 +206,7 @@ function show(next, focus = true) {
   }
   updateNavigationLabels();
   closeNav(false);
+  nativeHistoryView?.update();
   transcriptView?.update();
   teamCatalogView?.update();
   providerView?.update();
@@ -349,10 +352,12 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThem
 
 function renderNative(){
   updateNavigationLabels();
+  nativeHistoryView?.update();
   transcriptView?.update();
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
+  commandPalette?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
@@ -413,6 +418,184 @@ async function nativeOperation(work,{mutation=false,label="原生状态",afterSu
   catch{if(mutation){bridgeUncertain=true;notify(label+"结果未确认，不自动重试。")}else{snapshot=null;$("connection").textContent="原生状态未确认"}}
   finally{bridgeBusy=false;renderNative()}
 }
+/** Native sidebar: each workspace owns exactly one durable chat/team scope.
+ * Local browser notes remain independent; never infer native IDs from names. */
+function createNativeHistoryView(){
+  const area=$("native-history"),title=$("native-history-title"),search=$("native-history-search"),list=$("native-history-list"),create=$("native-history-create"),submit=$("native-history-submit"),status=$("native-history-status");
+  let pending=null,message="",lastRender=null;
+  const available=s=>s?.capabilities?.modelSetup===true&&s.capabilities.transcript===true&&workspaceManagementAllowed(s);
+  const navigationLocked=()=>bridgeBusy||bridgeUncertain;
+  const locked=()=>navigationLocked()||!!transcriptView?.hasActiveModel()||!!snapshot?.runs.some(r=>r.phase!=="closed");
+  const matching=s=>s.workspaces.filter(w=>w.title.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())).slice().reverse();
+  function update(){
+    const s=snapshot;area.hidden=!available(s);
+    if(area.hidden){$("sidebar").removeAttribute("data-native-history");return}
+    $("sidebar").setAttribute("data-native-history","");
+    const lockedNow=locked();
+    title.disabled=lockedNow||!!pending;search.disabled=false;
+    try{workspaceTitle(title.value);submit.disabled=lockedNow||!!pending||s.workspaces.length>=1000}catch{submit.disabled=true}
+    status.textContent=pending?"新建工作区结果尚未核验。只读取历史，不会重复创建。":message||"每个工作区有独立的原生对话和团队记录。";
+    const signature=[s,search.value,navigationLocked(),view];
+    if(lastRender?.every((v,i)=>v===signature[i]))return;
+    lastRender=signature;
+    const focused=list.contains(document.activeElement)?document.activeElement.id:null;
+    list.replaceChildren();
+    const visible=matching(s);
+    if(!visible.length)list.append(el("li",search.value.trim()?"没有匹配的工作区名称。":"暂无工作区对话","history-empty"));
+    for(const w of visible){
+      const row=el("li",undefined,"history-row"),button=el("button",w.title,"history-select");
+      button.type="button";button.id="native-history-open-"+w.id;
+      button.setAttribute("aria-label","打开工作区对话 "+w.title+" · #"+w.id);
+      if(w.id===s.selectedWorkspaceId&&view==="native-chat"){row.dataset.active="true";button.setAttribute("aria-current","true")}
+      button.disabled=navigationLocked();button.onclick=()=>open(w.id,w.workspaceEpoch);row.append(button);list.append(row);
+    }
+    if(focused){const next=$(focused);if(next&&!next.disabled)next.focus();else search.focus()}
+  }
+  async function open(id,epoch){
+    const s=snapshot;
+    if(!available(s)||navigationLocked()||!s.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
+    if(s.selectedWorkspaceId!==id){
+      await nativeOperation(()=>bridge.selectWorkspace(s,id),{mutation:true,label:"打开工作区对话"});
+      if(bridgeUncertain||snapshot?.selectedWorkspaceId!==id||!snapshot.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
+    }
+    show("native-chat");await transcriptView?.refresh();
+  }
+  search.oninput=update;
+  search.onkeydown=e=>{if(e.key==="Escape"&&search.value){e.stopPropagation();search.value="";update()}};
+  title.oninput=update;
+  create.onsubmit=async e=>{
+    e.preventDefault();
+    const s=snapshot;
+    if(!available(s)||locked()||pending||submit.disabled)return;
+    let name;try{name=workspaceTitle(title.value)}catch{return}
+    pending={before:s,name};message="";
+    let created=null;
+    await nativeOperation(async()=>{
+      created=await bridge.createWorkspaceForChat(s,name);
+      pending=null;title.value="新对话";
+      // Creation is confirmed independently. Even if selection is uncertain,
+      // retain the actual newly created scope; never create it twice.
+      snapshot=created.snapshot;
+      message="工作区已创建，请打开其原生对话。";
+      return bridge.selectWorkspace(created.snapshot,created.workspace.id);
+    },{mutation:true,label:"新建工作区对话"});
+    if(created&&!bridgeUncertain&&snapshot?.selectedWorkspaceId===created.workspace.id){
+      message="";show("native-chat");await transcriptView?.refresh();
+    }
+  };
+  $("native-history-refresh").onclick=async()=>{
+    if(!bridge||bridgeBusy)return;
+    await nativeOperation(async()=>{
+      const next=await bridge.snapshot();
+      if(pending){
+        const known=new Map(pending.before.workspaces.map(w=>[w.id,w]));
+        const added=next.workspaces.filter(w=>!known.has(w.id));
+        if(next.revision===pending.before.revision+1&&next.workspaces.length===known.size+1&&added.length===1&&added[0].title===pending.name&&next.selectedWorkspaceId===pending.before.selectedWorkspaceId&&next.workspaces.every(w=>!known.has(w.id)||(known.get(w.id).workspaceEpoch===w.workspaceEpoch&&known.get(w.id).title===w.title))){
+          // Readback establishes one new row; do not automatically select or
+          // attribute any additional revisions to the lost acknowledgement.
+          pending=null;title.value="新对话";message="发现新的工作区记录，请手动打开核对。";
+        }
+      }
+      return next;
+    });
+  };
+  return {update,open};
+}
+/** Navigation only. The palette projects real local rows and native scopes;
+ * it never creates an agent, calls a model, or confirms a native mutation. */
+function createCommandPalette(){
+  const dialog=$("command-palette"),trigger=$("command-palette-open"),query=$("command-query"),list=$("command-results"),status=$("command-status");
+  let origin=null,visible=[],selected=null;
+  const available=()=>typeof dialog.showModal==="function";
+  const nativeAvailable=()=>snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.transcript===true&&workspaceManagementAllowed(snapshot)&&!bridgeBusy&&!bridgeUncertain;
+  function entries(){
+    const rows=[],add=(key,title,group,action,keywords="")=>rows.push({key,title,group,action,keywords});
+    const native=snapshot?.capabilities?.modelSetup===true;
+    add("view:chat",native?"本地笔记":"对话","页面",()=>show("chat"),"chat notes");
+    add("view:native","工作区对话","页面",()=>show("native-chat"),"workspace chat");
+    add("view:team","团队任务","页面",()=>show("team"),"team tasks");
+    add("view:settings","设置","页面",()=>show("settings"),"settings");
+    if(native)add("view:models","模型配置","页面",()=>{show("settings");$("provider-refresh").focus()},"model provider");
+    if(snapshot?.capabilities?.teamSetup===true)add("view:team-setup","原生团队设置","页面",()=>{show("team");$("team-setup-refresh").focus()},"team setup");
+    if(nativeAvailable())for(const w of snapshot.workspaces){
+      // Identity is pinned to a current row, not selected using the title.
+      add("native:"+w.id+":"+w.workspaceEpoch,w.title,"工作区 #"+w.id,()=>nativeHistoryView.open(w.id,w.workspaceEpoch),"workspace");
+    }
+    for(const [i,c] of state.conversations.entries()){
+      add("note:"+c.id,c.title,"本地笔记 "+(i+1),()=>{
+        if(state.conversations.some(row=>row.id===c.id)&&commit(selectConversation(state,c.id)))show("chat");
+      },"note chat");
+    }
+    for(const [i,t] of state.tasks.entries()){
+      add("task:"+t.id,t.title,"本地任务 "+(i+1),()=>{
+        if(!state.tasks.some(row=>row.id===t.id))return;
+        show("team");
+        [...$("task-list").querySelectorAll("select")].find(x=>x.dataset.taskId===t.id)?.focus();
+      },"task");
+    }
+    return rows;
+  }
+  const keyOf=s=>s.toLocaleLowerCase().trim();
+  const limit=60;
+  function update(){
+    if(!dialog.open)return;
+    const needle=keyOf(query.value);
+    const matches=entries().filter(row=>keyOf(row.title+" "+row.group+" "+row.keywords).includes(needle));
+    visible=matches.slice(0,limit);
+    if(!visible.some(row=>row.key===selected))selected=visible[0]?.key??null;
+    list.replaceChildren();
+    for(const [i,row] of visible.entries()){
+      const option=el("li",undefined,"command-option");
+      option.id="command-option-"+i;option.setAttribute("role","option");option.setAttribute("aria-selected",String(row.key===selected));
+      option.append(el("span",row.title),el("small",row.group));
+      option.onpointerdown=e=>e.preventDefault();
+      option.onclick=()=>pick(row.key);
+      list.append(option);
+    }
+    const index=visible.findIndex(row=>row.key===selected);
+    if(index<0)query.removeAttribute("aria-activedescendant");
+    else query.setAttribute("aria-activedescendant","command-option-"+index);
+    status.textContent=matches.length===0?"没有匹配的命令或记录。":matches.length>limit?"显示前 "+limit+" 项，共 "+matches.length+" 项。":matches.length+" 项结果。";
+  }
+  function choose(delta){
+    if(!visible.length)return;
+    const current=visible.findIndex(row=>row.key===selected);
+    selected=visible[(current+delta+visible.length)%visible.length].key;update();
+    $(query.getAttribute("aria-activedescendant"))?.scrollIntoView({block:"nearest"});
+  }
+  function close(restore=true){
+    if(!dialog.open)return;
+    dialog.close();query.value="";selected=null;visible=[];list.replaceChildren();query.removeAttribute("aria-activedescendant");
+    if(restore){
+      const target=origin?.isConnected&&origin.getClientRects().length&&!origin.disabled?origin:trigger;
+      target.focus();
+    }
+    origin=null;
+  }
+  function pick(key){
+    // Rebuild against current authoritative state, not an obsolete rendered row.
+    const row=entries().find(item=>item.key===key);
+    if(!row||!visible.some(item=>item.key===key)){update();return}
+    close(false);try{row.action()}catch{notify("无法打开该记录，请读取当前状态后再试。")}
+  }
+  function open(){
+    if(!available()||dialog.open)return;
+    origin=document.activeElement;
+    if(navOpen())closeNav(false);
+    dialog.showModal();selected=null;query.value="";update();query.focus();
+  }
+  trigger.hidden=!available();trigger.onclick=open;
+  $("command-cancel").onclick=()=>close();
+  dialog.addEventListener("cancel",e=>{e.preventDefault();close()});
+  query.oninput=()=>{selected=null;update()};
+  query.onkeydown=e=>{
+    if(e.isComposing)return;
+    if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();choose(e.key==="ArrowDown"?1:-1)}
+    else if(e.key==="Enter"){e.preventDefault();if(selected!==null)pick(selected)}
+  };
+  return {open,update,isOpen:()=>dialog.open};
+}
+
 function mutateNative(kind,id){
   if(!snapshot||bridgeBusy||bridgeUncertain)return;
   if(kind==="queue"&&queueAllowed(snapshot))return nativeOperation(()=>bridge.queue(snapshot),{mutation:true,label:"创建队列任务"});
@@ -436,66 +619,149 @@ function createProviderView(){
   const refresh=$("provider-refresh"),enable=$("provider-enable"),controls=$("provider-controls"),
     create=$("provider-create"),activate=$("provider-activate"),choice=$("provider-choice"),
     endpoint=$("provider-endpoint"),model=$("provider-model"),mode=$("provider-mode"),
-    keyInput=$("provider-key"),activateKey=$("provider-activate-key");
-  let message="",rendered;
+    keyInput=$("provider-key"),activateKey=$("provider-activate-key"),disconnect=$("provider-disconnect"),openChat=$("provider-open-chat");
+  let message="",rendered,renderedLifecycle=false,lifecyclePending=null,lifecycleButtons=[];
   const priorBlockers=()=>snapshot?.capabilities?.modelRecovery===true&&!snapshot.capabilities.runtime&&snapshot.runs.some(r=>r.phase!=="closed");
   const selected=()=>providers?.profiles.find(p=>p.id===choice.value&&p.state==="enabled");
-  const locked=()=>bridgeBusy||bridgeUncertain||!providers?.runtimeEnabled||transcriptView?.hasActiveModel();
+  // The native phase guard is global, not just the currently rendered model.
+  // Queued local plans are not executing and do not prevent profile changes.
+  const durableBusy=()=>snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))===true;
+  const sessionUncertain=()=>providers?.sessionUncertain===true;
+  const confirmed=()=>snapshot?.capabilities?.modelSetup===true&&!!providers&&
+    providers.runtimeEnabled===snapshot.capabilities.runtime&&
+    ((snapshot.capabilities.modelDisconnect===true)===(typeof providers.sessionUncertain==="boolean"));
+  const lifecycleAvailable=()=>confirmed()&&snapshot.capabilities.modelProfileLifecycle===true;
+  const locked=()=>bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||!providers.runtimeEnabled||sessionUncertain()||durableBusy()||!!transcriptView?.hasActiveModel();
   function keys(){
     const disabled=locked(),profile=selected();
     keyInput.disabled=disabled||mode.value==="anonymous";
     keyInput.required=mode.value==="bearer-required";
-    if(mode.value==="anonymous"||!providers?.runtimeEnabled)keyInput.value="";
+    if(mode.value==="anonymous"||!confirmed()||!providers.runtimeEnabled||sessionUncertain())keyInput.value="";
     activateKey.disabled=disabled||!profile||profile.mode==="anonymous";
     activateKey.required=profile?.mode==="bearer-required";
-    if(!profile||profile.mode==="anonymous"||!providers?.runtimeEnabled)activateKey.value="";
+    if(!profile||profile.mode==="anonymous"||!confirmed()||!providers.runtimeEnabled||sessionUncertain())activateKey.value="";
   }
   function update(){
     refresh.disabled=!bridge||bridgeBusy||!!transcriptView?.hasActiveModel();
-    enable.hidden=!providers||providers.runtimeEnabled;
-    enable.disabled=bridgeBusy||bridgeUncertain||!snapshot||priorBlockers()||!!transcriptView?.hasActiveModel();
-    controls.hidden=!providers?.runtimeEnabled;
-    $("provider-status").textContent=bridgeBusy?"等待原生服务…":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":message||(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生服务未提供模型配置。":providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。");
-    if(rendered!==providers){
+    openChat.hidden=snapshot?.capabilities?.transcript!==true||!snapshot.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId);
+    openChat.disabled=bridgeBusy||openChat.hidden;
+    enable.hidden=!confirmed()||providers.runtimeEnabled;
+    enable.disabled=bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||sessionUncertain()||priorBlockers()||!!transcriptView?.hasActiveModel();
+    controls.hidden=!confirmed()||!providers.runtimeEnabled;
+    $("provider-status").textContent=bridgeBusy?"等待原生服务…":sessionUncertain()?"原生模型会话状态不确定。请重启应用并核对记录，不会自动重连或重试。":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生模型配置不可用，请读取核对。":!confirmed()?"模型配置与当前原生状态尚未核验，请读取配置。":durableBusy()?"仍有运行中或结果未确认的原生任务，结束后才能更改模型连接。":message|| (providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。"));
+    if(confirmed()&&!providers.runtimeEnabled&&!bridgeBusy&&!bridgeUncertain&&!sessionUncertain()&&
+      snapshot.capabilities.teamSetup===true&&snapshot.capabilities.teamCatalog!==true)
+      $("provider-status").textContent+=" 如需同时使用团队，请先在团队任务中启用原生团队目录。";
+    if(lifecyclePending&&!bridgeBusy&&!sessionUncertain())$("provider-status").textContent="模型配置状态变更尚未核验。请读取配置；不会自动重试。若无法核验，请重启后检查已有配置。";
+    const lifecycle=lifecycleAvailable();
+    if(rendered!==providers||renderedLifecycle!==lifecycle){
+      lifecycleButtons=[];
       const previous=choice.value;
       const list=$("provider-list");list.replaceChildren();choice.replaceChildren();
       const empty=el("option","请选择模型配置");empty.value="";choice.append(empty);
       for(const p of providers?.profiles??[]){
         if(p.state==="removed")continue;
         const active=p.id===providers.activeProfileId&&p.revision===providers.activeProfileRevision;
-        list.append(el("li",p.model+" · #"+p.id+" / v"+p.revision+" · "+(active?"当前配置":p.state==="enabled"?"可启用":"已停用")+" · "+({anonymous:"无需密钥",ready:"已提供密钥",missing:"未提供密钥"}[p.credentialStatus])));
+        const row=el("li",undefined,"provider-profile-row");
+        row.append(el("span",p.model+" · #"+p.id+" / v"+p.revision+" · "+(active?"当前配置":p.state==="enabled"?"可启用":"已停用")+" · "+({anonymous:"无需密钥",ready:"已提供密钥",missing:"未提供密钥"}[p.credentialStatus])));
+        if(lifecycle){
+          const actions=el("div",undefined,"provider-profile-actions");
+          for(const [state,label] of [[p.state==="enabled"?"disabled":"enabled",p.state==="enabled"?"停用":"恢复可用"],["removed","移除"]]){
+            const button=el("button",label+"配置");button.type="button";button.id="provider-state-"+state+"-"+p.id;
+            button.setAttribute("aria-label",label+"配置 "+p.model+" · #"+p.id);
+            button.onclick=()=>changeProfileState(p,state);lifecycleButtons.push(button);actions.append(button);
+          }
+          row.append(actions);
+        }
+        list.append(row);
         if(p.state==="enabled"){const o=el("option",p.model+" · #"+p.id);o.value=p.id;choice.append(o)}
       }
       choice.value=providers?.profiles.some(p=>p.id===previous&&p.state==="enabled")?previous:providers?.activeProfileId??"";
-      rendered=providers;
+      rendered=providers;renderedLifecycle=lifecycle;
     }
+    for(const button of lifecycleButtons)button.disabled=locked()||!lifecycle;
     for(const field of [endpoint,model,mode,choice,$("provider-create-submit")])field.disabled=locked();
     $("provider-activate-submit").disabled=locked()||!selected();
+    disconnect.hidden=!confirmed()||snapshot.capabilities.modelDisconnect!==true||!activeModelProfile(providers);
+    disconnect.disabled=locked()||disconnect.hidden;
+    $("provider-disconnect-hint").hidden=disconnect.hidden;
     keys();
   }
   async function refreshStatus(){
     if(!bridge||bridgeBusy||transcriptView?.hasActiveModel())return;
     message="";
-    return nativeOperation(async()=>{const next=await bridge.snapshot();await readProviders(next);return next});
+    return nativeOperation(async()=>{
+      const next=await bridge.snapshot(),actual=await readProviders(next);
+      if(lifecyclePending&&next.capabilities.modelProfileLifecycle===true&&actual&&matchesLifecycleReadback(actual,lifecyclePending.known,lifecyclePending.profile,lifecyclePending.state)){
+        lifecyclePending=null;message="已核验配置状态变更。模型连接未启用；不会自动连接。";
+      }
+      return next;
+    });
   }
-  async function verifyActivation(receipt){
-    const actual=await readProviders(),next=await bridge.snapshot();
+  function matchesProviderReadback(actual,known,disconnected=false){
+    const rows=new Map(actual.profiles.map(p=>[p.id,p]));
+    return actual.runtimeEnabled===known.runtimeEnabled&&actual.transcriptBody===known.transcriptBody&&
+      actual.sessionUncertain===known.sessionUncertain&&actual.sessionUncertain!==true&&
+      actual.catalogRevision===known.catalogRevision&&actual.activeProfileId===(disconnected?null:known.activeProfileId)&&
+      actual.activeProfileRevision===(disconnected?null:known.activeProfileRevision)&&rows.size===known.profiles.length&&
+      known.profiles.every(p=>{const row=rows.get(p.id);return !!row&&Object.keys(p).every(k=>
+        row[k]===(disconnected&&p.id===known.activeProfileId&&k==="credentialStatus"?"missing":p[k]))});
+  }
+  function matchesLifecycleReadback(actual,known,profile,state){
+    const rows=new Map(actual.profiles.map(p=>[p.id,p]));
+    return actual.runtimeEnabled===known.runtimeEnabled&&actual.transcriptBody===known.transcriptBody&&actual.sessionUncertain===false&&
+      actual.catalogRevision===known.catalogRevision+1&&actual.activeProfileId===null&&actual.activeProfileRevision===null&&rows.size===known.profiles.length&&
+      known.profiles.every(p=>{const row=rows.get(p.id);return !!row&&Object.keys(p).every(k=>row[k]===(k==="credentialStatus"?"missing":
+        p.id===profile.id&&k==="state"?state:p.id===profile.id&&k==="revision"?p.revision+1:p[k]))});
+  }
+  function changeProfileState(profile,state){
+    if(locked()||!lifecycleAvailable()||!providers.profiles.some(p=>p.id===profile.id&&p.revision===profile.revision&&p.state===profile.state))return;
+    const before=snapshot,known=providers;
+    lifecyclePending={known,profile,state};message="";keyInput.value="";activateKey.value="";
+    return nativeOperation(async()=>{
+      providers=null;
+      const receipt=await bridge.setProviderProfileState(before,known,profile.id,profile.revision,state);
+      const next=await bridge.snapshot(),actual=await readProviders(next);
+      if(next.capabilities.modelProfileLifecycle!==true||!actual||
+        !(receipt.status==="denied"?matchesProviderReadback(actual,known):matchesLifecycleReadback(actual,known,profile,state))){
+        providers=null;throw Error("provider state readback mismatch");
+      }
+      lifecyclePending=null;
+      message=receipt.status==="denied"?"未批准更改配置状态。":state==="removed"?"配置已移除，不可恢复。模型连接已断开。":
+        state==="disabled"?"配置已停用。模型连接已断开。":"配置已恢复可用；模型连接未启用，请明确启用配置。";
+      return next;
+    },{mutation:true,label:"更改模型配置状态"});
+  }
+  async function verifyActivation(receipt,known){
+    const next=await bridge.snapshot(),actual=await readProviders(next);
     if(!actual)throw Error("provider readback unavailable");
-    if(receipt.status==="denied"){message="未批准模型配置，未发送请求。";return next}
+    if(receipt.status==="denied"){
+      // A declined native dialog must leave the actual catalog and selection
+      // unchanged. Never present an ambiguous mutation as a confirmed denial.
+      if(!matchesProviderReadback(actual,known)){providers=null;throw Error("provider denial readback mismatch")}
+      message="未批准模型配置，未发送请求。";return next;
+    }
     const active=activeModelProfile(actual);
-    if(!active||actual.catalogRevision!==receipt.catalogRevision||active.id!==receipt.profileId||active.revision!==receipt.profileRevision)throw Error("provider receipt mismatch");
+    if(!active||actual.catalogRevision!==receipt.catalogRevision||active.id!==receipt.profileId||active.revision!==receipt.profileRevision){providers=null;throw Error("provider receipt mismatch")}
     message="模型配置已启用，发送前仍需原生确认。";return next;
   }
   refresh.onclick=refreshStatus;
+  openChat.onclick=()=>{
+    if(openChat.hidden||openChat.disabled||bridgeBusy||snapshot?.capabilities?.transcript!==true||
+      !snapshot.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId))return;
+    show("native-chat");
+    return transcriptView?.refresh();
+  };
   enable.onclick=()=>{
-    if(!snapshot||!providers||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||priorBlockers()||transcriptView?.hasActiveModel())return;
+    if(!confirmed()||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||lifecyclePending||sessionUncertain()||priorBlockers()||transcriptView?.hasActiveModel())return;
     const before=snapshot,priorBody=providers.transcriptBody;message="";
     return nativeOperation(async()=>{
+      providers=null;
       const result=await bridge.enableModelRuntime(before);
-      const actual=await readProviders(),next=await bridge.snapshot();
-      if(!actual||actual.transcriptBody!==result.transcriptBody||next.revision<result.revision||
+      const next=await bridge.snapshot(),actual=await readProviders(next);
+      if(!actual||actual.sessionUncertain===true||actual.transcriptBody!==result.transcriptBody||next.revision<result.revision||
         (result.status==="enabled"&&(!actual.runtimeEnabled||!next.capabilities.runtime))||
-        (result.status==="denied"&&(actual.runtimeEnabled||next.capabilities.runtime||result.transcriptBody!==priorBody)))throw Error("runtime enable readback mismatch");
+        (result.status==="denied"&&(actual.runtimeEnabled||next.capabilities.runtime||result.transcriptBody!==priorBody))){providers=null;throw Error("runtime enable readback mismatch")}
       message=result.status==="enabled"?"原生模型服务已启用。":"未批准启用模型服务。";return next;
     },{mutation:true,label:"启用模型服务"});
   };
@@ -508,10 +774,11 @@ function createProviderView(){
     keyInput.value="";message="";
     return nativeOperation(async()=>{
       // Invoke once; clear the transient string reference before awaiting.
+      providers=null;
       const pending=bridge.createProviderProfile(known,url,modelId,auth,credential);
       credential=null;
       const receipt=await pending;
-      const next=await verifyActivation(receipt);
+      const next=await verifyActivation(receipt,known);
       if(receipt.status==="activated"){endpoint.value="";model.value=""}
       return next;
     },{mutation:true,label:"创建模型配置"});
@@ -521,10 +788,27 @@ function createProviderView(){
     const known=providers;let credential=profile.mode==="anonymous"?null:activateKey.value;
     activateKey.value="";message="";
     return nativeOperation(async()=>{
+      providers=null;
       const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential);
       credential=null;
-      return verifyActivation(await pending);
+      return verifyActivation(await pending,known);
     },{mutation:true,label:"启用模型配置"});
+  };
+  disconnect.onclick=()=>{
+    if(locked()||disconnect.hidden||disconnect.disabled||!activeModelProfile(providers))return;
+    const before=snapshot,known=providers;message="";
+    keyInput.value="";activateKey.value="";
+    return nativeOperation(async()=>{
+      providers=null;
+      const receipt=await bridge.disconnectProvider(before,known);
+      const next=await bridge.snapshot(),actual=await readProviders(next);
+      if(next.capabilities.modelDisconnect!==true||!actual||
+        !matchesProviderReadback(actual,known,receipt.status==="disconnected")){
+        providers=null;throw Error("provider disconnect readback mismatch");
+      }
+      message=receipt.status==="disconnected"?"当前模型连接已断开。会话密钥已清除，配置仍保留。":"未批准断开模型连接。";
+      return next;
+    },{mutation:true,label:"断开模型连接"});
   };
   return {update,refresh:refreshStatus};
 }
@@ -671,20 +955,38 @@ function createTranscriptView(){
       (snapshot.capabilities.modelSetup===true&&body()?"原生记录已核验。发送模型需原生确认。":"原生记录已核验。不会调用模型。"):
       "此工作区尚无原生记录。";
     $("transcript-status").textContent=status;
-    const modelState=box?.model,profile=activeModelProfile(providers);
+    const modelState=box?.model,metadataConfirmed=snapshot?.capabilities?.modelSetup===true&&providers?.runtimeEnabled===snapshot.capabilities.runtime&&
+      ((snapshot.capabilities.modelDisconnect===true)===(typeof providers?.sessionUncertain==="boolean")),
+      profile=metadataConfirmed&&snapshot.capabilities.runtime===true?activeModelProfile(providers):null;
+    const durableBusy=snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))===true;
     const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending&&!recoveryBlocked(snapshot,box)&&!waiting(modelState)&&
-      !(snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&providers===null);
+      !(snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&!metadataConfirmed);
     input.disabled=!canEdit;
     if(input.value!==(box?.text??""))input.value=box?.text??"";
-    $("transcript-count").textContent=transcriptTextBytes(input.value)+" / "+(body()?65536:2000)+" UTF-8 字节 · Ctrl / ⌘ + Enter "+(profile&&snapshot?.capabilities.runtime?"发送":"保存");
+    $("transcript-count").textContent=transcriptTextBytes(input.value)+" / "+(body()?65536:2000)+" UTF-8 字节 · Ctrl / ⌘ + Enter "+(profile?(durableBusy?"暂不可发送":"发送"):"保存");
     try{transcriptText(input.value,body());save.disabled=!canEdit}catch{save.disabled=true}
     send.hidden=!profile||!snapshot?.capabilities.runtime;
-    send.disabled=save.disabled||send.hidden;
+    send.disabled=save.disabled||send.hidden||durableBusy;
     const text=modelState?({requesting:"等待原生发送确认…",admitted:!snapshot?.capabilities.runtime?"发现未结算的模型任务；当前模型服务未启用，远端结果不确定。仅可核对，不会重发。":modelState.cancelRequested?"已请求取消，正在核对。远端结果尚不确定。":"已提交模型，等待真实回复…",unknown:"模型操作结果尚未确认。请核对状态，不要重复发送。",verifying:"模型已结束，正在核验原生回复…",completed:"已核验原生模型回复。",denied:"消息已保存；未批准发送。","not-attempted":"消息已保存；模型请求未尝试。","remote-outcome-unknown":"本地模型任务已结束；远端结果不确定。未生成虚构回复。"}[modelState.state]??""):
-      box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":"未启用模型，仅保存记录。";
+      box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":
+      providers?.sessionUncertain===true?"原生模型会话状态不确定。请重启应用并核对记录；不会重新发送。":
+      durableBusy?"仍有运行中或结果未确认的原生任务，暂不能发送模型消息。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":
+      snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&!metadataConfirmed?
+        "模型配置尚未核验，请读取原生记录或模型配置。不会发送请求。":"未启用模型，仅保存记录。";
     $("model-status").textContent=text;
     const recoveryNavigation=renderRecovery(snapshot,scope,box);
-    openModelSettings.hidden=snapshot?.capabilities?.modelSetup!==true||!!profile;
+    const context=$("transcript-model-context"),selection=$("transcript-model-selection");
+    context.hidden=snapshot?.capabilities?.modelSetup!==true;
+    const modelLabel=context.hidden?"":providers?.sessionUncertain===true?"模型连接状态不确定 · 暂不可发送":
+      !metadataConfirmed?"模型配置尚未核验":!snapshot.capabilities.runtime?"模型服务未启用 · 仅保存记录":
+      profile?"当前模型："+profile.model+" · #"+profile.id+" / v"+profile.revision:
+      "当前无已连接模型 · 仅保存记录";
+    if(selection.textContent!==modelLabel)selection.textContent=modelLabel;
+    // This identity describes the read-back current profile, not the last
+    // request's terminal result. Native confirmation still fences every send.
+    openModelSettings.hidden=context.hidden;
+    openModelSettings.disabled=bridgeBusy||[...states.values()].some(box=>waiting(box.model));
+    openModelSettings.textContent=profile?"切换 / 管理模型":"配置模型";
     openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||!!scope&&!recoveryNavigation;
     openWorkspaces.textContent=scope?"查看未结束任务 / 选择工作区":"选择工作区";
     checkModelButton.hidden=!waiting(modelState)||modelState?.state==="requesting";
@@ -702,7 +1004,9 @@ function createTranscriptView(){
       const follow = active && atEnd && rendered?.next === null && loaded?.entries.length > rendered.entries.length;
       entries.replaceChildren();
       for(const e of loaded?.entries??[]){
-        const item=el("article",e.text,"message"+(e.role==="assistant"?" assistant-entry":""));
+        const item=el("article",undefined,"message"+(e.role==="assistant"?" assistant-entry":""));
+        const markdown=renderMarkdown(document,e.text,copyMessageText);
+        if(markdown)item.append(markdown);else item.textContent=e.text;
         appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text);
         entries.append(item);
       }
@@ -858,7 +1162,16 @@ function createTranscriptView(){
   }
   $("transcript-form").onsubmit=e=>{e.preventDefault();return submit(false)};
   send.onclick=()=>submit(true);
-  openModelSettings.onclick=()=>show("settings");
+  openModelSettings.onclick=()=>{
+    if(openModelSettings.hidden||openModelSettings.disabled)return;
+    show("settings");
+    const focus=profileSettingsFocus();
+    focus.focus();
+  };
+  function profileSettingsFocus(){
+    const choice=$("provider-choice"),controls=$("provider-controls");
+    return activeModelProfile(providers)&&!controls.hidden&&!choice.disabled?choice:$("provider-refresh");
+  }
   openWorkspaces.onclick=()=>show("team");
   checkModelButton.onclick=()=>checkModel(false);
   cancelModel.onclick=()=>{
@@ -875,7 +1188,7 @@ function createTranscriptView(){
       }catch{m.cancelUnknown=true;m.status=null;m.state="unknown";throw Error("cancel outcome unconfirmed")}
     },{mutation:true,label:"请求停止模型"});
   };
-  input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(!send.hidden&&!send.disabled)send.click();else $("transcript-form").requestSubmit()}};
+  input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(!send.hidden){if(!send.disabled)send.click()}else $("transcript-form").requestSubmit()}};
   reconcile.onclick=()=>{const scope=currentScope();if(!scope||!currentLoaded()||loaded.next!==null||bridgeBusy)return;const box=draft(keyOf(scope));if(!box.pending)return;box.pending=null;box.text="";update();notify("已人工清除待确认草稿，未重发。")};
   return {update,refresh:()=>refresh.onclick(),hasActiveModel:()=>recoveryEnabled(snapshot)?[...states.values()].some(box=>!!box.recoveryPending)||!!(currentScope()&&recoveryBlocked(snapshot,draft(keyOf(currentScope())))): [...states.values()].some(box=>waiting(box.model)||box.recoveryUnknown)};
 }
@@ -883,15 +1196,69 @@ function createTranscriptView(){
 /** Separate durable catalog UI. Never creates browser-local task records or
  * replays a possibly admitted edit. All permissions come from the native host. */
 function createTeamCatalogView(){
-  const panel=$("team-catalog"),board=$("catalog-board"),editor=$("catalog-editor"),refresh=$("catalog-refresh"),reconcile=$("catalog-reconcile");
+  const panel=$("team-catalog"),board=$("catalog-board"),editor=$("catalog-editor"),refresh=$("catalog-refresh"),reconcile=$("catalog-reconcile"),
+    setupPanel=$("team-setup"),setupRefresh=$("team-setup-refresh"),setupEnable=$("team-setup-enable");
   const drafts=new Map();
   let loaded=null,rendered=null,renderedDraft=null,renderedLocked=null,shownKey=null,focusId=null;
+  let teamSetup=null,setupUnknown=false,teamMutationUnknown=false,setupMessage="";
+  const ordinary=()=>snapshot?.capabilities?.teamSetup===true;
+  const manualEnabled=()=>snapshot?.capabilities?.teamManualLifecycle===true;
+  const durableBusy=()=>ordinary()&&snapshot.runs.some(r=>r.phase!=="closed");
+  const sessionUncertain=()=>ordinary()&&providers?.sessionUncertain===true;
+  const setupFresh=()=>ordinary()&&teamSetup?.revision===snapshot.revision&&
+    teamSetup.runtimeEnabled===snapshot.capabilities.runtime&&teamSetup.teamEnabled===
+      (snapshot.capabilities.teamCatalog===true&&snapshot.capabilities.teamManualLifecycle===true);
+  const setupLocked=()=>bridgeBusy||bridgeUncertain||setupUnknown||teamMutationUnknown||sessionUncertain()||
+    !setupFresh()||teamSetup.teamEnabled||teamSetup.runtimeEnabled||durableBusy()||!!transcriptView?.hasActiveModel();
+  function updateSetup(){
+    setupPanel.hidden=!ordinary();
+    if(!ordinary()){setupEnable.hidden=true;setupEnable.disabled=true;return}
+    setupPanel.setAttribute("aria-busy",String(bridgeBusy));
+    setupRefresh.disabled=bridgeBusy;
+    setupEnable.hidden=!setupFresh()||teamSetup.teamEnabled;
+    setupEnable.disabled=setupLocked()||setupEnable.hidden;
+    $("team-setup-status").textContent=bridgeBusy?"等待读取原生团队设置…":
+      setupUnknown||teamMutationUnknown||sessionUncertain()?"上次团队操作结果或会话未确认。请读取核对并重启应用，系统不会重试。":
+      !setupFresh()?"请读取当前原生团队设置。":teamSetup.teamEnabled?(setupMessage||"团队目录已启用。不会自动启动智能体。"):
+      teamSetup.runtimeEnabled?"模型服务已启用。请重启应用并先启用团队，再启用模型服务。":
+      durableBusy()?"仍有未结束的原生任务，请核对后再启用团队。":setupMessage||"需要原生确认后启用团队目录。";
+  }
+  setupRefresh.onclick=()=>{
+    if(!ordinary()||bridgeBusy)return;
+    setupMessage="";
+    return nativeOperation(async()=>{
+      const next=await bridge.snapshot();
+      teamSetup=null;
+      if(next.capabilities.teamSetup===true)teamSetup=await bridge.teamCatalogSetup(next);
+      return next;
+    });
+  };
+  setupEnable.onclick=()=>{
+    if(setupLocked()||setupEnable.hidden||setupEnable.disabled)return;
+    const before=snapshot,known=teamSetup;setupMessage="";
+    return nativeOperation(async()=>{
+      teamSetup=null;
+      try{
+        const receipt=await bridge.enableTeamCatalog(before,known);
+        const next=await bridge.snapshot(),actual=await bridge.teamCatalogSetup(next);
+        if(next.revision!==receipt.revision||actual.revision!==receipt.revision||
+          actual.bodyStorage!==receipt.bodyStorage||actual.teamStorage!==receipt.teamStorage||
+          actual.teamEnabled!==receipt.teamEnabled||actual.runtimeEnabled!==false)throw Error("team setup readback mismatch");
+        teamSetup=actual;
+        setupMessage=receipt.status==="enabled"?"原生团队目录已启用。请读取所选工作区目录。":"未批准启用团队目录。";
+        // Team-first activation can migrate body storage at the same catalog
+        // revision. Read the new model setup facts without activating a model.
+        if(receipt.status==="enabled")await readProviders(next);
+        return next;
+      }catch{setupUnknown=true;throw Error("team setup outcome unconfirmed")}
+    },{mutation:true,label:"启用原生团队"});
+  };
   const keyOf=s=>s?s.workspaceId+":"+s.workspaceEpoch:null;
   const scope=()=>teamCatalogScope(snapshot);
   const fresh=()=>loaded&&keyOf(loaded)===shownKey&&loaded.revision===snapshot?.revision;
   const draft=()=>drafts.get(shownKey);
-  const locked=()=>bridgeBusy||bridgeUncertain||!fresh()||!!draft()?.pending||!!(draft()&&draft().revision!==loaded?.revision);
-  const names={"human":"人工成员","agent-seat":"计划智能体席位","human-manual":"人工任务","planned-execution":"计划执行任务","unassigned":"待分配","dependency-blocked":"等待依赖","ready-manual":"人工任务就绪","execution-prerequisites-met":"执行条件已满足（未启动）","manual-completed":"人工已完成"};
+  const locked=()=>bridgeBusy||bridgeUncertain||!fresh()||durableBusy()||sessionUncertain()||setupUnknown||teamMutationUnknown||!!draft()?.pending||!!(draft()&&draft().revision!==loaded?.revision);
+  const names={"human":"人工成员","agent-seat":"计划智能体席位","human-manual":"人工任务","planned-execution":"计划执行任务","unassigned":"待分配","dependency-blocked":"等待依赖","ready-manual":"人工任务就绪","execution-prerequisites-met":"执行条件已满足（未启动）","manual-completed":"人工已完成","manual-in-progress":"人工进行中（本地记录）","manual-canceled":"人工已取消（依赖仍未满足）"};
   function button(label,id,handler){const b=el("button",label);b.type="button";b.id=id;b.onclick=handler;return b}
   function begin(type,item=null){
     if(locked()||draft())return;
@@ -902,8 +1269,13 @@ function createTeamCatalogView(){
     if(type==="edit-task")Object.assign(value,{taskId:item.id,title:item.title,description:item.description});
     if(type==="assign")Object.assign(value,{taskId:item.id,memberId:item.assignee});
     if(type==="set-dependencies")Object.assign(value,{taskId:item.id,dependencies:[...item.dependencies]});
+    if(["start-human-task","cancel-human-task"].includes(type)){
+      if(!manualEnabled()||item?.kind!== "human-manual")return;
+      Object.assign(value,{taskId:item.id,expectedTaskRevision:item.modifiedRevision});
+      try{teamEditPayload(value,loaded,true)}catch{return}
+    }
     drafts.set(shownKey,{value,revision:loaded.revision,pending:false});update();
-    editor.querySelector("input,select,textarea")?.focus();
+    (editor.querySelector("input,select,textarea")??$("catalog-save"))?.focus();
   }
   function renderBoard(){
     board.replaceChildren();
@@ -931,7 +1303,14 @@ function createTeamCatalogView(){
       if(t.blockedBy.length)content.append(el("p","等待："+t.blockedBy.map(id=>taskName(id)+" · #"+id).join("、")));
       const actions=el("div",undefined,"catalog-actions");
       for(const [type,label] of [["edit-task","编辑任务"],["assign","分配成员"],["set-dependencies","调整依赖"]]){
-        const b=button(label,"catalog-"+type+"-"+t.id,()=>begin(type,t));b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit||t.manualCompletedRevision!==null;actions.append(b);
+        const b=button(label,"catalog-"+type+"-"+t.id,()=>begin(type,t));b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit||!manualTaskMutable(t);actions.append(b);
+      }
+      if(manualEnabled()&&t.kind==="human-manual"&&t.manualCompletedRevision===null&&!Object.hasOwn(t,"manualCanceledRevision")){
+        for(const [type,label] of [["start-human-task","记录人工开始"],["cancel-human-task","记录人工取消"]]){
+          if(type==="start-human-task"&&t.status!=="ready-manual")continue;
+          const b=button(label,"catalog-"+type+"-"+t.id,()=>begin(type,t));
+          b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit;actions.append(b);
+        }
       }
       row.append(content,actions);taskList.append(row);
     }
@@ -939,7 +1318,7 @@ function createTeamCatalogView(){
   function renderEditor(){
     editor.replaceChildren();const d=draft();if(!d)return;
     const v=d.value,form=el("form",undefined,"catalog-form"),fields=el("fieldset");
-    const action=v.type,heading={"create-member":"添加原生成员","edit-member":"编辑成员","create-task":"创建原生任务","edit-task":"编辑任务","assign":"分配成员","set-dependencies":"调整依赖"}[action];
+    const action=v.type,heading={"create-member":"添加原生成员","edit-member":"编辑成员","create-task":"创建原生任务","edit-task":"编辑任务","assign":"分配成员","set-dependencies":"调整依赖","start-human-task":"记录人工任务已开始","cancel-human-task":"确认取消人工任务"}[action];
     fields.append(el("legend",heading));fields.disabled=locked();
     function field(label,key,tag="input",opts={}){
       const name=el("label",label),node=el(tag);node.id="catalog-field-"+key;name.htmlFor=node.id;
@@ -962,26 +1341,36 @@ function createTeamCatalogView(){
       const input=field("负责人","memberId","select",{options:[["","不分配负责人"],...(loaded?.members??[]).filter(m=>m.kind===kind).map(m=>[m.id,m.name+" · #"+m.id])]});
       input.oninput=()=>{v.memberId=input.value||null;valid()};
     }
-    const message=el("p",undefined,"section-hint"),save=el("button","保存原生目录","primary");save.type="submit";save.id="catalog-save";
-    function valid(){try{if(locked())throw Error();teamEditPayload(v,loaded);save.disabled=false;message.textContent="仅保存目录，不执行或审核任务。"}catch{save.disabled=true;message.textContent=locked()?"目录已变更或结果待确认，请核对后再编辑。":"请检查必填字段、字节限制和依赖关系。"}}
+    const transition=["start-human-task","cancel-human-task"].includes(action);
+    if(transition){const task=loaded?.tasks.find(t=>t.id===v.taskId);fields.append(el("p",(task?.title??"任务")+" · #"+v.taskId))}
+    const message=el("p",undefined,"section-hint"),save=el("button",action==="start-human-task"?"确认开始":action==="cancel-human-task"?"确认取消":"保存原生目录","primary");save.type="submit";save.id="catalog-save";
+    function valid(){try{if(locked())throw Error();teamEditPayload(v,loaded,manualEnabled());save.disabled=false;message.textContent=transition?
+      "仅记录人工状态；不会调用模型、停止远端进程或标记任务完成，取消不会满足依赖。":"仅保存目录，不执行或审核任务。"}catch{save.disabled=true;message.textContent=locked()?"目录已变更或结果待确认，请核对后再编辑。":"请检查当前任务状态、必填字段、字节限制和依赖关系。"}}
     const cancel=button("取消编辑","catalog-cancel",()=>{if(d.pending||bridgeBusy)return;drafts.delete(shownKey);update();refresh.focus()});
     cancel.disabled=bridgeBusy||d.pending;
     fields.append(message,save);form.append(fields,cancel);editor.append(form);valid();
     form.onsubmit=e=>{
       e.preventDefault();if(save.disabled||locked()||d!==draft())return;
-      const s=snapshot,old=loaded,key=shownKey;let operation;try{operation=teamEditPayload(v,old)}catch{return}
+      const s=snapshot,old=loaded,key=shownKey;let operation;try{operation=teamEditPayload(v,old,manualEnabled())}catch{return}
       return nativeOperation(async()=>{
         d.pending=true;
-        const receipt=await bridge.editTeamCatalog(s,old,operation);
-        const next=await bridge.snapshot(),nextScope=teamCatalogScope(next);
-        if(keyOf(nextScope)!==key||next.revision!==receipt.snapshot.revision)throw Error("team scope changed");
-        const actual=await bridge.readTeamCatalog(next);
-        if(JSON.stringify(actual)!==JSON.stringify(receipt.snapshot))throw Error("team receipt mismatch");
-        loaded=actual;drafts.delete(key);return next;
+        try{
+          const receipt=await bridge.editTeamCatalog(s,old,operation);
+          const next=await bridge.snapshot(),nextScope=teamCatalogScope(next);
+          if(keyOf(nextScope)!==key||next.revision!==receipt.snapshot.revision||
+            (next.capabilities.teamManualLifecycle===true)!==(s.capabilities.teamManualLifecycle===true))throw Error("team scope changed");
+          const actual=await bridge.readTeamCatalog(next);
+          if(JSON.stringify(actual)!==JSON.stringify(receipt.snapshot))throw Error("team receipt mismatch");
+          loaded=actual;drafts.delete(key);return next;
+        }catch{
+          if(s.capabilities.teamSetup===true)teamMutationUnknown=true;
+          throw Error("team outcome unconfirmed");
+        }
       },{mutation:true,label:"保存团队目录"});
     };
   }
   function update(){
+    updateSetup();
     const s=scope(),key=keyOf(s),active=view==="team",wasFocused=panel.contains(document.activeElement);
     if(wasFocused&&document.activeElement.id)focusId=document.activeElement.id;
     if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null}
@@ -989,7 +1378,7 @@ function createTeamCatalogView(){
     if(!s){board.replaceChildren();editor.replaceChildren();focusId=null;return}
     panel.setAttribute("aria-busy",String(bridgeBusy));
     const d=draft(),isFresh=fresh(),isLocked=locked();
-    $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
+    $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":setupUnknown||teamMutationUnknown||sessionUncertain()?"原生会话未确认，请核对后重启应用。":durableBusy()?"仍有未结束的原生任务，团队目录暂为只读。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
     refresh.disabled=bridgeBusy;
     reconcile.hidden=!(d?.pending&&isFresh&&!bridgeBusy);
     if(rendered!==loaded||renderedDraft!==d||renderedLocked!==isLocked){
@@ -1020,7 +1409,10 @@ if (/Mac|iPhone|iPad/.test(navigator.platform)) {
 }
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
-  if (event.key.toLowerCase() === "k" && !event.shiftKey) {
+  if(commandPalette?.isOpen())return;
+  if (event.key.toLowerCase() === "p" && event.shiftKey) {
+    event.preventDefault();if(!event.repeat)commandPalette?.open();
+  } else if (event.key.toLowerCase() === "k" && !event.shiftKey) {
     event.preventDefault();
     setNav(true, false);
     $("history-search").focus();
@@ -1185,6 +1577,8 @@ transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();
 purgeView=createPurgeView();
+nativeHistoryView=createNativeHistoryView();
+commandPalette=createCommandPalette();
 render();
 show(view, false);
 if (bridge) refreshNative(true);

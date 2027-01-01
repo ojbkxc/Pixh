@@ -137,6 +137,14 @@ enum CatalogEdit {
         expected_dependency_revision: u64,
         dependencies: Vec<String>,
     },
+    StartHumanTask {
+        task_id: String,
+        expected_task_revision: u64,
+    },
+    CancelHumanTask {
+        task_id: String,
+        expected_task_revision: u64,
+    },
 }
 impl CatalogEdit {
     fn validated(self) -> Result<TeamAction, Error> {
@@ -207,6 +215,20 @@ impl CatalogEdit {
                 expected_dependency_revision: revision(expected_dependency_revision)?,
                 dependencies: tasks(&dependencies)?,
             }),
+            Self::StartHumanTask {
+                task_id,
+                expected_task_revision,
+            } => TeamAction::Change(Command::StartHumanTask {
+                task: task(&task_id)?,
+                expected_task_revision: revision(expected_task_revision)?,
+            }),
+            Self::CancelHumanTask {
+                task_id,
+                expected_task_revision,
+            } => TeamAction::Change(Command::CancelHumanTask {
+                task: task(&task_id)?,
+                expected_task_revision: revision(expected_task_revision)?,
+            }),
         })
     }
 }
@@ -226,34 +248,83 @@ fn project(s: Snapshot) -> Value {
         })).collect::<Vec<_>>(),
         "tasks":s.tasks.into_iter().map(|v| {
             let t=v.task;
-            json!({
+            let mut row = json!({
                 "id":t.id.get().to_string(), "kind":match t.kind {TaskKind::HumanManual=>"human-manual",TaskKind::PlannedExecution=>"planned-execution"},
                 "title":t.title,"description":t.description,"assignee":t.assignee.map(|m|m.get().to_string()),
                 "assignmentRevision":t.assignment_revision,"dependencies":t.dependencies.into_iter().map(|i|i.get().to_string()).collect::<Vec<_>>(),
                 "dependencyRevision":t.dependency_revision,"modifiedRevision":t.modified_revision,"manualCompletedRevision":t.manual_completed_revision,
-                "status":match v.status {Status::Unassigned=>"unassigned",Status::DependencyBlocked=>"dependency-blocked",Status::ReadyManual=>"ready-manual",Status::ExecutionPrerequisitesMet=>"execution-prerequisites-met",Status::ManualCompleted=>"manual-completed"},
+                "status":match v.status {Status::Unassigned=>"unassigned",Status::DependencyBlocked=>"dependency-blocked",Status::ReadyManual=>"ready-manual",Status::ExecutionPrerequisitesMet=>"execution-prerequisites-met",Status::ManualCompleted=>"manual-completed",Status::ManualInProgress=>"manual-in-progress",Status::ManualCanceled=>"manual-canceled"},
                 "blockedBy":v.blocked_by.into_iter().map(|i|i.get().to_string()).collect::<Vec<_>>()
-            })
+            });
+            // Preserve exact old wire shape for untouched/legacy tasks.
+            if let Some(started) = t.manual_started_revision {
+                row["manualStartedRevision"] = json!(started);
+            }
+            if let Some(canceled) = t.manual_canceled_revision {
+                row["manualCanceledRevision"] = json!(canceled);
+            }
+            row
         }).collect::<Vec<_>>()
     })
 }
 /// No authority is added by constructing this borrow; explicit mode, exact
 /// selected workspace/epoch and CAS are checked by the sole actor per call.
-pub struct TeamCatalogAdapter<'a>(&'a CatalogActor);
+pub struct TeamCatalogAdapter<'a>(&'a CatalogActor, bool);
 impl<'a> TeamCatalogAdapter<'a> {
+    #[cfg(any(
+        test,
+        feature = "native-team-catalog-smoke",
+        feature = "native-team-webview-smoke"
+    ))]
     pub fn new(actor: &'a CatalogActor) -> Self {
-        Self(actor)
+        // Existing phase-A smoke never advertises lifecycle support.
+        Self(actor, false)
+    }
+    /// Admitted product actor only; the caller is the native host compiled
+    /// with the separate product feature, never a renderer-supplied flag.
+    #[cfg(any(test, feature = "native-team-product"))]
+    pub(crate) fn with_manual_lifecycle(actor: &'a CatalogActor) -> Result<Self, Error> {
+        let state = actor.team_catalog_setup_state().map_err(read_error)?;
+        if !state.team_enabled || !state.team_storage {
+            return Err(Error::Refused);
+        }
+        Ok(Self(actor, true))
+    }
+    fn supports(&self, snapshot: &Snapshot) -> bool {
+        self.1
+            || snapshot.tasks.iter().all(|row| {
+                row.task.manual_started_revision.is_none()
+                    && row.task.manual_canceled_revision.is_none()
+            })
     }
     pub fn read(&self, request: TeamScopeRequest) -> Result<Value, Error> {
         let (scope, expected) = request.validated()?;
-        self.0
-            .read_team(scope, expected)
-            .map(project)
-            .map_err(read_error)
+        let actual = self.0.read_team(scope, expected).map_err(read_error)?;
+        if !self.supports(&actual) {
+            return Err(Error::Refused);
+        }
+        Ok(project(actual))
     }
     pub fn edit(&self, request: TeamEditRequest) -> Result<Value, Error> {
         let (scope, expected) = request.scope.validated()?;
+        if !self.1
+            && matches!(
+                &request.edit,
+                CatalogEdit::StartHumanTask { .. } | CatalogEdit::CancelHumanTask { .. }
+            )
+        {
+            return Err(Error::Refused);
+        }
         let action = request.edit.validated()?;
+        if !self.1 {
+            // Old-capability clients cannot mutate/read a lifecycle-bearing
+            // snapshot they cannot faithfully interpret. Reuse exact CAS;
+            // a subsequent concurrent change is rejected by mutate_team.
+            let before = self.0.read_team(scope, expected).map_err(mutation_error)?;
+            if !self.supports(&before) {
+                return Err(Error::Refused);
+            }
+        }
         let commit = self
             .0
             .mutate_team(scope, expected, action)
@@ -267,6 +338,7 @@ impl<'a> TeamCatalogAdapter<'a> {
         if r.intent.is_some()
             || commit.snapshot.scope != scope
             || commit.snapshot.revision != r.revision
+            || !self.supports(&commit.snapshot)
             || revision(r.revision).is_err()
         {
             return Err(Error::OutcomeUnknown);
@@ -330,6 +402,10 @@ mod tests {
         let caps = HostCapabilities::default();
         let actor = CatalogActor::open(s.profile(), caps).unwrap();
         initialize(&actor);
+        assert!(matches!(
+            TeamCatalogAdapter::with_manual_lifecycle(&actor),
+            Err(Error::Refused)
+        ));
         let a = TeamCatalogAdapter::new(&actor);
         assert_eq!(read(&a, 2), Err(Error::Unavailable));
         assert_eq!(
@@ -432,6 +508,112 @@ mod tests {
         actor.shutdown().unwrap();
     }
     #[test]
+    fn wire_human_work_tracking_is_exact_and_never_launches_agent() {
+        let s = Scratch::new();
+        let actor =
+            CatalogActor::open_with_team_catalog(s.profile(), HostCapabilities::default()).unwrap();
+        initialize(&actor);
+        let a = TeamCatalogAdapter::new(&actor);
+        edit(
+            &a,
+            2,
+            json!({"type":"create-member","kind":"human","name":"Review","roleLabel":"Reviewer"}),
+        )
+        .unwrap();
+        let created = edit(
+            &a,
+            3,
+            json!({"type":"create-task","kind":"human-manual","title":"Review","description":"fixed local task","dependencies":[]}),
+        )
+        .unwrap();
+        assert!(
+            created["snapshot"]["tasks"][0]
+                .get("manualStartedRevision")
+                .is_none()
+        );
+        assert!(
+            created["snapshot"]["tasks"][0]
+                .get("manualCanceledRevision")
+                .is_none()
+        );
+        let ready = edit(
+            &a,
+            4,
+            json!({"type":"assign","taskId":"4","expectedAssignmentRevision":4,"memberId":"3"}),
+        )
+        .unwrap();
+        assert_eq!(ready["snapshot"]["tasks"][0]["status"], "ready-manual");
+        assert_eq!(
+            edit(
+                &a,
+                5,
+                json!({"type":"start-human-task","taskId":"4","expectedTaskRevision":5}),
+            ),
+            Err(Error::Refused)
+        );
+        assert_eq!(
+            edit(
+                &a,
+                5,
+                json!({"type":"cancel-human-task","taskId":"4","expectedTaskRevision":5}),
+            ),
+            Err(Error::Refused)
+        );
+        assert_eq!(actor.snapshot().unwrap().revision, 5);
+        let admitted = TeamCatalogAdapter::with_manual_lifecycle(&actor).unwrap();
+        let started = edit(
+            &admitted,
+            5,
+            json!({"type":"start-human-task","taskId":"4","expectedTaskRevision":5}),
+        )
+        .unwrap();
+        assert_eq!(read(&a, 6), Err(Error::Refused));
+        assert_eq!(
+            edit(
+                &a,
+                6,
+                json!({"type":"edit-task","taskId":"4","expectedTaskRevision":6,"title":"Do not change","description":""}),
+            ),
+            Err(Error::Refused)
+        );
+        assert_eq!(
+            started["snapshot"]["tasks"][0]["status"],
+            "manual-in-progress"
+        );
+        assert_eq!(started["snapshot"]["tasks"][0]["manualStartedRevision"], 6);
+        assert_eq!(
+            edit(
+                &admitted,
+                6,
+                json!({"type":"cancel-human-task","taskId":"4","expectedTaskRevision":5}),
+            ),
+            Err(Error::Refused)
+        );
+        let canceled = edit(
+            &admitted,
+            6,
+            json!({"type":"cancel-human-task","taskId":"4","expectedTaskRevision":6}),
+        )
+        .unwrap();
+        assert_eq!(
+            canceled["snapshot"]["tasks"][0]["status"],
+            "manual-canceled"
+        );
+        assert_eq!(canceled["snapshot"]["tasks"][0]["manualStartedRevision"], 6);
+        assert_eq!(
+            canceled["snapshot"]["tasks"][0]["manualCanceledRevision"],
+            7
+        );
+        assert_eq!(
+            canceled["snapshot"]["tasks"][0]["manualCompletedRevision"],
+            Value::Null
+        );
+        assert_eq!(read(&admitted, 7).unwrap(), canceled["snapshot"]);
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        actor.shutdown().unwrap();
+    }
+
+    #[test]
     fn wire_refuses_authority_fields_and_noncanonical_ids() {
         let s = Scratch::new();
         let actor =
@@ -441,6 +623,8 @@ mod tests {
         for invalid in [
             json!({"type":"create-member","kind":"human","name":"A","roleLabel":"Reviewer","id":"3"}),
             json!({"type":"complete-human-task","taskId":"4","expectedTaskRevision":4}),
+            json!({"type":"start-human-task","taskId":"4","expectedTaskRevision":4,"fence":"forged"}),
+            json!({"type":"cancel-human-task","taskId":"4","expectedTaskRevision":4,"remoteStopped":true}),
             json!({"type":"assign","taskId":"4","expectedAssignmentRevision":4}),
             json!({"type":"assign","taskId":"4","expectedAssignmentRevision":4,"memberId":null,"confirmed":true}),
         ] {

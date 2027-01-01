@@ -24,14 +24,28 @@ const APP_ID: i64 = 0x50495848;
 const VERSION: i64 = 2;
 const BODY_VERSION: i64 = 3;
 const TEAM_VERSION: i64 = 4;
+#[cfg(test)]
+const TEAM_QUEUE_VERSION: i64 = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Ordinary,
     Body,
     Team,
+    #[cfg(test)]
+    TeamQueue,
+}
+fn has_team_schema(version: i64) -> bool {
+    #[cfg(test)]
+    if version == TEAM_QUEUE_VERSION {
+        return true;
+    }
+    version == TEAM_VERSION
 }
 fn has_body_schema(version: i64) -> bool {
-    matches!(version, BODY_VERSION | TEAM_VERSION)
+    version == BODY_VERSION || has_team_schema(version)
+}
+fn known_schema(version: i64) -> bool {
+    version == VERSION || has_body_schema(version)
 }
 const MAX_ENTRIES: u64 = 16_384;
 const MAX_DB_BYTES: u64 = 32 * 1024 * 1024;
@@ -337,7 +351,7 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
     ];
     match version {
         VERSION => {}
-        BODY_VERSION | TEAM_VERSION => expected.push((
+        body if has_body_schema(body) => expected.push((
             "table".to_owned(),
             "transcript_body".to_owned(),
             BODY_TABLE.to_owned(),
@@ -352,7 +366,7 @@ fn verify_schema(conn: &Connection, version: i64) -> Result<(), StoreError> {
 
 fn schema_version(conn: &Connection) -> Result<i64, StoreError> {
     let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if ![VERSION, BODY_VERSION, TEAM_VERSION].contains(&version) {
+    if !known_schema(version) {
         return Err(StoreError::UnsupportedSchema);
     }
     Ok(version)
@@ -406,12 +420,32 @@ fn stage_team_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     }
     Ok(())
 }
+#[cfg(test)]
+fn stage_team_queue_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    if schema_version(tx)? != TEAM_VERSION {
+        return Err(StoreError::MigrationRequired);
+    }
+    verify_schema(tx, TEAM_VERSION)?;
+    check_health(tx)?;
+    let (before, head) = reconstruct(tx)?;
+    tx.pragma_update(None, "user_version", TEAM_QUEUE_VERSION)?;
+    verify_schema(tx, TEAM_QUEUE_VERSION)?;
+    let (after, after_head) = reconstruct(tx)?;
+    if before != after || head != after_head {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
 fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
+    #[cfg(test)]
+    if mode == OpenMode::TeamQueue {
+        return Err(StoreError::InvalidInput);
+    }
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let initialize = app == 0 && version == 0 && schema_objects(conn)?.is_empty();
     if !initialize {
-        if app != APP_ID || ![VERSION, BODY_VERSION, TEAM_VERSION].contains(&version) {
+        if app != APP_ID || !known_schema(version) {
             return Err(StoreError::UnsupportedSchema);
         }
         verify_schema(conn, version)?;
@@ -463,6 +497,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                 OpenMode::Ordinary => VERSION,
                 OpenMode::Body => BODY_VERSION,
                 OpenMode::Team => TEAM_VERSION,
+                #[cfg(test)]
+                OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
             },
         )?;
         tx.commit()?;
@@ -498,6 +534,8 @@ struct Desk {
     models: BTreeMap<RunId, ModelBinding>,
     model_ends: BTreeMap<RunId, ModelEndReason>,
     team: pixh_team::TeamCatalog,
+    #[cfg(test)]
+    team_runs: team_dispatch::TeamRunBindings,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -523,6 +561,13 @@ enum Record {
     ModelComplete(model::Completion),
     ModelEnd(model::End),
     Team(team::TeamWrite),
+    #[cfg(test)]
+    TeamQueue(team_dispatch::QueueRecord),
+    #[cfg(test)]
+    TeamQueueCancel {
+        workspace_revision: u64,
+        key: RunKey,
+    },
 }
 impl Record {
     fn body_bytes(&self) -> Option<&[u8]> {
@@ -589,6 +634,23 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::ModelComplete(completion) => completion.encode(&mut out),
         Record::ModelEnd(end) => end.encode(&mut out),
         Record::Team(write) => write.encode(&mut out),
+        #[cfg(test)]
+        Record::TeamQueue(write) => write.encode(&mut out),
+        #[cfg(test)]
+        Record::TeamQueueCancel {
+            workspace_revision,
+            key,
+        } => {
+            out.push(11);
+            for n in [
+                *workspace_revision,
+                key.workspace.get(),
+                key.epoch.get(),
+                key.run.get(),
+            ] {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
     }
     out
 }
@@ -635,7 +697,20 @@ fn decode_record(
             Record::ModelComplete(model::Completion::decode(raw, conn, request)?)
         }
         8 if has_body_schema(version) => Record::ModelEnd(model::End::decode(raw)?),
-        9 if version == TEAM_VERSION => Record::Team(team::TeamWrite::decode(raw)?),
+        9 if has_team_schema(version) => Record::Team(team::TeamWrite::decode(raw)?),
+        #[cfg(test)]
+        10 if version == TEAM_QUEUE_VERSION => {
+            Record::TeamQueue(team_dispatch::QueueRecord::decode(raw)?)
+        }
+        #[cfg(test)]
+        11 if version == TEAM_QUEUE_VERSION && raw.len() == 33 => Record::TeamQueueCancel {
+            workspace_revision: u64_at(raw, 1)?,
+            key: RunKey {
+                workspace: WorkspaceId::new(u64_at(raw, 9)?).ok_or(StoreError::CorruptState)?,
+                epoch: WorkspaceEpoch::new(u64_at(raw, 17)?).ok_or(StoreError::CorruptState)?,
+                run: RunId::new(u64_at(raw, 25)?).ok_or(StoreError::CorruptState)?,
+            },
+        },
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -678,6 +753,8 @@ impl Catalog {
                         transcript: Vec::new(),
                         models: BTreeMap::new(),
                         model_ends: BTreeMap::new(),
+                        #[cfg(test)]
+                        team_runs: team_dispatch::TeamRunBindings::default(),
                         team: pixh_team::TeamCatalog::new(pixh_team::Scope {
                             workspace: *workspace,
                             epoch: *epoch,
@@ -697,6 +774,14 @@ impl Catalog {
                 command,
             } => {
                 model::reject_generic_core(&next, *command)?;
+                #[cfg(test)]
+                if next
+                    .desks
+                    .get(&command.key().workspace)
+                    .is_some_and(|d| d.team_runs.contains_run(command.key()))
+                {
+                    return Err(StoreError::Core(CoreError::InvalidPhase));
+                }
                 (changed, intent) = next.apply_core(*workspace_revision, *command)?;
             }
             Record::Transcript(write) => {
@@ -706,7 +791,81 @@ impl Catalog {
             Record::ModelAdmit(admission) => intent = Some(model::admit(&mut next, admission)?),
             Record::ModelComplete(done) => model::complete(&mut next, request, done)?,
             Record::ModelEnd(end) => model::end(&mut next, end)?,
-            Record::Team(write) => changed = team::apply(&mut next, write)?,
+            Record::Team(write) => {
+                // Staged queue has no amendment/retry path. Conservatively
+                // freeze team mutations while any retained binding exists.
+                #[cfg(test)]
+                if next.desks.values().any(|d| !d.team_runs.is_empty()) {
+                    return Err(StoreError::Core(CoreError::InvalidPhase));
+                }
+                changed = team::apply(&mut next, write)?;
+            }
+            #[cfg(test)]
+            Record::TeamQueue(write) => {
+                let key = write.binding.key;
+                if next.selected != Some(key.workspace)
+                    || write.binding.authorized_revision != next.revision
+                {
+                    return Err(StoreError::RevisionConflict);
+                }
+                // Reuse the sole global allocator, and ensure a replay cannot
+                // insert an arbitrary/future/colliding run ID.
+                let expected = next.local_queue(key.workspace, key.epoch)?;
+                if expected
+                    != (Record::Core {
+                        workspace_revision: write.workspace_revision,
+                        command: Command::Queue(key),
+                    })
+                {
+                    return Err(StoreError::InvalidInput);
+                }
+                if next
+                    .desks
+                    .values()
+                    .map(|d| d.workspace.list().count())
+                    .sum::<usize>()
+                    >= MAX_RUNS
+                {
+                    return Err(StoreError::Bound);
+                }
+                let desk = next
+                    .desks
+                    .get_mut(&key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                let (bindings, workspace) = desk.team_runs.propose_queue(
+                    &desk.team,
+                    &desk.workspace,
+                    next.revision,
+                    write.binding.authorized_revision,
+                    write.workspace_revision,
+                    write.binding.clone(),
+                )?;
+                desk.team_runs = bindings;
+                desk.workspace = workspace;
+            }
+            #[cfg(test)]
+            Record::TeamQueueCancel {
+                workspace_revision,
+                key,
+            } => {
+                if next.selected != Some(key.workspace) {
+                    return Err(StoreError::InvalidInput);
+                }
+                let desk = next
+                    .desks
+                    .get(&key.workspace)
+                    .ok_or(StoreError::WorkspaceNotFound)?;
+                if !desk.team_runs.contains_run(*key)
+                    || desk.workspace.get(*key)?.phase != RunPhase::Queued
+                {
+                    return Err(StoreError::Core(CoreError::InvalidPhase));
+                }
+                (changed, intent) =
+                    next.apply_core(*workspace_revision, Command::RequestCancel(*key))?;
+                if !changed || intent.is_some() {
+                    return Err(StoreError::CorruptState);
+                }
+            }
         }
         if changed {
             next.revision = self
@@ -795,6 +954,35 @@ impl Catalog {
         let run =
             RunId::new(high.checked_add(1).ok_or(StoreError::Bound)?).ok_or(StoreError::Bound)?;
         self.core_record(Command::Queue(desk.workspace.key(run)))
+    }
+    #[cfg(test)]
+    fn team_queue_record(
+        &self,
+        expected: u64,
+        task: team_dispatch::TaskExpectation,
+        selection: ModelSelection,
+        request_sha256: [u8; 32],
+    ) -> Result<Record, StoreError> {
+        if self.selected != Some(task.scope.workspace) || self.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        let Record::Core {
+            workspace_revision,
+            command: Command::Queue(key),
+        } = self.local_queue(task.scope.workspace, task.scope.epoch)?
+        else {
+            return Err(StoreError::CorruptState);
+        };
+        Ok(Record::TeamQueue(team_dispatch::QueueRecord {
+            workspace_revision,
+            binding: team_dispatch::Binding {
+                task,
+                key,
+                authorized_revision: expected,
+                selection,
+                request_sha256,
+            },
+        }))
     }
     fn local_cancel(&self, key: RunKey) -> Result<Record, StoreError> {
         let desk = self
@@ -991,7 +1179,15 @@ fn plan_tx(
     let body = record.body_bytes();
     let version = schema_version(tx)?;
     if (record.requires_body_schema() && !has_body_schema(version))
-        || (matches!(record, Record::Team(_)) && version != TEAM_VERSION)
+        || (matches!(record, Record::Team(_)) && !has_team_schema(version))
+    {
+        return Err(StoreError::MigrationRequired);
+    }
+    #[cfg(test)]
+    if matches!(
+        record,
+        Record::TeamQueue(_) | Record::TeamQueueCancel { .. }
+    ) && version != TEAM_QUEUE_VERSION
     {
         return Err(StoreError::MigrationRequired);
     }
@@ -1117,10 +1313,12 @@ fn transact(
 }
 // The original private catalog bytes stay local to the existing leased
 // application profile. This name is never used as an active SQLite store.
-#[cfg(feature = "provider-profile-metadata")]
 const PRE_RUNTIME_BACKUP: &str = "catalog-v2.pre-runtime-backup.sqlite3";
+const PRE_TEAM_V2_BACKUP: &str = "catalog-v2.pre-team-backup.sqlite3";
+const PRE_TEAM_V3_BACKUP: &str = "catalog-v3.pre-team-backup.sqlite3";
+#[cfg(test)]
+const PRE_TEAM_QUEUE_V4_BACKUP: &str = "catalog-v4.pre-team-queue-backup.sqlite3";
 
-#[cfg(feature = "provider-profile-metadata")]
 fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
     let name = path
         .file_name()
@@ -1136,7 +1334,6 @@ fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(feature = "provider-profile-metadata")]
 fn private_database_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
     use std::io::Read;
     check_file(path, false)?;
@@ -1184,8 +1381,13 @@ fn private_database_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
 /// changed any pages. No WAL or rollback journal is admitted for raw-copy
 /// backup. Existing exact verified backups can follow known rollback;
 /// mismatching files/links are never adopted, removed or overwritten.
-#[cfg(feature = "provider-profile-metadata")]
-fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(), StoreError> {
+fn verified_schema_backup(
+    root: &Path,
+    state: &Catalog,
+    head: Head,
+    version: i64,
+    backup_name: &str,
+) -> Result<(), StoreError> {
     use std::io::Write;
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
@@ -1206,7 +1408,7 @@ fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(
         }
     }
     let source = root.join(DB);
-    let backup = root.join(PRE_RUNTIME_BACKUP);
+    let backup = root.join(backup_name);
     no_backup_sidecars(&source)?;
     no_backup_sidecars(&backup)?;
     let bytes = private_database_bytes(&source)?;
@@ -1267,10 +1469,10 @@ fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(
     )?;
     backup_conn.pragma_update(None, "trusted_schema", "OFF")?;
     let app: i64 = backup_conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    if app != APP_ID || schema_version(&backup_conn)? != VERSION {
+    if app != APP_ID || schema_version(&backup_conn)? != version {
         return Err(StoreError::CorruptState);
     }
-    verify_schema(&backup_conn, VERSION)?;
+    verify_schema(&backup_conn, version)?;
     check_health(&backup_conn)?;
     let (copied, copied_head) = reconstruct(&backup_conn)?;
     if &copied != state || copied_head != head {
@@ -1372,6 +1574,21 @@ impl CatalogStore {
     /// A v2 catalog receives a verified private backup before any migration.
     #[cfg(feature = "provider-profile-metadata")]
     fn enable_body_runtime(&mut self, expected: u64) -> Result<(), StoreError> {
+        self.enable_catalog_schema(expected, OpenMode::Body)
+    }
+    /// Local team admission only, after explicit native consent. Both upgrades
+    /// (if necessary) share the existing leased owner and one transaction.
+    fn enable_team_catalog_schema(&mut self, expected: u64) -> Result<(), StoreError> {
+        self.enable_catalog_schema(expected, OpenMode::Team)
+    }
+    fn enable_catalog_schema(&mut self, expected: u64, target: OpenMode) -> Result<(), StoreError> {
+        let target_version = match target {
+            OpenMode::Body => BODY_VERSION,
+            OpenMode::Team => TEAM_VERSION,
+            #[cfg(test)]
+            OpenMode::TeamQueue => TEAM_QUEUE_VERSION,
+            OpenMode::Ordinary => return Err(StoreError::InvalidInput),
+        };
         self.available()?;
         if self.head.revision != expected || self.state.revision != expected {
             return Err(StoreError::RevisionConflict);
@@ -1401,28 +1618,44 @@ impl CatalogStore {
                 if before != self.state || head != self.head {
                     return Err(StoreError::CorruptState);
                 }
-                if version == VERSION {
-                    verified_runtime_backup(root, &before, head)?;
-                    stage_body_migration(&tx)?;
-                    let (after, after_head) = reconstruct(&tx)?;
-                    if after != before || after_head != head || schema_version(&tx)? != BODY_VERSION
-                    {
-                        return Err(StoreError::CorruptState);
-                    }
-                    Ok(true)
-                } else if has_body_schema(version) {
-                    Ok(false)
-                } else {
-                    Err(StoreError::UnsupportedSchema)
+                if version == target_version
+                    || (target == OpenMode::Body && has_body_schema(version))
+                    || (target == OpenMode::Team && has_team_schema(version))
+                {
+                    return Ok(false);
                 }
+                let backup_name = match (target, version) {
+                    (OpenMode::Body, VERSION) => PRE_RUNTIME_BACKUP,
+                    (OpenMode::Team, VERSION) => PRE_TEAM_V2_BACKUP,
+                    (OpenMode::Team, BODY_VERSION) => PRE_TEAM_V3_BACKUP,
+                    #[cfg(test)]
+                    (OpenMode::TeamQueue, TEAM_VERSION) => PRE_TEAM_QUEUE_V4_BACKUP,
+                    _ => return Err(StoreError::UnsupportedSchema),
+                };
+                verified_schema_backup(root, &before, head, version, backup_name)?;
+                if version == VERSION {
+                    stage_body_migration(&tx)?;
+                }
+                if target == OpenMode::Team {
+                    stage_team_migration(&tx)?;
+                }
+                #[cfg(test)]
+                if target == OpenMode::TeamQueue {
+                    stage_team_queue_migration(&tx)?;
+                }
+                let (after, after_head) = reconstruct(&tx)?;
+                if after != before || after_head != head || schema_version(&tx)? != target_version {
+                    return Err(StoreError::CorruptState);
+                }
+                Ok(true)
             })();
             match staged {
                 Ok(true) => {
                     tx.commit()
                         .map_err(|_| Fault::poison(StoreError::OutcomeUnknown))?;
                     let verify = (|| -> Result<(), StoreError> {
-                        verify_schema(&self.conn, BODY_VERSION)?;
-                        if schema_version(&self.conn)? != BODY_VERSION {
+                        verify_schema(&self.conn, target_version)?;
+                        if schema_version(&self.conn)? != target_version {
                             return Err(StoreError::CorruptState);
                         }
                         check_health(&self.conn)?;
@@ -1484,7 +1717,7 @@ pub use team::{TeamAction, TeamCommit};
 mod service;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
-    SnapshotRun, SnapshotWorkspace,
+    SnapshotRun, SnapshotWorkspace, TeamCatalogSetupState,
 };
 #[cfg(feature = "provider-profile-metadata")]
 pub use service::{ModelRuntimeSetupState, PriorModelRecoveryCandidate};
@@ -3257,6 +3490,31 @@ mod tests {
         assert_eq!(root.canonicalize().unwrap(), root);
         let mut s = CatalogStore::open(HostProfile::open(&root).unwrap()).unwrap();
         let mode = std::env::var("PIXH_TEST_CATALOG_MODE").unwrap();
+        if mode == "team-queue-before" || mode == "team-queue-after" {
+            assert_eq!(schema_version(&s.conn).unwrap(), TEAM_QUEUE_VERSION);
+            let record = fixed_team_queue_record(&s.state);
+            if mode.ends_with("-after") {
+                let receipt = s.execute(Some(rid(90)), 5, |_| Ok(record), true).unwrap();
+                assert_eq!(receipt.intent, None);
+                std::process::exit(96);
+            }
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(rid(90)),
+                5,
+                |_| Ok(record),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(95);
+        }
         if mode == "team-migration-before" || mode == "team-migration-after" {
             let tx = s
                 .conn
@@ -3305,6 +3563,59 @@ mod tests {
             .unwrap();
             assert!(matches!(plan, Plan::New(_)));
             std::process::exit(85)
+        }
+        if matches!(
+            mode.as_str(),
+            "team-start-before" | "team-start-after" | "team-cancel-before" | "team-cancel-after"
+        ) {
+            let scope = pixh_team::Scope {
+                workspace: wid(1),
+                epoch: epoch(1),
+            };
+            let task = pixh_team::TaskId::new(4).unwrap();
+            let (command, id, expected, code) = if mode.starts_with("team-start-") {
+                (
+                    pixh_team::Command::StartHumanTask {
+                        task,
+                        expected_task_revision: 5,
+                    },
+                    rid(90),
+                    7,
+                    if mode.ends_with("-after") { 92 } else { 91 },
+                )
+            } else {
+                (
+                    pixh_team::Command::CancelHumanTask {
+                        task,
+                        expected_task_revision: 8,
+                    },
+                    rid(91),
+                    8,
+                    if mode.ends_with("-after") { 94 } else { 93 },
+                )
+            };
+            let record = team::local_record(&s.state, scope, TeamAction::Change(command)).unwrap();
+            if mode.ends_with("-after") {
+                let receipt = s.execute(Some(id), expected, |_| Ok(record), true).unwrap();
+                assert_eq!(receipt.intent, None);
+                std::process::exit(code);
+            }
+            let tx = s
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let plan = plan_tx(
+                &tx,
+                &s.state,
+                s.head,
+                Some(id),
+                expected,
+                |_| Ok(record),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(plan, Plan::New(_)));
+            std::process::exit(code);
         }
         if matches!(
             mode.as_str(),
@@ -3551,6 +3862,360 @@ mod tests {
             RunPhase::DispatchUncertain
         );
     }
+    #[test]
+    fn ordinary_actor_explicit_team_admission_preserves_v2_v3_and_reopens_v4() {
+        use pixh_team::{MemberKind, Scope};
+        for original_version in [VERSION, BODY_VERSION] {
+            let scratch = Scratch::new();
+            let caps = HostCapabilities::default();
+            let scope = Scope {
+                workspace: wid(1),
+                epoch: epoch(1),
+            };
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            actor
+                .create_workspace(0, wid(1), epoch(1), "Desk", 6)
+                .unwrap();
+            actor.select_workspace(1, Some(wid(1))).unwrap();
+            actor
+                .append_user_message_local(2, transcript_scope(1, 1), "old inline")
+                .unwrap();
+            actor.shutdown().unwrap();
+            if original_version == BODY_VERSION {
+                let actor = CatalogActor::open_with_body_storage(scratch.profile(), caps).unwrap();
+                actor
+                    .append_user_message_body_local(3, transcript_scope(1, 1), &"界".repeat(1000))
+                    .unwrap();
+                actor.shutdown().unwrap();
+            }
+            let (old_state, old_head, old_bytes) = {
+                let store = scratch.store();
+                assert_eq!(schema_version(&store.conn).unwrap(), original_version);
+                (
+                    store.state.clone(),
+                    store.head,
+                    private_database_bytes(&scratch.0.join("profile-v1").join(DB)).unwrap(),
+                )
+            };
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            let revision = actor.snapshot().unwrap().revision;
+            let before = actor.team_catalog_setup_state().unwrap();
+            assert_eq!(
+                before,
+                TeamCatalogSetupState {
+                    revision,
+                    body_storage: original_version == BODY_VERSION,
+                    team_storage: false,
+                    team_enabled: false,
+                }
+            );
+            assert!(matches!(
+                actor.enable_team_catalog(revision - 1),
+                Err(StoreError::RevisionConflict)
+            ));
+            assert!(matches!(
+                actor.read_team(scope, revision),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            let page_before = actor
+                .read_transcript(transcript_read(transcript_scope(1, 1), revision, 0, 10))
+                .unwrap();
+            let enabled = actor.enable_team_catalog(revision).unwrap();
+            assert_eq!(
+                enabled,
+                TeamCatalogSetupState {
+                    revision,
+                    body_storage: true,
+                    team_storage: true,
+                    team_enabled: true,
+                }
+            );
+            assert!(!actor.snapshot().unwrap().capabilities.runtime);
+            assert_eq!(
+                actor
+                    .read_transcript(transcript_read(transcript_scope(1, 1), revision, 0, 10))
+                    .unwrap(),
+                page_before
+            );
+            assert!(actor.read_team(scope, revision).unwrap().members.is_empty());
+            assert!(HostProfile::open(&scratch.0).is_err());
+            let backup = scratch
+                .0
+                .join("profile-v1")
+                .join(if original_version == VERSION {
+                    PRE_TEAM_V2_BACKUP
+                } else {
+                    PRE_TEAM_V3_BACKUP
+                });
+            assert_eq!(private_database_bytes(&backup).unwrap(), old_bytes);
+            assert!(
+                !scratch
+                    .0
+                    .join("profile-v1")
+                    .join(PRE_RUNTIME_BACKUP)
+                    .exists()
+            );
+            assert!(
+                !scratch
+                    .0
+                    .join("profile-v1")
+                    .join("provider-profiles-v1.sqlite3")
+                    .exists()
+            );
+            actor.shutdown().unwrap();
+            {
+                let store = scratch.store();
+                assert_eq!(schema_version(&store.conn).unwrap(), TEAM_VERSION);
+                assert_eq!(store.state, old_state);
+                assert_eq!(store.head, old_head);
+            }
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            let reopened = actor.team_catalog_setup_state().unwrap();
+            assert!(reopened.team_storage && !reopened.team_enabled);
+            assert!(matches!(
+                actor.read_team(scope, revision),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert_eq!(actor.enable_team_catalog(revision).unwrap(), enabled);
+            let added = actor
+                .mutate_team(
+                    scope,
+                    revision,
+                    TeamAction::CreateMember {
+                        kind: MemberKind::Human,
+                        name: "Human".into(),
+                        role_label: "Reviewer".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(added.receipt.revision, revision + 1);
+            assert!(added.receipt.intent.is_none());
+            actor.shutdown().unwrap();
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            actor.enable_team_catalog(revision + 1).unwrap();
+            assert_eq!(
+                actor.read_team(scope, revision + 1).unwrap(),
+                added.snapshot
+            );
+            actor.shutdown().unwrap();
+            assert_eq!(private_database_bytes(&backup).unwrap(), old_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_team_admission_refuses_nonclosed_runtime_and_foreign_backup() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 6)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.queue_local(wid(1), epoch(1), 2).unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(3),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(!actor.team_catalog_setup_state().unwrap().team_storage);
+        assert!(
+            !scratch
+                .0
+                .join("profile-v1")
+                .join(PRE_TEAM_V2_BACKUP)
+                .exists()
+        );
+        actor.cancel_queued_local(key(1, 1, 1), 3).unwrap();
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(
+            scratch.profile(),
+            HostCapabilities {
+                runtime: true,
+                teams: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(4),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        assert!(!actor.team_catalog_setup_state().unwrap().team_storage);
+        actor.shutdown().unwrap();
+        let backup = scratch.0.join("profile-v1").join(PRE_TEAM_V2_BACKUP);
+        fs::write(&backup, b"foreign backup").unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let before = actor.snapshot().unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(4),
+            Err(StoreError::UnsafeStore)
+        ));
+        // Unsafe custody poisons the current lease, even after rollback.
+        assert!(matches!(
+            actor.team_catalog_setup_state(),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(matches!(actor.snapshot(), Err(StoreError::Unavailable)));
+        assert!(matches!(
+            actor.enable_team_catalog(4),
+            Err(StoreError::Unavailable)
+        ));
+        actor.shutdown().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"foreign backup");
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(actor.snapshot().unwrap(), before);
+        assert_eq!(
+            actor.team_catalog_setup_state().unwrap(),
+            TeamCatalogSetupState {
+                revision: 4,
+                body_storage: false,
+                team_storage: false,
+                team_enabled: false,
+            }
+        );
+        actor.shutdown().unwrap();
+        let store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), VERSION);
+        assert_eq!(store.head.revision, 4);
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    #[test]
+    fn ordinary_same_actor_team_then_model_opt_in_and_idle_coexistence() {
+        use pixh_team::{MemberKind, Scope, TaskKind};
+        let scratch = Scratch::new();
+        let caps = HostCapabilities::default();
+        let team_scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let chat_scope = transcript_scope(1, 1);
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        let before = actor.team_catalog_setup_state().unwrap();
+        assert!(!before.team_enabled && !before.team_storage && !before.body_storage);
+        assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+        let team = actor.enable_team_catalog(2).unwrap();
+        assert!(team.team_enabled && team.team_storage && team.body_storage);
+        assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+        let created = actor
+            .mutate_team(
+                team_scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::Human,
+                    name: "Reviewer".into(),
+                    role_label: "Human".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(created.receipt.revision, 3);
+        assert!(created.receipt.intent.is_none());
+        let runtime = actor.enable_model_runtime(3).unwrap();
+        assert!(runtime.runtime_enabled && runtime.body_storage);
+        assert!(actor.team_catalog_setup_state().unwrap().team_enabled);
+        assert_eq!(actor.enable_team_catalog(3).unwrap().revision, 3);
+        assert!(matches!(
+            actor.enable_team_catalog(2),
+            Err(StoreError::RevisionConflict)
+        ));
+        let make_task = || TeamAction::CreateTask {
+            kind: TaskKind::HumanManual,
+            title: "Local review".into(),
+            description: "No external execution".into(),
+            dependencies: vec![],
+        };
+        let created = actor.mutate_team(team_scope, 3, make_task()).unwrap();
+        assert_eq!(created.receipt.revision, 4);
+        let text = "固定 synthetic user".repeat(300);
+        let user = actor
+            .append_user_message_body_local(4, chat_scope, &text)
+            .unwrap()
+            .request_id;
+        let choice = model_selection(actor.read_model_context(chat_scope, user, 5).unwrap());
+        // Synthetic durable admission only. No worker, endpoint, credential or
+        // external request is constructed by this test.
+        let admitted = actor
+            .admit_model_run(5, chat_scope, user, choice.clone())
+            .unwrap();
+        let Some(Intent::Launch { key, fence }) = admitted.intent else {
+            panic!("fixture missing trusted admission intent")
+        };
+        assert_eq!(admitted.revision, 6);
+        let live = actor.read_team(team_scope, 6).unwrap();
+        assert_eq!(live.tasks.len(), 1);
+        assert!(matches!(
+            actor.mutate_team(team_scope, 6, make_task()),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        assert_eq!(actor.read_team(team_scope, 6).unwrap(), live);
+        assert_eq!(actor.snapshot().unwrap().revision, 6);
+        let canceled = actor.cancel_model_admission(6, key).unwrap();
+        assert_eq!(canceled.revision, 7);
+        assert!(matches!(
+            actor.mutate_team(team_scope, 7, make_task()),
+            Err(StoreError::Core(CoreError::InvalidPhase))
+        ));
+        let ended = actor
+            .record_model_end(7, key, fence, user, &choice, ModelEndReason::NotAttempted)
+            .unwrap();
+        assert_eq!(ended.revision, 8);
+        assert!(ended.intent.is_none());
+        let done = actor.mutate_team(team_scope, 8, make_task()).unwrap();
+        assert_eq!(done.receipt.revision, 9);
+        assert_eq!(done.snapshot.tasks.len(), 2);
+        assert!(done.receipt.intent.is_none());
+        assert!(HostProfile::open(&scratch.0).is_err());
+        actor.shutdown().unwrap();
+        let profile = scratch.0.join("profile-v1");
+        assert!(profile.join(PRE_TEAM_V2_BACKUP).exists());
+        assert!(!profile.join(PRE_RUNTIME_BACKUP).exists());
+        assert!(!profile.join("provider-profiles-v1.sqlite3").exists());
+        {
+            let store = scratch.store();
+            assert_eq!(schema_version(&store.conn).unwrap(), TEAM_VERSION);
+            assert_eq!(store.head.revision, 9);
+        }
+
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        let reopened_team = actor.team_catalog_setup_state().unwrap();
+        assert!(reopened_team.team_storage && !reopened_team.team_enabled);
+        let reopened_runtime = actor.model_runtime_setup_state().unwrap();
+        assert!(reopened_runtime.body_storage && !reopened_runtime.runtime_enabled);
+        assert!(matches!(
+            actor.read_team(team_scope, 9),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let transcript = actor
+            .read_transcript(transcript_read(chat_scope, 9, 0, 10))
+            .unwrap();
+        assert_eq!(transcript.entries.len(), 1);
+        assert_eq!(transcript.entries[0].text, text);
+        let status = actor
+            .read_model_for_user(chat_scope, user, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.termination, Some(ModelEndReason::NotAttempted));
+        assert_eq!(status.run.phase, RunPhase::Closed);
+        assert!(status.run.result_id.is_none());
+        actor.enable_team_catalog(9).unwrap();
+        assert_eq!(actor.read_team(team_scope, 9).unwrap(), done.snapshot);
+        actor.enable_model_runtime(9).unwrap();
+        assert!(actor.team_catalog_setup_state().unwrap().team_enabled);
+        actor.shutdown().unwrap();
+
+        // If model was enabled first after a restart, do not silently grant
+        // team permission or begin a schema transition under a live worker.
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        actor.enable_model_runtime(9).unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(9),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        assert!(!actor.team_catalog_setup_state().unwrap().team_enabled);
+        actor.shutdown().unwrap();
+    }
+
     #[test]
     fn team_explicit_version_cas_and_durable_readback() {
         use pixh_team::{Command as T, MemberKind, Scope, Status, TaskKind};
@@ -3965,6 +4630,167 @@ mod tests {
         assert!(s.state.desks[&wid(1)].workspace.list().next().is_none());
     }
     #[test]
+    fn manual_team_lifecycle_crash_reopen_and_exact_cas() {
+        use pixh_team::{Command as T, MemberKind, Scope, Status, TaskKind};
+        let scratch = Scratch::new();
+        let caps = HostCapabilities::default();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open_with_team_catalog(scratch.profile(), caps).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        let member = actor
+            .mutate_team(
+                scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::Human,
+                    name: "Synthetic".into(),
+                    role_label: "Review".into(),
+                },
+            )
+            .unwrap()
+            .snapshot
+            .members[0]
+            .id;
+        let first = actor
+            .mutate_team(
+                scope,
+                3,
+                TeamAction::CreateTask {
+                    kind: TaskKind::HumanManual,
+                    title: "Review".into(),
+                    description: "Fixed local work".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap()
+            .snapshot
+            .tasks[0]
+            .task
+            .clone();
+        assert_eq!(first.id.get(), 4);
+        actor
+            .mutate_team(
+                scope,
+                4,
+                TeamAction::Change(T::Assign {
+                    task: first.id,
+                    expected_assignment_revision: first.assignment_revision,
+                    member: Some(member),
+                }),
+            )
+            .unwrap();
+        let second = actor
+            .mutate_team(
+                scope,
+                5,
+                TeamAction::CreateTask {
+                    kind: TaskKind::HumanManual,
+                    title: "Dependent".into(),
+                    description: "Wait for completion".into(),
+                    dependencies: vec![first.id],
+                },
+            )
+            .unwrap()
+            .snapshot
+            .tasks[1]
+            .task
+            .clone();
+        let staged = actor
+            .mutate_team(
+                scope,
+                6,
+                TeamAction::Change(T::Assign {
+                    task: second.id,
+                    expected_assignment_revision: second.assignment_revision,
+                    member: Some(member),
+                }),
+            )
+            .unwrap();
+        assert_eq!(staged.snapshot.tasks[0].status, Status::ReadyManual);
+        assert_eq!(staged.snapshot.tasks[1].status, Status::DependencyBlocked);
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        let ready = staged.snapshot;
+        actor.shutdown().unwrap();
+        crash(&scratch, "team-start-before", 91);
+        {
+            let s = scratch.store();
+            assert_eq!(s.head.revision, 7);
+            assert_eq!(team::read(&s.state, scope, 7).unwrap(), ready);
+        }
+        crash(&scratch, "team-start-after", 92);
+        let started = {
+            let mut s = scratch.store();
+            assert_eq!(s.head.revision, 8);
+            let snap = team::read(&s.state, scope, 8).unwrap();
+            assert_eq!(snap.tasks[0].status, Status::ManualInProgress);
+            assert_eq!(snap.tasks[0].task.manual_started_revision, Some(8));
+            assert_eq!(snap.tasks[0].task.manual_completed_revision, None);
+            assert_eq!(snap.tasks[1].blocked_by, vec![first.id]);
+            let record = Record::Team(
+                team::TeamWrite::new(
+                    scope,
+                    T::StartHumanTask {
+                        task: first.id,
+                        expected_task_revision: 5,
+                    },
+                )
+                .unwrap(),
+            );
+            let receipt = s.execute(Some(rid(90)), 7, |_| Ok(record), true).unwrap();
+            assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
+            assert_eq!(receipt.intent, None);
+            snap
+        };
+        crash(&scratch, "team-cancel-before", 93);
+        {
+            let s = scratch.store();
+            assert_eq!(s.head.revision, 8);
+            assert_eq!(team::read(&s.state, scope, 8).unwrap(), started);
+        }
+        crash(&scratch, "team-cancel-after", 94);
+        let actor = CatalogActor::open_with_team_catalog(scratch.profile(), caps).unwrap();
+        let canceled = actor.read_team(scope, 9).unwrap();
+        assert_eq!(canceled.tasks[0].task.manual_started_revision, Some(8));
+        assert_eq!(canceled.tasks[0].task.manual_canceled_revision, Some(9));
+        assert_eq!(canceled.tasks[0].task.manual_completed_revision, None);
+        assert_eq!(canceled.tasks[0].status, Status::ManualCanceled);
+        assert_eq!(canceled.tasks[1].status, Status::DependencyBlocked);
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        for (revision, task_revision) in [(8, 9), (9, 8)] {
+            assert!(matches!(
+                actor.mutate_team(
+                    scope,
+                    revision,
+                    TeamAction::Change(T::CompleteHumanTask {
+                        task: first.id,
+                        expected_task_revision: task_revision,
+                    })
+                ),
+                Err(StoreError::RevisionConflict)
+            ));
+        }
+        assert!(matches!(
+            actor.mutate_team(
+                scope,
+                9,
+                TeamAction::Change(T::CompleteHumanTask {
+                    task: first.id,
+                    expected_task_revision: 9,
+                })
+            ),
+            Err(StoreError::InvalidInput)
+        ));
+        assert_eq!(actor.read_team(scope, 9).unwrap(), canceled);
+        actor.shutdown().unwrap();
+    }
+
+    #[test]
     fn team_v4_preserves_existing_v3_model_bindings_results_and_body_rows() {
         let scratch = Scratch::new();
         let scope = transcript_scope(1, 1);
@@ -4024,4 +4850,345 @@ mod tests {
         assert_eq!(s.state, before);
         assert_eq!(s.head, head);
     }
+    #[test]
+    fn staged_team_queue_actor_atomic_v5_and_reopen_without_dispatch() {
+        use pixh_team::{Command as TeamCommand, MemberKind, Scope, TaskKind};
+        let scratch = Scratch::new();
+        let caps = HostCapabilities::default();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.enable_team_catalog(2).unwrap();
+        let created = actor
+            .mutate_team(
+                scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: "Fixture seat".into(),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap();
+        let member = created.snapshot.members[0].clone();
+        let created = actor
+            .mutate_team(
+                scope,
+                3,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: "Fixture task".into(),
+                    description: "Synthetic only".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let task = created.snapshot.tasks[0].task.clone();
+        let assigned = actor
+            .mutate_team(
+                scope,
+                4,
+                TeamAction::Change(TeamCommand::Assign {
+                    task: task.id,
+                    expected_assignment_revision: task.assignment_revision,
+                    member: Some(member.id),
+                }),
+            )
+            .unwrap();
+        let task = assigned.snapshot.tasks[0].task.clone();
+        let expected = team_dispatch::TaskExpectation {
+            scope,
+            task: task.id,
+            task_revision: task.modified_revision,
+            assignment_revision: task.assignment_revision,
+            dependency_revision: task.dependency_revision,
+            member: member.id,
+            member_revision: member.config_revision,
+        };
+        let selection = ModelSelection {
+            profile_id: 1,
+            profile_revision: 1,
+            model: "fixture-model".into(),
+            context_sha256: [2; 32],
+        };
+        let request_hash = [3; 32];
+        assert!(matches!(
+            actor.team_queue_fixture(5, expected.clone(), selection.clone(), request_hash),
+            Err(StoreError::MigrationRequired)
+        ));
+        actor.shutdown().unwrap();
+        let (old_state, old_head, old_bytes, backup) = {
+            let store = scratch.store();
+            assert_eq!(schema_version(&store.conn).unwrap(), TEAM_VERSION);
+            (
+                store.state.clone(),
+                store.head,
+                private_database_bytes(&store.profile.root().join(DB)).unwrap(),
+                store.profile.root().join(PRE_TEAM_QUEUE_V4_BACKUP),
+            )
+        };
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        actor.enable_team_catalog(5).unwrap();
+        assert!(matches!(
+            actor.enable_team_queue_fixture(4),
+            Err(StoreError::RevisionConflict)
+        ));
+        actor.enable_team_queue_fixture(5).unwrap();
+        assert_eq!(actor.snapshot().unwrap().revision, 5);
+        assert_eq!(private_database_bytes(&backup).unwrap(), old_bytes);
+        assert!(
+            actor
+                .team_queue_fixture(4, expected.clone(), selection.clone(), request_hash)
+                .is_err()
+        );
+        let (receipt, binding) = actor
+            .team_queue_fixture(5, expected.clone(), selection.clone(), request_hash)
+            .unwrap();
+        assert_eq!(receipt.revision, 6);
+        assert_eq!(receipt.intent, None);
+        assert_eq!(binding.task, expected);
+        assert_eq!(binding.selection, selection);
+        assert_eq!(binding.request_sha256, request_hash);
+        assert_eq!(
+            actor.team_queue_read_fixture(scope, 6, task.id).unwrap(),
+            Some(binding.clone())
+        );
+        let snapshot = actor.snapshot().unwrap();
+        assert_eq!(snapshot.runs.len(), 1);
+        assert_eq!(snapshot.runs[0].phase, "queued");
+        assert!(!snapshot.capabilities.runtime);
+        assert!(
+            actor
+                .team_queue_fixture(5, expected.clone(), selection.clone(), request_hash)
+                .is_err()
+        );
+        assert!(
+            actor
+                .team_queue_fixture(6, expected.clone(), selection.clone(), request_hash)
+                .is_err()
+        );
+        assert!(actor.cancel_queued_local(binding.key, 6).is_err());
+        assert!(
+            actor
+                .mutate_team(
+                    scope,
+                    6,
+                    TeamAction::Change(TeamCommand::EditMember {
+                        id: member.id,
+                        expected_config_revision: member.config_revision,
+                        name: "Changed".into(),
+                        role_label: "Reviewer".into(),
+                    })
+                )
+                .is_err()
+        );
+        assert_eq!(actor.snapshot().unwrap().revision, 6);
+        actor.shutdown().unwrap();
+        {
+            let mut store = scratch.store();
+            assert_eq!(schema_version(&store.conn).unwrap(), TEAM_QUEUE_VERSION);
+            assert_eq!(store.head.entries, old_head.entries + 1);
+            assert_eq!(store.head.revision, old_head.revision + 1);
+            assert_eq!(
+                store.state.desks[&wid(1)].team,
+                old_state.desks[&wid(1)].team
+            );
+            let record = old_state
+                .team_queue_record(5, expected, selection, request_hash)
+                .unwrap();
+            let raw = encode_record(&record);
+            assert_eq!(raw[0], 10);
+            assert_eq!(
+                decode_record(
+                    &raw,
+                    &old_state,
+                    &store.conn,
+                    receipt.request_id,
+                    TEAM_QUEUE_VERSION
+                )
+                .unwrap(),
+                record
+            );
+            assert!(
+                decode_record(
+                    &raw,
+                    &old_state,
+                    &store.conn,
+                    receipt.request_id,
+                    TEAM_VERSION
+                )
+                .is_err()
+            );
+            let duplicate = store
+                .execute(Some(receipt.request_id), 5, |_| Ok(record), true)
+                .unwrap();
+            assert_eq!(duplicate.disposition, Disposition::AlreadyCommitted);
+            assert_eq!(duplicate.intent, None);
+            assert_eq!(store.head.entries, old_head.entries + 1);
+        }
+        let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+        assert!(!actor.team_catalog_setup_state().unwrap().team_enabled);
+        assert_eq!(
+            actor.team_queue_read_fixture(scope, 6, task.id).unwrap(),
+            Some(binding.clone())
+        );
+        let canceled = actor.team_queue_cancel_fixture(6, binding.key).unwrap();
+        assert_eq!(canceled.revision, 7);
+        assert_eq!(canceled.intent, None);
+        assert!(actor.team_queue_cancel_fixture(7, binding.key).is_err());
+        actor.shutdown().unwrap();
+        let store = scratch.store();
+        assert_eq!(store.head.entries, old_head.entries + 2);
+        let run = store.state.desks[&wid(1)]
+            .workspace
+            .get(binding.key)
+            .unwrap();
+        assert_eq!(run.phase, RunPhase::Closed);
+        assert!(run.result_id.is_none());
+        assert_eq!(
+            store.state.desks[&wid(1)].team_runs.get(task.id),
+            Some(&binding)
+        );
+    }
+
+    fn fixed_team_queue_record(state: &Catalog) -> Record {
+        let scope = pixh_team::Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        assert_eq!(state.revision, 5);
+        assert_eq!(state.selected, Some(wid(1)));
+        let desk = &state.desks[&wid(1)];
+        let snap = desk.team.read(scope, 5, 5).unwrap();
+        assert_eq!(snap.members.len(), 1);
+        assert_eq!(snap.tasks.len(), 1);
+        let member = &snap.members[0];
+        let task = &snap.tasks[0].task;
+        assert_eq!(member.name, "Fixture seat");
+        assert_eq!(task.title, "Fixture task");
+        state
+            .team_queue_record(
+                5,
+                team_dispatch::TaskExpectation {
+                    scope,
+                    task: task.id,
+                    task_revision: task.modified_revision,
+                    assignment_revision: task.assignment_revision,
+                    dependency_revision: task.dependency_revision,
+                    member: member.id,
+                    member_revision: member.config_revision,
+                },
+                ModelSelection {
+                    profile_id: 1,
+                    profile_revision: 1,
+                    model: "fixture-model".into(),
+                    context_sha256: [2; 32],
+                },
+                [3; 32],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn staged_team_queue_crash_before_and_after_commit_is_atomic() {
+        use pixh_team::{Command as T, MemberKind, Scope, TaskKind};
+        let scratch = Scratch::new();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.enable_team_catalog(2).unwrap();
+        let member = actor
+            .mutate_team(
+                scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: "Fixture seat".into(),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap()
+            .snapshot
+            .members[0]
+            .id;
+        let created = actor
+            .mutate_team(
+                scope,
+                3,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: "Fixture task".into(),
+                    description: "Synthetic only".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let task = &created.snapshot.tasks[0].task;
+        actor
+            .mutate_team(
+                scope,
+                4,
+                TeamAction::Change(T::Assign {
+                    task: task.id,
+                    expected_assignment_revision: task.assignment_revision,
+                    member: Some(member),
+                }),
+            )
+            .unwrap();
+        actor.enable_team_queue_fixture(5).unwrap();
+        actor.shutdown().unwrap();
+        let (before, head, record) = {
+            let store = scratch.store();
+            (
+                store.state.clone(),
+                store.head,
+                fixed_team_queue_record(&store.state),
+            )
+        };
+        crash(&scratch, "team-queue-before", 95);
+        {
+            let store = scratch.store();
+            assert_eq!(store.state, before);
+            assert_eq!(store.head, head);
+        }
+        crash(&scratch, "team-queue-after", 96);
+        let mut store = scratch.store();
+        assert_eq!(store.head.entries, head.entries + 1);
+        assert_eq!(store.head.revision, head.revision + 1);
+        let Record::TeamQueue(write) = &record else {
+            panic!("fixture record")
+        };
+        let binding = &write.binding;
+        assert_eq!(
+            store.state.desks[&wid(1)].team_runs.get(binding.task.task),
+            Some(binding)
+        );
+        let run = store.state.desks[&wid(1)]
+            .workspace
+            .get(binding.key)
+            .unwrap();
+        assert_eq!(run.phase, RunPhase::Queued);
+        assert!(run.fence.is_none() && run.result_id.is_none());
+        let receipt = store
+            .execute(Some(rid(90)), 5, |_| Ok(record.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.disposition, Disposition::AlreadyCommitted);
+        assert!(receipt.intent.is_none());
+        assert_eq!(store.head.entries, head.entries + 1);
+    }
 }
+
+#[cfg(test)]
+mod team_dispatch;
