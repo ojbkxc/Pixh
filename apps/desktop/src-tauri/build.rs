@@ -88,6 +88,7 @@ fn main() {
             "enable_model_runtime",
             "create_provider_profile",
             "activate_provider_profile",
+            "set_provider_profile_state",
             "send_model_message",
             "read_model_run_status",
             "cancel_model_run",

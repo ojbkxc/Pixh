@@ -195,6 +195,7 @@ fn model_bridge() -> String {
                 command === 'enable_model_runtime' ? ['expectedRevision'] :
                 command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential'] :
                 command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
+                command === 'set_provider_profile_state' ? ['expectedCatalogRevision','profileId','profileRevision','state'] :
                 command === 'send_model_message' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision','profileId','profileRevision'] :
                 command === 'read_model_run_status' ? ['workspaceId','workspaceEpoch','userMessageId','expectedRevision'] :
                 command === 'cancel_model_run' ? ['workspaceId','workspaceEpoch','runId','expectedRevision'] :
@@ -242,6 +243,7 @@ fn main() {
         model_host::enable_model_runtime,
         model_host::create_provider_profile,
         model_host::activate_provider_profile,
+        model_host::set_provider_profile_state,
         model_host::send_model_message,
         model_host::read_model_run_status,
         model_host::cancel_model_run,

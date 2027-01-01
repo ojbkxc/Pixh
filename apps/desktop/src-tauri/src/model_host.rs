@@ -21,7 +21,7 @@ use pixh_runtime::{
 };
 use pixh_store::{
     ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
-    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderVersion, RequestId, StoreError,
+    PriorModelRecoveryCandidate, ProfileMode, ProfileState, ProviderSnapshot, ProviderVersion, RequestId, StoreError,
     TranscriptScope,
 };
 use serde::Deserialize;
@@ -50,6 +50,9 @@ struct Session {
     // An unconfirmed admission/configuration must not be replaced/replayed
     // by a subsequent renderer operation in this session.
     uncertain: bool,
+    // A lost profile mutation acknowledgement clears only on exact positive
+    // catalog readback. Never retry a possibly committed mutation.
+    profile_change_unknown: Option<ProviderSnapshot>,
     // A failed recovery receipt can still represent a committed closure.
     // Keep the exact old identity until read-only proof of that closure,
     // never resend the native action to resolve an unknown result.
@@ -195,7 +198,7 @@ impl ModelHost {
         Ok(json!({"status":"enabled", "revision":after.revision, "transcriptBody":true}))
     }
     fn profiles(&self) -> Result<Value, &'static str> {
-        let session = self.lock()?;
+        let mut session = self.lock()?;
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
         let state = actor.model_runtime_setup_state().map_err(|_| UNAVAILABLE)?;
@@ -212,6 +215,12 @@ impl ModelHost {
         }
         let snapshot = actor.provider_snapshot().map_err(|_| UNAVAILABLE)?;
         safe_revision(snapshot.revision)?;
+        if session.worker.is_none()
+            && session.profile_change_unknown.as_ref() == Some(&snapshot)
+        {
+            session.profile_change_unknown = None;
+            session.uncertain = false;
+        }
         let active = session.worker.as_ref().map(|worker| worker.summary());
         let active_version = active.map(|s| s.version);
         let mut profiles = Vec::with_capacity(snapshot.profiles.len());
@@ -250,9 +259,9 @@ impl ModelHost {
         actor: &CatalogActor,
         session: &Session,
         expected: u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<ProviderSnapshot, &'static str> {
         safe_revision(expected)?;
-        if session.uncertain
+        if session.uncertain || session.recovery_unknown.is_some()
             || !actor
                 .model_runtime_setup_state()
                 .map_err(|_| UNAVAILABLE)?
@@ -274,7 +283,7 @@ impl ModelHost {
         {
             return Err(REFUSED);
         }
-        Ok(())
+        Ok(snapshot)
     }
     fn stop_worker(session: &mut Session) -> Result<(), &'static str> {
         if let Some(worker) = session.worker.take()
@@ -409,6 +418,43 @@ impl ModelHost {
             enabled.version,
             credential,
         )
+    }
+    fn change_profile_state(
+        &self, expected: u64, version: ProviderVersion, next: ProfileState,
+        confirm: impl FnOnce(ConsentText) -> Result<bool, &'static str>,
+    ) -> Result<Value, &'static str> {
+        safe_revision(expected.checked_add(1).ok_or(REFUSED)?)?;
+        safe_revision(version.revision.checked_add(1).ok_or(REFUSED)?)?;
+        let mut session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        let before = Self::guard_change(actor, &session, expected)?;
+        let mut after = before.clone();
+        let row = after.profiles.iter_mut().find(|row| row.version == version).ok_or(REFUSED)?;
+        if row.state == ProfileState::Removed || row.state == next { return Err(REFUSED); }
+        let text = ConsentText::provider_state(row, next, expected, session.worker.is_some()).ok_or(REFUSED)?;
+        row.version.revision += 1;
+        row.state = next;
+        after.revision += 1;
+        let next_version = row.version;
+        if !confirm(text)? { return Ok(json!({"status":"denied"})); }
+        if Self::guard_change(actor, &session, expected)? != before { return Err(REFUSED); }
+        Self::stop_worker(&mut session)?;
+        if Self::guard_change(actor, &session, expected)? != before { return Err(REFUSED); }
+        let receipt = actor.set_provider_profile_state(expected, version, next);
+        match receipt {
+            Err(StoreError::RevisionConflict | StoreError::InvalidInput | StoreError::CapabilitiesDisabled | StoreError::Bound | StoreError::QueueFull) => return Err(REFUSED),
+            Ok(receipt) if receipt.catalog_revision == after.revision && receipt.version == next_version
+                && receipt.state == next && actor.provider_snapshot().is_ok_and(|snapshot| snapshot == after) => {}
+            _ => {
+                session.uncertain = true;
+                session.profile_change_unknown = Some(after);
+                return Err(UNKNOWN);
+            }
+        }
+        Ok(json!({"status":"state-changed","catalogRevision":after.revision,
+            "profileId":next_version.id.to_string(),"profileRevision":next_version.revision,
+            "state":state_name(next)}))
     }
     fn activate_existing(
         &self,
@@ -976,6 +1022,30 @@ struct ActivatePayload {
     credential: CredentialInput,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StateChange {
+    Enabled,
+    Disabled,
+    Removed,
+}
+impl From<StateChange> for ProfileState {
+    fn from(value: StateChange) -> Self {
+        match value {
+            StateChange::Enabled => Self::Enabled,
+            StateChange::Disabled => Self::Disabled,
+            StateChange::Removed => Self::Removed,
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StatePayload {
+    expected_catalog_revision: u64,
+    profile_id: String,
+    profile_revision: u64,
+    state: StateChange,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendPayload {
     workspace_id: String,
@@ -1128,6 +1198,15 @@ pub(crate) async fn activate_provider_profile(
     })
     .await
     .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn set_provider_profile_state(window: WebviewWindow, host: State<'_, NativeHost>, request: Request<'_>) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: StatePayload = parse(&request, &["expectedCatalogRevision","profileId","profileRevision","state"])?;
+    let version = provider_version(&payload.profile_id, payload.profile_revision)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        owner.change_profile_state(payload.expected_catalog_revision, version, payload.state.into(), |text| owner.decision(&window, text))
+    }).await.map_err(|_| UNKNOWN)?
 }
 #[tauri::command]
 pub(crate) async fn send_model_message(
@@ -1466,6 +1545,110 @@ mod tests {
     }
 
     #[test]
+    fn provider_state_change_requires_consent_and_stops_exact_idle_worker() {
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let owner = &host.model;
+        let version = ProviderVersion { id: 1, revision: 1 };
+        assert!(owner.change_profile_state(0, version, ProfileState::Enabled,
+            |_| panic!("disabled runtime must not prompt")).is_err());
+        let owned = owner.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        actor.enable_model_runtime(actor.snapshot().unwrap().revision).unwrap();
+        let draft = || ApprovedProviderMetadata::confirmed_by_host(
+            "https://example.invalid/v1/chat/completions", "fixture-model", ProfileMode::BearerRequired,
+        ).unwrap();
+        let created = actor.create_provider_profile(0, draft()).unwrap();
+        let enabled = actor.set_provider_profile_state(1, created.version, ProfileState::Enabled).unwrap();
+        let other = actor.create_provider_profile(2, draft()).unwrap();
+        {
+            let mut session = owner.lock().unwrap();
+            ModelHost::activate(actor, &mut session, 3, enabled.version,
+                ActivationCredential::from_native_input(Some("synthetic-memory-only".into()))).unwrap();
+        }
+        drop(owned);
+        let before = owner.profiles().unwrap();
+        assert_eq!(before["catalogRevision"], 4);
+        assert_eq!(before["profiles"][0]["credentialStatus"], "ready");
+        assert_eq!(owner.change_profile_state(4, other.version, ProfileState::Enabled,
+            |_| Ok(false)).unwrap(), json!({"status":"denied"}));
+        assert_eq!(owner.profiles().unwrap(), before);
+        assert!(owner.change_profile_state(3, other.version, ProfileState::Enabled,
+            |_| panic!("stale revision must not prompt")).is_err());
+        let receipt = owner.change_profile_state(4, other.version, ProfileState::Enabled,
+            |_| Ok(true)).unwrap(); // synthetic native owner decision, no OS dialog.
+        assert_eq!(receipt, json!({"status":"state-changed", "catalogRevision":5,
+            "profileId":other.version.id.to_string(),"profileRevision":2,"state":"enabled"}));
+        let after = owner.profiles().unwrap();
+        assert_eq!(after["catalogRevision"], 5);
+        assert!(after["activeProfileId"].is_null());
+        assert!(after["activeProfileRevision"].is_null());
+        assert_eq!(after["profiles"][0]["credentialStatus"], "missing");
+        assert!(!after.to_string().contains("synthetic"));
+        assert!(owner.lock().unwrap().worker.is_none());
+        let other_enabled = ProviderVersion { id: other.version.id, revision: 2 };
+        assert!(owner.change_profile_state(5, other_enabled, ProfileState::Enabled,
+            |_| panic!("same state must not prompt")).is_err());
+        let disabled = owner.change_profile_state(5, other_enabled, ProfileState::Disabled,
+            |_| Ok(true)).unwrap();
+        assert_eq!(disabled["profileRevision"], 3);
+        let removed = owner.change_profile_state(6, ProviderVersion { id: other.version.id, revision: 3 },
+            ProfileState::Removed, |_| Ok(true)).unwrap();
+        assert_eq!(removed["profileRevision"], 4);
+        assert!(owner.change_profile_state(7, ProviderVersion { id: other.version.id, revision: 4 },
+            ProfileState::Enabled, |_| panic!("removed state is terminal")).is_err());
+        // Simulate an uncertain acknowledgement of the exact expected positive
+        // state. A read of an older state never clears or retries the mutation.
+        let mut expected = owner.with_catalog(|actor| actor.provider_snapshot().map_err(|_| UNKNOWN)).unwrap();
+        let actual = expected.clone();
+        expected.revision += 1;
+        expected.profiles[0].version.revision += 1;
+        expected.profiles[0].state = ProfileState::Disabled;
+        {
+            let mut session = owner.lock().unwrap();
+            session.uncertain = true;
+            session.profile_change_unknown = Some(expected.clone());
+        }
+        let _ = owner.profiles().unwrap();
+        assert!(owner.lock().unwrap().uncertain);
+        assert!(owner.change_profile_state(7, actual.profiles[0].version, ProfileState::Disabled,
+            |_| panic!("unknown acknowledgement cannot be retried")).is_err());
+        owner.with_catalog(|actor| actor.set_provider_profile_state(7, actual.profiles[0].version,
+            ProfileState::Disabled).map_err(|_| UNKNOWN)).unwrap();
+        assert_eq!(owner.profiles().unwrap()["catalogRevision"], 8);
+        assert!(!owner.lock().unwrap().uncertain);
+        assert!(owner.lock().unwrap().profile_change_unknown.is_none());
+        owner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn provider_state_change_refuses_unresolved_model_without_prompt() {
+        use pixh_store::ModelSelection;
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let owner = &host.model;
+        let owned = owner.actor().unwrap();
+        let actor = owned.as_ref().unwrap();
+        actor.enable_model_runtime(actor.snapshot().unwrap().revision).unwrap();
+        let created = actor.create_provider_profile(0, ApprovedProviderMetadata::confirmed_by_host(
+            "https://example.invalid/v1/chat/completions","fixture-model",ProfileMode::Anonymous,
+        ).unwrap()).unwrap();
+        let enabled = actor.set_provider_profile_state(1, created.version, ProfileState::Enabled).unwrap();
+        let (workspace, epoch) = scope("1", "1", actor.snapshot().unwrap().revision).unwrap();
+        let scope = TranscriptScope { workspace, epoch };
+        let user = actor.append_user_message_body_local(actor.snapshot().unwrap().revision, scope, "synthetic user").unwrap();
+        let context = actor.read_model_context(scope,user.request_id,user.revision).unwrap();
+        actor.admit_model_run(user.revision, scope, user.request_id, ModelSelection {
+            profile_id:enabled.version.id, profile_revision:enabled.version.revision,
+            model:"fixture-model".into(), context_sha256:context.sha256,
+        }).unwrap(); // durable synthetic admission only, no provider request.
+        drop(owned);
+        assert!(owner.change_profile_state(2, enabled.version, ProfileState::Disabled,
+            |_| panic!("unresolved model must not prompt")).is_err());
+        owner.shutdown().unwrap();
+    }
+
+    #[test]
     fn strict_payload_requires_every_key_and_rejects_renderer_approval() {
         let keys = [
             "expectedCatalogRevision",
@@ -1496,6 +1679,16 @@ mod tests {
         let mut spoof = recovery;
         spoof["termination"] = "not-attempted".into();
         assert!(parse_value::<RecoveryClosePayload>(&spoof, &recovery_keys).is_err());
+
+        let state_keys = ["expectedCatalogRevision", "profileId", "profileRevision", "state"];
+        let state = json!({"expectedCatalogRevision":3,"profileId":"1","profileRevision":2,"state":"disabled"});
+        assert!(parse_value::<StatePayload>(&state, &state_keys).is_ok());
+        let mut spoof = state.clone();
+        spoof["approved"] = true.into();
+        assert!(parse_value::<StatePayload>(&spoof, &state_keys).is_err());
+        let mut unknown = state;
+        unknown["state"] = "activate".into();
+        assert!(parse_value::<StatePayload>(&unknown, &state_keys).is_err());
 
         assert!(provider_version("01", 1).is_err());
         assert!(provider_version("1", 0).is_err());

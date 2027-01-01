@@ -52,6 +52,8 @@ enum ConsentKind {
     Enable,
     #[cfg(feature = "native-model-runtime")]
     Recovery,
+    #[cfg(feature = "native-model-runtime")]
+    ProfileState,
 }
 
 pub(crate) struct ConsentText(String, ConsentKind);
@@ -65,6 +67,8 @@ impl ConsentKind {
             Self::Enable => "Pixh - Enable model runtime",
             #[cfg(feature = "native-model-runtime")]
             Self::Recovery => "Pixh - End prior local model task",
+            #[cfg(feature = "native-model-runtime")]
+            Self::ProfileState => "Pixh - Change provider configuration",
         }
     }
     #[cfg(not(windows))]
@@ -77,6 +81,8 @@ impl ConsentKind {
             Self::Enable => "Enable for this session",
             #[cfg(feature = "native-model-runtime")]
             Self::Recovery => "End local task",
+            #[cfg(feature = "native-model-runtime")]
+            Self::ProfileState => "Confirm change",
         }
     }
 }
@@ -252,6 +258,15 @@ impl ConsentText {
             ),
             ConsentKind::Enable,
         )
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn provider_state(row: &pixh_store::ProviderSummary, next: pixh_store::ProfileState, catalog_revision:u64, active_worker:bool) -> Option<Self> {
+        use pixh_store::ProfileState;
+        if row.version.id == 0 || row.version.revision == 0 || !valid_model(&row.model) || row.state == ProfileState::Removed || row.state == next { return None; }
+        let name = |state| match state { ProfileState::Enabled => "enabled", ProfileState::Disabled => "disabled", ProfileState::Removed => "removed" };
+        let worker = if active_worker { "The current model session will be stopped and its in-memory credential forgotten. Activate a configuration explicitly again to send." } else { "There is no active model session." };
+        let removal = if next == ProfileState::Removed { "Removal is irreversible for this configuration. The saved destination is cleared; historic records and backups are not erased. Create a new configuration to replace it." } else { "This only changes local configuration state, not activation." };
+        Some(Self(format!("Change this saved provider configuration?\n\nProfile: {} / revision {}\nModel: {}\nProvider catalog revision: {}\nState: {} -> {}\n\n{removal}\n{worker}\nNo model request will be sent.",row.version.id,row.version.revision,row.model,catalog_revision,name(row.state),name(next)), ConsentKind::ProfileState))
     }
     #[cfg(feature = "native-model-runtime")]
     pub(crate) fn recovery(workspace: u64, epoch: u64, run: u64, user: u64, revision: u64) -> Self {

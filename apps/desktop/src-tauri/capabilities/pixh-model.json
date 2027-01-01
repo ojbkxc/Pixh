@@ -7,6 +7,7 @@
     "allow-enable-model-runtime",
     "allow-create-provider-profile",
     "allow-activate-provider-profile",
+    "allow-set-provider-profile-state",
     "allow-send-model-message",
     "allow-read-model-run-status",
     "allow-cancel-model-run",
