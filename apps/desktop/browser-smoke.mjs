@@ -20,20 +20,53 @@ try{
     page.on("pageerror",()=>errors.push("page-error"));
     await page.route("**/*",route=>{const u=new URL(route.request().url());if(u.origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
     const mobile=width<=720,nav=async(name)=>{if(mobile)await page.locator("#open-nav").click();await page.getByRole("button",{name,exact:true}).click()};
-    await page.goto(origin);await page.getByText("今天想从哪里开始？").waitFor();
-    assert.equal(await page.locator("#connection").textContent(),"本地原型");
+    await page.goto(origin);await page.locator("#chat").getByText("今天想从哪里开始？").waitFor();
+    assert.equal(await page.locator("#connection").textContent(),"本地模式");
     assert.equal(await page.title(),"Pixh");
     assert.equal(await page.locator(".brand-name").textContent(),"Pixh");
     if(!mobile)assert.equal(await page.locator(".brand-name").isVisible(),true);
     const fits=async()=>{assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,"horizontal overflow")};await fits();
     if(mobile){await page.locator("#open-nav").focus();await page.keyboard.press("Enter");assert.equal(await page.locator("#open-nav").getAttribute("aria-expanded"),"true");assert.equal(await page.locator(".brand-name").isVisible(),true);assert.equal(await page.evaluate(()=>document.getElementById("main").inert),true);await page.locator("#close-nav").focus();await page.keyboard.press("Shift+Tab");assert.equal(await page.locator("#sidebar").getByRole("button",{name:"设置",exact:true}).evaluate(e=>document.activeElement===e),true);await page.keyboard.press("Tab");assert.equal(await page.evaluate(()=>document.activeElement.id),"close-nav");await page.keyboard.press("Escape");assert.equal(await page.locator("#open-nav").getAttribute("aria-expanded"),"false");assert.equal(await page.evaluate(()=>document.activeElement.id),"open-nav");}
+    if (!mobile) {
+      await page.locator("#close-nav").click();
+      assert.equal(await page.locator("#sidebar").isVisible(), false);
+      assert.equal(await page.evaluate(() => document.activeElement.id), "open-nav");
+    }
+    await page.keyboard.press("Control+k");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "history-search");
+    if (mobile) {
+      await page.locator("#scrim").click({position:{x:width-5,y:100}});
+      assert.equal(await page.locator("#sidebar").isVisible(), false);
+    }
+    await page.locator("#theme-toggle").click();
+    assert.equal(await page.locator("html").getAttribute("data-appearance"), colorScheme === "dark" ? "light" : "dark");
+    await page.locator("#theme-toggle").click();
+    await nav("工作区对话");
+    await page.locator("#back-to-notes").click();
+    const prompt = page.locator("#prompt");
+    await prompt.fill("保留这段草稿");
+    await prompt.selectText();
+    await page.locator('[data-insert="plan"]').click();
+    assert.ok((await prompt.inputValue()).startsWith("保留这段草稿\n目标："));
+    await page.locator("#insert-toggle").click();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#insert-menu").isVisible(), false);
+    await page.locator("#insert-toggle").click();
+    await page.locator('[data-insert="todo"]').click();
+    assert.ok((await prompt.inputValue()).includes("- [ ] "));
+    assert.equal(await page.locator("#messages article").count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "prompt");
+    await fits();
     await page.locator("#prompt").fill("Actual local note <img src=x onerror=alert(1)>");
     await page.locator("#prompt").press("Control+Enter");
     await page.getByText("我的记录 · 未发送给模型").waitFor();assert.equal(await page.locator("#messages img").count(),0);
     await page.getByRole("button",{name:"复制消息",exact:true}).click();await fits();
     await page.reload();await page.getByText("我的记录 · 未发送给模型").waitFor();assert.equal(await page.title(),"Pixh");assert.equal(await page.locator("#messages article").count(),1);
     await nav("团队任务");await page.locator("#task-title").fill("Review prototype");await page.locator("#task-owner").fill("Local owner");await page.getByRole("button",{name:"创建任务"}).click();
+    assert.equal(await page.locator("#task-progress").textContent(), "已完成 0 / 1");
     const status=page.getByRole("combobox",{name:"任务状态：Review prototype · Local owner"});await status.selectOption("doing");assert.equal(await status.inputValue(),"doing");assert.equal(await status.evaluate(e=>document.activeElement===e),true);await fits();
+    await status.selectOption("done");
+    assert.equal(await page.locator("#task-progress").textContent(), "已完成 1 / 1");
     await page.locator("#task-title").fill("Temporary task");await page.getByRole("button",{name:"创建任务"}).click();
     const delTemp=page.getByRole("button",{name:"删除任务：Temporary task · 未分配",exact:true});await delTemp.focus();await page.keyboard.press("Enter");
     assert.equal(await delTemp.count(),0);
@@ -52,6 +85,44 @@ try{
     await page.getByRole("button",{name:"删除对话 Same title（同名对话 1/2）",exact:true}).focus();await page.keyboard.press("Enter");const surviving=page.getByRole("button",{name:"打开对话 Same title",exact:true});await surviving.waitFor();assert.equal(await surviving.evaluate(e=>document.activeElement===e),true);
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);
+  }
+  // Exercise a long, unbroken note at the minimum supported desktop size.
+  {
+    const page = await browser.newPage({viewport: {width: 320, height: 480}});
+    await page.goto(origin);
+    const fits = () => page.locator("#chat").evaluate(el =>
+      el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight);
+    assert.ok(await fits());
+    await page.locator("#prompt").fill("长消息".repeat(1000));
+    await page.locator("#prompt").press("Enter");
+    await page.locator("#messages article").waitFor();
+    assert.ok(await fits());
+    assert.ok(await page.locator("#messages").evaluate(el =>
+      el.scrollWidth <= el.clientWidth && el.scrollHeight > el.clientHeight));
+    await page.setViewportSize({width: 1024, height: 680});
+    await page.locator("#sidebar").waitFor();
+    await page.keyboard.press("Control+Shift+o");
+    assert.equal(await page.locator("#messages article").count(), 0);
+    await page.close();
+  }
+  // Check text scaling and touch targets separately from the default desktop layout.
+  {
+    const page = await browser.newPage({viewport: {width: 320, height: 480}, hasTouch: true});
+    await page.goto(origin);
+    for (const width of [320, 360, 393, 412]) {
+      await page.setViewportSize({width, height: 720});
+      for (const scale of [1, 1.3, 1.5]) {
+        const problems = await page.evaluate(scale => {
+          document.documentElement.style.fontSize = scale * 100 + "%";
+          const nodes = document.querySelectorAll("header, #chat, #composer, #prompt, .starters, #chat button");
+          return [...nodes].filter(el => el.getClientRects().length).filter(el => el.scrollWidth > el.clientWidth + 1 ||
+            (el.matches("button") && (el.offsetHeight < 48 || el.offsetWidth < 48)))
+            .map(el => el.id || el.className);
+        }, scale);
+        assert.deepEqual(problems, [], "layout at " + width + " and " + scale);
+      }
+    }
+    await page.close();
   }
   // Browser-only synthetic IPC fixture: proves UI gating; not native or provider evidence.
   const context=await browser.newContext({viewport:{width:390,height:844}});

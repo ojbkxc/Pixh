@@ -40,8 +40,13 @@ async function readProviders(s=snapshot){
   return providers;
 }
 
+let noticeTimer;
 const notify = (message) => {
+  clearTimeout(noticeTimer);
   $("notice").textContent = message;
+  if (message === "已保存到本地。" || message === "已复制消息内容。") {
+    noticeTimer = setTimeout(() => { $("notice").textContent = ""; }, 2200);
+  }
 };
 
 try {
@@ -116,36 +121,51 @@ function appendMessageMeta(article, label, text) {
   article.append(meta);
 }
 
+// Reuse one set of contours at both sizes so the ring stays sharp at any scale.
+const ring = $("pixh-ring");
+for (let i = 0; i < 36; i++) {
+  const angle = i * 5;
+  const wave = Math.sin((angle * Math.PI) / 90);
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "ellipse");
+  line.setAttribute("rx", 43 + 4 * wave);
+  line.setAttribute("ry", 24 + 6 * wave);
+  line.setAttribute("transform", "rotate(" + (angle - 25) + ")");
+  ring.append(line);
+}
+
 const narrow = matchMedia("(max-width:720px)");
+let collapsed = false;
 function navOpen() {
   return narrow.matches && $("sidebar").hasAttribute("data-open");
 }
 
-function closeNav(restore = true) {
-  const wasOpen = navOpen();
-  $("sidebar").removeAttribute("data-open");
-  $("sidebar").removeAttribute("role");
-  $("sidebar").removeAttribute("aria-modal");
-  $("main").inert = false;
-  $("open-nav").setAttribute("aria-expanded", "false");
-  if (restore && wasOpen) $("open-nav").focus();
+function setNav(open, restoreFocus = true) {
+  const drawer = narrow.matches && open;
+  const sidebar = $("sidebar");
+  if (!narrow.matches) collapsed = !open;
+  sidebar.toggleAttribute("data-open", drawer);
+  sidebar.toggleAttribute("data-collapsed", !narrow.matches && !open);
+  if (drawer) {
+    sidebar.setAttribute("role", "dialog");
+    sidebar.setAttribute("aria-modal", "true");
+  } else {
+    sidebar.removeAttribute("role");
+    sidebar.removeAttribute("aria-modal");
+  }
+  $("main").inert = drawer;
+  $("open-nav").setAttribute("aria-expanded", String(open));
+  if (restoreFocus) $(open ? "new-chat" : "open-nav").focus();
 }
 
-function openNav() {
-  if (!narrow.matches) return;
-  $("sidebar").setAttribute("data-open", "");
-  $("sidebar").setAttribute("role", "dialog");
-  $("sidebar").setAttribute("aria-modal", "true");
-  $("main").inert = true;
-  $("open-nav").setAttribute("aria-expanded", "true");
-  $("new-chat").focus();
+function closeNav(restore = true) {
+  if (navOpen()) setNav(false, restore);
 }
 
 narrow.addEventListener("change", () => {
-  const wasOpen = $("sidebar").hasAttribute("data-open");
-  closeNav(false);
-  if (wasOpen) $("main").focus();
+  const focusedNav = $("sidebar").contains(document.activeElement) || document.activeElement === $("open-nav");
+  setNav(!narrow.matches && !collapsed, focusedNav);
 });
+setNav(!narrow.matches, false);
 
 function trapNav(e) {
   if (!navOpen()) return;
@@ -172,9 +192,16 @@ function trapNav(e) {
 
 function updateNavigationLabels(){
   const native=snapshot?.capabilities?.modelSetup===true;
-  const local=document.querySelector('[data-view="chat"]'),chat=document.querySelector('[data-view="native-chat"]');
-  if(local)local.textContent=native?"本地笔记":"对话";
-  if(chat)chat.textContent=native?"对话":"工作区对话";
+  $("chat-label").textContent = native ? "本地笔记" : "对话";
+  $("native-label").textContent = native ? "对话" : "工作区对话";
+  $("new-label").textContent = native ? "新建笔记" : "新对话";
+  $("history-label").textContent = native ? "笔记历史" : "对话历史";
+  $("search-label").textContent = $("history-search").placeholder = native ? "搜索笔记" : "搜索对话";
+  $("history-label").hidden = !state.conversations.length && !searchQuery.trim();
+  const empty = $("history").querySelector(".history-empty");
+  if (empty) {
+    empty.textContent = native ? "没有匹配的笔记。" : "没有匹配的对话。";
+  }
   $("heading").textContent={chat:native?"本地笔记":"对话","native-chat":native?"对话":"工作区对话",team:"团队任务",settings:"设置"}[view];
 }
 function show(next, focus = true) {
@@ -210,13 +237,7 @@ function render() {
   history.replaceChildren();
   const visible = filterConversations(state.conversations, searchQuery);
   if (!visible.length) {
-    history.append(
-      el(
-        "li",
-        searchQuery.trim() ? "没有匹配的对话。" : "暂无对话记录",
-        "history-empty"
-      )
-    );
+    if (searchQuery.trim()) history.append(el("li", undefined, "history-empty"));
   } else {
     const titleCounts = new Map();
     for (const c of visible) titleCounts.set(c.title, (titleCounts.get(c.title) ?? 0) + 1);
@@ -262,14 +283,7 @@ function render() {
   const isEmpty = !conversation?.messages.length;
   $("chat").dataset.empty = isEmpty ? "true" : "false";
 
-  if (isEmpty) {
-    const empty = el("div", undefined, "empty");
-    empty.append(
-      el("h2", "今天想从哪里开始？"),
-      el("p", "在一个独立工作区记录对话与任务。")
-    );
-    messages.append(empty);
-  } else {
+  if (!isEmpty) {
     for (const m of conversation.messages) {
       const item = el("article", m.text, "message");
       appendMessageMeta(item, "我的记录 · 未发送给模型", m.text);
@@ -279,8 +293,10 @@ function render() {
 
   const list = $("task-list");
   list.replaceChildren();
+  const completed = state.tasks.filter(task => task.status === "done").length;
+  $("task-progress").textContent = state.tasks.length ? "已完成 " + completed + " / " + state.tasks.length : "";
   if (!state.tasks.length) {
-    list.append(el("p", "暂无任务。创建第一项任务吧。", "section-hint"));
+    list.append(el("p", "暂无任务", "section-hint"));
   }
   const taskLabels = state.tasks.map((t) => t.title + " · " + (t.owner || "未分配"));
   const taskCounts = new Map();
@@ -294,6 +310,7 @@ function render() {
       ? baseLabel + "（同名任务 " + ordinal + "/" + taskCounts.get(baseLabel) + "）"
       : baseLabel;
     const card = el("article", undefined, "task");
+    card.dataset.status = t.status;
     const desc = el("div");
     desc.append(el("strong", t.title), el("p", t.owner || "未分配负责人"));
     const select = el("select");
@@ -327,14 +344,20 @@ function render() {
 
   document.documentElement.dataset.theme = state.theme;
   $("theme").value = state.theme;
+  updateThemeToggle();
+  renderNative();
+}
+
+function updateThemeToggle() {
   const activeMode = resolvedTheme(state.theme);
+  document.documentElement.dataset.appearance = activeMode;
   $("theme-toggle").setAttribute(
     "aria-label",
     activeMode === "dark" ? "切换到浅色外观" : "切换到深色外观"
   );
   $("theme-toggle").title = activeMode === "dark" ? "切换到浅色外观" : "切换到深色外观";
-  renderNative();
 }
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeToggle);
 
 function renderNative(){
   updateNavigationLabels();
@@ -345,7 +368,7 @@ function renderNative(){
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
-  panel.append(el("p",!bridge?"尚未连接 Rust 服务。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):"服务未提供团队执行能力。"));
+  panel.append(el("p",!bridge?"请在 Pixh 桌面端管理工作区和团队运行。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):"服务未提供团队执行能力。"));
   if(!bridge)return;
   function action(label,key,enabled,handler){const b=el("button",label);b.dataset.nativeAction=key;b.type="button";b.disabled=!enabled||bridgeBusy;b.onclick=handler;return b}
   const controls=el("div",undefined,"native-controls");
@@ -444,7 +467,7 @@ function createProviderView(){
     enable.hidden=!providers||providers.runtimeEnabled;
     enable.disabled=bridgeBusy||bridgeUncertain||!snapshot||priorBlockers()||!!transcriptView?.hasActiveModel();
     controls.hidden=!providers?.runtimeEnabled;
-    $("provider-status").textContent=bridgeBusy?"等待原生服务…":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":message||(!bridge?"尚未连接原生服务。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生服务未提供模型配置。":providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。");
+    $("provider-status").textContent=bridgeBusy?"等待原生服务…":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":message||(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生服务未提供模型配置。":providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。");
     if(rendered!==providers){
       const previous=choice.value;
       const list=$("provider-list");list.replaceChildren();choice.replaceChildren();
@@ -643,6 +666,7 @@ function createTranscriptView(){
     const box=key?draft(key):null,active=view==="native-chat";
     if(!active)focusIntent=null;
     if(active&&bridgeBusy&&panel.contains(document.activeElement))focusIntent=document.activeElement.id;
+    panel.setAttribute("data-empty", String(!loaded?.entries.length));
     $("transcript-scope").textContent=scope?scope.title+" · #"+scope.id:"原生工作区记录";
     panel.setAttribute("aria-busy",String(bridgeBusy));
     const fresh=currentLoaded(),tail=fresh&&loaded.next===null;
@@ -669,7 +693,7 @@ function createTranscriptView(){
     send.hidden=!profile||!snapshot?.capabilities.runtime;
     send.disabled=save.disabled||send.hidden;
     const text=modelState?({requesting:"等待原生发送确认…",admitted:!snapshot?.capabilities.runtime?"发现未结算的模型任务；当前模型服务未启用，远端结果不确定。仅可核对，不会重发。":modelState.cancelRequested?"已请求取消，正在核对。远端结果尚不确定。":"已提交模型，等待真实回复…",unknown:"模型操作结果尚未确认。请核对状态，不要重复发送。",verifying:"模型已结束，正在核验原生回复…",completed:"已核验原生模型回复。",denied:"消息已保存；未批准发送。","not-attempted":"消息已保存；模型请求未尝试。","remote-outcome-unknown":"本地模型任务已结束；远端结果不确定。未生成虚构回复。"}[modelState.state]??""):
-      box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":"未启用模型；可仅保存原生记录。";
+      box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":"未启用模型，仅保存记录。";
     $("model-status").textContent=text;
     const recoveryNavigation=renderRecovery(snapshot,scope,box);
     openModelSettings.hidden=snapshot?.capabilities?.modelSetup!==true||!!profile;
@@ -685,12 +709,16 @@ function createTranscriptView(){
     reconcile.hidden=!(box?.pending&&tail&&!bridgeBusy);
     // A deliberate reset discards the unknown draft, never resends it.
     if(rendered!==loaded){
-      const entries=$("transcript-entries");entries.replaceChildren();
+      const entries=$("transcript-entries");
+      const atEnd = entries.scrollHeight - entries.scrollTop - entries.clientHeight < 32;
+      const follow = active && atEnd && rendered?.next === null && loaded?.entries.length > rendered.entries.length;
+      entries.replaceChildren();
       for(const e of loaded?.entries??[]){
         const item=el("article",e.text,"message"+(e.role==="assistant"?" assistant-entry":""));
         appendMessageMeta(item,e.role==="user"?(body()?"我的原生记录":"我的原生记录 · 未调用模型"):"原生已确认回复",e.text);
         entries.append(item);
       }
+      if (follow) entries.scrollTop = entries.scrollHeight;
       rendered=loaded;
     }
     if(active&&!bridgeBusy&&focusIntent){
@@ -992,9 +1020,80 @@ function createTeamCatalogView(){
   return {update};
 }
 
-$("open-nav").onclick = openNav;
-$("close-nav").onclick = () => closeNav();
+$("open-nav").onclick = () => setNav(true);
+$("close-nav").onclick = () => setNav(false);
+$("scrim").onclick = () => closeNav();
+$("back-to-notes").onclick = () => show("chat");
 document.addEventListener("keydown", trapNav);
+
+if (/Mac|iPhone|iPad/.test(navigator.platform)) {
+  $("new-key").textContent = "⌘ ⇧ O";
+  $("search-key").textContent = "⌘ K";
+}
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+  if (event.key.toLowerCase() === "k" && !event.shiftKey) {
+    event.preventDefault();
+    setNav(true, false);
+    $("history-search").focus();
+    $("history-search").select();
+  } else if (event.key.toLowerCase() === "o" && event.shiftKey) {
+    event.preventDefault();
+    if (!event.repeat) $("new-chat").click();
+  }
+});
+
+const insertMenu = $("insert-menu");
+const insertToggle = $("insert-toggle");
+function toggleInsert(open) {
+  insertMenu.hidden = !open;
+  insertToggle.setAttribute("aria-expanded", String(open));
+}
+insertToggle.onclick = () => toggleInsert(insertMenu.hidden);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !insertMenu.hidden) {
+    toggleInsert(false);
+    insertToggle.focus();
+  }
+});
+function dismissInsert(event) {
+  if (!insertMenu.hidden && !insertToggle.parentElement.contains(event.target)) toggleInsert(false);
+}
+document.addEventListener("pointerdown", dismissInsert);
+document.addEventListener("focusin", dismissInsert);
+
+const snippets = {
+  idea: "灵感：\n应用场景：\n下一步：",
+  plan: "目标：\n时间安排：\n行动步骤：\n1. ",
+  meeting: "会议主题：\n参会人：\n讨论要点：\n后续行动：",
+  list: "待办清单\n- [ ] ",
+  todo: "- [ ] ",
+  code: "```\n\n```",
+};
+for (const button of document.querySelectorAll("[data-insert]")) {
+  button.onclick = () => {
+    toggleInsert(false);
+    const input = $("prompt");
+    const kind = button.dataset.insert;
+    const text = kind === "date" ? new Date().toLocaleDateString("zh-CN") : snippets[kind];
+    // Insert after a selection, keeping all existing draft text intact.
+    const start = input.selectionEnd;
+    const prefix = start && kind !== "date" && input.value[start - 1] !== "\n" ? "\n" : "";
+    const suffix = start < input.value.length && kind !== "date" ? "\n" : "";
+    const addition = prefix + text + suffix;
+    input.focus();
+    if (input.value.length + addition.length > input.maxLength) {
+      notify("插入内容会超出字数上限。");
+      return;
+    }
+    input.setRangeText(addition, start, start, "end");
+    const offset = ["idea", "meeting", "plan"].includes(kind) ? text.indexOf("\n")
+      : kind === "code" ? 4 : text.length;
+    const caret = start + prefix.length + offset;
+    input.setSelectionRange(caret, caret);
+    input.dispatchEvent(new Event("input", {bubbles: true}));
+  };
+}
 
 for (const b of document.querySelectorAll("[data-view]")) {
   b.onclick = () => show(b.dataset.view);
@@ -1089,6 +1188,11 @@ $("export").onclick = () => {
   notify(readable ? "已生成浏览器本地记录导出文件（不含原生数据）。" : "已生成当前内存记录导出文件（不含无法读取的原始记录或原生数据）。");
 };
 
+if (!bridge) {
+  document.documentElement.setAttribute("data-offline", "");
+  $("native-welcome").textContent = "工作区对话";
+  $("offline-help").hidden = false;
+}
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();

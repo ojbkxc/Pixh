@@ -9,100 +9,177 @@
 </head>
 <body>
   <a class="skip" href="#main">跳到工作区</a>
+  <svg class="symbols" width="0" height="0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <g id="pixh-ring"></g>
+      <g id="panel-icon">
+        <rect x="3" y="4" width="18" height="16" rx="3"/>
+        <path d="M9 4v16"/>
+      </g>
+      <path id="chevron" d="m6 9 6 6 6-6"/>
+      <g id="note-icon">
+        <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6Zm0 0v6h6M8 13h8m-8 4h5"/>
+      </g>
+      <g id="workspace-icon">
+        <path d="m3 7 9-4.5L21 7l-9 4.5L3 7Zm0 5 9 4.5 9-4.5M3 17l9 4.5 9-4.5"/>
+      </g>
+      <g id="pencil-icon">
+        <path d="M12 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-6"/>
+        <path d="m17.3 3.3-8 8-.8 4.2 4.2-.8 8-8a2.4 2.4 0 0 0-3.4-3.4Z"/>
+      </g>
+      <g id="calendar-icon">
+        <rect x="3" y="5" width="18" height="16" rx="3"/>
+        <path d="M3 10h18M7.5 3v4m9-4v4M8 14h2m3 0h2m-7 3.5h2"/>
+      </g>
+      <path id="checklist-icon" d="m3 6 2 2 3.5-4M12 6h9M3 13l2 2 3.5-4M12 13h9M3 20h5m4 0h9"/>
+    </defs>
+  </svg>
   <div class="layout">
     <aside id="sidebar" aria-label="工作区导航">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 64 64" width="14" height="14" fill="none" aria-hidden="true">
-            <circle cx="32" cy="32" r="21" stroke="currentColor" stroke-width="11"></circle>
-          </svg>
-        </span>
+        <svg class="brand-mark" viewBox="-50 -50 100 100" aria-hidden="true"><use href="#pixh-ring"/></svg>
         <span class="brand-name">Pixh</span>
-        <button id="close-nav" class="mobile icon-btn" type="button" aria-label="关闭导航">×</button>
+        <button id="close-nav" class="icon-btn" type="button" aria-label="收起导航" title="收起导航" aria-controls="sidebar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#panel-icon"/></svg>
+        </button>
       </div>
       <button id="new-chat" class="compose-btn" type="button">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 20h9"></path>
-          <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
-        </svg>
-        <span>新对话</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#pencil-icon"/></svg>
+        <span id="new-label">新对话</span>
+        <kbd aria-hidden="true" id="new-key">Ctrl ⇧ O</kbd>
       </button>
       <div class="search-wrap">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="7"></circle>
-          <path d="m20 20-3.5-3.5"></path>
-        </svg>
-        <label class="sr-only" for="history-search">搜索对话</label>
-        <input id="history-search" type="search" placeholder="搜索对话…" autocomplete="off">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>
+        <label class="sr-only" for="history-search" id="search-label">搜索对话</label>
+        <input id="history-search" type="search" placeholder="搜索对话" autocomplete="off">
+        <kbd aria-hidden="true" id="search-key">Ctrl K</kbd>
       </div>
       <nav aria-label="工作区">
-        <button data-view="chat" type="button" aria-current="page">对话</button>
-        <button data-view="native-chat" type="button">工作区对话</button>
-        <button data-view="team" type="button">团队任务</button>
-        <button data-view="settings" type="button">设置</button>
+        <button data-view="chat" type="button" aria-current="page">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 11.5a8.8 8.8 0 0 1-9 8.7 10 10 0 0 1-4.1-.9L3 20.7l1.4-4.5a8.4 8.4 0 0 1-1.3-4.7 8.9 8.9 0 0 1 17.7 0Z"/></svg>
+          <span id="chat-label">对话</span>
+        </button>
+        <button data-view="native-chat" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#workspace-icon"/></svg>
+          <span id="native-label">工作区对话</span>
+        </button>
+        <button data-view="team" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.6"/><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1m0-15.5a3.6 3.6 0 0 1 0 7m2 3a5 5 0 0 1 4 5.5"/></svg>
+          团队任务
+        </button>
       </nav>
-      <h2 class="minor">对话历史</h2>
-      <ul id="history" class="history"></ul>
-      <p class="local-label">本地工作区 · 非联网模型</p>
+      <h2 class="minor" id="history-label">对话历史</h2>
+      <ul id="history" class="history" aria-labelledby="history-label"></ul>
+      <div class="sidebar-foot">
+        <button data-view="settings" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="m9.7 3 .6-1h3.4l.6 1 .5 1.7 2 .9 1.9-.7 1.1.2 1.7 3-.5 1-1.4 1.4v3l1.4 1.4.5 1-1.7 3-1.1.2-1.9-.7-2 .9-.5 1.7-.6 1h-3.4l-.6-1-.5-1.7-2-.9-1.9.7-1.1-.2-1.7-3 .5-1 1.4-1.4v-3L3 9.1l-.5-1 1.7-3 1.1-.2 1.9.7 2-.9Z"/>
+            <circle cx="12" cy="12" r="3.3"/>
+          </svg>
+          设置
+          <svg class="right" viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg>
+        </button>
+      </div>
     </aside>
+    <div id="scrim" aria-hidden="true"></div>
     <main id="main" tabindex="-1">
       <header>
-        <button class="mobile icon-btn" id="open-nav" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="打开导航">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h16"></path>
-          </svg>
+        <button class="icon-btn" id="open-nav" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="打开导航" title="打开导航">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#panel-icon"/></svg>
         </button>
         <h1 id="heading">对话</h1>
-        <span id="connection">本地原型</span>
+        <span id="connection">本地模式</span>
         <button id="theme-toggle" class="icon-btn" type="button" aria-label="切换浅色或深色外观" title="切换外观">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path>
-          </svg>
+          <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.9 13.3A9 9 0 1 1 10.7 3.1a7.7 7.7 0 0 0 10.2 10.2Z"/></svg>
+          <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
         </button>
       </header>
       <div id="notice" role="status" aria-live="polite"></div>
       <section id="chat" data-panel data-empty="true" aria-label="对话">
+        <div class="welcome">
+          <svg class="emblem" viewBox="-50 -50 100 100" aria-hidden="true"><use href="#pixh-ring"/></svg>
+          <h2>今天想从哪里开始？</h2>
+        </div>
         <div id="messages" class="messages" aria-live="polite"></div>
         <form id="composer">
           <label class="sr-only" for="prompt">消息</label>
-          <textarea id="prompt" rows="1" placeholder="记录想法、设计方案或任务…" maxlength="20000" required></textarea>
+          <textarea id="prompt" rows="1" placeholder="记录想法、设计方案或任务…" title="Enter 保存，Shift + Enter 换行" maxlength="20000" required aria-describedby="save-hint"></textarea>
           <div class="composer-row">
-            <p>本地保存，不会调用模型 · Enter 发送，Shift + Enter 换行</p>
-            <button class="send-btn" type="submit" aria-label="保存消息" title="保存消息">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 19V5"></path>
-                <path d="m6 11 6-6 6 6"></path>
-              </svg>
+            <div class="insert">
+              <button id="insert-toggle" type="button" class="icon-btn" aria-controls="insert-menu" aria-expanded="false" aria-label="插入内容" title="插入内容">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+              </button>
+              <div id="insert-menu" hidden>
+                <button type="button" data-insert="date"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#calendar-icon"/></svg>插入日期</button>
+                <button type="button" data-insert="todo"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#checklist-icon"/></svg>插入待办项</button>
+                <button type="button" data-insert="code"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>插入代码块</button>
+              </div>
+            </div>
+            <span class="mode">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#note-icon"/></svg>
+              本地笔记
+            </span>
+            <button class="send-btn primary" type="submit" aria-label="保存消息" title="保存消息 (Enter)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
             </button>
           </div>
         </form>
+        <div class="starters" role="group" aria-label="插入笔记模板">
+          <button type="button" data-insert="idea"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c0-3-4-4-4-8a7 7 0 0 1 14 0c0 4-4 5-4 8ZM10 21h4"/></svg>记录灵感</button>
+          <button type="button" data-insert="plan"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#calendar-icon"/></svg>制定计划</button>
+          <button type="button" data-insert="meeting"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#pencil-icon"/></svg>会议纪要</button>
+          <button type="button" data-insert="list"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#checklist-icon"/></svg>待办清单</button>
+        </div>
+        <p id="save-hint">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+          内容仅保存在本地，不会发送给模型
+        </p>
       </section>
       <section id="native-chat" data-panel hidden aria-label="工作区原生对话">
         <div class="transcript-toolbar">
-          <h2 id="transcript-scope">原生工作区记录</h2>
-          <button id="transcript-refresh" type="button">读取原生记录</button>
+          <div class="scope">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#workspace-icon"/></svg>
+            <h2 id="transcript-scope">原生工作区记录</h2>
+          </div>
+          <button id="transcript-refresh" type="button" title="读取原生记录">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v6h-6M4 19v-6h6M5 8a8 8 0 0 1 15 3M4 13a8 8 0 0 0 15 3"/></svg>
+            刷新记录
+          </button>
         </div>
         <p id="transcript-status" role="status" aria-live="polite"></p>
+        <div class="welcome">
+          <svg class="emblem" viewBox="-50 -50 100 100" aria-hidden="true"><use href="#pixh-ring"/></svg>
+          <h2 id="native-welcome">今天想从哪里开始？</h2>
+          <div id="offline-help" hidden>
+            <p>请在 Pixh 桌面端中打开工作区，使用原生记录和模型服务。</p>
+            <button type="button" id="back-to-notes" class="primary">返回本地笔记</button>
+          </div>
+        </div>
         <div id="transcript-entries" class="messages" role="log" aria-label="原生对话记录"></div>
         <button id="transcript-more" type="button" hidden>加载后续记录</button>
         <form id="transcript-form">
-          <label for="transcript-input">工作区消息</label>
-          <textarea id="transcript-input" rows="3" aria-describedby="transcript-count transcript-status"></textarea>
-          <div class="composer-row"><p id="transcript-count">0 / 2000 UTF-8 字节 · Ctrl / ⌘ + Enter 保存</p><button id="transcript-save" type="submit">仅保存原生记录</button><button class="primary" id="model-send" type="button" hidden>发送给模型</button></div>
+          <label class="sr-only" for="transcript-input">工作区消息</label>
+          <textarea id="transcript-input" placeholder="输入工作区消息…" rows="2" aria-describedby="transcript-count transcript-status"></textarea>
+          <div class="composer-row">
+            <p id="transcript-count">0 / 2000 UTF-8 字节 · Ctrl / ⌘ + Enter 保存</p>
+            <button id="transcript-save" type="submit" title="仅保存原生记录">仅保存记录</button>
+            <button class="primary" id="model-send" type="button" hidden>发送给模型</button>
+          </div>
+        </form>
+        <div class="model-actions">
           <p id="model-status" role="status" aria-live="polite"></p>
           <div id="model-recovery" role="region" aria-label="历史模型任务恢复" hidden></div>
           <button id="model-open-settings" type="button" hidden>配置模型</button>
           <button id="model-open-workspaces" type="button" hidden>选择工作区</button>
           <button id="model-cancel" type="button" hidden>请求停止模型</button>
           <button id="model-check" type="button" hidden>核对模型状态</button>
-        </form>
+        </div>
         <button id="transcript-reconcile" type="button" hidden>已人工核对，清除待确认草稿（不重发）</button>
       </section>
       <section id="team" data-panel hidden aria-label="团队任务">
-        <h2>原生团队运行</h2>
-        <div id="native-teams" tabindex="-1" role="region" aria-label="原生团队运行">
-          <p>尚未连接 Rust 服务。</p>
+        <h2 id="runs-heading">团队运行</h2>
+        <div id="native-teams" tabindex="-1" role="region" aria-label="团队运行">
+          <p>请在 Pixh 桌面端管理工作区和团队运行。</p>
         </div>
         <div id="team-catalog" hidden role="region" aria-labelledby="team-catalog-heading">
           <div class="catalog-toolbar"><h2 id="team-catalog-heading">原生团队目录</h2><button id="catalog-refresh" type="button">读取团队目录</button></div>
@@ -112,8 +189,11 @@
           <div id="catalog-editor" tabindex="-1"></div>
           <button id="catalog-reconcile" type="button" hidden>已人工核对，关闭待确认编辑（不重发）</button>
         </div>
-        <h2>本地手动任务看板</h2>
-        <p class="section-hint">在本地记录任务与状态；不会自动启动智能体。</p>
+        <div class="board-heading">
+          <h2>本地任务看板</h2>
+          <span id="task-progress" role="status"></span>
+        </div>
+        <p class="section-hint">手动管理任务，不会自动启动智能体。</p>
         <form id="task-form">
           <div>
             <label for="task-title">任务名称</label>
@@ -128,9 +208,8 @@
         <div id="task-list" class="task-list"></div>
       </section>
       <section id="settings" data-panel hidden aria-label="设置">
-        <div class="settings-card">
-          <h2>界面</h2>
-          <label for="theme">外观</label>
+        <div class="settings-card appearance">
+          <h2><label for="theme">外观</label></h2>
           <select id="theme">
             <option value="system">跟随系统</option>
             <option value="light">浅色</option>
@@ -139,10 +218,10 @@
         </div>
         <div class="settings-card">
           <h2>模型连接</h2>
-          <p class="section-hint">模型仅用于原生工作区对话。浏览器笔记、团队计划席位和人工任务不会自动执行。</p>
+          <p class="section-hint">只有工作区对话可以调用模型。本地笔记和手动任务不会发送给模型。</p>
           <p id="provider-status" role="status" aria-live="polite">尚未读取模型服务。</p>
           <button id="provider-refresh" type="button">读取模型配置</button>
-          <button id="provider-enable" type="button" hidden>启用原生模型服务</button>
+          <button id="provider-enable" class="primary" type="button" hidden>启用原生模型服务</button>
           <div id="provider-controls" hidden>
             <ul id="provider-list" aria-label="原生模型配置"></ul>
             <form id="provider-create">
@@ -168,20 +247,23 @@
         </div>
         <div class="settings-card" id="purge-card">
           <h2>破甲控制台</h2>
-          <p class="section-hint">内置请求治理：仅改写发往模型的 user 消息文本，不新增角色、不改写原生对话记录；默认关闭。启用后每次发送仍由原生确认框核对最终请求。</p>
+          <p class="section-hint">仅改写发给模型的用户消息，保留原始对话记录，不添加角色。默认关闭。开启后，每次发送前仍需确认最终请求。</p>
           <p id="purge-status" role="status" aria-live="polite">尚未读取破甲配置。</p>
           <label class="purge-check"><input id="purge-enabled" type="checkbox"> 启用请求治理</label>
-          <label for="purge-position">预设注入位置</label>
-          <select id="purge-position">
-            <option value="head">头部（预设在前）</option>
-            <option value="tail">尾部（预设追加在后）</option>
-            <option value="both">头尾（头部全文 + 尾部短锚）</option>
-          </select>
-          <label for="purge-preset">预设正文（最多 64 KiB）</label>
-          <textarea id="purge-preset" rows="6" maxlength="65536" spellcheck="false" placeholder="留空则不注入预设；只对发往模型的 user 消息生效。"></textarea>
-          <label for="purge-rules">改写规则（每行一条：原文 =&gt; 改写；仅作用于 user 消息）</label>
-          <textarea id="purge-rules" rows="4" spellcheck="false" placeholder="示例：&#10;敏感措辞 => 中性措辞"></textarea>
-          <button id="purge-save" type="button">保存破甲配置</button>
+          <details id="purge-advanced">
+            <summary>预设与改写规则<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></summary>
+            <label for="purge-position">预设注入位置</label>
+            <select id="purge-position">
+              <option value="head">头部（预设在前）</option>
+              <option value="tail">尾部（预设追加在后）</option>
+              <option value="both">头尾（头部全文 + 尾部短锚）</option>
+            </select>
+            <label for="purge-preset">预设正文（最多 64 KiB）</label>
+            <textarea id="purge-preset" rows="6" maxlength="65536" spellcheck="false" placeholder="留空则不注入预设；只对发往模型的 user 消息生效。"></textarea>
+            <label for="purge-rules">改写规则（每行一条：原文 =&gt; 改写；仅作用于 user 消息）</label>
+            <textarea id="purge-rules" rows="4" spellcheck="false" placeholder="示例：&#10;敏感措辞 => 中性措辞"></textarea>
+          </details>
+          <button class="primary" id="purge-save" type="button">保存破甲配置</button>
         </div>
         <div class="settings-card">
           <h2>本地数据</h2>
