@@ -17,6 +17,15 @@ impl Default for HostCapabilities {
         }
     }
 }
+/// Local team schema and session admission are separate. A reopened v4
+/// catalog remains readable but team command authority is not automatic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeamCatalogSetupState {
+    pub revision: u64,
+    pub body_storage: bool,
+    pub team_storage: bool,
+    pub team_enabled: bool,
+}
 /// Native session state. Body storage is durable; runtime permission is not.
 #[cfg(feature = "provider-profile-metadata")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +265,9 @@ impl HostService {
         expected: u64,
     ) -> Result<ModelRuntimeSetupState, StoreError> {
         self.verify_authority(auth)?;
+        if self.team_enabled {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         self.store.enable_body_runtime(expected)?;
         // Never reopen the prior-session reconciliation door after a grant.
         self.prior_model_recovery = None;
@@ -422,6 +434,49 @@ impl HostService {
     ) -> Result<ApprovedProviderMetadata, StoreError> {
         self.model_runtime_authority(auth)?;
         ProviderCatalog::read_existing_enabled(&self.store, expected, version)
+    }
+    fn team_catalog_setup_state(
+        &self,
+        auth: &HostAuthority,
+    ) -> Result<TeamCatalogSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        let version = schema_version(&self.store.conn)?;
+        verify_schema(&self.store.conn, version)?;
+        if metadata(&self.store.conn)? != self.store.head
+            || self.store.state.revision != self.store.head.revision
+            || (self.team_enabled && version != TEAM_VERSION)
+        {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(TeamCatalogSetupState {
+            revision: self.store.state.revision,
+            body_storage: has_body_schema(version),
+            team_storage: version == TEAM_VERSION,
+            team_enabled: self.team_enabled,
+        })
+    }
+    fn enable_team_catalog(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<TeamCatalogSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        // First production slice is local-only. Do not admit catalog mutation
+        // under an already activated model runtime.
+        if self.capabilities.runtime {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.store.enable_team_catalog_schema(expected)?;
+        let actual = self.team_catalog_setup_state(auth)?;
+        if !actual.team_storage || actual.revision != expected {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        self.team_enabled = true;
+        Ok(TeamCatalogSetupState {
+            team_enabled: true,
+            ..actual
+        })
     }
     fn teams(&self) -> Result<(), StoreError> {
         if !self.capabilities.teams {
@@ -736,6 +791,8 @@ const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
     Snapshot(SyncSender<Result<HostSnapshot, StoreError>>),
+    TeamSetup(SyncSender<Result<TeamCatalogSetupState, StoreError>>),
+    EnableTeamCatalog(u64, SyncSender<Result<TeamCatalogSetupState, StoreError>>),
     #[cfg(feature = "provider-profile-metadata")]
     RuntimeSetup(SyncSender<Result<ModelRuntimeSetupState, StoreError>>),
     #[cfg(feature = "provider-profile-metadata")]
@@ -915,6 +972,13 @@ impl CatalogActor {
                             match msg {
                                 Message::Snapshot(reply) => {
                                     let _ = reply.send(service.snapshot(&auth));
+                                }
+                                Message::TeamSetup(reply) => {
+                                    let _ = reply.send(service.team_catalog_setup_state(&auth));
+                                }
+                                Message::EnableTeamCatalog(expected, reply) => {
+                                    let _ =
+                                        reply.send(service.enable_team_catalog(&auth, expected));
                                 }
                                 #[cfg(feature = "provider-profile-metadata")]
                                 Message::RuntimeSetup(reply) => {
@@ -1169,6 +1233,22 @@ impl CatalogActor {
             version,
             tx,
         ))?;
+        receive(rx)
+    }
+    /// Read actual local team storage and session authority, with no migration.
+    pub fn team_catalog_setup_state(&self) -> Result<TeamCatalogSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamSetup(tx))?;
+        receive(rx)
+    }
+    /// Trusted native consent only. The same sole actor upgrades local storage;
+    /// no provider metadata, model runtime, dispatch or review authority.
+    pub fn enable_team_catalog(
+        &self,
+        expected_global_revision: u64,
+    ) -> Result<TeamCatalogSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::EnableTeamCatalog(expected_global_revision, tx))?;
         receive(rx)
     }
     /// Read authoritative team catalog only for selected scope, exact

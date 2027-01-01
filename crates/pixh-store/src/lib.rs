@@ -1117,10 +1117,10 @@ fn transact(
 }
 // The original private catalog bytes stay local to the existing leased
 // application profile. This name is never used as an active SQLite store.
-#[cfg(feature = "provider-profile-metadata")]
 const PRE_RUNTIME_BACKUP: &str = "catalog-v2.pre-runtime-backup.sqlite3";
+const PRE_TEAM_V2_BACKUP: &str = "catalog-v2.pre-team-backup.sqlite3";
+const PRE_TEAM_V3_BACKUP: &str = "catalog-v3.pre-team-backup.sqlite3";
 
-#[cfg(feature = "provider-profile-metadata")]
 fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
     let name = path
         .file_name()
@@ -1136,7 +1136,6 @@ fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(feature = "provider-profile-metadata")]
 fn private_database_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
     use std::io::Read;
     check_file(path, false)?;
@@ -1184,8 +1183,13 @@ fn private_database_bytes(path: &Path) -> Result<Vec<u8>, StoreError> {
 /// changed any pages. No WAL or rollback journal is admitted for raw-copy
 /// backup. Existing exact verified backups can follow known rollback;
 /// mismatching files/links are never adopted, removed or overwritten.
-#[cfg(feature = "provider-profile-metadata")]
-fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(), StoreError> {
+fn verified_schema_backup(
+    root: &Path,
+    state: &Catalog,
+    head: Head,
+    version: i64,
+    backup_name: &str,
+) -> Result<(), StoreError> {
     use std::io::Write;
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
@@ -1206,7 +1210,7 @@ fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(
         }
     }
     let source = root.join(DB);
-    let backup = root.join(PRE_RUNTIME_BACKUP);
+    let backup = root.join(backup_name);
     no_backup_sidecars(&source)?;
     no_backup_sidecars(&backup)?;
     let bytes = private_database_bytes(&source)?;
@@ -1267,10 +1271,10 @@ fn verified_runtime_backup(root: &Path, state: &Catalog, head: Head) -> Result<(
     )?;
     backup_conn.pragma_update(None, "trusted_schema", "OFF")?;
     let app: i64 = backup_conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-    if app != APP_ID || schema_version(&backup_conn)? != VERSION {
+    if app != APP_ID || schema_version(&backup_conn)? != version {
         return Err(StoreError::CorruptState);
     }
-    verify_schema(&backup_conn, VERSION)?;
+    verify_schema(&backup_conn, version)?;
     check_health(&backup_conn)?;
     let (copied, copied_head) = reconstruct(&backup_conn)?;
     if &copied != state || copied_head != head {
@@ -1372,6 +1376,19 @@ impl CatalogStore {
     /// A v2 catalog receives a verified private backup before any migration.
     #[cfg(feature = "provider-profile-metadata")]
     fn enable_body_runtime(&mut self, expected: u64) -> Result<(), StoreError> {
+        self.enable_catalog_schema(expected, OpenMode::Body)
+    }
+    /// Local team admission only, after explicit native consent. Both upgrades
+    /// (if necessary) share the existing leased owner and one transaction.
+    fn enable_team_catalog_schema(&mut self, expected: u64) -> Result<(), StoreError> {
+        self.enable_catalog_schema(expected, OpenMode::Team)
+    }
+    fn enable_catalog_schema(&mut self, expected: u64, target: OpenMode) -> Result<(), StoreError> {
+        let target_version = match target {
+            OpenMode::Body => BODY_VERSION,
+            OpenMode::Team => TEAM_VERSION,
+            OpenMode::Ordinary => return Err(StoreError::InvalidInput),
+        };
         self.available()?;
         if self.head.revision != expected || self.state.revision != expected {
             return Err(StoreError::RevisionConflict);
@@ -1401,28 +1418,37 @@ impl CatalogStore {
                 if before != self.state || head != self.head {
                     return Err(StoreError::CorruptState);
                 }
-                if version == VERSION {
-                    verified_runtime_backup(root, &before, head)?;
-                    stage_body_migration(&tx)?;
-                    let (after, after_head) = reconstruct(&tx)?;
-                    if after != before || after_head != head || schema_version(&tx)? != BODY_VERSION
-                    {
-                        return Err(StoreError::CorruptState);
-                    }
-                    Ok(true)
-                } else if has_body_schema(version) {
-                    Ok(false)
-                } else {
-                    Err(StoreError::UnsupportedSchema)
+                if version == target_version
+                    || (target == OpenMode::Body && has_body_schema(version))
+                {
+                    return Ok(false);
                 }
+                let backup_name = match (target, version) {
+                    (OpenMode::Body, VERSION) => PRE_RUNTIME_BACKUP,
+                    (OpenMode::Team, VERSION) => PRE_TEAM_V2_BACKUP,
+                    (OpenMode::Team, BODY_VERSION) => PRE_TEAM_V3_BACKUP,
+                    _ => return Err(StoreError::UnsupportedSchema),
+                };
+                verified_schema_backup(root, &before, head, version, backup_name)?;
+                if version == VERSION {
+                    stage_body_migration(&tx)?;
+                }
+                if target == OpenMode::Team {
+                    stage_team_migration(&tx)?;
+                }
+                let (after, after_head) = reconstruct(&tx)?;
+                if after != before || after_head != head || schema_version(&tx)? != target_version {
+                    return Err(StoreError::CorruptState);
+                }
+                Ok(true)
             })();
             match staged {
                 Ok(true) => {
                     tx.commit()
                         .map_err(|_| Fault::poison(StoreError::OutcomeUnknown))?;
                     let verify = (|| -> Result<(), StoreError> {
-                        verify_schema(&self.conn, BODY_VERSION)?;
-                        if schema_version(&self.conn)? != BODY_VERSION {
+                        verify_schema(&self.conn, target_version)?;
+                        if schema_version(&self.conn)? != target_version {
                             return Err(StoreError::CorruptState);
                         }
                         check_health(&self.conn)?;
@@ -1483,7 +1509,7 @@ pub use team::{TeamAction, TeamCommit};
 mod service;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
-    SnapshotRun, SnapshotWorkspace,
+    SnapshotRun, SnapshotWorkspace, TeamCatalogSetupState,
 };
 #[cfg(feature = "provider-profile-metadata")]
 pub use service::{ModelRuntimeSetupState, PriorModelRecoveryCandidate};
@@ -3550,6 +3576,200 @@ mod tests {
             RunPhase::DispatchUncertain
         );
     }
+    #[test]
+    fn ordinary_actor_explicit_team_admission_preserves_v2_v3_and_reopens_v4() {
+        use pixh_team::{MemberKind, Scope};
+        for original_version in [VERSION, BODY_VERSION] {
+            let scratch = Scratch::new();
+            let caps = HostCapabilities::default();
+            let scope = Scope {
+                workspace: wid(1),
+                epoch: epoch(1),
+            };
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            actor
+                .create_workspace(0, wid(1), epoch(1), "Desk", 6)
+                .unwrap();
+            actor.select_workspace(1, Some(wid(1))).unwrap();
+            actor
+                .append_user_message_local(2, transcript_scope(1, 1), "old inline")
+                .unwrap();
+            actor.shutdown().unwrap();
+            if original_version == BODY_VERSION {
+                let actor = CatalogActor::open_with_body_storage(scratch.profile(), caps).unwrap();
+                actor
+                    .append_user_message_body_local(3, transcript_scope(1, 1), &"界".repeat(1000))
+                    .unwrap();
+                actor.shutdown().unwrap();
+            }
+            let (old_state, old_head, old_bytes) = {
+                let store = scratch.store();
+                assert_eq!(schema_version(&store.conn).unwrap(), original_version);
+                (
+                    store.state.clone(),
+                    store.head,
+                    private_database_bytes(&scratch.0.join("profile-v1").join(DB)).unwrap(),
+                )
+            };
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            let revision = actor.snapshot().unwrap().revision;
+            let before = actor.team_catalog_setup_state().unwrap();
+            assert_eq!(
+                before,
+                TeamCatalogSetupState {
+                    revision,
+                    body_storage: original_version == BODY_VERSION,
+                    team_storage: false,
+                    team_enabled: false,
+                }
+            );
+            assert!(matches!(
+                actor.enable_team_catalog(revision - 1),
+                Err(StoreError::RevisionConflict)
+            ));
+            assert!(matches!(
+                actor.read_team(scope, revision),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            let page_before = actor
+                .read_transcript(transcript_read(transcript_scope(1, 1), revision, 0, 10))
+                .unwrap();
+            let enabled = actor.enable_team_catalog(revision).unwrap();
+            assert_eq!(
+                enabled,
+                TeamCatalogSetupState {
+                    revision,
+                    body_storage: true,
+                    team_storage: true,
+                    team_enabled: true,
+                }
+            );
+            assert!(!actor.snapshot().unwrap().capabilities.runtime);
+            #[cfg(feature = "provider-profile-metadata")]
+            assert!(matches!(
+                actor.enable_model_runtime(revision),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert_eq!(
+                actor
+                    .read_transcript(transcript_read(transcript_scope(1, 1), revision, 0, 10))
+                    .unwrap(),
+                page_before
+            );
+            assert!(actor.read_team(scope, revision).unwrap().members.is_empty());
+            assert!(HostProfile::open(&scratch.0).is_err());
+            let backup = scratch
+                .0
+                .join("profile-v1")
+                .join(if original_version == VERSION {
+                    PRE_TEAM_V2_BACKUP
+                } else {
+                    PRE_TEAM_V3_BACKUP
+                });
+            assert_eq!(private_database_bytes(&backup).unwrap(), old_bytes);
+            assert!(
+                !scratch
+                    .0
+                    .join("profile-v1")
+                    .join(PRE_RUNTIME_BACKUP)
+                    .exists()
+            );
+            assert!(
+                !scratch
+                    .0
+                    .join("profile-v1")
+                    .join("provider-profiles-v1.sqlite3")
+                    .exists()
+            );
+            actor.shutdown().unwrap();
+            {
+                let store = scratch.store();
+                assert_eq!(schema_version(&store.conn).unwrap(), TEAM_VERSION);
+                assert_eq!(store.state, old_state);
+                assert_eq!(store.head, old_head);
+            }
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            let reopened = actor.team_catalog_setup_state().unwrap();
+            assert!(reopened.team_storage && !reopened.team_enabled);
+            assert!(matches!(
+                actor.read_team(scope, revision),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert_eq!(actor.enable_team_catalog(revision).unwrap(), enabled);
+            let added = actor
+                .mutate_team(
+                    scope,
+                    revision,
+                    TeamAction::CreateMember {
+                        kind: MemberKind::Human,
+                        name: "Human".into(),
+                        role_label: "Reviewer".into(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(added.receipt.revision, revision + 1);
+            assert!(added.receipt.intent.is_none());
+            actor.shutdown().unwrap();
+            let actor = CatalogActor::open(scratch.profile(), caps).unwrap();
+            actor.enable_team_catalog(revision + 1).unwrap();
+            assert_eq!(
+                actor.read_team(scope, revision + 1).unwrap(),
+                added.snapshot
+            );
+            actor.shutdown().unwrap();
+            assert_eq!(private_database_bytes(&backup).unwrap(), old_bytes);
+        }
+    }
+
+    #[test]
+    fn ordinary_team_admission_refuses_nonclosed_runtime_and_foreign_backup() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 6)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.queue_local(wid(1), epoch(1), 2).unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(3),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(!actor.team_catalog_setup_state().unwrap().team_storage);
+        assert!(
+            !scratch
+                .0
+                .join("profile-v1")
+                .join(PRE_TEAM_V2_BACKUP)
+                .exists()
+        );
+        actor.cancel_queued_local(key(1, 1, 1), 3).unwrap();
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(
+            scratch.profile(),
+            HostCapabilities {
+                runtime: true,
+                teams: true,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            actor.enable_team_catalog(4),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        assert!(!actor.team_catalog_setup_state().unwrap().team_storage);
+        actor.shutdown().unwrap();
+        let backup = scratch.0.join("profile-v1").join(PRE_TEAM_V2_BACKUP);
+        fs::write(&backup, b"foreign backup").unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert!(actor.enable_team_catalog(4).is_err());
+        assert!(!actor.team_catalog_setup_state().unwrap().team_storage);
+        actor.shutdown().unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"foreign backup");
+        let store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), VERSION);
+        assert_eq!(store.head.revision, 4);
+    }
+
     #[test]
     fn team_explicit_version_cas_and_durable_readback() {
         use pixh_team::{Command as T, MemberKind, Scope, Status, TaskKind};
