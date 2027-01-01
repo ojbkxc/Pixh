@@ -1,4 +1,4 @@
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -585,11 +585,24 @@ function createProviderView(){
   };
   mode.onchange=keys;
   choice.onchange=()=>{activateKey.value="";update()};
+  function reportIssue(issue,password){
+    const [field,hint]={
+      endpoint:[endpoint,"请输入完整的 HTTPS 地址，使用小写域名并包含接口路径，去掉账号、密码、查询参数和片段。"],
+      model:[model,"模型 ID 限 1 至 128 个字符，只能使用英文字母、数字和 . _ : / -。"],
+      mode:[mode,"请选择有效的认证方式。"],
+      credential:[password,"请重新输入 API Key，限 1 至 8192 个可见 ASCII 字符，不含空格。"],
+    }[issue];
+    message=hint;
+    update();
+    field.focus();
+  }
   create.onsubmit=e=>{
     e.preventDefault();if(locked())return;
     const known=providers,url=endpoint.value,modelId=model.value,auth=mode.value;
     let credential=auth==="anonymous"?null:keyInput.value;
     keyInput.value="";message="";
+    const issue=providerInputIssue(url,modelId,auth,credential);
+    if(issue)return reportIssue(issue,keyInput);
     return nativeOperation(async()=>{
       // Invoke once; clear the transient string reference before awaiting.
       const pending=bridge.createProviderProfile(known,url,modelId,auth,credential);
@@ -604,6 +617,8 @@ function createProviderView(){
     e.preventDefault();const profile=selected();if(locked()||!profile)return;
     const known=providers;let credential=profile.mode==="anonymous"?null:activateKey.value;
     activateKey.value="";message="";
+    const issue=providerCredentialIssue(profile.mode,credential);
+    if(issue)return reportIssue(issue,activateKey);
     return nativeOperation(async()=>{
       const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential);
       credential=null;
