@@ -12,6 +12,21 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 **最新版本：[v1.0.1](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.1)（未签名构建）。** Pixh 采用独立实现和全新源码历史；必要的第三方依赖固定版本并保留署名。原 [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop) 仓库继续保留兼容版。
 
+## 界面预览 / Screenshots
+
+开发版界面，点击图片查看原图。 / Click any screenshot of the development build to view it at full size.
+
+<p align="center">
+  <a href="docs/assets/screenshots/desktop.png"><img src="docs/assets/screenshots/desktop.png" width="50%" alt="Pixh 浅色版对话首页 / Light mode" title="浅色版 · Light mode"></a>
+  <a href="docs/assets/screenshots/dark.png"><img src="docs/assets/screenshots/dark.png" width="47%" alt="Pixh 深色版对话首页 / Dark mode" title="深色版 · Dark mode"></a>
+</p>
+<p align="center">
+  <a href="docs/assets/screenshots/narrow.png"><img src="docs/assets/screenshots/narrow.png" width="23%" alt="Pixh 窄屏版对话布局 / Narrow layout" title="窄屏版 · Narrow layout"></a>
+  <a href="docs/assets/screenshots/settings.png"><img src="docs/assets/screenshots/settings.png" width="74%" alt="Pixh 设置页中的外观与模型连接 / Appearance and model settings" title="设置页 · Settings"></a>
+</p>
+
+## 下载 / Downloads
+
 | 平台 / Platform | 下载 / Download | 说明 / Note |
 | --- | --- | --- |
 | Windows x64 | [Pixh-1.0.1-windows-x64.exe](https://github.com/ojbkxc/Pixh/releases/download/v1.0.1/Pixh-1.0.1-windows-x64.exe) | NSIS · 简体中文 · `currentUser` |
