@@ -72,3 +72,18 @@ test("failed settings read cannot overwrite native settings with empty controls"
   await $("purge-save").onclick();
   assert.equal(writes.length, 0);
 });
+
+test("settings IPC is registered in the explicit product capability only", () => {
+  const source = path => readFileSync(new URL("./src-tauri/" + path, import.meta.url), "utf8");
+  const build = source("build.rs");
+  const product = build.slice(build.indexOf("= if model_runtime {"), build.indexOf("} else if team_webview_smoke {", build.indexOf("= if model_runtime {")));
+  const permissions = name => JSON.parse(source("capabilities/" + name + ".json")).permissions;
+  for (const op of ["get", "set"]) {
+    const command = op + "_purge_settings";
+    const permission = "allow-" + command.replaceAll("_", "-");
+    assert.ok(product.includes('"' + command + '"'));
+    assert.ok(permissions("pixh-model").includes(permission));
+    assert.ok(!permissions("pixh-main").includes(permission));
+    assert.ok(source("src/main.rs").includes("model_host::" + command));
+  }
+});

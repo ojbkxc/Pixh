@@ -85,6 +85,8 @@ fn main() {
             "read_transcript",
             "append_user_message",
             "get_provider_profiles",
+            "get_purge_settings",
+            "set_purge_settings",
             "enable_model_runtime",
             "create_provider_profile",
             "activate_provider_profile",
