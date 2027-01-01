@@ -225,6 +225,8 @@ def trusted_product_context(root=ROOT):
     size, sha = file_digest(overlay)
     require(size <= 4096, "release-product-overlay-size")
     raw = overlay.read_bytes()
+    require(raw == command("git", "show", f"HEAD:{OVERLAY}", cwd=root),
+            "release-product-overlay-git-blob")
     require(hashlib.sha256(raw).hexdigest() == sha and json.loads(raw) == EXPECTED_OVERLAY,
             "release-product-overlay")
     return {"sourceCommit": source, "sourceTree": tree, "runId": run_id,

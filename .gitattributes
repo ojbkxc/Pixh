@@ -3,3 +3,4 @@
 /LICENSE -text
 /Cargo.lock -text
 /third-party-notices/rust/** -text
+/apps/desktop/src-tauri/tauri.model-runtime-overlay.json -text

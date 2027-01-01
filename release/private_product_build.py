@@ -51,6 +51,8 @@ def read_overlay():
     size, digest = file_digest(path)
     require(size <= 4096, "product-build-overlay-size")
     raw = path.read_bytes()
+    require(raw == command("git", "show", f"HEAD:{OVERLAY}", cwd=ROOT),
+            "product-build-overlay-git-blob")
     require(hashlib.sha256(raw).hexdigest() == digest
             and json.loads(raw) == EXPECTED_OVERLAY, "product-build-overlay")
     return raw.decode("utf-8"), digest

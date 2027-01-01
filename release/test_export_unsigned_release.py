@@ -82,7 +82,7 @@ class ProductReleaseProofTests(unittest.TestCase):
             env={"CI":"true","GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
                  "GITHUB_REPOSITORY":"ojbkxc/Pixh","GITHUB_SHA":COMMIT,
                  "GITHUB_RUN_ID":"123","GITHUB_RUN_ATTEMPT":"1"}
-            responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b""]
+            responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b"",overlay.read_bytes()]
             with patch.object(exporter.os,"environ",env),patch.object(exporter,"command",side_effect=responses):
                 actual=exporter.trusted_product_context(root)
                 self.assertEqual(actual,{**PRODUCT_CONTEXT,

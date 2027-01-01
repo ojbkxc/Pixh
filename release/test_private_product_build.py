@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import private_product_build as product
 import private_normal_launch as normal
+import export_unsigned_release as exporter
 from private_candidate import file_digest
 
 
@@ -22,6 +24,53 @@ OVERLAY_SHA = "c" * 64
 
 
 class ProductBuildTests(unittest.TestCase):
+    def test_overlay_checkout_must_match_git_blob_on_build_and_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay = root / product.OVERLAY
+            overlay.parent.mkdir(parents=True)
+            # The committed source blob is LF. Simulate an autocrlf checkout
+            # by writing CRLF after commit: JSON meaning remains identical,
+            # yet the exact evidence digest MUST differ and both gates refuse.
+            raw = (json.dumps(product.EXPECTED_OVERLAY, indent=2) + "\n").encode("utf-8")
+            crlf = raw.replace(b"\n", b"\r\n")
+            self.assertNotEqual(raw, crlf)
+            self.assertEqual(json.loads(raw), json.loads(crlf))
+            overlay.write_bytes(raw)
+            (root / ".gitattributes").write_text(
+                f"/{product.OVERLAY} -text\n", encoding="utf-8", newline="\n")
+            def git(*args):
+                return subprocess.run(["git", "-c", "core.autocrlf=true", *args],
+                    cwd=root, check=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE).stdout
+            git("init")
+            git("add", "--", ".gitattributes", product.OVERLAY)
+            git("-c", "user.name=Pixh Test", "-c", "user.email=test@example.test",
+                "-c", "commit.gpgsign=false", "commit", "-m", "synthetic overlay")
+            self.assertEqual(git("show", f"HEAD:{product.OVERLAY}"), raw)
+            source = git("rev-parse", "HEAD").decode().strip()
+            env = {"CI": "true", "GITHUB_ACTIONS": "true",
+                   "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": "ojbkxc/Pixh",
+                   "GITHUB_SHA": source, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}
+            with patch.object(product, "ROOT", root), patch.dict(os.environ, env, clear=False):
+                self.assertEqual(product.read_overlay(), (raw.decode("utf-8"), file_digest(overlay)[1]))
+                self.assertEqual(exporter.trusted_product_context(root)["overlaySha256"], file_digest(overlay)[1])
+                overlay.write_bytes(crlf)
+                with self.assertRaisesRegex(ValueError, "product-build-overlay-git-blob"):
+                    product.read_overlay()
+                # Export checks clean tracked status before reading overlay;
+                # simulate the observed autocrlf clean-tree case explicitly,
+                # while preserving the *real* git show HEAD raw comparison.
+                real_command = exporter.command
+                def clean_status(*args, **kwargs):
+                    if args == ("git", "status", "--porcelain", "--untracked-files=no"):
+                        return b""
+                    return real_command(*args, **kwargs)
+                with patch.object(exporter, "command", side_effect=clean_status):
+                    with self.assertRaisesRegex(ValueError, "release-product-overlay-git-blob"):
+                        exporter.trusted_product_context(root)
+            self.assertEqual(git("show", f"HEAD:{product.OVERLAY}"), raw)
+
     def test_fixed_product_commands_and_exact_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
