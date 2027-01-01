@@ -733,6 +733,29 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 sleep.assert_called_once_with(0.2)
             self.assertFalse(root.exists())
 
+    def test_windows_cleanup_lockfile_unlink_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            parent=root/"EBWebView"
+            parent.mkdir(parents=True)
+            leaf=parent/"lockfile"
+            leaf.write_bytes(b"temporary")
+            observed=normal.cleanup_identity(root,"windows-x64")
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                if attempt.call_count==1:
+                    leaf.unlink()
+                    err=self.vanished(leaf)
+                    onerror(os.unlink,str(leaf),(type(err),err,None))
+                    self.fail("callback must trigger bounded retry")
+                original(path)
+            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                 patch.object(normal.time,"sleep") as sleep:
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(attempt.call_count,2)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
     def test_windows_cleanup_uuid_temp_forbidden_siblings_and_non_temp_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"
@@ -755,6 +778,10 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 root/"foreign"/("Local State"+uuid+".tmp"),
                 root/("Local State"+uuid+".tmp"),
                 root/"EBWebView"/"Local Statenot-a-uuid.tmp",
+                root/"EBWebView"/"Default"/"lockfile",
+                root/"EBWebView"/"lockfile.tmp",
+                root/"foreign"/"lockfile",
+                root/"lockfile",
                 root/"EBWebView"/"Default"/"Preferences.tmp",
                 root/"EBWebView"/"Default"/("Preferences-"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/("Other"+uuid+".tmp"),

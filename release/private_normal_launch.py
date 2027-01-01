@@ -220,9 +220,13 @@ def _canonical_descendant(root, path, filename):
                       and re.fullmatch(
                           r"local state[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
                           folded[-1]) is not None)
+    # Hosted WebView2 shutdown also observed the EBWebView lockfile vanishing
+    # during profile removal (WinError 2). It is a fixed leaf directly beneath
+    # EBWebView; no other durable WebView2 file or directory is admitted.
+    lockfile=(folded==("ebwebview","lockfile"))
     snapshot=(folded==("ebwebview","default","cache","no_vary_search","snapshot-new.baf"))
     return child if (uuid_temp or sdch_temp or preferences_temp or bookmark_ordering_temp
-                     or local_state_temp or snapshot) else None
+                     or local_state_temp or lockfile or snapshot) else None
 
 
 def _existing_cleanup_parents(root, child, observed):
