@@ -77,10 +77,20 @@ try{
     assert.equal(await page.getByRole("button",{name:"删除任务：Review prototype · Local owner",exact:true}).evaluate(e=>document.activeElement===e),true,"keyboard task delete restores focus to surviving task");
     await fits();
     await nav("设置");await page.locator("#theme").selectOption("dark");assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");await nav("对话");assert.equal(await page.locator("#messages article").count(),1);
+    await prompt.fill("第一条草稿");
     // Colleague's history search/delete must remain intact; retain original note.
-    if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Temporary second note");await page.locator("#prompt").press("Enter");
+    if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();assert.equal(await prompt.inputValue(), "");
+    await prompt.fill("Temporary second note");await page.locator("#prompt").press("Enter");
+    await prompt.fill("第二条草稿");
+    for (const [name, expected] of [[/打开对话 Actual local/, "第一条草稿"], [/打开对话 Temporary second/, "第二条草稿"]]) {
+      if (mobile) await page.locator("#open-nav").click();
+      await page.getByRole("button", {name}).click();
+      assert.equal(await prompt.inputValue(), expected);
+    }
+    assert.ok(!await page.evaluate(() => JSON.stringify(localStorage).includes("条草稿")));
     if(mobile)await page.locator("#open-nav").click();const search=page.locator("#history-search");await search.fill("not found");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();await search.press("Escape");assert.equal(await search.inputValue(),"");assert.equal(await page.locator(".history-row").count(),2);await search.fill("Temporary second");await page.getByRole("button",{name:/打开对话 Temporary second/}).waitFor();assert.equal(await page.locator(".history-row").count(),1);
     await page.getByRole("button",{name:/删除对话 Temporary second/}).focus();await page.keyboard.press("Enter");await page.getByText("没有匹配的对话。",{exact:true}).waitFor();assert.equal(await search.evaluate(e=>document.activeElement===e),true,"keyboard delete returns to search when filtered rows empty");await search.fill("Actual local");await page.getByRole("button",{name:/打开对话 Actual local/}).click();assert.equal(await page.locator("#messages article").count(),1);await page.getByText("我的记录 · 未发送给模型").waitFor();await fits();
+    assert.equal(await prompt.inputValue(), "第一条草稿");
     // Same-titled records have distinct accessible names, then delete one
     // with keyboard and retain focus on the surviving history row.
     for(let i=0;i<2;i++){if(mobile)await page.locator("#open-nav").click();await page.locator("#new-chat").click();await page.locator("#prompt").fill("Same title");await page.locator("#prompt").press("Enter")}

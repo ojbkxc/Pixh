@@ -56,6 +56,23 @@ try {
   notify("本地工作区无法读取。为保护原始记录，本次更改仅保留在内存，不会覆盖原始数据。");
 }
 
+// Keep unsent local notes in memory only, separate from native transcripts.
+const noteDrafts = new Map();
+function switchConversation(next) {
+  const previous = state.active;
+  const input = $("prompt");
+  const text = input.value;
+  if (!commit(next)) return false;
+  if (previous !== state.active && previous !== null) {
+    if (text) noteDrafts.set(previous, text);
+    else noteDrafts.delete(previous);
+    input.value = noteDrafts.get(state.active) ?? "";
+    noteDrafts.delete(state.active);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  return true;
+}
+
 function commit(next) {
   // Persistence and presentation have different completion boundaries. Once
   // the local state is accepted, a render/notice failure must not invite a resend.
@@ -244,7 +261,7 @@ function render() {
       openBtn.setAttribute("aria-label", "打开对话 " + accessibleTitle);
       if (c.id === state.active) openBtn.setAttribute("aria-current", "true");
       openBtn.onclick = () => {
-        if (commit(selectConversation(state, c.id))) show("chat");
+        if (switchConversation(selectConversation(state, c.id))) show("chat");
       };
 
       const delBtn = el("button", "×", "history-delete");
@@ -252,7 +269,8 @@ function render() {
       delBtn.setAttribute("aria-label", "删除对话 " + accessibleTitle);
       delBtn.title = "删除对话";
       delBtn.onclick = () => {
-        if (!commit(deleteConversation(state, c.id))) return;
+        if (!switchConversation(deleteConversation(state, c.id))) return;
+        noteDrafts.delete(c.id);
         // The original focused button was removed. Keep keyboard navigation
         // inside the history list, or return to search when no rows remain.
         const remaining = history.querySelectorAll(".history-select");
@@ -1090,7 +1108,7 @@ for (const b of document.querySelectorAll("[data-view]")) {
 $("new-chat").onclick = () => {
   searchQuery = "";
   $("history-search").value = "";
-  if (commit(addConversation(state))) {
+  if (switchConversation(addConversation(state))) {
     show("chat");
     $("prompt").focus();
   }
