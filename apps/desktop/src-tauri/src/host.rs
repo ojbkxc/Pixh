@@ -189,7 +189,10 @@ impl NativeHost {
         }
         #[cfg(feature = "native-model-runtime")]
         if capabilities
-            .insert("modelProfileLifecycle".to_owned(), serde_json::Value::Bool(true))
+            .insert(
+                "modelProfileLifecycle".to_owned(),
+                serde_json::Value::Bool(true),
+            )
             .is_some()
         {
             return Err("native snapshot capability collision");
@@ -659,7 +662,10 @@ mod tests {
                 .unwrap()
                 .remove("modelRecovery");
             assert_eq!(wire["capabilities"]["modelProfileLifecycle"], true);
-            restored["capabilities"].as_object_mut().unwrap().remove("modelProfileLifecycle");
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelProfileLifecycle");
         }
         assert_eq!(restored, serde_json::to_value(initial).unwrap());
         assert!(host.create_workspace("   ", 2).is_err());
