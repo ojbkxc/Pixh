@@ -33,7 +33,7 @@ class Tests(unittest.TestCase):
              "GITHUB_RUN_ID":"123","PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT":gate.INTENT,
              "PIXH_TARGET_PLATFORM":"linux-x64","RUNNER_OS":"Linux","RUNNER_ARCH":"X64"}
         event={"inputs":{"intent":gate.INTENT,"source_commit":source,"source_tree":tree,
-                         "targets":"all","version":version}}
+                         "targets":"all","version":version,"linux_loopback":"false"}}
         checkout={"commit":source,"tree":tree,"trackedClean":True}
         ident={"version":version,"repository":gate.REPO,"product":"Pixh","appIdentifier":"com.ojbkxc.pixh",
                "artifactExtensions":dict(gate.ARTIFACT_EXTENSIONS),
@@ -87,6 +87,32 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"product-overlay-git-blob"):
                 product.execution_product_admission(root,source,tree,env=env)
 
+    def test_exact_owner_candidate_push_only_linux_and_no_forged_dispatch(self):
+        env,_,checkout,identity,raw,tracked=self.context()
+        source=env["GITHUB_SHA"]
+        env.update(GITHUB_EVENT_NAME="push",GITHUB_REF=gate.CANDIDATE_REF,
+                   GITHUB_WORKFLOW_REF=gate.REPO+"/"+gate.WORKFLOW_PATH+"@"+gate.CANDIDATE_REF)
+        event={"ref":gate.CANDIDATE_REF,"after":source,"deleted":False,"forced":False,"created":True,
+               "repository":{"id":gate.REPO_ID,"full_name":gate.REPO},
+               "sender":{"id":gate.OWNER_ID,"login":gate.OWNER},"head_commit":{"id":source}}
+        ctx=gate.admit(env,event,checkout,identity,raw,tracked)
+        self.assertEqual(ctx["entrypoint"],"candidate-push")
+        self.assertTrue(ctx["linuxLoopbackRequested"])
+        self.assertEqual(ctx["target"],"linux-x64")
+        for k,bad in (("forced",True),("deleted",True),("after","f"*40),("ref","refs/heads/main"),
+                      ("sender",{"id":1,"login":"other"}),("head_commit",{"id":"f"*40}),("inputs",{})):
+            changed=deepcopy(event);changed[k]=bad
+            with self.subTest(k=k),self.assertRaises(ValueError):gate.admit(env,changed,checkout,identity,raw,tracked)
+        for k,bad in (("GITHUB_REF","refs/heads/main"),("GITHUB_REF","refs/heads/private-team-execution/unapproved"),
+                      ("GITHUB_WORKFLOW_REF",gate.REPO+"/"+gate.WORKFLOW_PATH+"@refs/heads/main"),
+                      ("GITHUB_RUN_ATTEMPT","2"),("PIXH_TARGET_PLATFORM","windows-x64"),
+                      ("GITHUB_ACTOR","other"),("PIXH_EXPECTED_TREE","f"*40)):
+            changed=env.copy();changed[k]=bad
+            with self.subTest(k=k),self.assertRaises(ValueError):gate.admit(changed,event,checkout,identity,raw,tracked)
+        manual=gate.admit(*self.context())
+        self.assertEqual(manual["entrypoint"],"manual-main")
+        self.assertFalse(manual["linuxLoopbackRequested"])
+
     def test_opt_in_compiler_invocation_and_receipt_are_distinct(self):
         ctx=gate.admit(*self.context())
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,11 +159,17 @@ class Tests(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
         self.assertIn("workflow_dispatch:",src)
         self.assertIn("contents: read",src)
-        for forbidden in ("  push:","contents: write","upload-artifact","secrets.","--reset-team-product",
-                          "--model-runtime-product","gh release","git push"):
+        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"']",src)
+        self.assertIn("if: github.event_name == 'push'",src)
+        for forbidden in ("contents: write","upload-artifact","secrets.","--reset-team-product",
+                          "--model-runtime-product","gh release","git push","branches: [main]"):
             self.assertNotIn(forbidden,src)
         self.assertEqual(src.count("--team-execution-acceptance"),3)
-        self.assertIn("STARTUP ONLY",src)
+        import re
+        matrix=re.search(r"matrix: \$\{\{ fromJSON\(github.event_name == 'push' && '([^']+)' \|\| '([^']+)'\)",src)
+        self.assertIsNotNone(matrix)
+        self.assertEqual(json.loads(matrix.group(1))["include"],[{"platform":"linux-x64","runner":"ubuntu-24.04"}])
+        self.assertEqual({r["platform"] for r in json.loads(matrix.group(2))["include"]},set(gate.POLICY))
 
     def test_actual_local_bytes_install_receipt_cannot_claim_execution(self):
         ctx=gate.admit(*self.context())

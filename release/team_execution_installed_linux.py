@@ -1,0 +1,319 @@
+"""Real ordinary installed Linux Pixh UI acceptance driver (source-only).
+
+No debug/runtime fixture feature, native test IPC, JS execution, remote
+provider, key or setup bypass. Must run inside a reviewed fresh loopback-only
+network namespace with private display/session bus; installer owner invokes
+while the exact package is installed. No standalone install/uninstall.
+"""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+from private_candidate import command, file_digest, require
+from private_product_build import source_context, receipt_path
+from private_normal_launch import fresh_profile, cleanup_identity, profile_identity, remove_owned_profile, linux_close, launch_once
+from native_smoke_ci import enable_linux_subreaper, wait_linux_group_quiescent
+from reset_candidate_policy import canonical,sha
+from team_execution_acceptance import build_record,MAX_ASSET,INTENT
+from team_execution_loopback_fixture import *
+from team_execution_linux_ui import (
+    TEAM,SETTINGS,PORT as DRIVER_PORT,NATIVE_PORT,WebDriver,NativeDialogs,
+    verify_namespace,exact_tools,process_isolated,private_display,owned_child,wait_for,
+    listeners,exact_inspector,verify_atspi_api,
+)
+
+TEAM_TITLE="Pixh - Enable native team catalog"
+EXEC_TITLE="Pixh - Enable team execution storage"
+ENABLE_TITLE="Pixh - Enable model runtime"
+SETUP_TITLE="Pixh - Confirm provider configuration"
+BIND_TITLE="Pixh - Bind team member model"
+SEND_TITLE="Pixh - Confirm team task request"
+REVIEW_TITLE="Pixh - Review team task result"
+LOCAL_WARNING="Local service on this computer. HTTP is not encrypted. No API key is sent."
+
+
+def strict_id(value):
+    require(type(value) is str and re.fullmatch(r"[1-9][0-9]{0,15}",value)
+            and int(value)<2**53,"team-ui-id")
+    return int(value)
+
+
+def revision(root):
+    db=root/"profile-v1"/"catalog-v2.sqlite3"
+    require(db.is_file() and not db.is_symlink(),"team-ui-catalog")
+    with closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=2)) as c:
+        r=c.execute("SELECT revision FROM catalog_meta WHERE singleton=1").fetchone()
+        require(r and type(r[0]) is int and 0<r[0]<2**53,"team-ui-revision")
+        return r[0]
+
+
+def text(client,selector):
+    item=client.visible(selector)
+    return client.property(item,"text") if item else ""
+
+
+def visible_id(client,label):
+    def read():
+        board=text(client,"#catalog-board")
+        matches=re.findall(re.escape(label)+r" · #([1-9][0-9]{0,15})(?![0-9])",board)
+        # The member name may appear in task assign labels; all observed
+        # occurrences must agree on one exact durable ID.
+        require(len(set(matches))<=1,"team-ui-ambiguous-id")
+        return strict_id(matches[0]) if matches else None
+    return wait_for(read,"team-ui-id-readback")
+
+
+def profile_row(client):
+    def read():
+        raw=text(client,"#provider-list")
+        matches=re.findall(re.escape(MODEL)+r" · #([1-9][0-9]{0,15}) / v([1-9][0-9]{0,15}) · 当前配置 · 本机 HTTP（无需密钥）",raw)
+        require(len(set(matches))<=1,"team-ui-profile-ambiguous")
+        return tuple(map(strict_id,matches[0])) if matches else None
+    return wait_for(read,"team-ui-profile-readback")
+
+
+def content_contains(client,selector,parts):
+    return all(part in text(client,selector) for part in parts)
+
+
+def exercise(client,dialogs,fixture,root,recheck):
+    def counts(expected):
+        require(fixture.counts()==(expected,0),"team-ui-unexpected-request")
+    def before(expected,authorize=None):
+        def check():
+            recheck();counts(expected)
+            if authorize is not None:fixture.authorize_once(authorize)
+        return check
+    def click(selector):
+        dialogs.focus(dialogs.main);client.click(selector,recheck)
+    def enter(selector,value):
+        dialogs.focus(dialogs.main);client.enter(selector,value,recheck)
+    def choose(selector,value,label):
+        dialogs.focus(dialogs.main)
+        client.select(selector,selector+' option[value="'+str(value)+'"]',str(value),label,recheck)
+    def wait_text(selector,*parts):
+        wait_for(lambda:content_contains(client,selector,parts),"team-ui-visible-readback")
+    def decision(title,button,body,count,authorize=None):
+        dialogs.decision(title,button,body,before(count,authorize))
+    recheck();counts(0)
+    click(TEAM);click("#team-setup-refresh")
+    rev=revision(root);click("#team-setup-enable")
+    decision(TEAM_TITLE,"Enable local team catalog",(f"Catalog revision: {rev}","verify a private backup",
+             "does not enable model runtime"),0)
+    wait_text("#team-setup-status","原生团队目录已启用")
+    click("#team-execution-refresh")
+    rev=revision(root);click("#team-execution-enable")
+    decision(EXEC_TITLE,"Enable local execution setup",(f"Catalog revision: {rev}","upgrade it to v5",
+             "does not activate a provider"),0)
+    wait_text("#team-execution-status","执行配置已启用")
+    click(SETTINGS)
+    rev=revision(root);click("#provider-enable")
+    decision(ENABLE_TITLE,"Enable for this session",(f"Catalog revision: {rev}",
+             "does not send a model request"),0)
+    wait_text("#provider-status","原生模型服务已启用")
+    def fill_profile():
+        choose("#provider-transport","local-loopback-anonymous","本机 HTTP 服务（无需密钥）")
+        enter("#provider-endpoint",ENDPOINT);enter("#provider-model",MODEL)
+        mode=client.element("#provider-mode");key=client.element("#provider-key")
+        require(mode and key and client.property(mode,"property/value")=="anonymous"
+                and client.property(mode,"displayed") is False
+                and client.property(key,"displayed") is False
+                and client.property(key,"property/value")=="","team-ui-local-no-credential")
+    fill_profile();click("#provider-create-submit")
+    setup=(ENDPOINT,"Model: "+MODEL,"Anonymous; no credential.",LOCAL_WARNING,"No model request will be sent by setup.")
+    decision(SETUP_TITLE,"Cancel",setup,0)
+    wait_text("#provider-status","未批准模型配置")
+    counts(0)
+    fill_profile();click("#provider-create-submit")
+    decision(SETUP_TITLE,"Confirm setup",setup,0)
+    wait_text("#provider-status","模型配置已启用，发送前仍需原生确认。")
+    profile,profile_rev=profile_row(client);counts(0)
+    click(TEAM);click("#catalog-refresh")
+    click("#catalog-create-member");choose("#catalog-field-kind","agent-seat","计划智能体席位（未配置运行时）")
+    enter("#catalog-field-name",MEMBER);enter("#catalog-field-roleLabel",ROLE);click("#catalog-save")
+    member=visible_id(client,MEMBER)
+    tasks=[]
+    for title,desc in zip(TITLES,DESCRIPTIONS):
+        click("#catalog-create-task");choose("#catalog-field-kind","planned-execution","计划执行任务（未启动）")
+        enter("#catalog-field-title",title);enter("#catalog-field-description",desc);click("#catalog-save")
+        task=visible_id(client,title);require(task not in tasks,"team-ui-task-id");tasks.append(task)
+        click(f"#catalog-assign-{task}");choose("#catalog-field-memberId",member,f"{MEMBER} · #{member}")
+        click("#catalog-save")
+        wait_text("#catalog-board",title+f" · #{task}","负责人："+MEMBER+f" · #{member}")
+    click("#team-member-profiles > summary");click("#team-member-profiles-refresh")
+    choose("#team-member-choice",member,f"{MEMBER} · #{member}")
+    choose("#team-profile-choice",profile,f"{MODEL} · #{profile} / v{profile_rev}")
+    click("#team-member-profile-save")
+    decision(BIND_TITLE,"Bind member model",("Member: "+MEMBER+f" / id {member} / revision ",
+             f"Profile: {profile} / revision {profile_rev}","Model: "+MODEL,"Destination: "+ENDPOINT,
+             LOCAL_WARNING,"No credential is copied"),0)
+    wait_text("#team-member-profiles-status","成员模型绑定已核验")
+    def send(task,index,approve):
+        counts(index)
+        click(f"#team-action-read-{task}");click(f"#team-action-send-{task}")
+        body=(f"Task: {TITLES[index]} / id {task}",f"Assigned member: {MEMBER} / id {member}",
+              "Destination: "+ENDPOINT,"Model: "+MODEL,f"Profile: {profile} / revision {profile_rev}",
+              f"Context: task description, member role and 0 dependency records; {len(context_text(index).encode())} content bytes",
+              LOCAL_WARNING,"No automatic resend")
+        decision(SEND_TITLE,"Send task once" if approve else "Cancel",body,index,index if approve else None)
+    send(tasks[0],0,False)
+    wait_text("#catalog-board","未批准本次操作。");counts(0)
+    send(tasks[0],0,True)
+    wait_for(lambda:fixture.counts()==(1,0),"team-ui-first-post")
+    def refresh_until(task,parts,seconds=20):
+        deadline=time.monotonic()+seconds
+        while time.monotonic()<deadline:
+            counts(1 if task==tasks[0] else 2)
+            if content_contains(client,"#catalog-board",parts):return
+            click(f"#team-action-read-{task}")
+            time.sleep(.2)
+        raise ValueError("team-ui-outcome-readback")
+    refresh_until(tasks[0],("已关闭","待审核",REPLY))
+    board=text(client,"#catalog-board")
+    run_ids=re.findall(r"运行 #([1-9][0-9]{0,15})",board)
+    result_ids=re.findall(r"结果 #([1-9][0-9]{0,15}) · 待审核",board)
+    require(len(set(run_ids))==len(set(result_ids))==1,"team-ui-review-binding")
+    run,result=strict_id(run_ids[0]),strict_id(result_ids[0])
+    click(f"#team-action-review-accept-{tasks[0]}")
+    decision(REVIEW_TITLE,"Confirm review",(f"Task: {tasks[0]}",f"Run: {run}",f"Result: {result}",
+             f"Result body: {len(REPLY.encode())} bytes","accepted result may satisfy","No model request"),1)
+    wait_text("#catalog-board","审核接受已核验。","已接受",REPLY);counts(1)
+    send(tasks[1],1,True)
+    require(fixture.pending.wait(8),"team-ui-unknown-post");counts(2)
+    # Hold the second actual stream and request cancellation; native worker
+    # settles remote outcome unknown, never a synthetic result.
+    click(f"#team-action-cancel-{tasks[1]}")
+    refresh_until(tasks[1],("远端结果未知","已关闭"));counts(2)
+    require(not content_contains(client,"#catalog-board",("任务运行记录已核验。","待审核")),"team-ui-unknown-result")
+    return tuple(tasks),member,run,result
+
+
+def run_installed(native,installer):
+    context=source_context("linux-x64")
+    require(context["intent"]==INTENT and context["target"]=="linux-x64" and context["linuxLoopbackRequested"] is True,"team-ui-private-intent")
+    require(native==Path("/usr/bin/pixh") and native.resolve(strict=True)==native
+            and command("dpkg-query","-S",str(native)).decode().strip()=="pixh: /usr/bin/pixh",
+            "team-ui-installed-package")
+    require(command("dpkg-query","-W","-f=${Status}\t${Version}\t${Architecture}","pixh").decode()
+            ==f"install ok installed\t{context['version']}\tamd64","team-ui-installed-version")
+    temp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    require(installer.is_relative_to(temp) and installer.name==f"Pixh-{context['version']}-linux-x64.deb",
+            "team-ui-installer-path")
+    asset=file_digest(installer);require(0<asset[0]<=MAX_ASSET,"team-ui-installer-bytes")
+    native_digest=file_digest(native)
+    raw=receipt_path(context).read_bytes();build=json.loads(raw)
+    require(build==build_record(context,build["baselineNativeSha256"],native),"team-ui-build-receipt")
+    namespace=verify_namespace(os.environ);display_pid=private_display(os.environ,namespace)
+    driver,webkit,tools=exact_tools(os.environ)
+    import gi
+    gi.require_version("Atspi","2.0")
+    from gi.repository import Atspi
+    verify_atspi_api(Atspi);enable_linux_subreaper()
+    app_names={"PATH","LANG","LC_ALL","DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","USER","LOGNAME"}
+    app_env={k:v for k,v in os.environ.items() if k in app_names}
+    with tempfile.TemporaryDirectory(prefix="pixh-installed-team-",dir=temp) as tmp:
+        work=Path(tmp).resolve(strict=True)
+        root=fresh_profile("linux-x64",work,"com.ojbkxc.pixh",app_env)
+        app_env["DBUS_SYSTEM_BUS_ADDRESS"]="unix:path="+str(work/"no-system-bus")
+        wm=subprocess.Popen(["openbox"],cwd=work,env=app_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        proc=None
+        try:
+            time.sleep(1);require(wm.poll() is None,"team-ui-window-manager")
+            process_isolated(wm.pid,namespace,app_env)
+            listeners({})
+            with serve(lambda:verify_namespace(os.environ)) as fixture:
+                listeners({PORT:os.getpid()})
+                proc=subprocess.Popen([str(driver),"--port",str(DRIVER_PORT),"--native-port",str(NATIVE_PORT),
+                    "--native-host","127.0.0.1","--native-driver",str(webkit)],cwd=work,env=app_env,
+                    start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                native_pid,native_stamp=wait_for(lambda:owned_child(proc.pid,webkit,work,namespace,proc.pid),"team-ui-webkit-child")
+                client=WebDriver(native)
+                def ready():
+                    try:return client.ready()
+                    except (OSError,ValueError):return False
+                wait_for(ready,"team-ui-driver-ready")
+                listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,PORT:os.getpid()})
+                client.start()
+                product_pid,stamp=wait_for(lambda:owned_child(native_pid,native,work,namespace,proc.pid),"team-ui-product-child")
+                inspector=exact_inspector(product_pid)
+                def recheck():
+                    require(proc.poll() is None and owned_child(proc.pid,webkit,work,namespace,proc.pid)==(native_pid,native_stamp)
+                            and owned_child(native_pid,native,work,namespace,proc.pid)==(product_pid,stamp)
+                            and verify_namespace(os.environ)==namespace and private_display(os.environ,namespace)==display_pid
+                            and file_digest(native)==native_digest and file_digest(installer)==asset,"team-ui-ownership-changed")
+                    for pid in (proc.pid,native_pid,product_pid):process_isolated(pid,namespace,app_env)
+                    listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,inspector:product_pid,PORT:os.getpid()})
+                recheck();window=client.window();dialogs=NativeDialogs(Atspi,product_pid,recheck)
+                # Verify the AT-SPI accessibility bus itself belongs to the
+                # same no-egress namespace before authorizing any modal.
+                address=command("gdbus","call","--session","--dest","org.a11y.Bus",
+                    "--object-path","/org/a11y/bus","--method","org.a11y.Bus.GetAddress").decode()
+                m=re.fullmatch(r"\('([^']+)',\)\s*",address)
+                require(m is not None and m.group(1).startswith("unix:"),"team-ui-atspi-address")
+                out=command("gdbus","call","--address",m.group(1),"--dest","org.freedesktop.DBus",
+                    "--object-path","/org/freedesktop/DBus","--method",
+                    "org.freedesktop.DBus.GetConnectionUnixProcessID","org.freedesktop.DBus").decode()
+                m=re.fullmatch(r"\(uint32 ([1-9]\d*),\)\s*",out);require(m is not None,"team-ui-atspi-bus")
+                process_isolated(int(m.group(1)),namespace)
+                tasks,member,run,result=exercise(client,dialogs,fixture,root,recheck)
+                recheck();require(client.window()==window,"team-ui-window-changed")
+                observed=cleanup_identity(root,"linux-x64")
+                pidfd=os.pidfd_open(product_pid)
+                try:
+                    linux_close(product_pid,"Pixh")
+                    require(bool(select.select([pidfd],[],[],25)[0]),"team-ui-app-exit")
+                finally:os.close(pidfd)
+                wait_for(lambda:not Path(f"/proc/{product_pid}").exists(),"team-ui-app-reap")
+                proc.terminate();require(proc.wait(timeout=15)==0,"team-ui-driver-exit")
+                quiescent,_=wait_linux_group_quiescent(proc.pid);require(quiescent,"team-ui-driver-cleanup")
+                listeners({PORT:os.getpid()})
+                require(fixture.counts()==(2,0),"team-ui-request-count")
+                durable=readback(root,tasks,member,fixture.posts)
+                require(durable[tasks[0]][:2]==(run,result),"team-ui-review-durable")
+                prior=profile_identity(root)
+                # Reopen exact installed executable directly (no driver or
+                # setup approval): no active runtime, no replay; verify exit
+                # and durable evidence unchanged, not a simulated UI state.
+                launch_once(native,"linux-x64",work,app_env,"Pixh")
+                require(profile_identity(root)==prior and readback(root,tasks,member,fixture.posts)==durable
+                        and fixture.counts()==(2,0),"team-ui-reopen-no-replay")
+            listeners({})
+            require(cleanup_identity(root,"linux-x64")==observed,"team-ui-profile-identity")
+            remove_owned_profile(root,"linux-x64",observed)
+        finally:
+            if proc is not None and proc.poll() is None:
+                os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=10);wait_linux_group_quiescent(proc.pid)
+            if wm.poll() is None:wm.terminate();wm.wait(timeout=10)
+    require(file_digest(native)==native_digest and file_digest(installer)==asset
+            and receipt_path(context).read_bytes()==raw and exact_tools(os.environ)[2]==tools,
+            "team-ui-final-bytes")
+    return {"schema":"pixh-installed-team-execution-loopback-v1",**{k:context[k] for k in
+            ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint")},
+            "nativeSha256":native_digest[1],"assetSha256":asset[1],"buildReceiptSha256":sha(canonical(build)),
+            "tools":tools,"actualNativeDialogs":True,"zeroPostBeforeApproval":True,
+            "exactPosts":2,"requestSha256":[h.hex() for h in fixture.posts],
+            "durableAcceptedResult":True,"durableRemoteUnknownWithoutReply":True,
+            "sameInstalledBinaryReopenNoReplay":True,"publicationAuthorized":False}
+
+
+if __name__=="__main__":
+    import argparse
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--installed-native",required=True,type=Path)
+    parser.add_argument("--installer",required=True,type=Path)
+    args=parser.parse_args()
+    try:print(canonical(run_installed(args.installed_native,args.installer)).decode(),end="")
+    except Exception as exc:
+        reason=exc.args[0] if isinstance(exc,ValueError) and len(exc.args)==1 else ""
+        safe=(reason if type(reason) is str and re.fullmatch(
+            r"(?:team-[a-z0-9-]+|webdriver-[a-z0-9-]+|linux-product-ui-[a-z0-9-]+|fixture-[a-z0-9-]+|native-[a-z0-9-]+)",reason)
+            and len(reason)<=96 else "unclassified")
+        raise SystemExit("PIXH_INSTALLED_TEAM_EXECUTION_REFUSED "+safe) from None

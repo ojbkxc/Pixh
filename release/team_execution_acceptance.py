@@ -22,6 +22,8 @@ from target_policy import POLICY, ARTIFACT_EXTENSIONS
 
 WORKFLOW = "Pixh private native team execution acceptance"
 WORKFLOW_PATH = ".github/workflows/team-execution-acceptance.yml"
+CANDIDATE_BRANCH = "private-team-execution/linux-installed-acceptance-v1"
+CANDIDATE_REF = "refs/heads/" + CANDIDATE_BRANCH
 MAX_BINARY=128*1024*1024
 MAX_ASSET=128*1024*1024
 NORMAL_FLAGS=("normalBinaryExecution","normalWindowObserved","normalExitVerified",
@@ -34,15 +36,18 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
     no_secret_env(env)
     source,tree=env.get("GITHUB_SHA"),env.get("PIXH_EXPECTED_TREE")
     target=env.get("PIXH_TARGET_PLATFORM")
+    push=env.get("GITHUB_EVENT_NAME")=="push"
+    ref=CANDIDATE_REF if push else "refs/heads/main"
     require(target in POLICY and all(matches(OID,x) for x in (source,tree))
             and env.get("GITHUB_ACTIONS")=="true" and env.get("CI")=="true"
             and env.get("RUNNER_ENVIRONMENT")=="github-hosted"
             and env.get("GITHUB_REPOSITORY")==REPO and env.get("GITHUB_REPOSITORY_ID")==str(REPO_ID)
             and env.get("GITHUB_ACTOR")==OWNER and env.get("GITHUB_ACTOR_ID")==str(OWNER_ID)
             and env.get("GITHUB_TRIGGERING_ACTOR")==OWNER
-            and env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_REF")=="refs/heads/main"
+            and env.get("GITHUB_EVENT_NAME") in ("workflow_dispatch","push") and env.get("GITHUB_REF")==ref
+            and (not push or target=="linux-x64")
             and env.get("GITHUB_WORKFLOW")==WORKFLOW
-            and env.get("GITHUB_WORKFLOW_REF")==REPO+"/"+WORKFLOW_PATH+"@refs/heads/main"
+            and env.get("GITHUB_WORKFLOW_REF")==REPO+"/"+WORKFLOW_PATH+"@"+ref
             and env.get("GITHUB_WORKFLOW_SHA")==source==env.get("PIXH_EXPECTED_SOURCE")
             and env.get("GITHUB_JOB")=="build" and env.get("GITHUB_RUN_ATTEMPT")=="1"
             and matches(ID,env.get("GITHUB_RUN_ID"))
@@ -51,9 +56,31 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
             "team-execution-acceptance-scope")
     version=identity.get("version")
     policy=resolve_product_policy(version,INTENT)
-    require(event.get("inputs")=={"intent":INTENT,"source_commit":source,"source_tree":tree,
-                                  "targets":"all","version":version}
-            and checkout=={"commit":source,"tree":tree,"trackedClean":True}
+    if push:
+        # Authenticated GitHub push only; do not invent workflow_dispatch
+        # inputs. Exact source is GITHUB_SHA + checked-out HEAD; tree is
+        # independently measured by the runner's Git on that checkout.
+        require(type(event) is dict and event.get("ref")==ref and event.get("after")==source
+                and event.get("deleted") is False and event.get("forced") is False
+                and type(event.get("created")) is bool
+                and event.get("repository",{}).get("id")==REPO_ID
+                and event["repository"].get("full_name")==REPO
+                and event.get("sender",{}).get("id")==OWNER_ID
+                and event["sender"].get("login")==OWNER
+                and event.get("head_commit",{}).get("id")==source
+                and "inputs" not in event,"team-execution-acceptance-candidate-push")
+        loopback=True
+    else:
+        inputs=event.get("inputs",{})
+        require(type(inputs) is dict and set(inputs)=={"intent","source_commit","source_tree",
+                "targets","version","linux_loopback"} and (type(inputs["linux_loopback"]) is bool or
+                     type(inputs["linux_loopback"]) is str and inputs["linux_loopback"] in ("true","false")),
+                "team-execution-acceptance-dispatch")
+        loopback=inputs["linux_loopback"] in (True,"true")
+        require(all(inputs[k]==v for k,v in {"intent":INTENT,"source_commit":source,"source_tree":tree,
+                                             "targets":"all","version":version}.items()),
+                "team-execution-acceptance-dispatch")
+    require(checkout=={"commit":source,"tree":tree,"trackedClean":True}
             and checkout["trackedClean"] is True
             and identity.get("repository")==REPO and identity.get("product")=="Pixh"
             and identity.get("appIdentifier")=="com.ojbkxc.pixh"
@@ -65,14 +92,19 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
     return {"schema":"pixh-team-execution-acceptance-context-v1","intent":INTENT,"version":version,
             "sourceCommit":source,"sourceTree":tree,"target":target,"runId":env["GITHUB_RUN_ID"],
             "runAttempt":"1","features":policy.features,"overlaySha256":overlay_sha,
+            "linuxLoopbackRequested":loopback,"entrypoint":"candidate-push" if push else "manual-main",
             "publicationAuthorized":False}
 
 
 def _check_context(context):
     require(type(context) is dict and set(context)=={"schema","intent","version","sourceCommit",
-            "sourceTree","target","runId","runAttempt","features","overlaySha256","publicationAuthorized"}
+            "sourceTree","target","runId","runAttempt","features","overlaySha256","linuxLoopbackRequested","entrypoint","publicationAuthorized"}
             and context["schema"]=="pixh-team-execution-acceptance-context-v1" and context["intent"]==INTENT
             and context["publicationAuthorized"] is False and context["target"] in POLICY
+            and type(context["linuxLoopbackRequested"]) is bool
+            and context["entrypoint"] in ("manual-main","candidate-push")
+            and (context["entrypoint"]!="candidate-push" or (context["target"]=="linux-x64"
+                         and context["linuxLoopbackRequested"] is True))
             and matches(ID,context["runId"]) and context["runAttempt"]=="1"
             and all(matches(OID,context[k]) for k in ("sourceCommit","sourceTree"))
             and matches(SHA,context["overlaySha256"])
@@ -88,7 +120,7 @@ def build_record_from_digest(context,baseline_native_sha,observed):
             "team-execution-acceptance-distinct-binary")
     return {"schema":"pixh-native-team-execution-acceptance-build-v1",
             **{k:context[k] for k in ("intent","version","sourceCommit","sourceTree","target",
-                 "runId","runAttempt","features","overlaySha256")},
+                 "runId","runAttempt","features","overlaySha256","linuxLoopbackRequested","entrypoint")},
             "baselineNativeSha256":baseline_native_sha,"nativeBytes":size,"nativeSha256":checksum,
             "publicationAuthorized":False}
 
@@ -139,7 +171,7 @@ def verify_installed_startup(context,build,extracted,installed,installer,native)
             and installed.get("noticeInventorySha256")==notices["inventorySha256"],
             "team-execution-acceptance-notices")
     return {"schema":"pixh-team-execution-installed-startup-v1",**{k:context[k] for k in
-            ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256")},
+            ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","linuxLoopbackRequested","entrypoint")},
             "buildReceiptSha256":sha(canonical(build)),"assetSha256":checksum,
             "nativeSha256":build["nativeSha256"],"installedStartupVerified":True,
             "installedProfileReopenVerified":True,"nativeConsentVerified":False,

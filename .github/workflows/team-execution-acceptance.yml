@@ -1,8 +1,10 @@
 name: Pixh private native team execution acceptance
 
-# Same normal installed execution-feature binary startup and fresh catalog
-# reopen ONLY. No worker/OS-consent acceptance, release or signer input.
+# Same normal installed binary startup and catalog reopen on four platforms.
+# Optional Linux-only actual controlled native UI proof; no release/signer input.
 on:
+  push:
+    branches: ['private-team-execution/linux-installed-acceptance-v1']
   workflow_dispatch:
     inputs:
       intent:
@@ -27,6 +29,11 @@ on:
         required: true
         type: choice
         options: ['1.0.1', '1.0.2']
+      linux_loopback:
+        description: 'Explicit Linux only ordinary installed UI controlled loopback proof'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,28 +44,21 @@ concurrency:
 
 jobs:
   build:
-    name: Verify team execution product installed STARTUP ONLY (${{ matrix.platform }})
+    name: Verify private team execution product (${{ matrix.platform }})
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            runner: ubuntu-24.04
-          - platform: windows-x64
-            runner: windows-2025
-          - platform: macos-x64
-            runner: macos-26-intel
-          - platform: macos-arm64
-            runner: macos-26
+      # The temporary branch exercises only Linux. The manual main route
+      # keeps the four native startup hosts and its explicit loopback choice.
+      matrix: ${{ fromJSON(github.event_name == 'push' && '{"include":[{"platform":"linux-x64","runner":"ubuntu-24.04"}]}' || '{"include":[{"platform":"linux-x64","runner":"ubuntu-24.04"},{"platform":"windows-x64","runner":"windows-2025"},{"platform":"macos-x64","runner":"macos-26-intel"},{"platform":"macos-arm64","runner":"macos-26"}]}') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
       PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
-      PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT: ${{ inputs.intent }}
-      PIXH_EXPECTED_SOURCE: ${{ inputs.source_commit }}
+      PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT: ${{ github.event_name == 'push' && 'verify-team-execution-product-v1' || inputs.intent }}
+      PIXH_EXPECTED_SOURCE: ${{ github.event_name == 'push' && github.sha || inputs.source_commit }}
       PIXH_EXPECTED_TREE: ${{ inputs.source_tree }}
     steps:
-      - name: Refuse unauthorized private startup dispatch
+      - name: Refuse unauthorized private startup entrypoint
         shell: bash
         run: |
           set -euo pipefail
@@ -67,19 +67,40 @@ jobs:
           test "$GITHUB_ACTOR" = ojbkxc
           test "$GITHUB_ACTOR_ID" = 48278853
           test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
-          test "$GITHUB_REF" = refs/heads/main
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          test "$GITHUB_WORKFLOW_REF" = ojbkxc/Pixh/.github/workflows/team-execution-acceptance.yml@refs/heads/main
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$GITHUB_REF" = refs/heads/private-team-execution/linux-installed-acceptance-v1
+            test "$PIXH_TARGET_PLATFORM" = linux-x64
+          else
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            test "$GITHUB_REF" = refs/heads/main
+            [[ "$PIXH_EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+          fi
+          test "$GITHUB_WORKFLOW_REF" = "ojbkxc/Pixh/.github/workflows/team-execution-acceptance.yml@$GITHUB_REF"
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$GITHUB_SHA" = "$PIXH_EXPECTED_SOURCE"
           test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
           test "$PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT" = verify-team-execution-product-v1
           [[ "$PIXH_EXPECTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$PIXH_EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.source_commit }}
+          repository: ojbkxc/Pixh
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Bind candidate tree from exact Git checkout
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          origin="$(git remote get-url origin)"
+          case "$origin" in
+            https://github.com/ojbkxc/Pixh|https://github.com/ojbkxc/Pixh.git) ;;
+            *) exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          printf 'PIXH_EXPECTED_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
       - name: Verify exact source, runner and tracked feature overlay
         shell: bash
         run: |
@@ -94,6 +115,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Install matching Linux accessibility and WebDriver tools
+        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.linux_loopback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y iproute2 libglib2.0-bin webkit2gtk-driver python3-gi gir1.2-atspi-2.0 at-spi2-core x11-utils
+          test "$(dpkg-query -W -f='${Version}' webkit2gtk-driver)" = "$(dpkg-query -W -f='${Version}' libwebkit2gtk-4.1-0)"
+          test ! -e "$RUNNER_TEMP/pixh-webdriver-tools" && test ! -L "$RUNNER_TEMP/pixh-webdriver-tools"
+          cargo install --locked --version '=2.1.0' --registry crates-io --root "$RUNNER_TEMP/pixh-webdriver-tools" tauri-driver
       - name: Compile normal baseline native binary
         run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
       - name: Compile and test exact execution product feature
@@ -103,10 +133,16 @@ jobs:
         shell: bash
         env:
           PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL: '1'
+          LINUX_LOOPBACK: ${{ github.event_name == 'push' || inputs.linux_loopback }}
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --system-install --team-execution-acceptance
+            set --
+            if [ "$LINUX_LOOPBACK" = true ]; then
+              export PIXH_RUN_INSTALLED_TEAM_LOOPBACK=1
+              set -- --team-execution-loopback
+            fi
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --system-install --team-execution-acceptance "$@"
           else
             python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --system-install --team-execution-acceptance
           fi

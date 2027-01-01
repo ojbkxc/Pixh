@@ -161,7 +161,7 @@ def installed_proof(native, resource_root, platform, work, identity, expected, p
         proof={**proof,"nativeBytes":after[0],"nativeSha256":after[1]}
     return notices,proof
 
-def install_deb(candidate, platform, work, identity, expected, plan, *, product_runtime=False):
+def install_deb(candidate, platform, work, identity, expected, plan, *, product_runtime=False, team_execution_loopback=False):
     for field,value in (("Package","pixh"),("Architecture","amd64"),("Version",identity["version"])):
         require(command("dpkg-deb","-f",str(candidate),field).decode().strip()==value,
                 "deb-install-metadata")
@@ -184,6 +184,11 @@ def install_deb(candidate, platform, work, identity, expected, plan, *, product_
         require(dpkg_status()==("install ok installed",version,"amd64"),"deb-install-dpkg-state")
         result=installed_proof(Path("/usr/bin/pixh"),Path("/usr/lib/Pixh"),platform,work,identity,expected,plan,
                                product_runtime=product_runtime)
+        if team_execution_loopback:
+            require(platform=="linux-x64" and product_runtime is True,"team-ui-install-mode")
+            from team_execution_linux_launch import launch
+            proof=launch(Path("/usr/bin/pixh"),candidate,expected)
+            result=(result[0],{**result[1],"teamExecutionLoopback":proof})
     finally:
         status=dpkg_status()
         if status is not None:
@@ -316,15 +321,19 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
     return result
 
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
-                          *, product_runtime=False):
+                          *, product_runtime=False,team_execution_loopback=False):
+    require(type(team_execution_loopback) is bool and
+            (not team_execution_loopback or (platform=="linux-x64" and product_runtime is True)),
+            "team-ui-install-mode")
     candidate,work=Path(candidate),Path(work)
     guard(candidate,record,identity,platform,work,os.environ)
+    options={"team_execution_loopback":True} if team_execution_loopback else {}
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
-                                         extracted_native,private_normal_proof,product_runtime=product_runtime)
+                                         extracted_native,private_normal_proof,product_runtime=product_runtime,**options)
 
 
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
-                                  extracted_native,private_normal_proof, *, product_runtime=False):
+                                  extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
@@ -336,7 +345,8 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
     launch_work=work/"system-install-launch"
     launch_work.mkdir(mode=0o700)
     if platform=="linux-x64":
-        result=install_deb(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime)
+        options={"team_execution_loopback":True} if team_execution_loopback else {}
+        result=install_deb(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     elif platform=="windows-x64":
         result=install_windows(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime)
     else:

@@ -1,0 +1,140 @@
+"""Offline contracts only: no OS dialogs or actual installed binary executed."""
+from email.message import Message
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+import os
+import private_candidate as candidate
+import private_system_install as install
+import team_execution_linux_launch as launcher
+import test_team_execution_acceptance as acceptance_tests
+from team_execution_loopback_fixture import *
+import team_execution_linux_ui as ui
+
+
+def headers(raw):
+    h=Message();h["Host"]=f"{HOST}:{PORT}";h["Content-Length"]=str(len(raw));h["Content-Type"]="application/json"
+    return h
+
+
+def record_fixture():
+    member=5;tasks=(6,8);profile=1;rev=3;rows=[];bodies={}
+    for i,task in enumerate(tasks):
+        key=(1,1,i+1);fields=(*key,20+i,2+i*4,task,task,task+1,task,member,member,profile,rev,len(MODEL))
+        text=context_text(i).encode()
+        ctx=digest(b"PIXH-team-request-context-v1\0"+b"".join(le(fields[k]) for k in
+                   (0,1,5,6,7,8,9,10))+le(len(text))+text)
+        req=digest(request_bytes(i));sel=selection_digest(profile,rev,MODEL,ctx)
+        queue=b"\x0a"+b"".join(map(le,fields))+ctx+req+MODEL.encode()
+        arm=b"\x0c"+b"".join(map(le,(*key,task,21+i,3+i*4)))+sel+req
+        target=b"".join(map(le,(*key,task,4+i*4)))+sel+req
+        records=[queue,arm]
+        if i==0:
+            body=REPLY.encode()
+            records += [b"\x0d"+target+le(len(body))+digest(body),b"\x0f"+target+le(4)+b"\x01"]
+        else:records += [b"\x10"+target,b"\x0e"+target+b"\x02"]
+        for raw in records:
+            rid=str(len(rows)+1);rows.append((len(rows)+1,rid,raw))
+            if raw[0]==13:bodies[rid]=REPLY.encode()
+    return rows,bodies,tasks,member,[digest(request_bytes(i)) for i in (0,1)]
+
+
+class Tests(unittest.TestCase):
+    def test_denial_wrong_body_auth_and_replay_refuse(self):
+        raw=request_bytes(0)
+        f=Fixture()
+        with self.assertRaises(ValueError):f.admit("POST",PATH,headers(raw),raw)
+        self.assertEqual(f.counts(),(0,1))
+        f=Fixture();f.authorize_once(0)
+        self.assertEqual(f.admit("POST",PATH,headers(raw),raw),0)
+        self.assertEqual(f.counts(),(1,0))
+        with self.assertRaises(ValueError):f.admit("POST",PATH,headers(raw),raw)
+        self.assertEqual(f.counts(),(1,1))
+        for kind in ("auth","body","host","proxy","transfer"):
+            f=Fixture();f.authorize_once(0);h=headers(raw);body=raw
+            if kind=="auth":h["Authorization"]="synthetic"
+            elif kind=="body":body=raw+b" "
+            elif kind=="host":h.replace_header("Host","example.test")
+            elif kind=="proxy":h["Proxy-Authorization"]="synthetic"
+            else:h["Transfer-Encoding"]="chunked"
+            with self.subTest(kind=kind),self.assertRaises(ValueError):f.admit("POST",PATH,h,body)
+            self.assertEqual(f.counts(),(0,1))
+
+    def test_exact_durable_result_and_review_plus_unknown_no_body(self):
+        rows,bodies,tasks,member,posts=record_fixture()
+        result=verify_records(rows,bodies,tasks,member,posts)
+        self.assertEqual(result[tasks[0]],(1,4,"3"))
+        self.assertEqual(result[tasks[1]],(2,None,None))
+        for index,offset in ((0,145),(1,81),(2,41),(3,113),(7,105)):
+            rows,bodies,tasks,member,posts=record_fixture()
+            seq,rid,raw=rows[index];changed=bytearray(raw);changed[offset]^=1
+            rows[index]=(seq,rid,bytes(changed))
+            with self.subTest(index=index),self.assertRaises(ValueError):
+                verify_records(rows,bodies,tasks,member,posts)
+        rows,bodies,tasks,member,posts=record_fixture();bodies["8"]=b"fake"
+        with self.assertRaises(ValueError):verify_records(rows,bodies,tasks,member,posts)
+
+    def test_no_generic_webdriver_script_or_navigation(self):
+        native=Path("/usr/bin/pixh")
+        self.assertTrue(ui.permitted_command("POST","/session",ui.session_payload(native),native,None,None))
+        self.assertEqual(ui.session_payload(native)["capabilities"]["alwaysMatch"]["tauri:options"]["args"],[])
+        for path in ("execute/sync","url","cookie","actions","window/new"):
+            self.assertFalse(ui.permitted_command("POST","/session/s/"+path,{},native,"s",None))
+        for selector in ("body","#team-action-send-0","#team-action-send-1, body","#x"):
+            self.assertFalse(ui.selector_allowed(selector))
+        self.assertTrue(ui.selector_allowed("#team-action-send-7"))
+        self.assertTrue(ui.selector_allowed('#provider-transport option[value="local-loopback-anonymous"]'))
+        self.assertFalse(ui.permitted_command("POST","/session/s/element/x/value",{"text":"arbitrary"},
+                         native,"s",("keys","x","arbitrary")))
+
+    def test_explicit_loopback_dispatch_and_linux_only_install_hook(self):
+        fixture=acceptance_tests.Tests();args=fixture.context();args[1]["inputs"]["linux_loopback"]="true"
+        from team_execution_acceptance import admit
+        self.assertTrue(admit(*args)["linuxLoopbackRequested"])
+        args[1]["inputs"]["linux_loopback"]=1
+        with self.assertRaises(ValueError):admit(*args)
+        with patch("sys.argv",["program","--platform","linux-x64","--team-execution-acceptance",
+                               "--normal-launch","--system-install","--team-execution-loopback"]), \
+             patch.dict(os.environ,{},clear=True):
+            with self.assertRaisesRegex(ValueError,"candidate-team-loopback-mode"):candidate.main()
+        with patch("sys.argv",["program","--platform","windows-x64","--team-execution-acceptance",
+                               "--normal-launch","--system-install","--team-execution-loopback"]), \
+             patch.dict(os.environ,{"PIXH_RUN_INSTALLED_TEAM_LOOPBACK":"1"},clear=True):
+            with self.assertRaisesRegex(ValueError,"candidate-team-loopback-mode"):candidate.main()
+        with patch.object(install,"guard") as guard:
+            with self.assertRaisesRegex(ValueError,"team-ui-install-mode"):
+                install.verify_system_install(Path("/tmp/pkg"),{},{},"windows-x64",Path("/tmp/work"),
+                    (1,"0"*64),None,Path("/tmp/native"),{},product_runtime=True,team_execution_loopback=True)
+            guard.assert_not_called()
+
+    def test_launch_receipt_exact_hash_binding_and_no_publication(self):
+        args=acceptance_tests.Tests().context();args[1]["inputs"]["linux_loopback"]="true"
+        from team_execution_acceptance import admit
+        from reset_candidate_policy import sha,canonical
+        ctx=admit(*args);build={"nativeSha256":"a"*64};asset=(3,"b"*64)
+        receipt={k:ctx[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint")}
+        receipt.update(schema="pixh-installed-team-execution-loopback-v1",nativeSha256=build["nativeSha256"],
+            assetSha256=asset[1],buildReceiptSha256=sha(canonical(build)),
+            actualNativeDialogs=True,zeroPostBeforeApproval=True,exactPosts=2,
+            requestSha256=[digest(request_bytes(i)).hex() for i in (0,1)],durableAcceptedResult=True,
+            durableRemoteUnknownWithoutReply=True,sameInstalledBinaryReopenNoReplay=True,publicationAuthorized=False,
+            tools={"tauriDriverVersion":"2.1.0","tauriDriverSha256":"c"*64,"webkitPackageVersion":"2.52.6",
+                   "webkitDriverSha256":"d"*64})
+        self.assertEqual(launcher.validate(receipt,ctx,build,asset),receipt)
+        for key,bad in (("nativeSha256","e"*64),("actualNativeDialogs",False),
+                        ("exactPosts",3),("publicationAuthorized",True)):
+            changed=dict(receipt);changed[key]=bad
+            with self.subTest(key=key),self.assertRaises(ValueError):launcher.validate(changed,ctx,build,asset)
+
+    def test_no_egress_namespace_policy(self):
+        facts=[1000,(0,0),"1","net:[1]","net:[2]",[(1,"lo")],
+               [{"ifname":"lo","flags":["UP","LOOPBACK"],"addr_info":[{"local":"127.0.0.1","prefixlen":8}]}],
+               [{"dst":"127.0.0.0/8","dev":"lo"}]]
+        self.assertEqual(ui.safe_loopback_facts(*facts),"net:[1]")
+        for i,bad in ((0,0),(1,(1,0)),(2,"0"),(4,"net:[1]"),(5,[(1,"lo"),(2,"eth0")]),
+                      (7,[{"dst":"default","dev":"lo"}])):
+            args=facts.copy();args[i]=bad
+            with self.subTest(i=i),self.assertRaises(ValueError):ui.safe_loopback_facts(*args)
+
+
+if __name__=="__main__":unittest.main()

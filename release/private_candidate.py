@@ -252,7 +252,13 @@ def main():
     product_flags.add_argument("--reset-team-product", action="store_true", help="require exact fresh-reset native team product build receipt")
     product_flags.add_argument("--team-execution-acceptance", action="store_true",
                                help="private exact team-execution build/install startup acceptance only")
+    parser.add_argument("--team-execution-loopback",action="store_true",
+                        help="explicit Linux isolated native UI proof while exact package is installed")
     args = parser.parse_args()
+    require(args.team_execution_loopback is (os.environ.get("PIXH_RUN_INSTALLED_TEAM_LOOPBACK")=="1")
+            and (not args.team_execution_loopback or
+                 (args.team_execution_acceptance and args.system_install and args.platform=="linux-x64")),
+            "candidate-team-loopback-mode")
     from private_product_build import reset_requested, reset_context, execution_requested, execution_context
     require(args.reset_team_product is reset_requested(os.environ),"candidate-reset-product-mode")
     require(args.team_execution_acceptance is execution_requested(os.environ),
@@ -292,6 +298,10 @@ def main():
         require(reset_context(product) is args.reset_team_product,"candidate-product-receipt-mode")
         require(execution_context(product) is args.team_execution_acceptance,
                 "candidate-execution-acceptance-receipt-mode")
+        if args.team_execution_acceptance:
+            require(type(product.get("linuxLoopbackRequested")) is bool
+                    and args.team_execution_loopback is (platform=="linux-x64" and product["linuxLoopbackRequested"]),
+                    "candidate-team-loopback-dispatch")
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
     # Bundle only the normal release executable, not the dedicated smoke feature binary.
@@ -365,8 +375,9 @@ def main():
         print(json.dumps(candidate_receipt, separators=(",", ":")))
         if args.system_install:
             from private_system_install import verify_system_install
+            options={"team_execution_loopback":True} if args.team_execution_loopback else {}
             installed = verify_system_install(candidate, record, ident, platform, work, before,
-                                              notice_plan, payload, normal, product_runtime=product is not None)
+                                              notice_plan, payload, normal, product_runtime=product is not None,**options)
             if product is not None:
                 # Same invocation: only after the installed path was actually
                 # hashed and its ordinary product startup proof passed.
@@ -384,6 +395,14 @@ def main():
                 acceptance=verify_installed_startup(source_context(platform),product,
                         candidate_receipt,installed,candidate,native)
                 print(json.dumps(acceptance,separators=(",",":")))
+                if args.team_execution_loopback:
+                    from team_execution_linux_launch import validate
+                    fixture=validate(installed["normalLaunch"]["teamExecutionLoopback"],
+                                     source_context(platform),product,(record["bytes"],record["sha256"]))
+                    print("PIXH_INSTALLED_TEAM_EXECUTION_LINUX_V1 "+json.dumps(fixture,separators=(",",":")))
+                else:
+                    require("teamExecutionLoopback" not in installed["normalLaunch"],
+                            "candidate-unexpected-team-loopback")
                 return
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,
