@@ -60,7 +60,7 @@ class ProtectedSignerTests(unittest.TestCase):
             body=b"synthetic ciphertext "+target.encode()
             (intake/"ciphertext"/(target+".age")).write_bytes(body)
             envelope={"sourceCommit":C,"sourceTree":T,"runId":"12","runAttempt":"1",
-                      "target":target,"recipientSha256":self.env["PIXH_CI_RECIPIENT_SHA256"],
+                      "target":target,"asset":gate.installer_name("1.0.1",target),"recipientSha256":self.env["PIXH_CI_RECIPIENT_SHA256"],
                       "ageSha256":pins[4],"ciphertext":target+".age",
                       "ciphertextBytes":len(body),"ciphertextSha256":sha(body)}
             (intake/"trusted"/(target+".envelope.json")).write_bytes(gate.canonical(envelope))

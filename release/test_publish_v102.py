@@ -1,0 +1,251 @@
+"""Synthetic exact GitHub transport tests for create-only publisher. No live requests."""
+import hashlib
+import io
+import json
+import os
+import sys
+from types import SimpleNamespace
+from pathlib import Path
+import tempfile
+import unittest
+import urllib.error
+import urllib.parse
+from unittest.mock import patch
+
+import publish_v102 as p
+
+
+class Response(io.BytesIO):
+    def __init__(self,raw,status=200):
+        super().__init__(raw);self.status=status
+
+
+class Server:
+    def __init__(self,test):
+        self.t=test;self.ctx=test.ctx;self.ref=False;self.tag_created=False;self.release=None;self.assets=[]
+        self.blobs={};self.next=100;self.writes=[];self.events=[];self.fail=None
+        self.digest_delay=0;self.uploaded=None;self.clock=0;self.public_delay=0;self.list_delay=0
+        self.old_id=p.OLD_RELEASE_ID
+    def now(self):return self.clock
+    def sleep(self,s):self.clock+=s
+    def out(self,v,status=200):return Response(p.canonical(v),status)
+    def missing(self,url):raise urllib.error.HTTPError(url,404,"synthetic",{},None)
+    def fault(self,url,status):raise urllib.error.HTTPError(url,status,"not logged",{},io.BytesIO(b"synthetic private response"))
+    def open(self,req,timeout):
+        u=urllib.parse.urlsplit(req.full_url);path=u.path;method=req.get_method();auth=bool(req.get_header("Authorization"))
+        self.events.append((method,path,auth))
+        if u.hostname=="github.com":
+            self.t.assertFalse(auth);self.t.assertFalse(self.release["draft"])
+            name=path.rsplit("/",1)[-1]
+            return Response(self.blobs[next(a["id"] for a in self.assets if a["name"]==name)])
+        self.t.assertIn(u.hostname,("api.github.com","uploads.github.com"))
+        rel=path.removeprefix("/repos/"+p.REPO)
+        if method!="GET":
+            self.t.assertTrue(auth);self.writes.append((method,rel))
+            self.t.assertNotIn("v1.0.1",rel);self.t.assertNotIn(str(self.old_id),rel)
+        if rel=="":return self.out({"id":p.REPO_ID,"full_name":p.REPO,"visibility":"public","private":False,"archived":False,
+                                      "owner":{"login":"ojbkxc","id":p.OWNER_ID}})
+        if rel=="/actions/runs/"+self.ctx["runId"]:
+            return self.out({"id":int(self.ctx["runId"]),"run_attempt":1,"event":"workflow_dispatch","head_branch":"main",
+                "head_sha":self.ctx["sourceCommit"],"name":p.WORKFLOW,"path":p.WORKFLOW_PATH,"status":"in_progress","conclusion":None,
+                "actor":{"login":"ojbkxc","id":p.OWNER_ID},"triggering_actor":{"login":"ojbkxc","id":p.OWNER_ID},
+                "repository":{"id":p.REPO_ID,"full_name":p.REPO},"head_repository":{"id":p.REPO_ID,"full_name":p.REPO}})
+        if rel=="/git/ref/heads/main":
+            return self.out({"ref":"refs/heads/main","object":{"type":"commit","sha":self.ctx["sourceCommit"]}})
+        if rel=="/git/commits/"+self.ctx["sourceCommit"]:
+            return self.out({"sha":self.ctx["sourceCommit"],"tree":{"sha":self.ctx["sourceTree"]},
+                             "committer":{"date":"2027-01-01T00:00:00Z"}})
+        if rel=="/git/ref/tags/"+p.TAG:
+            if not self.ref:self.missing(req.full_url)
+            return self.out({"ref":"refs/tags/"+p.TAG,"object":{"type":"tag","sha":"d"*40}})
+        if rel=="/git/tags" and method=="POST":
+            value=json.loads(req.data);self.t.assertEqual(value["tag"],p.TAG)
+            self.t.assertEqual(value["object"],self.ctx["sourceCommit"])
+            self.tag_created=True
+            return self.out({"sha":"d"*40,"tag":p.TAG,"object":{"type":"commit","sha":self.ctx["sourceCommit"]}},201)
+        if rel=="/git/tags/"+"d"*40:
+            return self.out({"sha":"d"*40,"tag":p.TAG,"object":{"type":"commit","sha":self.ctx["sourceCommit"]}})
+        if rel=="/git/refs" and method=="POST":
+            self.t.assertTrue(self.tag_created);self.t.assertFalse(self.ref)
+            self.t.assertEqual(json.loads(req.data),{"ref":"refs/tags/"+p.TAG,"sha":"d"*40})
+            self.ref=True
+            if self.fail=="tag-unknown":self.fault(req.full_url,502)
+            return self.out({},201)
+        if rel=="/releases" and method=="GET":
+            rows=[{"tag_name":"v1.0.1"}]
+            if self.fail=="draft-conflict":rows.append({"tag_name":p.TAG})
+            if self.release:rows.append(self.release)
+            return self.out(rows)
+        if rel=="/releases" and method=="POST":
+            value=json.loads(req.data);self.t.assertTrue(value["draft"]);self.t.assertEqual(value["tag_name"],p.TAG)
+            self.t.assertTrue(self.ref);self.t.assertIsNone(self.release)
+            self.release={**value,"id":333,"assets":self.assets}
+            if self.fail=="draft-unknown":self.fault(req.full_url,502)
+            return self.out(self.release,201)
+        if rel in ("/releases/tags/"+p.TAG,"/releases/333") and method=="GET":
+            if not self.release or self.release["draft"] and not auth:self.missing(req.full_url)
+            if not auth and self.public_delay>0:
+                self.public_delay-=1;self.missing(req.full_url)
+            if auth and self.list_delay and self.uploaded is not None:
+                self.list_delay-=1
+                return self.out(dict(self.release,assets=[dict(a,digest=None) if a["id"]==self.uploaded["id"] else a for a in self.assets]))
+            return self.out(self.release)
+        if rel=="/releases/333/assets" and method=="POST":
+            self.t.assertTrue(self.release["draft"])
+            q=urllib.parse.parse_qs(u.query);name=q["name"][0];label=q["label"][0]
+            self.t.assertEqual(name,label);self.t.assertIn(name,self.t.records)
+            raw=req.data.read()
+            self.t.assertEqual(int(req.get_header("Content-length")),len(raw))
+            self.t.assertEqual(hashlib.sha256(raw).hexdigest(),self.t.records[name].sha256)
+            self.next+=1
+            a={"id":self.next,"name":name,"label":label,"size":len(raw),"state":"uploaded",
+               "content_type":p.CONTENT_TYPE,"digest":"sha256:"+hashlib.sha256(raw).hexdigest()}
+            self.assets.append(a);self.blobs[a["id"]]=raw;self.uploaded=a
+            if self.fail=="list-delay" and len(self.assets)==1:self.list_delay=2
+            if self.fail=="upload-502":
+                a.update(state="starter",size=0,digest=None);self.fault(req.full_url,502)
+            if self.fail=="empty-label":a["label"]=""
+            if self.fail=="foreign":a["id"]=-1
+            if self.digest_delay:return self.out(dict(a,digest=None),201)
+            return self.out(a,201)
+        if rel.startswith("/releases/assets/") and method=="GET":
+            aid=int(rel.rsplit("/",1)[-1]);a=next(a for a in self.assets if a["id"]==aid)
+            if req.get_header("Accept")=="application/octet-stream":return Response(self.blobs[aid])
+            if self.digest_delay:
+                self.digest_delay-=1
+                if self.fail=="digest-foreign":return self.out(dict(a,id=aid+1,digest=None))
+                if self.fail=="digest-timeout":self.digest_delay=99
+                return self.out(dict(a,digest=None))
+            return self.out(a)
+        if rel=="/releases/333" and method=="PATCH":
+            self.t.assertEqual(json.loads(req.data),{"draft":False,"make_latest":"true"})
+            self.t.assertEqual(len(self.assets),9);self.t.assertTrue(self.release["draft"])
+            self.release["draft"]=False
+            if self.fail=="publish-unknown":self.fault(req.full_url,502)
+            return self.out(self.release)
+        self.t.fail(f"unexpected mock route {method} {rel}")
+
+
+class PublisherTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        temp=Path(self.tmp.name);self.temp=temp
+        self.ctx={"sourceCommit":"a"*40,"sourceTree":"b"*40,"runId":"123","runAttempt":"1","overlaySha256":"c"*64}
+        rows=[]
+        for target,n in p.NAMES.items():
+            d=temp/"pixh-publisher-verified"/"targets"/target;d.mkdir(parents=True)
+            asset=b"asset:"+n.encode();sig=b"sig:"+n.encode()
+            (d/n).write_bytes(asset);(d/(n+".sig")).write_bytes(sig)
+            rows.append({"target":target,"asset":n,"signature":n+".sig","assetBytes":len(asset),
+                         "assetSha256":p.sha(asset),"signatureBytes":len(sig),"signatureSha256":p.sha(sig)})
+        self.manifest={"schema":"pixh-private-signed-set-v1","version":p.VERSION,**self.ctx,
+                       "detachedSignaturesVerified":True,"osCodeSigningVerified":False,
+                       "automaticUpdaterVerified":False,"publicationAuthorized":False,"targets":rows}
+        self.manifest_sha=p.sha(p.canonical(self.manifest))
+        self.records=p.prepare_records(temp,self.ctx,self.manifest,self.manifest_sha)
+    def run_case(self,fail=None,delay=0,public_delay=0):
+        server=Server(self);server.fail=fail;server.digest_delay=delay;server.public_delay=public_delay
+        diagnostics=[]
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=diagnostics.append,now=server.now,sleep=server.sleep)
+        with patch.object(backend.opener,"open",side_effect=server.open):
+            result=p.execute(backend,self.records,self.manifest_sha)
+        self.assertNotIn("synthetic-token",repr(diagnostics))
+        return result,server,diagnostics
+    def test_success_builds_new_tag_and_only_new_draft(self):
+        r,s,d=self.run_case()
+        self.assertTrue(r["publicationVerified"]);self.assertTrue(r["publicDownloadVerified"])
+        self.assertEqual(r["tagObjectSha"],"d"*40);self.assertEqual(r["releaseId"],333)
+        self.assertFalse(r["oldReleaseMutationAttempted"])
+        self.assertEqual(len(r["assets"]),9)
+        self.assertEqual(s.writes[:3],[("POST","/git/tags"),("POST","/git/refs"),("POST","/releases")])
+        self.assertEqual(s.writes[3:12],[("POST","/releases/333/assets")]*9)
+        self.assertEqual(s.writes[12:],[("PATCH","/releases/333")])
+        self.assertEqual(len([x for x in s.events if "/releases/download/" in x[1]]),9)
+    def test_digest_delay_same_id_then_exact(self):
+        r,s,d=self.run_case(delay=2)
+        self.assertTrue(r["publicationVerified"])
+        self.assertEqual(sum(x["category"]=="ASSET_DIGEST_PENDING" for x in d),3)
+        self.assertEqual(s.writes.count(("POST","/releases/333/assets")),9)
+    def test_release_list_digest_delay_requires_same_asset(self):
+        r,s,d=self.run_case("list-delay")
+        self.assertTrue(r["publicationVerified"])
+        self.assertEqual(sum(x["category"]=="RELEASE_ASSET_DIGEST_PENDING" for x in d),2)
+        self.assertEqual(s.writes.count(("POST","/releases/333/assets")),9)
+    def test_conflict_and_unknown_fail_closed(self):
+        for fail,expected in (("draft-conflict",0),("tag-unknown",2),("draft-unknown",3),
+                              ("upload-502",4),("empty-label",4),("foreign",4)):
+            with self.subTest(fail=fail):
+                r,s,d=self.run_case(fail)
+                self.assertFalse(r["publicationVerified"]);self.assertFalse(r["publishAttempted"])
+                self.assertEqual(len(s.writes),expected)
+    def test_digest_timeout_and_foreign_stop_no_retry(self):
+        for fail in ("digest-timeout","digest-foreign"):
+            with self.subTest(fail=fail):
+                r,s,d=self.run_case(fail,delay=2)
+                self.assertFalse(r["publicationVerified"]);self.assertFalse(r["publishAttempted"])
+                self.assertEqual(len(s.writes),4)
+    def test_publish_unknown_one_patch_readback(self):
+        r,s,d=self.run_case("publish-unknown",public_delay=2)
+        self.assertTrue(r["publicationVerified"])
+        self.assertEqual(s.writes.count(("PATCH","/releases/333")),1)
+    def test_checksum_and_reverify(self):
+        self.assertEqual(len(self.records),9)
+        raw=self.records[p.CHECKSUM].path.read_text()
+        self.assertEqual(len(raw.splitlines()),8)
+        for n,rec in self.records.items():
+            p.verify_bytes(rec)
+            if n!=p.CHECKSUM:self.assertIn(rec.sha256+"  "+n+"\n",raw)
+        with self.assertRaises(p.Refused):
+            p.prepare_records(self.temp,self.ctx,dict(self.manifest,version="1.0.1"),self.manifest_sha)
+    def hosted_env(self):
+        event=self.temp/"event.json"
+        event.write_bytes(p.canonical({"inputs":{"intent":p.INTENT,"tag":p.TAG,"targets":"all",
+              "source_commit":self.ctx["sourceCommit"],"handoff_source_tree":self.ctx["sourceTree"],
+              "sign_after_encryption":"true","prepare_publication":"true","execute_publication":"true"}}))
+        return {"GITHUB_ACTIONS":"true","CI":"true","RUNNER_ENVIRONMENT":"github-hosted",
+                "GITHUB_REPOSITORY":p.REPO,"GITHUB_REPOSITORY_ID":str(p.REPO_ID),
+                "GITHUB_EVENT_NAME":"workflow_dispatch","GITHUB_REF":"refs/heads/main",
+                "GITHUB_WORKFLOW":p.WORKFLOW,"GITHUB_WORKFLOW_REF":p.REPO+"/"+p.WORKFLOW_PATH+"@refs/heads/main",
+                "GITHUB_JOB":"execute_publication","GITHUB_ACTOR":"ojbkxc","GITHUB_ACTOR_ID":str(p.OWNER_ID),
+                "GITHUB_TRIGGERING_ACTOR":"ojbkxc","PIXH_SIGNING_INTENT":p.INTENT,
+                "GITHUB_EVENT_PATH":str(event),"GITHUB_SHA":self.ctx["sourceCommit"],"GITHUB_WORKFLOW_SHA":self.ctx["sourceCommit"],
+                "PIXH_EXPECTED_SOURCE":self.ctx["sourceCommit"],"PIXH_EXPECTED_TREE":self.ctx["sourceTree"],
+                "GITHUB_RUN_ID":self.ctx["runId"],"GITHUB_RUN_ATTEMPT":"1",
+                "RUNNER_OS":"Linux","RUNNER_ARCH":"X64","PIXH_EXECUTE_PUBLICATION":"true",
+                "PIXH_PUBLISH_READY":"true","PIXH_PUBLICATION_ENVIRONMENT":"pixh-production-publishing"}
+
+    def test_cli_preflight_and_explicit_execute_scope(self):
+        env=self.hosted_env();server=Server(self)
+        with patch.dict(os.environ,dict(env,GH_TOKEN="synthetic-read"),clear=True),patch.object(sys,"argv",["publish_v102.py","--preflight"]),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch("builtins.print"):
+            self.assertEqual(p.main(),0)
+        self.assertEqual(server.writes,[])
+        # Require exact event authority before any request.
+        with patch.dict(os.environ,dict(env,GITHUB_ACTOR="foreign",GH_TOKEN="synthetic-read"),clear=True),patch.object(sys,"argv",["publish_v102.py","--preflight"]),patch.object(p.urllib.request,"build_opener") as opener,patch("builtins.print"):
+            self.assertEqual(p.main(),1);opener.assert_not_called()
+        self.records[p.CHECKSUM].path.unlink();self.records[p.CHECKSUM].path.parent.rmdir()
+        def verified(temp,ctx,actual_env,*,expected_signed_set_sha256):
+            self.assertNotIn("PIXH_PUBLICATION_WRITE_TOKEN",actual_env)
+            self.assertEqual(expected_signed_set_sha256,self.manifest_sha)
+            # Test fixture only; genuine crypto is the separate publisher intake helper.
+            return self.manifest
+        self.manifest["publicKeyFingerprint"]="e"*64
+        self.manifest_sha=p.sha(p.canonical(self.manifest))
+        helper=SimpleNamespace(context=lambda e,m:(self.ctx,self.temp),verify_new_signed_set=verified)
+        server=Server(self);real_backend=p.LiveBackend
+        def factory(token,ctx,**kw):return real_backend(token,ctx,now=server.now,sleep=server.sleep,**kw)
+        with patch.dict(os.environ,dict(env,PIXH_PUBLICATION_WRITE_TOKEN="synthetic-write"),clear=True),patch.object(sys,"argv",["publish_v102.py","--execute-publication","--signed-set-sha256",self.manifest_sha]),patch.dict(sys.modules,{"hosted_protected_publisher":helper}),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch.object(p,"LiveBackend",side_effect=factory),patch("builtins.print"):
+            self.assertEqual(p.main(),0)
+        self.assertEqual(server.writes[-1],("PATCH","/releases/333"))
+
+    def test_no_old_release_mutation_paths(self):
+        backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)
+        backend.release_id=p.OLD_RELEASE_ID
+        with patch.object(backend.opener,"open") as open_:
+            for method,url in (("PATCH",p.API+f"/releases/{p.OLD_RELEASE_ID}"),
+                               ("DELETE",p.API+"/git/refs/tags/v1.0.1"),
+                               ("POST",p.UPLOAD+f"/releases/{p.OLD_RELEASE_ID}/assets")):
+                with self.assertRaises(p.Refused):backend.request(method,url)
+            open_.assert_not_called()
+
+
+if __name__=="__main__":unittest.main()

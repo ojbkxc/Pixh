@@ -14,6 +14,7 @@ import private_product_build as product
 import private_normal_launch as normal
 import export_unsigned_release as exporter
 from private_candidate import file_digest
+from test_export_unsigned_release import hosted_product_env
 
 
 CONTEXT = {
@@ -49,9 +50,9 @@ class ProductBuildTests(unittest.TestCase):
                 "-c", "commit.gpgsign=false", "commit", "-m", "synthetic overlay")
             self.assertEqual(git("show", f"HEAD:{product.OVERLAY}"), raw)
             source = git("rev-parse", "HEAD").decode().strip()
-            env = {"CI": "true", "GITHUB_ACTIONS": "true",
-                   "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_REPOSITORY": "ojbkxc/Pixh",
-                   "GITHUB_SHA": source, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}
+            env = hosted_product_env(source, git("rev-parse", "HEAD^{tree}").decode().strip())
+            (root / "release").mkdir()
+            (root / "release/identity.json").write_text(json.dumps(exporter.load_identity()), encoding="utf-8")
             with patch.object(product, "ROOT", root), patch.dict(os.environ, env, clear=False):
                 self.assertEqual(product.read_overlay(), (raw.decode("utf-8"), file_digest(overlay)[1]))
                 self.assertEqual(exporter.trusted_product_context(root)["overlaySha256"], file_digest(overlay)[1])

@@ -40,7 +40,8 @@ class HandoffTests(unittest.TestCase):
             self.digests[target] = result["handoffSha256"]
             self.assertIs(result["publicationAuthorized"], False)
 
-    def stage(self, receipt, platform, expected_source):
+    def stage(self, receipt, platform, expected_source, version="1.0.1"):
+        self.assertEqual(version,"1.0.1")
         self.assertEqual(receipt.name, platform + ".receipt.json")
         self.assertEqual(expected_source, C)
         return self.records[platform]

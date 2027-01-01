@@ -206,6 +206,39 @@ def validate_receipt(identity, receipt, platform, expected_commit=None):
     return expected_asset, size, sha256
 
 
+def require_product_workflow_context(env, version, source, tree):
+    """Reserve current product proof for one reviewed release workflow/version.
+
+    The old verify-only release path remains usable with its original identity;
+    it cannot produce product receipts for the new version. A matched workflow
+    is provenance context, not a signing or publication authorization.
+    """
+    require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_REF") == "refs/heads/main"
+            and env.get("GITHUB_REPOSITORY") == "ojbkxc/Pixh"
+            and env.get("GITHUB_REPOSITORY_ID") == "1519224815"
+            and env.get("GITHUB_JOB") in ("build", "sign", "publish", "execute_publication")
+            and env.get("GITHUB_WORKFLOW_SHA") == source,
+            "release-product-workflow-context")
+    if version == "1.0.1":
+        require(env.get("GITHUB_WORKFLOW") == "Pixh release candidate verification"
+                and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main",
+                "release-product-legacy-workflow-context")
+    elif version == "1.0.2":
+        require(env.get("GITHUB_WORKFLOW") == "Pixh protected new release"
+                and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main"
+                and env.get("GITHUB_ACTOR") == "ojbkxc"
+                and env.get("GITHUB_ACTOR_ID") == "48278853"
+                and env.get("GITHUB_TRIGGERING_ACTOR") == "ojbkxc"
+                and env.get("GITHUB_RUN_ATTEMPT") == "1"
+                and env.get("PIXH_SIGNING_INTENT") == "publish-new-v1.0.2"
+                and env.get("PIXH_EXPECTED_SOURCE") == source
+                and env.get("PIXH_EXPECTED_TREE") == tree,
+                "release-product-new-workflow-context")
+    else:
+        raise ValueError("release-product-version-workflow-unreviewed")
+
+
 def trusted_product_context(root=ROOT):
     """Facts from this trusted release workflow checkout, not receipt JSON."""
     require(os.environ.get("CI") == "true"
@@ -221,6 +254,7 @@ def trusted_product_context(root=ROOT):
             and not command("git", "status", "--porcelain", "--untracked-files=no", cwd=root)
             and POSITIVE_PATTERN.fullmatch(run_id) and POSITIVE_PATTERN.fullmatch(attempt),
             "release-product-source-context")
+    require_product_workflow_context(os.environ, load_identity(root)["version"], source, tree)
     overlay = Path(root) / OVERLAY
     size, sha = file_digest(overlay)
     require(size <= 4096, "release-product-overlay-size")

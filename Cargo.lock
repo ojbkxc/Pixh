@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "language-service"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2425,11 +2425,11 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixh-core"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "pixh-desktop"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "block2",
  "gtk",
@@ -2451,11 +2451,11 @@ dependencies = [
 
 [[package]]
 name = "pixh-host"
-version = "1.0.1"
+version = "1.0.2"
 
 [[package]]
 name = "pixh-package"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "pixh-provider"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "reqwest",
  "rustls",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "pixh-runtime"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "pixh-core",
  "pixh-host",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "pixh-store"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "pixh-core",
  "pixh-host",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "pixh-team"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "pixh-core",
 ]
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-contract"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2538,7 +2538,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-manager"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "libc",
  "plugin-contract",
@@ -2551,7 +2551,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-package"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "libc",
  "plugin-contract",

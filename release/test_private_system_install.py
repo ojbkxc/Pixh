@@ -27,9 +27,9 @@ class SystemInstallGuards(unittest.TestCase):
         self.root=Path(self.tmp.name).resolve()
         self.work=self.root/"fresh"
         self.work.mkdir()
-        self.asset=self.work/"Pixh-1.0.1-linux-x64.deb"
+        self.asset=self.work/f"Pixh-{IDENTITY['version']}-linux-x64.deb"
         self.asset.write_bytes(b"synthetic bytes not a package")
-        self.record={"sourceCommit":SOURCE,"version":"1.0.1","tag":"v1.0.1",
+        self.record={"sourceCommit":SOURCE,"version":IDENTITY["version"],"tag":"v"+IDENTITY["version"],
                      "target":"linux-x64","asset":self.asset.name,"bytes":self.asset.stat().st_size,
                      "sha256":hashlib.sha256(self.asset.read_bytes()).hexdigest()}
         self.env={"GITHUB_ACTIONS":"true","CI":"true","RUNNER_ENVIRONMENT":"github-hosted",

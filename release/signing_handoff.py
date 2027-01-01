@@ -18,6 +18,7 @@ import sys
 from sign_verified_candidate import (MAX_ASSET, MAX_RECEIPT, VERSION,
                                       digest, read_small, validate_stage)
 from verify_detached_signature import verify_detached_signature
+from release_mode import require_version, VERSIONS
 
 TARGETS = ("windows-x64", "linux-x64", "macos-x64", "macos-arm64")
 SCHEMA = "pixh-private-signing-handoff-v1"
@@ -44,27 +45,27 @@ def owned_directory(path):
             and path.is_dir() and not path.is_symlink(), "noncanonical intake directory")
 
 
-def make_handoff(*, platform, asset, receipt, expected_source):
+def make_handoff(*, platform, asset, receipt, expected_source, version=VERSION):
     require(not any(name.upper().startswith("TAURI_SIGNING_") for name in os.environ),
             "handoff verification must not inherit signing secrets")
     require(platform in TARGETS and COMMIT.fullmatch(expected_source),
             "invalid reviewed target or source")
-    context, name, expected, receipt_hash = validate_stage(receipt, platform, expected_source)
+    context, name, expected, receipt_hash = validate_stage(receipt, platform, expected_source, version)
     require(context["sourceCommit"] == expected_source and asset.name == name
             and receipt.name == platform + ".receipt.json" and
             digest(asset, MAX_ASSET) == expected and
             hashlib.sha256(read_small(receipt, MAX_RECEIPT)).hexdigest() == receipt_hash,
             "exact local product stage mismatch")
-    record = {"schema": SCHEMA, **context, "target": platform, "version": VERSION,
+    record = {"schema": SCHEMA, **context, "target": platform, "version": version,
               "asset": name, "assetBytes": expected[0], "assetSha256": expected[1],
               "stageReceipt": receipt.name, "stageReceiptSha256": receipt_hash,
               "handoffAuthorization": False, "publicationAuthorized": False}
     return record
 
 
-def write_handoff(*, platform, asset, receipt, out, expected_source):
+def write_handoff(*, platform, asset, receipt, out, expected_source, version=VERSION):
     record = make_handoff(platform=platform, asset=asset, receipt=receipt,
-                          expected_source=expected_source)
+                          expected_source=expected_source, version=version)
     owned_directory(out.parent)
     require(out.name == platform + ".handoff.json", "unexpected handoff filename")
     raw = canonical(record)
@@ -81,13 +82,14 @@ def write_handoff(*, platform, asset, receipt, out, expected_source):
             "publicationAuthorized": False}
 
 
-def _verify_intake(*, root, trusted_digests, expected_source, signed):
+def _verify_intake(*, root, trusted_digests, expected_source, signed, version=VERSION):
     """Return exactly four verified local records before any secret injection.
 
     trusted_digests must be independently collected by an authorized
     orchestrator. This helper does not authenticate that external input.
     Each platform directory must contain exactly three owned files.
     """
+    require_version(version)
     owned_directory(root)
     require(COMMIT.fullmatch(expected_source)
             and type(trusted_digests) is dict and set(trusted_digests) == set(TARGETS)
@@ -121,7 +123,7 @@ def _verify_intake(*, root, trusted_digests, expected_source, signed):
                 "unexpected handoff files")
         actual = make_handoff(platform=target, asset=directory / name,
                               receipt=directory / (target + ".receipt.json"),
-                              expected_source=expected_source)
+                              expected_source=expected_source, version=version)
         require(actual == record, "handoff product stage mismatch")
         run = tuple(actual[key] for key in ("sourceCommit", "sourceTree", "runId", "runAttempt", "overlaySha256"))
         if baseline is None:
@@ -134,13 +136,13 @@ def _verify_intake(*, root, trusted_digests, expected_source, signed):
             "signaturesVerifiedHere": False, "publicationAuthorized": False}
 
 
-def verify_unsigned_intake(*, root, trusted_digests, expected_source):
+def verify_unsigned_intake(*, root, trusted_digests, expected_source, version=VERSION):
     return _verify_intake(root=root, trusted_digests=trusted_digests,
-                          expected_source=expected_source, signed=False)
+                          expected_source=expected_source, signed=False, version=version)
 
 
 def verify_signed_intake(*, root, trusted_digests, expected_source, signer_sha256,
-                         public_key, key_fingerprint, verifier, verifier_sha256):
+                         public_key, key_fingerprint, verifier, verifier_sha256, version=VERSION):
     """Reverify all four detached sidecars from local final bytes, no key."""
     require(not any(name.upper().startswith("TAURI_SIGNING_") for name in os.environ),
             "signed aggregate verifier must not inherit signing secrets")
@@ -148,7 +150,7 @@ def verify_signed_intake(*, root, trusted_digests, expected_source, signer_sha25
                 for x in (signer_sha256, key_fingerprint, verifier_sha256)),
             "approved signer/verifier/key digests required")
     intake = _verify_intake(root=root, trusted_digests=trusted_digests,
-                            expected_source=expected_source, signed=True)
+                            expected_source=expected_source, signed=True, version=version)
     signed_records = []
     for record in intake["targets"]:
         target, name = record["target"], record["asset"]
@@ -159,7 +161,7 @@ def verify_signed_intake(*, root, trusted_digests, expected_source, signer_sha25
         context = {key: record[key] for key in (
             "sourceCommit", "sourceTree", "runId", "runAttempt", "overlaySha256")}
         expected = {"schema": "pixh-private-detached-signing-v1", **context,
-                    "target": target, "version": VERSION,
+                    "target": target, "version": version,
                     "stageReceiptSha256": record["stageReceiptSha256"],
                     "asset": name, "assetBytes": record["assetBytes"],
                     "assetSha256": record["assetSha256"], "signature": name + ".sig",
@@ -180,10 +182,10 @@ def verify_signed_intake(*, root, trusted_digests, expected_source, signer_sha25
             verifier=verifier, expected_basename=name,
             expected_asset_sha256=record["assetSha256"],
             expected_key_fingerprint=key_fingerprint,
-            expected_verifier_sha256=verifier_sha256)
+            expected_verifier_sha256=verifier_sha256, version=version)
         require(type(proof) is dict and proof == receipt["verification"]
                 and proof.get("schema") == "pixh-tauri-detached-signature-v1"
-                and proof.get("version") == VERSION and proof.get("asset") == name
+                and proof.get("version") == version and proof.get("asset") == name
                 and proof.get("assetSha256") == record["assetSha256"]
                 and proof.get("signatureSha256") == sig_sha
                 and proof.get("publicKeyFingerprint") == key_fingerprint
@@ -204,7 +206,7 @@ def verify_signed_intake(*, root, trusted_digests, expected_source, signer_sha25
     # Check complete exact stage again after all crypto steps before issuing
     # aggregate evidence; this still assumes exclusive owned local custody.
     require(_verify_intake(root=root, trusted_digests=trusted_digests,
-                           expected_source=expected_source, signed=True) == intake,
+                           expected_source=expected_source, signed=True, version=version) == intake,
             "intake changed during signed verification")
     for signed_record in signed_records:
         directory = root / signed_record["target"]
@@ -213,7 +215,7 @@ def verify_signed_intake(*, root, trusted_digests, expected_source, signer_sha25
                 and hashlib.sha256(read_small(directory / (signed_record["target"] + ".signed.json"),
                                               MAX_RECEIPT)).hexdigest() == signed_record["signedReceiptSha256"],
                 "signed inputs changed during aggregate verification")
-    return {"schema": "pixh-private-signed-set-v1", **context, "version": VERSION,
+    return {"schema": "pixh-private-signed-set-v1", **context, "version": version,
             "signerSha256": signer_sha256, "publicKeyFingerprint": key_fingerprint,
             "verifierSha256": verifier_sha256, "targets": signed_records,
             "detachedSignaturesVerified": True, "trustedDigestOriginVerifiedHere": False,
@@ -243,11 +245,13 @@ def main():
     signed.add_argument("--key-fingerprint", required=True)
     signed.add_argument("--verifier", required=True, type=Path)
     signed.add_argument("--verifier-sha256", required=True)
+    for mode in (create,intake,signed):
+        mode.add_argument("--version", choices=VERSIONS, default=VERSION)
     args = p.parse_args()
     try:
         if args.mode == "create":
             result = write_handoff(platform=args.platform, asset=args.asset, receipt=args.receipt,
-                                   out=args.out, expected_source=args.expected_source)
+                                   out=args.out, expected_source=args.expected_source, version=args.version)
         else:
             # Must be independent protected control-plane evidence, outside
             # the downloaded intake. Equality alone cannot authenticate it.
@@ -255,7 +259,7 @@ def main():
                     "digest authority must not originate inside intake")
             expected = json.loads(read_small(args.trusted_digests_json, MAX_RECEIPT))
             common = dict(root=args.root, trusted_digests=expected,
-                          expected_source=args.expected_source)
+                          expected_source=args.expected_source, version=args.version)
             if args.mode == "verify-signed":
                 result = verify_signed_intake(**common, signer_sha256=args.signer_sha256,
                     public_key=args.public_key, key_fingerprint=args.key_fingerprint,

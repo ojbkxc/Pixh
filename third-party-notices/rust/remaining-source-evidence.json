@@ -1,7 +1,7 @@
 {
   "scope": "six-remaining-source-attribution-evidence-strengths-not-legal-clearance",
   "observedCurrentCommit": "373869ab24c14837f6dbb1872a2b57f480edd3db",
-  "currentLockSha256": "64cab5f13a1e04d6df6e66fbbd59db0acb35666f6f56b02bf4d57878a1c0ba53",
+  "currentLockSha256": "030a985fbfdbd4076b80b2c0595bb79b379887caec249c8936faeae8c87c1f5d",
   "registryEvidenceBaseLockSha256": "50b41fcec22db416befc62658520893f6a0d9f077328a5a9529a5496209ded31",
   "registryIdentityCount": 468,
   "licenseComplianceVerified": false,
@@ -328,7 +328,7 @@
       "archiveExactReleaseCommitAsserted": false
     }
   ],
-  "sourceArchiveInventorySha256": "dfca6f19709b2b30c483d583e03a200841d09997b0cc93d2c893d410fb79e144",
-  "sourceRepositorySupplementSha256": "934317e2e8f87eab5c3a2fda82c586eed1ad0223f4afa09d3908a552fefaf11c",
+  "sourceArchiveInventorySha256": "5a284d3963beb728a98338b4372a42f7ec615c0e47dd957af0cf73b21858a644",
+  "sourceRepositorySupplementSha256": "5cb8e15c45fb084fbb721a701b831fa63a638188f44d1b25731be01e89526707",
   "archiveAbsenceCount": 38
 }

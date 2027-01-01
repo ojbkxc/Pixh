@@ -26,6 +26,8 @@ from sign_verified_candidate import digest, read_small
 from signing_handoff import canonical, owned_directory
 from verify_detached_signature import _public_key
 
+from release_mode import version_for_intent, workflow_for_intent, NEW_INTENT, installer_name
+
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 POSITIVE = re.compile(r"[1-9][0-9]*\Z")
@@ -51,6 +53,9 @@ def require(ok, reason):
 
 def scope(env):
     no_identity_env()
+    intent=env.get("PIXH_SIGNING_INTENT")
+    version_for_intent(intent)
+    workflow,path=workflow_for_intent(intent)
     require(not any(key.upper() in ("PIXH_PUBLISH_AGE_IDENTITY","PIXH_ACTIONS_READ_TOKEN",
                                     "GH_TOKEN","GITHUB_TOKEN") for key in env),
             "signer setup must not receive credentials")
@@ -61,12 +66,13 @@ def scope(env):
             and env.get("GITHUB_REPOSITORY_ID") == str(REPOSITORY_ID)
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main"
-            and env.get("GITHUB_WORKFLOW") == "Pixh release candidate verification"
-            and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main"
+            and env.get("GITHUB_WORKFLOW") == workflow
+            and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/"+path+"@refs/heads/main"
+            and (intent != NEW_INTENT or (env.get("GITHUB_WORKFLOW_SHA") == env.get("PIXH_EXPECTED_SOURCE")
+                 and env.get("GITHUB_RUN_ATTEMPT") == "1"))
             and env.get("GITHUB_JOB") == "sign"
             and env.get("PIXH_SIGNING_READY") == "true"
             and env.get("PIXH_SIGN_AFTER_ENCRYPTION") == "true"
-            and env.get("PIXH_SIGNING_INTENT") == "encrypt-replacement-v1.0.1"
             and env.get("GITHUB_SHA") == env.get("PIXH_EXPECTED_SOURCE")
             and SHA40.fullmatch(env.get("PIXH_EXPECTED_SOURCE",""))
             and SHA40.fullmatch(env.get("PIXH_EXPECTED_TREE",""))
@@ -163,6 +169,7 @@ def incoming(env):
                 and envelope.get("recipientSha256")==env["PIXH_CI_RECIPIENT_SHA256"]
                 and envelope.get("ageSha256")==values[4]
                 and envelope.get("ciphertext")==cipher.name
+                and envelope.get("asset")==installer_name(version_for_intent(env["PIXH_SIGNING_INTENT"]),target)
                 and digest(cipher,130*1024*1024)==
                     (envelope.get("ciphertextBytes"),envelope.get("ciphertextSha256")),
                 "incoming ciphertext mismatch")
@@ -172,6 +179,7 @@ def incoming(env):
 
 def final_encrypt(env):
     expected=scope(env)
+    version=version_for_intent(env["PIXH_SIGNING_INTENT"])
     temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
     tools=temp/"pixh-signing-tools"
     intake=temp/"pixh-ciphertext-intake"
@@ -180,7 +188,7 @@ def final_encrypt(env):
     final_dir.mkdir(mode=0o700)
     trusted=strict_json(read_small(intake/"trusted"/"handoff-digests.json",256*1024))
     manifest=temp/"signed-set.json"
-    cipher=final_dir/"pixh-v1.0.1-signed.age"
+    cipher=final_dir/f"pixh-v{version}-signed.age"
     envelope=encrypt_signed_set(root=signed,trusted_digests=trusted,
         expected_source=expected["sourceCommit"],signer_sha256=TAURI_EXE,
         public_key=tools/"updater-public.key",key_fingerprint=env["PIXH_UPDATER_KEY_FINGERPRINT"],
@@ -188,7 +196,7 @@ def final_encrypt(env):
         owner_recipient=read_small(tools/"publish-recipient",8192).decode("ascii").rstrip("\n"),
         owner_recipient_sha256=env["PIXH_PUBLISH_RECIPIENT_SHA256"],
         intake_recipient_sha256=env["PIXH_CI_RECIPIENT_SHA256"],
-        ciphertext=cipher,signed_manifest=manifest,age=tools/"age",age_sha256=PIN["linux-x64"][4])
+        ciphertext=cipher,signed_manifest=manifest,age=tools/"age",age_sha256=PIN["linux-x64"][4], version=version)
     inspect_ciphertext(tools/"age-inspect",PIN["linux-x64"][5],cipher)
     require(all(envelope.get(k)==v for k,v in expected.items())
             and envelope.get("publicationAuthorized") is False
@@ -201,17 +209,19 @@ def final_encrypt(env):
 
 def record_artifact(env):
     expected=scope(env)
+    version=version_for_intent(env["PIXH_SIGNING_INTENT"])
     temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
     raw=read_small(temp/"pixh-publishing-envelope.json",8192)
     envelope=strict_json(raw)
-    cipher=temp/"pixh-publishing-ciphertext"/"pixh-v1.0.1-signed.age"
+    cipher=temp/"pixh-publishing-ciphertext"/f"pixh-v{version}-signed.age"
     require(raw==canonical(envelope) and all(envelope.get(k)==v for k,v in expected.items())
             and envelope.get("phase")=="signed-set"
+            and envelope.get("ciphertext")==cipher.name
             and envelope.get("recipientSha256")==env["PIXH_PUBLISH_RECIPIENT_SHA256"]
             and envelope.get("publicationAuthorized") is False
             and digest(cipher,514*1024*1024)==(envelope.get("ciphertextBytes"),envelope.get("ciphertextSha256")),
             "signed ciphertext changed after upload")
-    name=f"pixh-signed-encrypted-v1.0.1-{expected['runId']}-{expected['runAttempt']}"
+    name=f"pixh-signed-encrypted-v{version}-{expected['runId']}-{expected['runAttempt']}"
     identifier=env.get("PIXH_ARTIFACT_ID","")
     sha=env.get("PIXH_ARTIFACT_DIGEST","").removeprefix("sha256:")
     require(POSITIVE.fullmatch(identifier) and len(identifier)<=19

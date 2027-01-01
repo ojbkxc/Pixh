@@ -1,0 +1,638 @@
+name: Pixh protected new release
+
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: 'Explicit new release only; no replacement of an existing tag'
+        required: true
+        default: publish-new-v1.0.2
+        type: choice
+        options:
+          - publish-new-v1.0.2
+      source_commit:
+        description: 'Independently reviewed exact main commit SHA'
+        required: true
+        type: string
+      handoff_source_tree:
+        description: 'Independently reviewed exact main source tree SHA'
+        required: true
+        type: string
+      tag:
+        description: 'New unique version only'
+        required: true
+        type: choice
+        options:
+          - v1.0.2
+        default: v1.0.2
+      targets:
+        description: 'All four native targets; no partial publication'
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+      handoff_recipient_sha256:
+        description: 'Approved signing-custody PQ public recipient fingerprint'
+        required: true
+        type: string
+      publish_recipient_sha256:
+        description: 'Approved distinct publisher PQ public recipient fingerprint'
+        required: true
+        type: string
+      updater_key_fingerprint:
+        description: 'Approved Pixh detached-signature public key fingerprint'
+        required: true
+        type: string
+      sign_after_encryption:
+        description: 'Explicitly request protected signing approval'
+        required: true
+        type: boolean
+        default: false
+      prepare_publication:
+        description: 'Explicitly request independent protected publisher verification'
+        required: true
+        type: boolean
+        default: false
+      execute_publication:
+        description: 'Explicitly request final protected approval to create new v1.0.2 only'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pixh-release-v1.0.2
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify absent new release and exact source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      tree: ${{ steps.meta.outputs.tree }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+      intent: ${{ steps.guard.outputs.intent }}
+    steps:
+      - name: Evaluate owner-only new-release trigger and exact intent
+        id: guard
+        shell: bash
+        env:
+          RELEASE_INTENT: ${{ inputs.intent }}
+          EXPECTED_COMMIT: ${{ inputs.source_commit }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET_SELECTION: ${{ inputs.targets }}
+          HANDOFF_TREE: ${{ inputs.handoff_source_tree }}
+          HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+          PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+          UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+          HANDOFF_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          SIGNING_READY: ${{ vars.PIXH_SIGNING_READY }}
+          SIGN_AFTER: ${{ inputs.sign_after_encryption }}
+          PREPARE_PUBLICATION: ${{ inputs.prepare_publication }}
+          EXECUTE_PUBLICATION: ${{ inputs.execute_publication }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$CI" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$RELEASE_INTENT" = publish-new-v1.0.2
+          test "$RELEASE_TAG" = v1.0.2
+          test "$TARGET_SELECTION" = all
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_COMMIT" = "$GITHUB_SHA"
+          [[ "$HANDOFF_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$HANDOFF_RECIPIENT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PUBLISH_RECIPIENT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$UPDATER_KEY_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
+          test "$HANDOFF_RECIPIENT_SHA256" != "$PUBLISH_RECIPIENT_SHA256"
+          test "$HANDOFF_READY" = true
+          test "$SIGNING_READY" = true
+          test "$SIGN_AFTER" = true
+          test "$PREPARE_PUBLICATION" = true
+          case "$EXECUTE_PUBLICATION" in true|false) ;; *) exit 1 ;; esac
+          printf 'intent=%s\n' "$RELEASE_INTENT" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$EXPECTED_COMMIT" >> "$GITHUB_OUTPUT"
+      - name: Checkout exact reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ steps.guard.outputs.commit }}
+      - name: Verify exact new tag and release absence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ steps.guard.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ inputs.handoff_source_tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Validate identity, exact source tree, and four-platform build matrix
+        id: meta
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ steps.guard.outputs.commit }}
+          HANDOFF_TREE: ${{ inputs.handoff_source_tree }}
+          HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+          HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          SOURCE_TREE="$(git rev-parse HEAD^{tree})"
+          test "$EXPECTED_COMMIT" = "$HEAD_COMMIT"
+          test "$GITHUB_SHA" = "$HEAD_COMMIT"
+          test "$SOURCE_TREE" = "$HANDOFF_TREE"
+          test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$HEAD_COMMIT")"
+          python3 -c 'import hashlib,os,re; r=os.environ["HANDOFF_RECIPIENT"]; assert re.fullmatch(r"age1pq1[023456789acdefghjklmnpqrstuvwxyz]{100,4096}",r) and hashlib.sha256(r.encode("ascii")).hexdigest()==os.environ["HANDOFF_RECIPIENT_SHA256"]'
+          INFO_JSON="$(python3 release/export_unsigned_release.py check-tag --tag v1.0.2)"
+          VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["version"])' "$INFO_JSON")"
+          test "$VERSION" = 1.0.2
+          MATRIX_JSON="$(python3 release/export_unsigned_release.py matrix --selection all)"
+          python3 -c 'import json,sys; m=json.loads(sys.argv[1]); assert len(m)==4 and {x["platform"] for x in m}=={"windows-x64","linux-x64","macos-x64","macos-arm64"}' "$MATRIX_JSON"
+          printf 'tag=v1.0.2\n' >> "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'commit=%s\n' "$HEAD_COMMIT" >> "$GITHUB_OUTPUT"
+          printf 'tree=%s\n' "$SOURCE_TREE" >> "$GITHUB_OUTPUT"
+          printf 'matrix=%s\n' "$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+      - name: Run release, frontend, and workspace verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          node release/validate.mjs
+          node --test apps/desktop/*.test.mjs release/*.test.mjs
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_*.py'
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s release -p 'test_*.py'
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --exclude pixh-desktop --all-features --all-targets -- -D warnings
+          cargo test --locked --workspace --exclude pixh-desktop --all-features --all-targets
+          cargo build --locked --workspace --exclude pixh-desktop
+
+  build:
+    name: Verify unsigned installer (${{ matrix.platform }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.verify.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact reviewed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify exact new release absence before native work
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Verify native host architecture and source
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - run: cargo clippy --locked -p pixh-desktop --all-targets -- -D warnings
+      - run: cargo test --locked -p pixh-desktop --all-targets
+      - run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile private native smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-smoke,tauri/custom-protocol
+      - name: Verify actual embedded WebView and durable catalog
+        run: python release/native_smoke_ci.py catalog
+      - name: Compile private native transcript smoke executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.transcript-smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-transcript-smoke,tauri/custom-protocol
+      - name: Verify actual embedded transcript and durable scoped readback
+        run: python release/native_smoke_ci.py transcript
+      - name: Compile and test exact native model product
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+        run: python release/private_product_build.py --platform "$PIXH_TARGET_PLATFORM"
+      - name: Build and verify unsigned installer
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+        run: |
+          set -euo pipefail
+          RECEIPT_FILE="$RUNNER_TEMP/candidate-receipt.json"
+          export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --model-runtime-product --system-install | tee "$RECEIPT_FILE"
+          else
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --model-runtime-product --system-install | tee "$RECEIPT_FILE"
+          fi
+          # Stage only in this disposable runner. No downloadable Actions
+          # artifact and no publication credential or release creation.
+          python release/export_unsigned_release.py stage-asset \
+            --platform "$PIXH_TARGET_PLATFORM" \
+            --receipt "$RECEIPT_FILE" --require-product-installed \
+            --out-dir "$RUNNER_TEMP/staged-assets" \
+            --receipt-out "$RUNNER_TEMP/staged-receipts"
+      - name: Recheck exact release reservation after native work
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Encrypt verified installer handoff
+        if: needs.verify.outputs.intent == 'publish-new-v1.0.2'
+        id: encrypt
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_HANDOFF_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          PIXH_HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
+          PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+        run: python release/hosted_encrypted_target.py encrypt
+      - name: Upload encrypted target only
+        if: needs.verify.outputs.intent == 'publish-new-v1.0.2'
+        id: encrypted_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-encrypted-v1.0.2-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/pixh-encrypted-output/${{ matrix.platform }}.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: false
+          include-hidden-files: false
+      - name: Record ciphertext artifact identity
+        if: needs.verify.outputs.intent == 'publish-new-v1.0.2'
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_HANDOFF_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+          PIXH_ENVELOPE_SHA256: ${{ steps.encrypt.outputs.envelope_sha256 }}
+          PIXH_ARTIFACT_ID: ${{ steps.encrypted_upload.outputs.artifact-id }}
+          PIXH_ARTIFACT_DIGEST: ${{ steps.encrypted_upload.outputs.artifact-digest }}
+          PIXH_ARTIFACT_NAME: pixh-encrypted-v1.0.2-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+        run: python release/hosted_encrypted_target.py record
+
+  sign:
+    name: Verify and sign encrypted new release candidate
+    needs: [verify, build]
+    if: needs.verify.outputs.intent == 'publish-new-v1.0.2' && inputs.sign_after_encryption == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: pixh-production-signing
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+      PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+      PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
+      PIXH_SIGNING_READY: ${{ vars.PIXH_SIGNING_READY }}
+      PIXH_SIGN_AFTER_ENCRYPTION: ${{ inputs.sign_after_encryption }}
+      PIXH_CI_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+      PIXH_PUBLISH_RECIPIENT: ${{ vars.PIXH_PUBLISH_AGE_RECIPIENT }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_PUBLIC_KEY: ${{ vars.PIXH_TAURI_UPDATER_PUBLIC_KEY }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+    steps:
+      - name: Checkout exact reviewed main for signer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify exact main and absent new release reservation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Prepare independently pinned Linux signer tools and public policy
+        run: python release/hosted_protected_signer.py setup
+      - name: Collect exact authenticated ciphertext artifacts
+        shell: bash
+        env:
+          PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python release/actions_ciphertext_intake.py --intent publish-new-v1.0.2 --version 1.0.2 --expected-source "$PIXH_EXPECTED_SOURCE" \
+            --expected-tree "$PIXH_EXPECTED_TREE" --recipient-sha256 "$PIXH_CI_RECIPIENT_SHA256" \
+            --age-digests-json "$RUNNER_TEMP/pixh-signing-tools/age-digests.json" \
+            --output "$RUNNER_TEMP/pixh-ciphertext-intake"
+      - name: Verify all incoming native PQ ciphertexts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python release/hosted_protected_signer.py incoming
+          mkdir -m 700 "$RUNNER_TEMP/pixh-decrypted-intake"
+      - name: Decrypt only trusted ciphertext in protected custody
+        shell: bash
+        env:
+          PIXH_HANDOFF_AGE_IDENTITY: ${{ secrets.PIXH_HANDOFF_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for target in windows-x64 linux-x64 macos-x64 macos-arm64; do
+            case "$target" in
+              windows-x64) encrypt_age_sha=9524968f96e3295ff5366c722aa60270e6833f3e4f6886660558fba34fc377a7 ;;
+              linux-x64) encrypt_age_sha=6626cb0c408c915ed7a0142e07a372407b7026acc851ae9850bdfed17f5707af ;;
+              macos-x64) encrypt_age_sha=25b244c6fca260dd487b6374b735cee50846462a2c8a9c15c476decd275bfca4 ;;
+              macos-arm64) encrypt_age_sha=07af3c9eb6db71ff3a59ab89a08fa7af08bd80bbf4d8295b1c5fe0a61de2dc81 ;;
+              *) exit 1 ;;
+            esac
+            python release/encrypted_handoff.py decrypt-target --version 1.0.2 \
+              --trusted-envelope-file "$RUNNER_TEMP/pixh-ciphertext-intake/trusted/$target.envelope.json" \
+              --ciphertext "$RUNNER_TEMP/pixh-ciphertext-intake/ciphertext/$target.age" \
+              --destination "$RUNNER_TEMP/pixh-decrypted-intake/$target" \
+              --expected-source "$PIXH_EXPECTED_SOURCE" \
+              --trusted-recipient-sha256 "$PIXH_CI_RECIPIENT_SHA256" \
+              --trusted-encrypt-age-sha256 "$encrypt_age_sha" \
+              --age "$RUNNER_TEMP/pixh-signing-tools/age" \
+              --age-sha256 6626cb0c408c915ed7a0142e07a372407b7026acc851ae9850bdfed17f5707af
+          done
+      - name: Verify all four decrypted product candidates before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python release/signing_handoff.py verify-intake --version 1.0.2 \
+            --root "$RUNNER_TEMP/pixh-decrypted-intake" \
+            --trusted-digests-json "$RUNNER_TEMP/pixh-ciphertext-intake/trusted/handoff-digests.json" \
+            --expected-source "$PIXH_EXPECTED_SOURCE"
+      - name: Sign exact installers with independent Pixh updater key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set -C
+          umask 077
+          for target in windows-x64 linux-x64 macos-x64 macos-arm64; do
+            case "$target" in
+              windows-x64) ext=exe ;;
+              linux-x64) ext=deb ;;
+              macos-x64|macos-arm64) ext=dmg ;;
+              *) exit 1 ;;
+            esac
+            d="$RUNNER_TEMP/pixh-decrypted-intake/$target"
+            python release/sign_verified_candidate.py --version 1.0.2 --platform "$target" \
+              --expected-source "$PIXH_EXPECTED_SOURCE" \
+              --asset "$d/Pixh-1.0.2-$target.$ext" --receipt-path "$d/$target.receipt.json" \
+              --signer "$RUNNER_TEMP/pixh-signing-tools/cargo-tauri" \
+              --signer-sha256 936be007aec41d768b98e86b2fabff1388cf1720f43053294a1d4966be735563 \
+              --public-key "$RUNNER_TEMP/pixh-signing-tools/updater-public.key" \
+              --key-fingerprint "$PIXH_UPDATER_KEY_FINGERPRINT" \
+              --verifier "$RUNNER_TEMP/pixh-signing-tools/minisign" \
+              --verifier-sha256 2c74dffcc1c9a5ee55957c60971998ace2b89f22585631594ec2152c588af8db \
+              > "$d/$target.signed.json"
+          done
+      - name: Verify complete signed set without private keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          umask 077
+          python release/signing_handoff.py verify-signed --version 1.0.2 \
+            --root "$RUNNER_TEMP/pixh-decrypted-intake" \
+            --trusted-digests-json "$RUNNER_TEMP/pixh-ciphertext-intake/trusted/handoff-digests.json" \
+            --expected-source "$PIXH_EXPECTED_SOURCE" \
+            --signer-sha256 936be007aec41d768b98e86b2fabff1388cf1720f43053294a1d4966be735563 \
+            --public-key "$RUNNER_TEMP/pixh-signing-tools/updater-public.key" \
+            --key-fingerprint "$PIXH_UPDATER_KEY_FINGERPRINT" \
+            --verifier "$RUNNER_TEMP/pixh-signing-tools/minisign" \
+            --verifier-sha256 2c74dffcc1c9a5ee55957c60971998ace2b89f22585631594ec2152c588af8db \
+            > "$RUNNER_TEMP/signed-set.json"
+      - name: Encrypt complete signed set to distinct publishing recipient only
+        run: python release/hosted_protected_signer.py encrypt-final
+      - name: Recheck exact new reservation before ciphertext transfer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Upload signed ciphertext only
+        id: signed_ciphertext
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-signed-encrypted-v1.0.2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pixh-publishing-ciphertext/pixh-v1.0.2-signed.age
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+          compression-level: 0
+      - name: Record signed ciphertext artifact identity
+        env:
+          PIXH_ARTIFACT_NAME: pixh-signed-encrypted-v1.0.2-${{ github.run_id }}-${{ github.run_attempt }}
+          PIXH_ARTIFACT_ID: ${{ steps.signed_ciphertext.outputs.artifact-id }}
+          PIXH_ARTIFACT_DIGEST: ${{ steps.signed_ciphertext.outputs.artifact-digest }}
+        run: python release/hosted_protected_signer.py record
+
+  publish:
+    name: Prepare verified new release in protected publishing environment
+    needs: [verify, build, sign]
+    if: needs.verify.outputs.intent == 'publish-new-v1.0.2' && inputs.sign_after_encryption == true && inputs.prepare_publication == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: pixh-production-publishing
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      signed_set_sha256: ${{ steps.publisher_plan.outputs.signed_set_sha256 }}
+    env:
+      PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+      PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+      PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
+      PIXH_SIGN_AFTER_ENCRYPTION: ${{ inputs.sign_after_encryption }}
+      PIXH_PREPARE_PUBLICATION: ${{ inputs.prepare_publication }}
+      PIXH_CI_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+      PIXH_PUBLISH_RECIPIENT: ${{ vars.PIXH_PUBLISH_AGE_RECIPIENT }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_PUBLIC_KEY: ${{ vars.PIXH_TAURI_UPDATER_PUBLIC_KEY }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+    steps:
+      - name: Checkout exact reviewed main for publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify exact main and absent new release reservation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Prepare independently pinned publisher tools and public policy
+        run: python release/hosted_protected_publisher.py setup
+      - name: Collect only exact authenticated signed ciphertext and original handoff digests
+        env:
+          PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: python release/hosted_protected_publisher.py collect
+      - name: Verify incoming signed native PQ ciphertext
+        run: python release/hosted_protected_publisher.py inspect
+      - name: Decrypt and independently verify signed set in protected publisher custody
+        env:
+          PIXH_PUBLISH_AGE_IDENTITY: ${{ secrets.PIXH_PUBLISH_AGE_IDENTITY }}
+        run: python release/hosted_protected_publisher.py decrypt
+      - name: Recheck exact new release absence before independent proof
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Independently verify complete new signed set
+        id: publisher_plan
+        run: python release/hosted_protected_publisher.py verify-new
+
+  execute_publication:
+    name: Execute separately approved verified v1.0.2 new release
+    needs: [verify, build, sign, publish]
+    if: needs.verify.outputs.intent == 'publish-new-v1.0.2' && inputs.sign_after_encryption == true && inputs.prepare_publication == true && inputs.execute_publication == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: pixh-production-publishing
+    permissions:
+      contents: write
+      actions: read
+    env:
+      PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+      PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+      PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
+      PIXH_SIGN_AFTER_ENCRYPTION: ${{ inputs.sign_after_encryption }}
+      PIXH_PREPARE_PUBLICATION: ${{ inputs.prepare_publication }}
+      PIXH_EXECUTE_PUBLICATION: ${{ inputs.execute_publication }}
+      PIXH_PUBLISH_READY: ${{ vars.PIXH_PUBLISH_READY }}
+      PIXH_CI_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+      PIXH_PUBLISH_RECIPIENT: ${{ vars.PIXH_PUBLISH_AGE_RECIPIENT }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_PUBLIC_KEY: ${{ vars.PIXH_TAURI_UPDATER_PUBLIC_KEY }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+    steps:
+      - name: Require separately approved owner and verified proof digest
+        shell: bash
+        env:
+          PROOF_SIGNED_SET_SHA256: ${{ needs.publish.outputs.signed_set_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$PIXH_PUBLISH_READY" = true
+          test "$PIXH_EXECUTE_PUBLICATION" = true
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$PROOF_SIGNED_SET_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      - name: Checkout exact reviewed main for publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify exact main and absent new release reservation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Prepare independently pinned publisher tools and public policy
+        run: python release/hosted_protected_publisher.py setup
+      - name: Collect only exact authenticated signed ciphertext and original handoff digests
+        env:
+          PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: python release/hosted_protected_publisher.py collect
+      - name: Verify incoming signed native PQ ciphertext
+        run: python release/hosted_protected_publisher.py inspect
+      - name: Decrypt and independently verify signed set in protected publisher custody
+        env:
+          PIXH_PUBLISH_AGE_IDENTITY: ${{ secrets.PIXH_PUBLISH_AGE_IDENTITY }}
+        run: python release/hosted_protected_publisher.py decrypt
+      - name: Recheck exact new release absence before final verification
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_SIGNING_INTENT: ${{ inputs.intent }}
+        run: python release/publish_v102.py --preflight
+      - name: Independently verify complete new signed set
+        id: publisher_plan
+        run: python release/hosted_protected_publisher.py verify-new
+      - name: Require independently reconstructed signed set equal to prior protected proof
+        shell: bash
+        env:
+          PROOF_SIGNED_SET_SHA256: ${{ needs.publish.outputs.signed_set_sha256 }}
+          CURRENT_SIGNED_SET_SHA256: ${{ steps.publisher_plan.outputs.signed_set_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$PROOF_SIGNED_SET_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$CURRENT_SIGNED_SET_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$PROOF_SIGNED_SET_SHA256" = "$CURRENT_SIGNED_SET_SHA256"
+      - name: Execute explicitly authorized creation of unique verified v1.0.2 release
+        shell: bash
+        env:
+          PIXH_PUBLICATION_ENVIRONMENT: pixh-production-publishing
+          PIXH_PUBLICATION_WRITE_TOKEN: ${{ github.token }}
+          PROOF_SIGNED_SET_SHA256: ${{ needs.publish.outputs.signed_set_sha256 }}
+        run: |
+          set -euo pipefail
+          python release/publish_v102.py --execute-publication \
+            --signed-set-sha256 "$PROOF_SIGNED_SET_SHA256"

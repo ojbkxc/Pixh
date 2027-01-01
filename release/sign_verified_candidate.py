@@ -22,6 +22,8 @@ import tempfile
 
 from verify_detached_signature import verify_detached_signature
 
+from release_mode import require_version, installer_name, VERSIONS
+
 VERSION = "1.0.1"
 SIGNER_VERSION = "2.12.1"
 KEY = "TAURI_SIGNING_PRIVATE_KEY"
@@ -111,7 +113,7 @@ def read_small(path, limit):
     return raw
 
 
-def validate_stage(receipt_path, platform, expected_source):
+def validate_stage(receipt_path, platform, expected_source, version=VERSION):
     # Lazy import after signing variables have been removed, including before
     # trusted_product_context invokes git. Exact same strict product validator.
     from export_unsigned_release import (PRODUCT_RECEIPT_SCOPE, load_identity,
@@ -119,14 +121,16 @@ def validate_stage(receipt_path, platform, expected_source):
     require(COMMIT.fullmatch(expected_source), "invalid reviewed source")
     context = trusted_product_context()
     require(context["sourceCommit"] == expected_source, "reviewed source mismatch")
+    require_version(version)
     identity = load_identity()
-    require(identity["version"] == VERSION, "version mismatch")
+    require(identity["version"] == version, "version mismatch")
     raw = read_small(receipt_path, MAX_RECEIPT)
     obj = json.loads(raw)
     require(type(obj) is dict and set(obj) == {"scope", "candidateReceipt", "systemReceipt"}
             and obj["scope"] == PRODUCT_RECEIPT_SCOPE, "strict product/system receipt required")
     name, size, sha = validate_product_installed(
         identity, obj["candidateReceipt"], obj["systemReceipt"], platform, context)
+    require(name == installer_name(version, platform), "canonical versioned installer name")
     require(type(size) is int and 0 < size <= MAX_ASSET and SHA.fullmatch(sha),
             "invalid exact stage digest")
     return context, name, (size, sha), hashlib.sha256(raw).hexdigest()
@@ -139,14 +143,15 @@ def require_not_exists(path):
 
 def sign_verified_candidate(*, asset, receipt_path, platform, expected_source,
                             signer, signer_sha256, public_key, key_fingerprint,
-                            verifier, verifier_sha256):
+                            verifier, verifier_sha256, version=VERSION):
+    require_version(version)
     secrets = take_signer_secrets()
     try:
         require(all(isinstance(x, str) and SHA.fullmatch(x)
                     for x in (signer_sha256, key_fingerprint, verifier_sha256)),
                 "approved tool and key fingerprints required")
         context, name, expected, receipt_hash = validate_stage(
-            receipt_path, platform, expected_source)
+            receipt_path, platform, expected_source, version)
         require(asset.name == name and digest(asset, MAX_ASSET) == expected,
                 "canonical asset digest mismatch")
         signer_before = digest(signer, MAX_ASSET)
@@ -172,19 +177,19 @@ def sign_verified_candidate(*, asset, receipt_path, platform, expected_source,
             require_not_exists(copy_sig)
             # Standalone cargo-tauri invocation is documented as
             # cargo-tauri tauri --version (not an npm/cargo wrapper).
-            version = subprocess.run(
+            version_result = subprocess.run(
                 [str(signer), "tauri", "--version"], cwd=work,
                 env=minimal_env(), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
-            require(version.returncode == 0 and version.stderr == b"" and
-                    version.stdout in (b"tauri-cli 2.12.1\n", b"tauri-cli 2.12.1\r\n"),
+            require(version_result.returncode == 0 and version_result.stderr == b"" and
+                    version_result.stdout in (b"tauri-cli 2.12.1\n", b"tauri-cli 2.12.1\r\n"),
                     "unexpected Tauri CLI version")
             require(digest(signer, MAX_ASSET) == signer_before, "signer changed")
             child_env = minimal_env()
             child_env.update(secrets)
             try:
                 result = subprocess.run(
-                    [str(signer), "tauri", "signer", "sign", "--app-version", VERSION, str(copy)],
+                    [str(signer), "tauri", "signer", "sign", "--app-version", version, str(copy)],
                     cwd=work, env=child_env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     check=False, timeout=120)
@@ -205,16 +210,16 @@ def sign_verified_candidate(*, asset, receipt_path, platform, expected_source,
                     verifier=verifier, expected_basename=name,
                     expected_asset_sha256=expected[1],
                     expected_key_fingerprint=key_fingerprint,
-                    expected_verifier_sha256=verifier_sha256)
+                    expected_verifier_sha256=verifier_sha256, version=version)
             require(type(proof) is dict and proof.get("schema") == "pixh-tauri-detached-signature-v1" and
-                    proof.get("asset") == name and proof.get("version") == VERSION and
+                    proof.get("asset") == name and proof.get("version") == version and
                     proof.get("assetSha256") == expected[1] and
                     proof.get("signatureSha256") == sig_sha and
                     proof.get("publicKeyFingerprint") == key_fingerprint and
                     proof.get("verifierSha256") == verifier_sha256 and
                     proof.get("verifierVersion") == "0.12" and
                     isinstance(proof.get("trustedComment"), str) and
-                    proof["trustedComment"].endswith("\tfile:" + name + "\tversion:" + VERSION) and
+                    proof["trustedComment"].endswith("\tfile:" + name + "\tversion:" + version) and
                     proof.get("detachedSignatureVerified") is True and
                     proof.get("osCodeSigningVerified") is False and
                     proof.get("automaticUpdaterVerified") is False and
@@ -240,7 +245,7 @@ def sign_verified_candidate(*, asset, receipt_path, platform, expected_source,
                     digest(asset, MAX_ASSET) == expected,
                     "final signature or asset readback mismatch")
         return {"schema": "pixh-private-detached-signing-v1",
-                **context, "target": platform, "version": VERSION,
+                **context, "target": platform, "version": version,
                 "stageReceiptSha256": receipt_hash, "asset": name,
                 "assetBytes": expected[0], "assetSha256": expected[1],
                 "signature": dest.name, "signatureBytes": len(sig_bytes),
@@ -258,6 +263,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("platform", "expected-source", "signer-sha256", "key-fingerprint", "verifier-sha256"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--version", choices=VERSIONS, default=VERSION)
     args = parser.parse_args()
     try:
         print(json.dumps(sign_verified_candidate(**vars(args)), sort_keys=True))

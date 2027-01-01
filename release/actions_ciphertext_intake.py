@@ -22,6 +22,7 @@ import zipfile
 
 from repo_identity import REPOSITORY_ID, same_repository
 from target_policy import RUNNERS, ARTIFACT_EXTENSIONS
+from release_mode import version_for_intent, workflow_for_intent, NEW_INTENT, installer_name
 
 REPO = "ojbkxc/Pixh"
 API = "https://api.github.com/repos/" + REPO
@@ -91,7 +92,9 @@ def no_keys(env):
     require(not any(k in env for k in FORBIDDEN), "keys-in-intake-context")
 
 
-def hosted_context(env, expected_source, expected_tree, workspace, event, git):
+def hosted_context(env, expected_source, expected_tree, workspace, event, git, intent=INTENT):
+    version=version_for_intent(intent)
+    workflow,path=workflow_for_intent(intent)
     no_keys(env)
     require(OID.fullmatch(expected_source) and OID.fullmatch(expected_tree),
             "source-shape")
@@ -103,17 +106,17 @@ def hosted_context(env, expected_source, expected_tree, workspace, event, git):
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_JOB") == "sign"
-            and env.get("GITHUB_WORKFLOW") == WORKFLOW
-            and env.get("GITHUB_WORKFLOW_REF") == REPO + "/" + WORKFLOW_PATH + "@refs/heads/main"
+            and env.get("GITHUB_WORKFLOW") == workflow
+            and env.get("GITHUB_WORKFLOW_REF") == REPO + "/" + path + "@refs/heads/main"
             and env.get("GITHUB_SHA") == expected_source
             and env.get("GITHUB_WORKFLOW_SHA") == expected_source,
             "hosted-intake-scope")
     rid, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
-    require(ID.fullmatch(rid) and ID.fullmatch(attempt), "run-attempt-shape")
+    require(ID.fullmatch(rid) and ID.fullmatch(attempt) and (intent != NEW_INTENT or attempt=="1"), "run-attempt-shape")
     inputs = event.get("inputs", {}) if type(event) is dict else {}
-    require(type(inputs) is dict and inputs.get("intent") == INTENT
+    require(type(inputs) is dict and inputs.get("intent") == intent
             and inputs.get("source_commit") == expected_source
-            and inputs.get("tag") == "v1.0.1" and inputs.get("targets") == "all",
+            and inputs.get("tag") == "v"+version and inputs.get("targets") == "all",
             "dispatch-intent")
     require(git("rev-parse", "HEAD", "HEAD^{tree}").split() ==
             [expected_source, expected_tree]
@@ -204,13 +207,14 @@ class ActionsRead:
         require((total, h.hexdigest()) == (size, digest), "archive-digest")
 
 
-def verify_run(run, ctx):
+def verify_run(run, ctx, intent=INTENT):
+    workflow,path=workflow_for_intent(intent)
     require(type(run) is dict and run.get("id") == int(ctx["runId"])
             and run.get("run_attempt") == int(ctx["runAttempt"])
             and run.get("event") == "workflow_dispatch" and run.get("head_branch") == "main"
             and run.get("head_sha") == ctx["sourceCommit"]
-            and run.get("path") == WORKFLOW_PATH
-            and run.get("name") == WORKFLOW
+            and run.get("path") == path
+            and run.get("name") == workflow
             and run.get("status") in ("queued", "in_progress") and run.get("conclusion") is None,
             "run-scope")
     for key in ("repository", "head_repository"):
@@ -228,7 +232,8 @@ def exact_list(obj, key):
     return rows
 
 
-def build_jobs(obj, ctx):
+def build_jobs(obj, ctx, intent=INTENT):
+    workflow,_=workflow_for_intent(intent)
     jobs = exact_list(obj, "jobs")
     expected = {f"Verify unsigned installer ({t})": t for t in TARGETS}
     result = {}
@@ -240,7 +245,7 @@ def build_jobs(obj, ctx):
         t = expected[name]
         require(t not in result and j.get("run_id") == int(ctx["runId"])
                 and j.get("head_sha") == ctx["sourceCommit"] and j.get("head_branch") == "main"
-                and j.get("workflow_name") == WORKFLOW
+                and j.get("workflow_name") == workflow
                 and j.get("status") == "completed" and j.get("conclusion") == "success",
                 "build-job-scope")
         labels = j.get("labels")
@@ -277,13 +282,14 @@ def marker(data, prefix):
     return value
 
 
-def check_envelope(rec, ctx, t, pins, recipient):
+def check_envelope(rec, ctx, t, pins, recipient, intent=INTENT):
+    version=version_for_intent(intent)
     keys = {"schema","phase","target","sourceCommit","sourceTree","runId","runAttempt",
             "overlaySha256","handoffSha256","asset","ciphertext","ciphertextBytes",
             "ciphertextSha256","recipientSha256","ageVersion","ageSha256","publicationAuthorized"}
     require(set(rec) == keys and all(rec[k] == v for k,v in ctx.items())
             and rec["schema"] == "pixh-age-custody-v1" and rec["phase"] == "unsigned-target"
-            and rec["target"] == t and rec["asset"] == f"Pixh-1.0.1-{t}.{ARTIFACT_EXTENSIONS[t]}"
+            and rec["target"] == t and rec["asset"] == installer_name(version,t)
             and rec["ciphertext"] == t+".age"
             and positive(rec["ciphertextBytes"]) and rec["ciphertextBytes"] <= MAX_CIPHER
             and sha(rec["ciphertextSha256"]) and sha(rec["handoffSha256"])
@@ -292,26 +298,29 @@ def check_envelope(rec, ctx, t, pins, recipient):
             "envelope-context")
 
 
-def expected_name(ctx, t):
-    return f"pixh-encrypted-v1.0.1-{ctx['runId']}-{ctx['runAttempt']}-{t}"
+def expected_name(ctx, t, intent=INTENT):
+    version=version_for_intent(intent)
+    return f"pixh-encrypted-v{version}-{ctx['runId']}-{ctx['runAttempt']}-{t}"
 
 
-def check_record(rec, envelope, ctx, t):
+def check_record(rec, envelope, ctx, t, intent=INTENT):
     keys = {"schema","sourceCommit","sourceTree","runId","runAttempt","target",
             "artifactName","artifactId","artifactSha256","envelopeSha256"}
     require(set(rec) == keys and rec["schema"] == "pixh-encrypted-actions-artifact-v1"
             and all(rec[k] == ctx[k] for k in ("sourceCommit","sourceTree","runId","runAttempt"))
-            and rec["target"] == t and rec["artifactName"] == expected_name(ctx,t)
+            and rec["target"] == t and rec["artifactName"] == expected_name(ctx,t,intent)
             and positive(rec["artifactId"]) and sha(rec["artifactSha256"])
             and rec["envelopeSha256"] == hashlib.sha256(canonical(envelope)).hexdigest(),
             "artifact-log-context")
 
 
-def exact_artifacts(obj, ctx, records):
+def exact_artifacts(obj, ctx, records, intent=INTENT):
+    version_for_intent(intent)
     rows = exact_list(obj, "artifacts")
     require(len(rows) == len(TARGETS), "artifact-matrix-count")
     result = {}
     for t, record in records.items():
+        require(record.get("artifactName")==expected_name(ctx,t,intent), "artifact-expected-name")
         matches = [a for a in rows if a.get("name") == record["artifactName"]]
         require(len(matches) == 1, "artifact-name-unique")
         a = matches[0]
@@ -383,24 +392,25 @@ def unpack_ciphertext(archive, dest, env):
                 "cipher-digest")
 
 
-def collect(api, ctx, pins, recipient, output):
+def collect(api, ctx, pins, recipient, output, intent=INTENT):
+    version_for_intent(intent)
     require(type(pins) is dict and set(pins) == set(TARGETS) and all(sha(x) for x in pins.values())
             and sha(recipient), "approved-encryption-policy")
     require(output.is_absolute() and not os.path.lexists(output)
             and output.parent.resolve(strict=True) == output.parent, "owned-intake-output")
     run = f"/actions/runs/{ctx['runId']}"
     attempt = run + f"/attempts/{ctx['runAttempt']}"
-    verify_run(api.json(run),ctx)
-    verify_run(api.json(attempt),ctx)
-    jobs = build_jobs(api.json(attempt+"/jobs?per_page=100"),ctx)
+    verify_run(api.json(run),ctx,intent)
+    verify_run(api.json(attempt),ctx,intent)
+    jobs = build_jobs(api.json(attempt+"/jobs?per_page=100"),ctx,intent)
     envelopes, records = {}, {}
     for t,(jid,enc_step,record_step) in jobs.items():
         e = marker(api.read(f"/actions/jobs/{jid}/steps/{enc_step}/logs",blob=True),ENVELOPE_MARKER)
-        check_envelope(e,ctx,t,pins,recipient)
+        check_envelope(e,ctx,t,pins,recipient,intent)
         a = marker(api.read(f"/actions/jobs/{jid}/steps/{record_step}/logs",blob=True),ARTIFACT_MARKER)
-        check_record(a,e,ctx,t)
+        check_record(a,e,ctx,t,intent)
         envelopes[t],records[t] = e,a
-    artifacts = exact_artifacts(api.json(run+"/artifacts?per_page=100"),ctx,records)
+    artifacts = exact_artifacts(api.json(run+"/artifacts?per_page=100"),ctx,records,intent)
     # Public ciphertext must be one unique verified archive per target. Never
     # place receipt metadata from the artifact inside the trusted directory.
     with tempfile.TemporaryDirectory(prefix=".pixh-intake-",dir=output.parent) as temp:
@@ -431,9 +441,9 @@ def collect(api, ctx, pins, recipient, output):
                          "ciphertextSha256":envelope["ciphertextSha256"]})
         # Detect run/attempt/job/artifact changes during transfer. No retries or
         # trust in mutable output from another attempt.
-        verify_run(api.json(run),ctx); verify_run(api.json(attempt),ctx)
-        require(build_jobs(api.json(attempt+"/jobs?per_page=100"),ctx) == jobs
-                and exact_artifacts(api.json(run+"/artifacts?per_page=100"),ctx,records) == artifacts,
+        verify_run(api.json(run),ctx,intent); verify_run(api.json(attempt),ctx,intent)
+        require(build_jobs(api.json(attempt+"/jobs?per_page=100"),ctx,intent) == jobs
+                and exact_artifacts(api.json(run+"/artifacts?per_page=100"),ctx,records,intent) == artifacts,
                 "control-plane-changed")
         (stage/"trusted"/"handoff-digests.json").write_bytes(canonical({t:e["handoffSha256"] for t,e in envelopes.items()}))
         receipt={"schema":"pixh-actions-intake-v1",**ctx,"targets":rows,
@@ -452,6 +462,7 @@ def main():
     p.add_argument("--recipient-sha256",required=True)
     p.add_argument("--age-digests-json",type=Path,required=True)
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--intent", choices=(INTENT,NEW_INTENT), default=INTENT)
     args=p.parse_args()
     try:
         env=dict(os.environ)
@@ -471,13 +482,13 @@ def main():
             return subprocess.run(["git","-c","core.fsmonitor=false","-C",str(workspace),*argv],
                 env=git_env,check=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                 timeout=20).stdout.decode("ascii")
-        ctx=hosted_context(env,args.expected_source,args.expected_tree,workspace,event,git)
+        ctx=hosted_context(env,args.expected_source,args.expected_tree,workspace,event,git,args.intent)
         require(args.output.parent.resolve(strict=True) == args.output.parent
                 and args.output.parent.is_relative_to(runner),"output-not-runner-temp")
         require(args.age_digests_json.is_file() and not args.age_digests_json.is_symlink()
                 and args.age_digests_json.stat().st_size<=4096,"age-policy-file")
         pins=strict_json(args.age_digests_json.read_bytes())
-        result=collect(ActionsRead(token),ctx,pins,args.recipient_sha256,args.output)
+        result=collect(ActionsRead(token),ctx,pins,args.recipient_sha256,args.output,args.intent)
         print(canonical(result).decode("ascii").strip())
         return 0
     except Exception:

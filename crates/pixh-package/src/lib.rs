@@ -480,7 +480,10 @@ mod tests {
             verify(&record, b"abc", "windows-x64", &"b".repeat(40)).unwrap_err(),
             Error::WrongRelease
         );
-        record["asset"] = json!("../Pixh-1.0.1-windows-x64.exe");
+        record["asset"] = json!(format!(
+            "../Pixh-{}-windows-x64.exe",
+            env!("CARGO_PKG_VERSION")
+        ));
         assert_eq!(
             verify(&record, b"abc", "windows-x64", &source).unwrap_err(),
             Error::InvalidPath
@@ -637,7 +640,7 @@ mod tests {
     fn exact_release_and_target() {
         let mut v = manifest(vec![file("resources/app.js")]);
         let m = check(v.clone()).unwrap();
-        assert_eq!(m.version(), "1.0.1");
+        assert_eq!(m.version(), env!("CARGO_PKG_VERSION"));
         v["target"] = json!("macos-arm64");
         assert_eq!(check(v.clone()).unwrap_err(), Error::WrongTarget);
         v["target"] = json!("windows-x64");
@@ -710,7 +713,7 @@ mod tests {
             Recovery::RestorePrevious
         );
         let newer = Installed {
-            version: "1.0.2",
+            version: "65535.65535.65535",
             ..old.clone()
         };
         assert_eq!(plan(&m, Some(&newer)), Err(Error::InvalidTransaction));

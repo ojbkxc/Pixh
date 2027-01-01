@@ -3,14 +3,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { validateIdentity, validateCandidate } from "./validate.mjs";
 const identity = JSON.parse(readFileSync(new URL("./identity.json", import.meta.url), "utf8"));
+const version = identity.version;
+const tag = "v" + version;
 const sourceCommit = "a".repeat(40);
 const candidate = {
-  schemaVersion:1,version:"1.0.1",tag:"v1.0.1",sourceCommit,target:"windows-x64",
-  asset:"Pixh-1.0.1-windows-x64.exe",bytes:1,sha256:"b".repeat(64)
+  schemaVersion:1,version,tag,sourceCommit,target:"windows-x64",
+  asset:`Pixh-${version}-windows-x64.exe`,bytes:1,sha256:"b".repeat(64)
 };
-test("canonical first release is v1.0.1 in Pixh, publication disabled", () => {
+test("canonical planned release matches identity in Pixh, publication disabled", () => {
   assert.deepEqual(validateIdentity(identity), {
-    version:"1.0.1",tag:"v1.0.1",
+    version,tag,
     targets:["windows-x64","linux-x64","macos-x64","macos-arm64"],publication:"disabled"
   });
 });
@@ -32,7 +34,7 @@ test("exact target record is only shape-checked", () => {
 test("rejects wrong source, version, tag, cross-architecture, filename traversal and claims", () => {
   for (const patch of [
     {sourceCommit:"b".repeat(40)}, {version:"1.0.0"}, {tag:"v1.0.1-windows-x64"},
-    {target:"macos-arm64"}, {asset:"../Pixh-1.0.1-windows-x64.exe"}, {asset:"PIXH-1.0.1-windows-x64.exe"},
+    {target:"macos-arm64"}, {asset:`../Pixh-${version}-windows-x64.exe`}, {asset:`PIXH-${version}-windows-x64.exe`},
     {bytes:0}, {sha256:"not-a-hash"}, {accepted:true}, {signed:true}
   ]) assert.throws(() => validateCandidate(identity,{...candidate,...patch},sourceCommit));
   assert.throws(() => validateCandidate(identity,candidate,"main"));

@@ -18,6 +18,8 @@ import stat
 import subprocess
 import tempfile
 
+from release_mode import require_version
+
 VERSION = "1.0.1"
 VERIFIER_VERSION = "0.12"
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -89,7 +91,8 @@ def _public_key(outer: bytes) -> tuple[bytes, str]:
     return lines[1], hashlib.sha256(key).hexdigest()
 
 
-def _signature(outer: bytes, basename: str) -> tuple[bytes, bytes]:
+def _signature(outer: bytes, basename: str, version=VERSION) -> tuple[bytes, bytes]:
+    require_version(version)
     raw = _b64(outer)
     lines = raw.split(b"\n")
     _require(len(lines) == 5 and not lines[-1] and
@@ -101,7 +104,7 @@ def _signature(outer: bytes, basename: str) -> tuple[bytes, bytes]:
     prefix = b"trusted comment: "
     _require(lines[2].startswith(prefix), "missing trusted comment")
     comment = lines[2][len(prefix):]
-    suffix = b"\tfile:" + basename.encode("ascii") + b"\tversion:" + VERSION.encode()
+    suffix = b"\tfile:" + basename.encode("ascii") + b"\tversion:" + version.encode()
     _require(comment.startswith(b"timestamp:") and comment.endswith(suffix),
              "unexpected trusted filename or version")
     stamp = comment[len(b"timestamp:"):-len(suffix)]
@@ -113,7 +116,7 @@ def _signature(outer: bytes, basename: str) -> tuple[bytes, bytes]:
 def verify_detached_signature(
     *, asset: Path, signature: Path, public_key: Path, verifier: Path,
     expected_basename: str, expected_asset_sha256: str,
-    expected_key_fingerprint: str, expected_verifier_sha256: str,
+    expected_key_fingerprint: str, expected_verifier_sha256: str, version=VERSION,
 ) -> dict[str, str | bool]:
     """Return a receipt only after pinned Minisign authenticates file + comment.
 
@@ -122,6 +125,7 @@ def verify_detached_signature(
     of the signer under review. Fingerprint is SHA-256 of the 42 decoded public
     key payload bytes (algorithm, key ID, Ed25519 public key).
     """
+    require_version(version)
     _require(_NAME.fullmatch(expected_basename) is not None, "invalid basename")
     _require(asset.name == expected_basename and signature.name == expected_basename + ".sig",
              "asset/signature name mismatch")
@@ -135,7 +139,7 @@ def verify_detached_signature(
     key_outer = _read_small(public_key, 8192)
     pub_payload, fingerprint = _public_key(key_outer)
     _require(fingerprint == key_hash, "public key fingerprint mismatch")
-    decoded, comment = _signature(signature_outer, expected_basename)
+    decoded, comment = _signature(signature_outer, expected_basename, version)
 
     # Only use the verified decoded envelope, never the untrusted signature
     # pathname as interpreted by an external parser. -Q prints the trusted
@@ -166,7 +170,7 @@ def verify_detached_signature(
     return {
         "schema": "pixh-tauri-detached-signature-v1",
         "asset": expected_basename,
-        "version": VERSION,
+        "version": version,
         "assetSha256": asset_hash,
         "signatureSha256": hashlib.sha256(signature_outer).hexdigest(),
         "publicKeyFingerprint": fingerprint,

@@ -11,6 +11,20 @@ import export_unsigned_release as exporter
 
 
 COMMIT = "a" * 40
+VERSION = exporter.load_identity()["version"]
+TAG = "v" + VERSION
+
+
+def hosted_product_env(source, tree, **overrides):
+    return {"CI":"true", "GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted",
+            "GITHUB_REPOSITORY":"ojbkxc/Pixh", "GITHUB_REPOSITORY_ID":"1519224815",
+            "GITHUB_EVENT_NAME":"workflow_dispatch", "GITHUB_REF":"refs/heads/main",
+            "GITHUB_JOB":"build", "GITHUB_WORKFLOW":"Pixh protected new release",
+            "GITHUB_WORKFLOW_REF":"ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main",
+            "GITHUB_WORKFLOW_SHA":source, "GITHUB_SHA":source, "GITHUB_RUN_ID":"123",
+            "GITHUB_RUN_ATTEMPT":"1", "GITHUB_ACTOR":"ojbkxc", "GITHUB_ACTOR_ID":"48278853",
+            "GITHUB_TRIGGERING_ACTOR":"ojbkxc", "PIXH_SIGNING_INTENT":"publish-new-v1.0.2",
+            "PIXH_EXPECTED_SOURCE":source, "PIXH_EXPECTED_TREE":tree, **overrides}
 
 
 def make_receipt(target, asset_bytes, commit=COMMIT, **overrides):
@@ -20,11 +34,11 @@ def make_receipt(target, asset_bytes, commit=COMMIT, **overrides):
         "status": "verified-unsigned-candidate-byte-inspection",
         "candidate": {
             "schemaVersion": 1,
-            "version": "1.0.1",
-            "tag": "v1.0.1",
+            "version": VERSION,
+            "tag": TAG,
             "sourceCommit": commit,
             "target": target,
-            "asset": f"Pixh-1.0.1-{target}.{ext}",
+            "asset": f"Pixh-{VERSION}-{target}.{ext}",
             "bytes": len(asset_bytes),
             "sha256": digest,
         },
@@ -79,9 +93,9 @@ class ProductReleaseProofTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);overlay=root/exporter.OVERLAY;overlay.parent.mkdir(parents=True)
             overlay.write_text(json.dumps(exporter.EXPECTED_OVERLAY),encoding="utf-8")
-            env={"CI":"true","GITHUB_ACTIONS":"true","RUNNER_ENVIRONMENT":"github-hosted",
-                 "GITHUB_REPOSITORY":"ojbkxc/Pixh","GITHUB_SHA":COMMIT,
-                 "GITHUB_RUN_ID":"123","GITHUB_RUN_ATTEMPT":"1"}
+            env=hosted_product_env(COMMIT, PRODUCT_CONTEXT["sourceTree"])
+            (root/"release").mkdir()
+            (root/"release/identity.json").write_text(json.dumps(exporter.load_identity()),encoding="utf-8")
             responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b"",overlay.read_bytes()]
             with patch.object(exporter.os,"environ",env),patch.object(exporter,"command",side_effect=responses):
                 actual=exporter.trusted_product_context(root)
@@ -92,6 +106,34 @@ class ProductReleaseProofTests(unittest.TestCase):
                 with patch.object(exporter.os,"environ",{**env,**changed}), \
                      patch.object(exporter,"command",side_effect=responses):
                     with self.assertRaises(ValueError):exporter.trusted_product_context(root)
+
+    def test_current_workflow_requires_explicit_new_version_intent_and_exact_scope(self):
+        source,tree=COMMIT,PRODUCT_CONTEXT["sourceTree"]
+        env=hosted_product_env(source,tree)
+        for job in ("build","sign","publish","execute_publication"):
+            exporter.require_product_workflow_context({**env,"GITHUB_JOB":job},"1.0.2",source,tree)
+        for key,value in {
+            "GITHUB_EVENT_NAME":"push", "GITHUB_REF":"refs/heads/other", "GITHUB_JOB":"verify",
+            "GITHUB_REPOSITORY":"ojbkxc/PIXH", "GITHUB_REPOSITORY_ID":"1",
+            "GITHUB_WORKFLOW":"Pixh release candidate verification",
+            "GITHUB_WORKFLOW_REF":"ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/other",
+            "GITHUB_WORKFLOW_SHA":"b"*40, "GITHUB_ACTOR":"other", "GITHUB_ACTOR_ID":"1",
+            "GITHUB_TRIGGERING_ACTOR":"other", "GITHUB_RUN_ATTEMPT":"2",
+            "PIXH_SIGNING_INTENT":"encrypt-replacement-v1.0.1", "PIXH_EXPECTED_SOURCE":"b"*40,
+            "PIXH_EXPECTED_TREE":"a"*40,
+        }.items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                exporter.require_product_workflow_context({**env,key:value},"1.0.2",source,tree)
+        for key in ("PIXH_SIGNING_INTENT","PIXH_EXPECTED_SOURCE","PIXH_EXPECTED_TREE"):
+            missing={k:v for k,v in env.items() if k!=key}
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                exporter.require_product_workflow_context(missing,"1.0.2",source,tree)
+        historical={**env,"GITHUB_WORKFLOW":"Pixh release candidate verification",
+            "GITHUB_WORKFLOW_REF":"ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main"}
+        exporter.require_product_workflow_context(historical,"1.0.1",source,tree)
+        for scope,version in ((env,"1.0.1"),(historical,"1.0.2"),(env,"1.0.3")):
+            with self.assertRaises(ValueError):
+                exporter.require_product_workflow_context(scope,version,source,tree)
 
     def test_all_target_product_and_installed_proof_binding(self):
         identity=exporter.load_identity()
@@ -181,12 +223,12 @@ class ProductReleaseProofTests(unittest.TestCase):
             staged=json.loads(staged_path.read_text())
             self.assertEqual(staged,{"scope":exporter.PRODUCT_RECEIPT_SCOPE,
                              "candidateReceipt":candidate,"systemReceipt":system})
-            result=exporter.finalize_release("v1.0.1",COMMIT,assets,receipts,root/"final",
+            result=exporter.finalize_release(TAG,COMMIT,assets,receipts,root/"final",
                                              product_context=PRODUCT_CONTEXT)
             self.assertEqual(result["newAssets"],[candidate["candidate"]["asset"]])
             self.assertIn("本次新增资产通过隔离 GitHub",Path(result["notesPath"]).read_text())
             with self.assertRaises(ValueError):
-                exporter.finalize_release("v1.0.1",COMMIT,assets,receipts,root/"legacy-final")
+                exporter.finalize_release(TAG,COMMIT,assets,receipts,root/"legacy-final")
             for i,change in enumerate(("missing-system","wrong-native","wrong-run")):
                 altered=copy.deepcopy(staged)
                 if change=="missing-system":del altered["systemReceipt"]
@@ -194,18 +236,18 @@ class ProductReleaseProofTests(unittest.TestCase):
                 else:altered["candidateReceipt"]["nativeProductBuild"]["runId"]="124"
                 staged_path.write_text(json.dumps(altered))
                 with self.assertRaises(ValueError):
-                    exporter.finalize_release("v1.0.1",COMMIT,assets,receipts,root/f"bad{i}",
+                    exporter.finalize_release(TAG,COMMIT,assets,receipts,root/f"bad{i}",
                                              product_context=PRODUCT_CONTEXT)
                 self.assertFalse((root/f"bad{i}").exists())
 
 
 class UnsignedReleaseExporterTests(unittest.TestCase):
     def test_check_tag_and_rejections(self):
-        info = exporter.check_tag("v1.0.1")
-        self.assertEqual(info["tag"], "v1.0.1")
-        self.assertEqual(info["version"], "1.0.1")
+        info = exporter.check_tag(TAG)
+        self.assertEqual(info["tag"], TAG)
+        self.assertEqual(info["version"], VERSION)
         self.assertEqual(info["targets"], ["windows-x64", "linux-x64", "macos-x64", "macos-arm64"])
-        for bad in ("1.0.1", "v1.0.0", "v01.0.1", "v1.0.1-rc1"):
+        for bad in (VERSION, "v1.0.0", "v01.0.1", TAG + "-rc1"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     exporter.check_tag(bad)
@@ -242,15 +284,15 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             conf = json.loads((exporter.ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
             conf["version"] = "1.0.0"
             (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps(conf), encoding="utf-8")
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.0.1"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text(f'[workspace.package]\nversion = "{VERSION}"\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "release-tauri-config-mismatch"):
-                exporter.check_tag("v1.0.1", root=root)
+                exporter.check_tag(TAG, root=root)
 
-            conf["version"] = "1.0.1"
+            conf["version"] = VERSION
             (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps(conf), encoding="utf-8")
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.0.2"\n', encoding="utf-8")
+            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.0.1"\n', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "release-cargo-version-mismatch"):
-                exporter.check_tag("v1.0.1", root=root)
+                exporter.check_tag(TAG, root=root)
 
     def test_build_matrix_selection(self):
         rows = exporter.build_matrix("all")
@@ -267,7 +309,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             nsis_dir = target_dir / "release/bundle/nsis"
             nsis_dir.mkdir(parents=True)
             payload = b"MZ-synthetic-nsis-payload"
-            installer = nsis_dir / "Pixh_1.0.1_x64-setup.exe"
+            installer = nsis_dir / f"Pixh_{VERSION}_x64-setup.exe"
             installer.write_bytes(payload)
 
             receipt_log = root / "private.log"
@@ -279,7 +321,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             out_dir = root / "out"
             receipt_out = root / "receipts"
             staged = exporter.stage_asset("windows-x64", receipt_log, out_dir, receipt_out, target_dir=target_dir)
-            self.assertEqual(staged["asset"], "Pixh-1.0.1-windows-x64.exe")
+            self.assertEqual(staged["asset"], f"Pixh-{VERSION}-windows-x64.exe")
             self.assertEqual((out_dir / staged["asset"]).read_bytes(), payload)
             self.assertTrue((receipt_out / "windows-x64.receipt.json").is_file())
 
@@ -314,7 +356,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             real = root / "real.deb"
             payload = b"deb-bytes"
             real.write_bytes(payload)
-            (deb_dir / "Pixh_1.0.1_amd64.deb").symlink_to(real)
+            (deb_dir / f"Pixh_{VERSION}_amd64.deb").symlink_to(real)
             receipt_log = root / "rec.json"
             receipt_log.write_text(json.dumps(make_receipt("linux-x64", payload)), encoding="utf-8")
             with self.assertRaises(ValueError):
@@ -324,10 +366,10 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             receipts = root / "receipts"
             assets.mkdir()
             receipts.mkdir()
-            (assets / "Pixh-1.0.1-linux-x64.deb").symlink_to(real)
+            (assets / f"Pixh-{VERSION}-linux-x64.deb").symlink_to(real)
             (receipts / "linux-x64.receipt.json").write_text(json.dumps(make_receipt("linux-x64", payload)), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "release-asset-not-regular"):
-                exporter.finalize_release("v1.0.1", COMMIT, assets, receipts, root / "final")
+                exporter.finalize_release(TAG, COMMIT, assets, receipts, root / "final")
 
     def test_finalize_all_four_targets_and_partial_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -344,13 +386,13 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
                 ("macos-arm64", "dmg"),
             ):
                 data = f"pixh-{target}".encode("utf-8")
-                name = f"Pixh-1.0.1-{target}.{ext}"
+                name = f"Pixh-{VERSION}-{target}.{ext}"
                 (assets / name).write_bytes(data)
                 (receipts / f"{target}.receipt.json").write_text(json.dumps(make_receipt(target, data)), encoding="utf-8")
                 expected[name] = hashlib.sha256(data).hexdigest()
 
             out = root / "out"
-            result = exporter.finalize_release("v1.0.1", COMMIT, assets, receipts, out)
+            result = exporter.finalize_release(TAG, COMMIT, assets, receipts, out)
             self.assertEqual(len(result["allAssets"]), 4)
             sums_bytes = (out / "SHA256SUMS.txt").read_bytes()
             self.assertNotIn(b"\r", sums_bytes)
@@ -367,7 +409,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             self.assertNotIn("尚未包含的目标架构", notes)
 
             # Partial release merge (existing Windows + new Linux).
-            win_name = "Pixh-1.0.1-windows-x64.exe"
+            win_name = f"Pixh-{VERSION}-windows-x64.exe"
             existing_sums = root / "existing.txt"
             existing_sums.write_text(f"{expected[win_name]}  {win_name}\n", encoding="utf-8")
             existing_assets = root / "existing-assets.json"
@@ -376,7 +418,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             partial_receipts = root / "partial-receipts"
             partial_assets.mkdir()
             partial_receipts.mkdir()
-            linux_name = "Pixh-1.0.1-linux-x64.deb"
+            linux_name = f"Pixh-{VERSION}-linux-x64.deb"
             linux_data = (assets / linux_name).read_bytes()
             (partial_assets / linux_name).write_bytes(linux_data)
             (partial_receipts / "linux-x64.receipt.json").write_text(
@@ -384,7 +426,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             )
             partial_out = root / "partial-out"
             merged = exporter.finalize_release(
-                "v1.0.1",
+                TAG,
                 COMMIT,
                 partial_assets,
                 partial_receipts,
@@ -400,7 +442,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
             # Refuses overwriting an already-published installer.
             with self.assertRaisesRegex(ValueError, "release-asset-already-exists"):
                 exporter.finalize_release(
-                    "v1.0.1",
+                    TAG,
                     COMMIT,
                     assets,
                     receipts,
@@ -410,7 +452,7 @@ class UnsignedReleaseExporterTests(unittest.TestCase):
 
             # Refuses mismatched source commit.
             with self.assertRaisesRegex(ValueError, "release-receipt-commit-mismatch"):
-                exporter.finalize_release("v1.0.1", "b" * 40, partial_assets, partial_receipts, root / "bad-commit")
+                exporter.finalize_release(TAG, "b" * 40, partial_assets, partial_receipts, root / "bad-commit")
 
 
 if __name__ == "__main__":

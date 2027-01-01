@@ -2,6 +2,8 @@
 import hashlib
 from contextlib import ExitStack
 import io
+import os
+import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -95,6 +97,161 @@ class PublisherTests(unittest.TestCase):
         rows[-1]["workflow_run"]={**run,"head_sha":"0"*40}
         with self.assertRaises(ValueError):
             collector.artifact_bindings({"total_count":5,"artifacts":rows},CTX,records,m)
+
+    def test_new_signed_ciphertext_and_artifacts_are_version_bound(self):
+        intent="publish-new-v1.0.2"
+        version="1.0.2"
+        e={**envelope(),"ciphertext":gate.signed_cipher(version)}
+        m={**marker(e),"artifactName":"pixh-signed-encrypted-v1.0.2-11-1"}
+        self.assertEqual(gate.validate_signed_envelope(e,CTX,recipient_sha256=RECIPIENT,
+            encrypt_age_sha256=AGE,version=version),e)
+        self.assertEqual(gate.validate_artifact_marker(m,e,CTX,version=version),m)
+        for rejected in ("1.0.1","1.0.3","../1.0.2"):
+            with self.subTest(version=rejected),self.assertRaises(ValueError):
+                gate.validate_signed_envelope(e,CTX,recipient_sha256=RECIPIENT,
+                    encrypt_age_sha256=AGE,version=rejected)
+        with self.assertRaises(ValueError):
+            gate.validate_artifact_marker(m,e,CTX)
+        names=gate.expected_members(version)
+        self.assertEqual(len(names),21)
+        self.assertIn("windows-x64/Pixh-1.0.2-windows-x64.exe",names)
+        self.assertIn("macos-arm64/Pixh-1.0.2-macos-arm64.dmg.sig",names)
+        self.assertFalse(any("1.0.1" in name for name in names))
+        records={t:{"artifactName":actions.expected_name(CTX,t,intent=intent),
+                    "artifactId":i,"artifactSha256":"4"*64}
+                 for i,t in enumerate(actions.TARGETS,1)}
+        run={"id":11,"repository_id":actions.REPOSITORY_ID,"head_repository_id":actions.REPOSITORY_ID,
+             "head_branch":"main","head_sha":CTX["sourceCommit"]}
+        rows=[{"id":r["artifactId"],"name":r["artifactName"],"digest":"sha256:"+r["artifactSha256"],
+               "size_in_bytes":256,"expired":False,"archive_download_url":actions.API+f"/actions/artifacts/{r['artifactId']}/zip",
+               "workflow_run":run} for r in [*records.values(),m]]
+        self.assertEqual(collector.artifact_bindings({"total_count":5,"artifacts":rows},CTX,records,m,
+            intent=intent)[1],(99,256,"3"*64))
+        with self.assertRaises(ValueError):
+            collector.artifact_bindings({"total_count":5,"artifacts":rows},CTX,records,m)
+
+    def test_new_signer_exact_workflow_and_absence_reservation(self):
+        intent="publish-new-v1.0.2"
+        j=signer()
+        j.update(name="Verify and sign encrypted new release candidate",
+                 workflow_name="Pixh protected new release")
+        j["steps"][0]["name"]="Verify exact main and absent new release reservation"
+        j["steps"][9]["name"]="Recheck exact new reservation before ciphertext transfer"
+        self.assertEqual(collector.signer_job({"total_count":1,"jobs":[j]},CTX,intent=intent),(7,9,12))
+        with self.assertRaises(ValueError):
+            collector.signer_job({"total_count":1,"jobs":[j]},CTX)
+        j["steps"][0]["name"]="Verify exact main and old replacement reservation"
+        with self.assertRaises(ValueError):
+            collector.signer_job({"total_count":1,"jobs":[j]},CTX,intent=intent)
+
+    def test_new_verify_entrypoint_rechecks_manifest_and_ciphertext_no_old_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp=Path(tmp).resolve()
+            incoming=temp/"pixh-publisher-intake"
+            dest=temp/"pixh-publisher-verified"
+            tools=temp/"pixh-publisher-tools"
+            for path in (incoming,dest,tools,dest/"targets"):
+                path.mkdir()
+            manifest={"schema":"pixh-private-signed-set-v1",**CTX,"version":"1.0.2",
+                      "targets":[{"target":t} for t in actions.TARGETS],
+                      "detachedSignaturesVerified":True,"osCodeSigningVerified":False,
+                      "automaticUpdaterVerified":False,"publicationAuthorized":False}
+            raw=canonical(manifest)
+            signed_sha=hashlib.sha256(raw).hexdigest()
+            (dest/"signed-set.json").write_bytes(raw)
+            cipher=incoming/gate.signed_cipher("1.0.2")
+            cipher.write_bytes(b"synthetic encrypted bytes")
+            e={**envelope(),"ciphertext":cipher.name,"signedSetSha256":signed_sha,
+               "ciphertextBytes":cipher.stat().st_size,"ciphertextSha256":hashlib.sha256(cipher.read_bytes()).hexdigest(),
+               "ageSha256":driver.PIN["linux-x64"][4]}
+            handoffs={t:"3"*64 for t in actions.TARGETS}
+            hraw=canonical(handoffs)
+            (incoming/"signed-envelope.json").write_bytes(canonical(e))
+            (incoming/"handoff-digests.json").write_bytes(hraw)
+            receipt={"schema":"pixh-publisher-actions-intake-v1",**CTX,
+                     "signerJobId":7,"artifactId":99,"artifactSha256":"6"*64,"artifactBytes":256,
+                     "envelopeSha256":hashlib.sha256(canonical(e)).hexdigest(),
+                     "signedSetSha256":e["signedSetSha256"],"ciphertextSha256":e["ciphertextSha256"],
+                     "handoffDigestsSha256":hashlib.sha256(hraw).hexdigest(),"publicationAuthorized":False}
+            (incoming/"intake.json").write_bytes(canonical(receipt))
+            output=temp/"github_output"
+            env={"PIXH_SIGNING_INTENT":"publish-new-v1.0.2","PIXH_CI_RECIPIENT_SHA256":"4"*64,
+                 "PIXH_PUBLISH_RECIPIENT_SHA256":RECIPIENT,"PIXH_UPDATER_KEY_FINGERPRINT":"5"*64,
+                 "GITHUB_OUTPUT":str(output),"GITHUB_WORKSPACE":str(temp)}
+            # Test the actual entrypoint, real file hashes and manifest identity.
+            # Only the cryptographic verifier and authoritative hosted context
+            # are stubbed; this fixture has no real keys/signatures/credentials.
+            with patch.dict(os.environ,{},clear=True),patch.object(driver,"context",return_value=(CTX,temp)), \
+                    patch.object(gate,"verify_signed_intake",return_value=manifest) as crypto, \
+                    patch.object(driver,"capture_fresh_rollback") as old, \
+                    patch.object(driver,"verify_new_notices") as notices:
+                driver.run("verify-new",env)
+                self.assertEqual(output.read_text(),f"signed_set_sha256={signed_sha}\n")
+                self.assertEqual(crypto.call_args.kwargs["version"],"1.0.2")
+                old.assert_not_called()
+                notices.assert_called_once_with(temp,temp,manifest)
+                self.assertEqual(driver.verify_new_signed_set(temp,CTX,env,
+                    expected_signed_set_sha256=signed_sha),manifest)
+                with self.assertRaises(ValueError):
+                    driver.verify_new_signed_set(temp,CTX,env,expected_signed_set_sha256="0"*64)
+                with self.assertRaises(ValueError):
+                    driver.verify_new_signed_set(temp,CTX,{**env,"PIXH_PUBLICATION_WRITE_TOKEN":"synthetic"})
+                cipher.write_bytes(b"changed")
+                with self.assertRaises(ValueError):
+                    driver.verify_new_signed_set(temp,CTX,env)
+                self.assertFalse((temp/"pixh-publisher-rollback").exists())
+
+    def test_new_four_target_notice_receipts_match_exact_source_plan(self):
+        from types import SimpleNamespace
+        import private_notice_resources as resources
+        with tempfile.TemporaryDirectory() as tmp:
+            temp=Path(tmp).resolve()
+            notice_sha="7"*64
+            plan=SimpleNamespace(inventory_sha256=notice_sha,files={"LICENSE":(10,"8"*64),
+                "notice":(20,"9"*64)})
+            targets=[]
+            for target in actions.TARGETS:
+                directory=temp/"pixh-publisher-verified"/"targets"/target
+                directory.mkdir(parents=True)
+                asset_sha=hashlib.sha256(target.encode()).hexdigest()
+                candidate={"candidate":{"sha256":asset_sha},"noticeResources":{
+                    "scope":"actual-package-notice-resource-subset-not-linked-runtime-graph",
+                    "inventorySha256":notice_sha,"files":2,"bytes":30,
+                    "projectLicenseVerified":True,"licenseComplianceVerified":False}}
+                wrapper={"scope":"fixture","candidateReceipt":candidate,
+                         "systemReceipt":{"assetSha256":asset_sha,"noticeInventorySha256":notice_sha,
+                                          "licenseComplianceVerified":False}}
+                path=directory/(target+".receipt.json")
+                raw=canonical(wrapper)
+                path.write_bytes(raw)
+                targets.append({"target":target,"assetSha256":asset_sha,
+                                "stageReceiptSha256":hashlib.sha256(raw).hexdigest()})
+            verified={"targets":targets}
+            with patch.object(resources,"prepare_notice_resources",return_value=plan):
+                driver.verify_new_notices(temp,temp,verified)
+                row=targets[-1]
+                path=temp/"pixh-publisher-verified"/"targets"/row["target"]/(row["target"]+".receipt.json")
+                good=path.read_bytes()
+                tampered=gate.strict_json(good)
+                tampered["systemReceipt"]["noticeInventorySha256"]="0"*64
+                raw=canonical(tampered)
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):  # receipt digest changed
+                    driver.verify_new_notices(temp,temp,verified)
+                row["stageReceiptSha256"]=hashlib.sha256(raw).hexdigest()
+                with self.assertRaises(ValueError):  # even a re-bound receipt differs from source proof
+                    driver.verify_new_notices(temp,temp,verified)
+                path.write_bytes(good)
+                row["stageReceiptSha256"]=hashlib.sha256(good).hexdigest()
+                plan.inventory_sha256="0"*64
+                with self.assertRaises(ValueError):
+                    driver.verify_new_notices(temp,temp,verified)
+
+    def test_new_mode_rejects_old_rollback_and_old_mode_rejects_new_proof(self):
+        for intent,mode in (("publish-new-v1.0.2","rollback-plan"),
+                            (actions.INTENT,"verify-new")):
+            with self.subTest(intent=intent,mode=mode),self.assertRaisesRegex(ValueError,"publisher-mode-version"):
+                driver.context({"PIXH_SIGNING_INTENT":intent},mode)
 
     def test_rollback_redirect_confined_and_no_bearer_forward(self):
         allowed="https://release-assets.githubusercontent.com/fixture?signature=synthetic"

@@ -48,7 +48,8 @@ class CustodyTests(unittest.TestCase):
         self.dest = self.root / self.target
         self.pub_sha = sha(RECIPIENT.encode("ascii"))
 
-    def handoff_mock(self, *, platform, asset, receipt, expected_source):
+    def handoff_mock(self, *, platform, asset, receipt, expected_source, version="1.0.1"):
+        self.assertEqual(version,"1.0.1")
         self.assertNotIn(gate.IDENTITY_ENV,os.environ)
         self.assertEqual(platform,self.target)
         self.assertEqual(expected_source,C)

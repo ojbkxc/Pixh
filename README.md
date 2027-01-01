@@ -28,6 +28,10 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 ## Development / 开发状态
 
+The source targets v1.0.2; it is not yet released. The v1.0.1 downloads above remain the current published version until the new release is independently verified.
+
+源码正在准备 v1.0.2，尚未发布。在新版本独立验证完成之前，上述 v1.0.1 下载仍是当前公开版本。
+
 **The published v1.0.1 installer does not yet provide ordinary provider configuration and real model chat.** Installation and launch were verified separately from model execution. Do not treat the release as a fully functional AI agent workbench.
 
 **已发布的 v1.0.1 安装包尚未提供正式模型供应商配置及真实模型对话。** 安装启动与模型执行是独立的验收项目，不能把该版本当作完整可用的 AI Agent 工作台。

@@ -32,7 +32,8 @@ def envelope(e):
     return {"schema":"pixh-age-custody-v1", "phase":"unsigned-target", **context,
             "ageVersion":"v1.4.0", "ageSha256":target.PIN[context["target"]][4],
             "recipientSha256":RECIPIENT, "ciphertext":context["target"]+".age",
-            "handoffSha256":"e"*64, "ciphertextBytes":1234, "ciphertextSha256":DIGEST,
+            "handoffSha256":"e"*64, "asset":target.installer_name(target.version_for_intent(e["PIXH_HANDOFF_INTENT"]),context["target"]),
+            "ciphertextBytes":1234, "ciphertextSha256":DIGEST,
             "publicationAuthorized":False}
 
 

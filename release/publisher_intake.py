@@ -20,6 +20,7 @@ from encrypted_handoff import (AGE_VERSION, SCHEMA, IDENTITY, MAX_INFO,
                                strict_json, unpack_exact)
 from signing_handoff import owned_directory, canonical, verify_signed_intake
 from sign_verified_candidate import digest, read_small
+from release_mode import require_version, installer_name
 
 PUBLISH_IDENTITY = "PIXH_PUBLISH_AGE_IDENTITY"
 INTAKE_IDENTITY = "PIXH_HANDOFF_AGE_IDENTITY"
@@ -37,6 +38,11 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
+def signed_cipher(version):
+    require_version(version)
+    return f"pixh-v{version}-signed.age"
+
+
 def exact_context(context):
     require(type(context) is dict and set(context) == CONTEXT
             and all(type(v) is str for v in context.values())
@@ -45,14 +51,15 @@ def exact_context(context):
             and SHA.fullmatch(context["overlaySha256"]), "publisher-context")
 
 
-def validate_signed_envelope(envelope, context, *, recipient_sha256, encrypt_age_sha256):
+def validate_signed_envelope(envelope, context, *, recipient_sha256, encrypt_age_sha256,
+                             version="1.0.1"):
     exact_context(context)
     keys = CONTEXT | {"schema","phase","signedSetSha256","ciphertext","ciphertextBytes",
                        "ciphertextSha256","recipientSha256","ageVersion","ageSha256","publicationAuthorized"}
     require(type(envelope) is dict and set(envelope) == keys
             and all(envelope[k] == context[k] for k in CONTEXT)
             and envelope["schema"] == SCHEMA and envelope["phase"] == "signed-set"
-            and envelope["ciphertext"] == SIGNED_CIPHER
+            and envelope["ciphertext"] == signed_cipher(version)
             and envelope["ageVersion"] == AGE_VERSION and envelope["publicationAuthorized"] is False
             and type(envelope["ciphertextBytes"]) is int
             and 0 < envelope["ciphertextBytes"] <= MAX_SIGNED + EXTRA_CIPHER
@@ -64,9 +71,10 @@ def validate_signed_envelope(envelope, context, *, recipient_sha256, encrypt_age
     return envelope
 
 
-def validate_artifact_marker(marker, envelope, context):
+def validate_artifact_marker(marker, envelope, context, *, version="1.0.1"):
     expected = {k:context[k] for k in ("sourceCommit","sourceTree","runId","runAttempt")}
-    name = "pixh-signed-encrypted-v1.0.1-" + context["runId"] + "-" + context["runAttempt"]
+    signed_cipher(version)  # Refuse an unreviewed version before deriving names.
+    name = f"pixh-signed-encrypted-v{version}-{context['runId']}-{context['runAttempt']}"
     require(type(marker) is dict and set(marker) == set(expected) | {
                 "schema","artifactName","artifactId","artifactSha256","envelopeSha256","publicationAuthorized"}
             and all(marker[k] == v for k,v in expected.items())
@@ -79,10 +87,11 @@ def validate_artifact_marker(marker, envelope, context):
     return marker
 
 
-def expected_members():
+def expected_members(version="1.0.1"):
+    signed_cipher(version)
     names = {SIGNED_MANIFEST}
-    for target, ext in TARGET_EXT.items():
-        asset = f"Pixh-1.0.1-{target}.{ext}"
+    for target in TARGET_EXT:
+        asset = installer_name(version,target)
         names.update(target + "/" + leaf for leaf in
                      (asset, asset + ".sig", target + ".receipt.json",
                       target + ".handoff.json", target + ".signed.json"))
@@ -90,15 +99,17 @@ def expected_members():
 
 
 def _verify_plaintext(root, manifest, envelope, context, trusted_handoffs,
-                      signer_sha256, public_key, key_fingerprint, verifier, verifier_sha256):
+                      signer_sha256, public_key, key_fingerprint, verifier, verifier_sha256,
+                      version="1.0.1"):
     raw = read_small(manifest, MAX_INFO)
     require(hashlib.sha256(raw).hexdigest() == envelope["signedSetSha256"],
             "publisher-signed-set-hash")
     verified = verify_signed_intake(root=root, trusted_digests=trusted_handoffs,
         expected_source=context["sourceCommit"], signer_sha256=signer_sha256,
         public_key=public_key, key_fingerprint=key_fingerprint, verifier=verifier,
-        verifier_sha256=verifier_sha256)
-    require(type(verified) is dict and all(verified.get(k) == context[k] for k in CONTEXT)
+        verifier_sha256=verifier_sha256, version=version)
+    require(type(verified) is dict and verified.get("version") == version
+            and all(verified.get(k) == context[k] for k in CONTEXT)
             and verified.get("detachedSignaturesVerified") is True
             and verified.get("osCodeSigningVerified") is False
             and verified.get("automaticUpdaterVerified") is False
@@ -112,7 +123,7 @@ def decrypt_signed_candidate(*, envelope, context, ciphertext: Path, destination
                             recipient_sha256, encrypt_age_sha256, intake_recipient_sha256,
                             age: Path, age_sha256, trusted_handoffs,
                             signer_sha256, public_key: Path, key_fingerprint,
-                            verifier: Path, verifier_sha256):
+                            verifier: Path, verifier_sha256, version="1.0.1"):
     """Native PQ key only in stdin. No signing secret, key argv/file or public output."""
     no_signing_env()
     require(not any(k.upper() == INTAKE_IDENTITY for k in os.environ),
@@ -120,8 +131,8 @@ def decrypt_signed_candidate(*, envelope, context, ciphertext: Path, destination
     require(SHA.fullmatch(intake_recipient_sha256) and recipient_sha256 != intake_recipient_sha256,
             "publisher-recipient-must-be-distinct")
     envelope = validate_signed_envelope(envelope, context,
-        recipient_sha256=recipient_sha256, encrypt_age_sha256=encrypt_age_sha256)
-    require(ciphertext.name == SIGNED_CIPHER and
+        recipient_sha256=recipient_sha256, encrypt_age_sha256=encrypt_age_sha256, version=version)
+    require(ciphertext.name == signed_cipher(version) and
             digest(ciphertext, MAX_SIGNED + EXTRA_CIPHER) ==
             (envelope["ciphertextBytes"],envelope["ciphertextSha256"]),
             "publisher-ciphertext-digest")
@@ -147,14 +158,14 @@ def decrypt_signed_candidate(*, envelope, context, ciphertext: Path, destination
                     (envelope["ciphertextBytes"],envelope["ciphertextSha256"]), "publisher-decryption-failed")
             plain=work/"plain"
             plain.mkdir(mode=0o700)
-            unpack_exact(archive,expected_members(),plain,MAX_SIGNED)
+            unpack_exact(archive,expected_members(version),plain,MAX_SIGNED)
             target_root=work/"targets"
             target_root.mkdir(mode=0o700)
             for target in sorted(TARGET_EXT):
                 (plain/target).rename(target_root/target)
             manifest=plain/SIGNED_MANIFEST
             verified=_verify_plaintext(target_root,manifest,envelope,context,trusted_handoffs,
-                                        signer_sha256,public_key,key_fingerprint,verifier,verifier_sha256)
+                                        signer_sha256,public_key,key_fingerprint,verifier,verifier_sha256,version)
             # Do not expose a partial decrypt. Create exactly owned local paths
             # after all bytes have been checked. A failed promotion cannot yield
             # a positive receipt and its exclusive destination is never reused.
@@ -163,7 +174,7 @@ def decrypt_signed_candidate(*, envelope, context, ciphertext: Path, destination
                 shutil.copyfileobj(inp,out,length=1024*1024)
             out_targets=destination/"targets"
             out_targets.mkdir(mode=0o700)
-            for member in sorted(expected_members()-{SIGNED_MANIFEST}):
+            for member in sorted(expected_members(version)-{SIGNED_MANIFEST}):
                 target,leaf=member.split("/")
                 parent=out_targets/target
                 parent.mkdir(mode=0o700,exist_ok=True)
@@ -171,7 +182,7 @@ def decrypt_signed_candidate(*, envelope, context, ciphertext: Path, destination
                 with (target_root/target/leaf).open("rb") as inp,(parent/leaf).open("xb") as out:
                     shutil.copyfileobj(inp,out,length=1024*1024)
             require(_verify_plaintext(out_targets,destination/SIGNED_MANIFEST,envelope,context,trusted_handoffs,
-                                     signer_sha256,public_key,key_fingerprint,verifier,verifier_sha256)==verified,
+                                     signer_sha256,public_key,key_fingerprint,verifier,verifier_sha256,version)==verified,
                     "publisher-plaintext-changed-on-promotion")
     finally:
         identity=""

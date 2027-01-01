@@ -27,6 +27,8 @@ from encrypted_handoff import (AGE_VERSION, EXTRA_CIPHER, MAX_TARGET, age_env,
 from sign_verified_candidate import digest, read_small
 from signing_handoff import canonical, make_handoff, owned_directory, write_handoff
 
+from release_mode import version_for_intent, workflow_for_intent, NEW_INTENT, installer_name
+
 INTENT = "encrypt-replacement-v1.0.1"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
@@ -152,6 +154,9 @@ def inspect_ciphertext(tool, expected_sha, ciphertext):
 
 def scope(env):
     no_identity_env()
+    intent=env.get("PIXH_HANDOFF_INTENT")
+    version_for_intent(intent)
+    workflow,path=workflow_for_intent(intent)
     source, tree = env.get("PIXH_EXPECTED_SOURCE", ""), env.get("PIXH_EXPECTED_TREE", "")
     target, run, attempt = (env.get(k, "") for k in
                             ("PIXH_TARGET_PLATFORM", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
@@ -161,9 +166,10 @@ def scope(env):
             and env.get("GITHUB_REPOSITORY_ID") == "1519224815"
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REF") == "refs/heads/main"
-            and env.get("GITHUB_WORKFLOW") == "Pixh release candidate verification"
+            and env.get("GITHUB_WORKFLOW") == workflow
+            and (intent != NEW_INTENT or (env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/"+path+"@refs/heads/main"
+                  and env.get("GITHUB_WORKFLOW_SHA") == source and attempt=="1"))
             and env.get("GITHUB_JOB") == "build"
-            and env.get("PIXH_HANDOFF_INTENT") == INTENT
             and env.get("PIXH_HANDOFF_TRANSFER_READY") == "true"
             and env.get("GITHUB_SHA") == source
             and HEX40.fullmatch(source) and HEX40.fullmatch(tree)
@@ -184,6 +190,7 @@ def bind_envelope(env, expected, ciphertext, envelope):
             all(envelope.get(k) == val for k, val in expected.items()) and
             envelope.get("schema") == "pixh-age-custody-v1"
             and envelope.get("phase") == "unsigned-target"
+            and envelope.get("asset") == installer_name(version_for_intent(env["PIXH_HANDOFF_INTENT"]),expected["target"])
             and envelope.get("ageVersion") == AGE_VERSION
             and envelope.get("ageSha256") == PIN[expected["target"]][4]
             and envelope.get("recipientSha256") == env.get("PIXH_HANDOFF_RECIPIENT_SHA256")
@@ -198,6 +205,7 @@ def bind_envelope(env, expected, ciphertext, envelope):
 
 def encrypt(env):
     expected = scope(env)
+    version=version_for_intent(env["PIXH_HANDOFF_INTENT"])
     target, source = expected["target"], expected["sourceCommit"]
     temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
     owned_directory(temp)
@@ -209,7 +217,7 @@ def encrypt(env):
     asset = assets[0]
     receipt = receipt_dir / (target + ".receipt.json")
     require(set(receipt_dir.iterdir()) == {receipt}, "expected one staged product receipt")
-    record = make_handoff(platform=target, asset=asset, receipt=receipt, expected_source=source)
+    record = make_handoff(platform=target, asset=asset, receipt=receipt, expected_source=source, version=version)
     require(all(record[k] == val for k, val in expected.items()), "stage scope mismatch")
     recipient = env.get("PIXH_HANDOFF_RECIPIENT", "")
     recipient_sha = env.get("PIXH_HANDOFF_RECIPIENT_SHA256", "")
@@ -222,14 +230,14 @@ def encrypt(env):
     with tempfile.TemporaryDirectory(prefix="pixh-age-native-", dir=temp) as scratch:
         work = Path(scratch).resolve()
         handoff = work / (target + ".handoff.json")
-        write_handoff(platform=target, asset=asset, receipt=receipt, out=handoff, expected_source=source)
+        write_handoff(platform=target, asset=asset, receipt=receipt, out=handoff, expected_source=source, version=version)
         archive = work / "age.archive"
         download_archive(target, archive)
         age, inspector = extract_tools(target, archive, work)
         check_age(age, PIN[target][4])
         envelope = encrypt_target(platform=target, asset=asset, receipt=receipt, handoff=handoff,
             ciphertext=ciphertext, expected_source=source, recipient=recipient,
-            recipient_sha256=recipient_sha, age=age, age_sha256=PIN[target][4])
+            recipient_sha256=recipient_sha, age=age, age_sha256=PIN[target][4], version=version)
         inspect_ciphertext(inspector, PIN[target][5], ciphertext)
         bind_envelope(env, expected, ciphertext, envelope)
     raw = canonical(envelope)
@@ -253,7 +261,8 @@ def record_artifact(env):
     bind_envelope(env, expected, ciphertext, envelope)
     identifier = env.get("PIXH_ARTIFACT_ID", "")
     archive_sha = env.get("PIXH_ARTIFACT_DIGEST", "").removeprefix("sha256:")
-    name = f"pixh-encrypted-v1.0.1-{run}-{attempt}-{target}"
+    version=version_for_intent(env["PIXH_HANDOFF_INTENT"])
+    name = f"pixh-encrypted-v{version}-{run}-{attempt}-{target}"
     require(POSITIVE.fullmatch(identifier) and len(identifier) <= 19
             and HEX64.fullmatch(archive_sha) and env.get("PIXH_ARTIFACT_NAME") == name,
             "invalid exact upload receipt")

@@ -24,6 +24,8 @@ from signing_handoff import (TARGETS, canonical, make_handoff, owned_directory,
                              verify_signed_intake)
 from sign_verified_candidate import digest, read_small, minimal_env
 
+from release_mode import require_version, installer_name, VERSIONS
+
 AGE_VERSION = "v1.4.0"
 SCHEMA = "pixh-age-custody-v1"
 IDENTITY_ENV = "PIXH_HANDOFF_AGE_IDENTITY"
@@ -187,10 +189,11 @@ def encrypt_files(*, files, ciphertext, recipient, recipient_sha256, age, age_sh
 
 
 def encrypt_target(*, platform, asset, receipt, handoff, ciphertext, expected_source,
-                   recipient, recipient_sha256, age, age_sha256):
+                   recipient, recipient_sha256, age, age_sha256, version="1.0.1"):
+    require_version(version)
     no_identity_env()
     record = make_handoff(platform=platform, asset=asset, receipt=receipt,
-                          expected_source=expected_source)
+                          expected_source=expected_source, version=version)
     raw = read_small(handoff, MAX_INFO)
     require(handoff.name == platform + ".handoff.json" and raw == canonical(record),
             "strict handoff mismatch")
@@ -202,7 +205,7 @@ def encrypt_target(*, platform, asset, receipt, handoff, ciphertext, expected_so
                           limit=MAX_TARGET)
     # Final source/receipt/handoff readback after encryption.
     require(make_handoff(platform=platform, asset=asset, receipt=receipt,
-                         expected_source=expected_source) == record
+                         expected_source=expected_source, version=version) == record
             and read_small(handoff, MAX_INFO) == raw, "handoff inputs changed")
     return {"schema": SCHEMA, "phase": "unsigned-target", "target": platform,
             **{k:record[k] for k in ("sourceCommit","sourceTree","runId","runAttempt","overlaySha256")},
@@ -214,7 +217,8 @@ def encrypt_target(*, platform, asset, receipt, handoff, ciphertext, expected_so
 
 def decrypt_target(*, envelope, ciphertext, destination, expected_source,
                    trusted_recipient_sha256, trusted_encrypt_age_sha256,
-                   age, age_sha256):
+                   age, age_sha256, version="1.0.1"):
+    require_version(version)
     # Independent verified specific successful build-job log envelope required.
     # No identity on argv, no key file. Consume only in dedicated process;
     # Python strings/bytes are not guaranteed zeroizable.
@@ -238,6 +242,7 @@ def decrypt_target(*, envelope, ciphertext, destination, expected_source,
     target = envelope["target"]
     name = envelope["asset"]
     safe_name(name)
+    require(name == installer_name(version, target), "unsigned target version mismatch")
     require("/" not in name and destination.name == target
             and ciphertext.name == target + ".age" == envelope["ciphertext"]
             and digest(ciphertext, MAX_TARGET + EXTRA_CIPHER) ==
@@ -265,7 +270,7 @@ def decrypt_target(*, envelope, ciphertext, destination, expected_source,
         receipt_name, handoff_name = target + ".receipt.json", target + ".handoff.json"
         unpack_exact(archive, {name,receipt_name,handoff_name}, extracted, MAX_TARGET)
         record = make_handoff(platform=target, asset=extracted / name,
-            receipt=extracted / receipt_name, expected_source=expected_source)
+            receipt=extracted / receipt_name, expected_source=expected_source, version=version)
         raw = read_small(extracted / handoff_name, MAX_INFO)
         require(raw == canonical(record) and hashlib.sha256(raw).hexdigest() == envelope["handoffSha256"]
                 and all(record[k] == envelope[k] for k in
@@ -278,7 +283,7 @@ def decrypt_target(*, envelope, ciphertext, destination, expected_source,
             with (extracted / member).open("rb") as inp, (destination / member).open("xb") as out:
                 shutil.copyfileobj(inp, out, length=1024 * 1024)
         require(make_handoff(platform=target, asset=destination / name,
-            receipt=destination / receipt_name, expected_source=expected_source) == record
+            receipt=destination / receipt_name, expected_source=expected_source, version=version) == record
             and read_small(destination / handoff_name, MAX_INFO) == raw,
             "decrypted handoff final readback mismatch")
     return {"schema":"pixh-decrypted-target-v1", "target":target,
@@ -289,17 +294,18 @@ def decrypt_target(*, envelope, ciphertext, destination, expected_source,
 def encrypt_signed_set(*, root, trusted_digests, expected_source, signer_sha256,
                        public_key, key_fingerprint, verifier, verifier_sha256,
                        owner_recipient, owner_recipient_sha256, intake_recipient_sha256,
-                       ciphertext, signed_manifest, age, age_sha256):
+                       ciphertext, signed_manifest, age, age_sha256, version="1.0.1"):
     no_identity_env()
+    require_version(version)
     require(SHA.fullmatch(intake_recipient_sha256)
             and owner_recipient_sha256 != intake_recipient_sha256,
             "owner retrieval recipient must be distinct from CI custody")
-    require(ciphertext.name == "pixh-v1.0.1-signed.age" and signed_manifest.name == "signed-set.json",
+    require(ciphertext.name == f"pixh-v{version}-signed.age" and signed_manifest.name == "signed-set.json",
             "unexpected signed set filename")
     verified = verify_signed_intake(root=root, trusted_digests=trusted_digests,
         expected_source=expected_source, signer_sha256=signer_sha256,
         public_key=public_key, key_fingerprint=key_fingerprint,
-        verifier=verifier, verifier_sha256=verifier_sha256)
+        verifier=verifier, verifier_sha256=verifier_sha256, version=version)
     raw = read_small(signed_manifest, MAX_INFO)
     require(strict_json(raw) == verified, "signed aggregate manifest mismatch")
     files = {"signed-set.json": signed_manifest}
@@ -314,7 +320,7 @@ def encrypt_signed_set(*, root, trusted_digests, expected_source, signer_sha256,
             verify_signed_intake(root=root, trusted_digests=trusted_digests,
                 expected_source=expected_source, signer_sha256=signer_sha256,
                 public_key=public_key, key_fingerprint=key_fingerprint,
-                verifier=verifier, verifier_sha256=verifier_sha256) == verified,
+                verifier=verifier, verifier_sha256=verifier_sha256, version=version) == verified,
             "signed set changed during ciphertext creation")
     return {"schema":SCHEMA, "phase":"signed-set",
             **{k:verified[k] for k in ("sourceCommit","sourceTree","runId","runAttempt","overlaySha256")},
@@ -331,6 +337,7 @@ def main():
     dec = modes.add_parser("decrypt-target")
     signed = modes.add_parser("encrypt-signed-set")
     for mode in (enc,dec,signed):
+        mode.add_argument("--version", choices=VERSIONS, default="1.0.1")
         for field in ("ciphertext","age"):
             mode.add_argument("--"+field, type=Path, required=True)
         for field in ("expected-source","age-sha256"):
