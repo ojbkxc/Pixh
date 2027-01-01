@@ -251,7 +251,8 @@ def windows_installed_view(destination,key,views,version):
     require(present,"windows-install-registry-missing")
     return present
 
-def install_windows(candidate, platform, work, identity, expected, plan, *, product_runtime=False):
+def install_windows(candidate, platform, work, identity, expected, plan, *, product_runtime=False,
+                    team_windows_preflight=False):
     import winreg
     destination,key,manufacturer,views=windows_prep()
     # Pinned Tauri NSIS default currentUser; do not override location, use
@@ -268,6 +269,9 @@ def install_windows(candidate, platform, work, identity, expected, plan, *, prod
     try:
         result=installed_proof(native,destination,platform,work,identity,expected,plan,
                                product_runtime=product_runtime)
+        if team_windows_preflight:
+            from team_execution_windows_preflight import run_installed_preflight, INTENT
+            result[1]["windowsTeamModalPreflight"]=run_installed_preflight(native,candidate,intent=INTENT)
     finally:
         windows_installed_view(destination,key,views,identity["version"])
         ordinary(uninstaller,stat.S_ISREG)
@@ -332,7 +336,13 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
     return result
 
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
-                          *, product_runtime=False,team_execution_loopback=False,team_macos_ax_preflight=False):
+                          *, product_runtime=False,team_execution_loopback=False,team_macos_ax_preflight=False,
+                            team_windows_preflight=False):
+    require(type(team_windows_preflight) is bool and (not team_windows_preflight or
+            (platform=="windows-x64" and product_runtime is True and
+             os.environ.get("PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT")=="verify-windows-installed-team-modal-denial-preflight-v1" and
+             os.environ.get("GITHUB_REF")=="refs/heads/private-team-execution/windows-modal-preflight-v1")),
+             "team-windows-modal-preflight-install-mode")
     require(type(team_macos_ax_preflight) is bool and (not team_macos_ax_preflight or
             (platform.startswith("macos-") and product_runtime is True and
              os.environ.get("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT")=="verify-installed-team-ax-readonly-v1" and
@@ -345,13 +355,14 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
     guard(candidate,record,identity,platform,work,os.environ)
     options={"team_execution_loopback":True} if team_execution_loopback else {}
     if team_macos_ax_preflight: options["team_macos_ax_preflight"]=True
+    if team_windows_preflight: options["team_windows_preflight"]=True
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                          extracted_native,private_normal_proof,product_runtime=product_runtime,**options)
 
 
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                   extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False,
-                                  team_macos_ax_preflight=False):
+                                  team_macos_ax_preflight=False,team_windows_preflight=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
@@ -366,7 +377,8 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
         options={"team_execution_loopback":True} if team_execution_loopback else {}
         result=install_deb(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     elif platform=="windows-x64":
-        result=install_windows(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime)
+        options={"team_windows_preflight":True} if team_windows_preflight else {}
+        result=install_windows(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     else:
         # mac copy source must be the exact inspected private DMG app.
         require(extracted_native.parent.parent.parent.parent==work,"mac-install-source-root")

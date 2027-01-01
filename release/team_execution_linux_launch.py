@@ -8,6 +8,7 @@ closed if native runner support or tool ownership cannot be proved.
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -25,7 +26,7 @@ ENV_FIELDS=("GITHUB_ACTIONS","CI","RUNNER_ENVIRONMENT","RUNNER_OS","RUNNER_ARCH"
             "GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","GITHUB_ACTOR","GITHUB_ACTOR_ID",
             "GITHUB_TRIGGERING_ACTOR","GITHUB_EVENT_PATH","RUNNER_TEMP","PIXH_TARGET_PLATFORM",
             "PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT","PIXH_EXPECTED_SOURCE","PIXH_EXPECTED_TREE",
-            "PATH","CARGO_HOME","RUSTUP_HOME","USER","LOGNAME")
+            "PATH","USER","LOGNAME")
 MAX_RECEIPT=16*1024
 MAX_DIAGNOSTIC=1024*1024
 
@@ -92,8 +93,76 @@ def stage_result(stderr,returncode,server_error=b""):
     return last
 
 
-def namespace_argv(env,work,uid,gid,parent,args):
+RUST_TOOLCHAIN="1.90.0"
+RUST_HOST="x86_64-unknown-linux-gnu"
+RUSTC_PATH="PIXH_PRIVATE_RUSTC_PATH"
+RUSTC_SHA="PIXH_PRIVATE_RUSTC_SHA256"
+
+
+def rustc_identity(path,env):
+    require(path.is_absolute() and path.resolve(strict=True)==path
+            and path.name=="rustc"
+            and os.access(path,os.X_OK),"team-ui-rustc-path")
+    meta=path.lstat()
+    require(stat.S_ISREG(meta.st_mode),"team-ui-rustc-path")
+    before=file_digest(path)
+    # Real compiler, not rustup's shim. No installer, network or default-home
+    # lookup is needed to report its own version.
+    checked=subprocess.run([str(path),"-vV"],cwd=ROOT,env=env,check=True,
+                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+    rows=checked.stdout.decode("ascii").splitlines()
+    require(len(checked.stdout)<=4096 and rows.count("release: "+RUST_TOOLCHAIN)==1
+            and rows.count("host: "+RUST_HOST)==1
+            and path.resolve(strict=True)==path and os.path.samestat(meta,path.lstat())
+            and file_digest(path)==before,"team-ui-rustc-identity")
+    return before[1]
+
+
+def resolve_installed_rustc(env):
+    # Explicit list check prevents rustup from installing a missing version.
+    # The parent is the original hosted build environment; do not inherit its
+    # HOME, Cargo/Rustup config or credentials into the acceptance sandbox.
+    clean=env.copy();clean["RUSTUP_AUTO_INSTALL"]="0"
+    def probe(*argv):
+        try:
+            result=subprocess.run(argv,cwd=ROOT,env=clean,check=True,stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,timeout=10)
+            require(len(result.stdout)<=8192,"team-ui-rustc-resolution-bound")
+            return result.stdout.decode("utf-8")
+        except (OSError,subprocess.SubprocessError,UnicodeError):
+            raise ValueError("team-ui-rustc-resolution") from None
+    toolchain=RUST_TOOLCHAIN+"-"+RUST_HOST
+    listed=probe("rustup","toolchain","list").splitlines()
+    require(sum(row.split()[0]==toolchain for row in listed if row.split())==1,
+            "team-ui-rustc-toolchain-unavailable")
+    path=Path(probe("rustup","which","--toolchain",RUST_TOOLCHAIN,"rustc").strip())
+    require(path.parent.name=="bin" and path.parent.parent.name==toolchain,
+            "team-ui-rustc-toolchain-path")
+    # Keep the path/hash proof stable even if resolver output changes.
+    try:
+        digest=rustc_identity(path,clean)
+    except (OSError,subprocess.SubprocessError,UnicodeError):
+        raise ValueError("team-ui-rustc-resolution") from None
+    return path,digest
+
+
+def verify_isolated_rustc(env):
+    path=Path(env.get(RUSTC_PATH,""))
+    digest=env.get(RUSTC_SHA,"")
+    require(matches(SHA,digest) and path.is_absolute()
+            and path.parent.name=="bin" and path.parent.parent.name==RUST_TOOLCHAIN+"-"+RUST_HOST
+            and not any(name in env for name in ("RUSTUP_HOME","CARGO_HOME"))
+            and env.get("RUSTUP_AUTO_INSTALL")=="0"
+            and env.get("PATH","").split(os.pathsep)[0]==str(path.parent)
+            and shutil.which("rustc",path=env["PATH"])==str(path),"team-ui-rustc-isolated")
+    require(rustc_identity(path,env)==digest,"team-ui-rustc-digest")
+    return path
+
+def namespace_argv(env,work,uid,gid,parent,args,rustc):
     clean={k:env[k] for k in ENV_FIELDS if k in env}
+    path,digest=rustc
+    clean.update(PATH=str(path.parent)+os.pathsep+clean['PATH'],RUSTUP_AUTO_INSTALL="0",
+                 **{RUSTC_PATH:str(path),RUSTC_SHA:digest})
     clean.update(HOME=str(work),XDG_RUNTIME_DIR=str(work),TMPDIR=str(work),LANG="C.UTF-8",LC_ALL="C.UTF-8",
                  DBUS_SYSTEM_BUS_ADDRESS="unix:path="+str(work/"no-system-bus"),
                  PIXH_WEBDRIVER_PARENT_NETNS=parent)
@@ -155,12 +224,13 @@ def read_xvfb_error(work,uid):
 def verified_namespace_process(env,args,timeout):
     uid,gid=os.getuid(),os.getgid()
     require(uid!=0 and gid!=0,"team-ui-launch-nonroot")
+    rustc=resolve_installed_rustc(env)
     parent=os.readlink("/proc/self/ns/net")
     temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="pixh-team-loopback-scope-",dir=temp) as loc:
         work=Path(loc).resolve(strict=True)
         prepare_xvfb_files(work,uid)
-        argv=namespace_argv(env,work,uid,gid,parent,args)
+        argv=namespace_argv(env,work,uid,gid,parent,args,rustc)
         proc=subprocess.run(argv,cwd=ROOT,env={"PATH":env["PATH"],"LANG":"C.UTF-8"},
                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False,timeout=timeout)
         stage_result(proc.stderr,proc.returncode,read_xvfb_error(work,uid))

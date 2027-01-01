@@ -16,6 +16,9 @@ def markers(stages,extra=b""):
     return b"".join(("PIXH_TEAM_UI_STAGE "+s+"\n").encode() for s in stages)+extra
 
 
+RUSTC=(Path("/toolchains/1.90.0-x86_64-unknown-linux-gnu/bin/rustc"),"a"*64)
+
+
 CTX={"intent":launcher.INTENT,"linuxLoopbackRequested":True,"sourceCommit":"a"*40,
      "sourceTree":"b"*40,"target":"linux-x64","runId":"123","runAttempt":"1","entrypoint":"candidate-push"}
 RECEIPT={"schema":"pixh-team-ui-environment-preflight-v1",**{k:CTX[k] for k in
@@ -48,23 +51,24 @@ class Tests(unittest.TestCase):
             with self.subTest(code=code),self.assertRaises(ValueError):launcher.stage_result(raw,code)
 
     def test_namespace_argv_has_same_hard_isolation_and_no_secret_or_host_display(self):
-        argv=launcher.namespace_argv({"PATH":"/usr/bin","GITHUB_TOKEN":"dummy-secret",
+        argv=launcher.namespace_argv({"PATH":"/usr/bin","GITHUB_TOKEN":"dummy-secret","RUSTUP_HOME":"/host/rustup","CARGO_HOME":"/host/cargo",
                   "DISPLAY":":0","DBUS_SESSION_BUS_ADDRESS":"host-bus"},
-                  Path("/private/work"),1000,1000,"net:[1]",["--environment-preflight"])
+                  Path("/private/work"),1000,1000,"net:[1]",["--environment-preflight"],RUSTC)
         self.assertEqual(argv[:7],["sudo","-n","/usr/bin/unshare","--net","--fork","--kill-child=SIGKILL","--"])
         for expected in ("--reuid=1000","--regid=1000","--clear-groups","--no-new-privs",
                          "--bounding-set=-all","--inh-caps=-all","--ambient-caps=-all",
                          "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/private/work/no-system-bus",
-                         "--server-args=-screen 0 1600x1000x24 -nolisten tcp","--environment-preflight"):
+                         "--server-args=-screen 0 1600x1000x24 -nolisten tcp","--environment-preflight",
+                         "RUSTUP_AUTO_INSTALL=0",launcher.RUSTC_PATH+"="+str(RUSTC[0]),launcher.RUSTC_SHA+"="+RUSTC[1]):
             self.assertIn(expected,argv)
-        self.assertFalse(any("dummy-secret" in arg or "host-bus" in arg or arg=="DISPLAY=:0" for arg in argv))
+        self.assertFalse(any("dummy-secret" in arg or "host-bus" in arg or "/host/" in arg or arg=="DISPLAY=:0" for arg in argv))
         self.assertNotIn("--installed-native",argv);self.assertNotIn("--installer",argv)
 
     def test_exact_xvfb_style_stderr_merge_is_restored_by_inner_fd(self):
         # Simulate the reviewed Ubuntu wrapper's exact final "$@" 2>&1,
         # no real X server, desktop, provider or privileged command.
         argv=launcher.namespace_argv({"PATH":"/usr/bin"},Path("/private/work"),1000,1000,
-                                     "net:[1]",["--environment-preflight"])
+                                     "net:[1]",["--environment-preflight"],RUSTC)
         outer=next(x for x in argv if "exec 3>&2" in x)
         inner=next(x for x in argv if "PIXH_TEAM_UI_STAGE xvfb-ready" in x)
         wrapper='exec "$@" 2>&1'
@@ -116,12 +120,87 @@ class Tests(unittest.TestCase):
                 changed=dict(RECEIPT);changed[key]=bad;run.return_value=changed
                 with self.subTest(key=key),self.assertRaises(ValueError):launcher.preflight()
 
+    def test_parent_resolves_only_already_installed_pinned_toolchain(self):
+        response=lambda stdout: subprocess.CompletedProcess([],0,stdout=stdout,stderr=b"")
+        with patch.object(launcher.subprocess,"run",side_effect=[
+                response(b"stable-x86_64-unknown-linux-gnu\n"),
+        ]) as run:
+            with self.assertRaisesRegex(ValueError,"team-ui-rustc-toolchain-unavailable"):
+                launcher.resolve_installed_rustc({})
+            self.assertEqual(run.call_count,1)
+            self.assertEqual(run.call_args.kwargs["env"]["RUSTUP_AUTO_INSTALL"],"0")
+        listed=b"1.90.0-x86_64-unknown-linux-gnu (active, default)\n"
+        with patch.object(launcher.subprocess,"run",side_effect=[response(listed),
+                response((str(RUSTC[0])+"\n").encode())]) as run, \
+             patch.object(launcher,"rustc_identity",return_value=RUSTC[1]) as identity:
+            self.assertEqual(launcher.resolve_installed_rustc({}),RUSTC)
+            self.assertEqual(run.call_args.args[0],("rustup","which","--toolchain","1.90.0","rustc"))
+            identity.assert_called_once()
+        with patch.object(launcher.subprocess,"run",side_effect=[response(listed),
+                response(b"/wrong/bin/rustc\n")]),patch.object(launcher,"rustc_identity") as identity:
+            with self.assertRaisesRegex(ValueError,"team-ui-rustc-toolchain-path"):
+                launcher.resolve_installed_rustc({})
+            identity.assert_not_called()
+
+    def test_child_rustc_requires_same_exact_path_hash_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp).resolve()
+            path=work/"1.90.0-x86_64-unknown-linux-gnu"/"bin"/"rustc"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"synthetic compiler-probe fixture only")
+            path.chmod(0o700)
+            digest=launcher.file_digest(path)[1]
+            env={launcher.RUSTC_PATH:str(path),launcher.RUSTC_SHA:digest,
+                 "PATH":str(path.parent)+":/usr/bin","RUSTUP_AUTO_INSTALL":"0"}
+            valid=b"release: 1.90.0\nhost: x86_64-unknown-linux-gnu\n"
+            # No synthetic executable is ever launched. Only the reporter's
+            # stdout is mocked; path and byte digests are real local files.
+            with patch.object(launcher.subprocess,"run",return_value=subprocess.CompletedProcess([],0,stdout=valid)):
+                self.assertEqual(launcher.verify_isolated_rustc(env),path)
+                for changed in (dict(env,PIXH_PRIVATE_RUSTC_SHA256="f"*64),
+                                dict(env,PATH="/usr/bin"),
+                                dict(env,RUSTUP_HOME="/not-in-sandbox"),
+                                dict(env,PIXH_PRIVATE_RUSTC_PATH="/usr/bin/rustc")):
+                    with self.assertRaises(ValueError):launcher.verify_isolated_rustc(changed)
+                path.write_bytes(b"changed fixture")
+                with self.assertRaisesRegex(ValueError,"team-ui-rustc-digest"):
+                    launcher.verify_isolated_rustc(env)
+            with patch.object(launcher.subprocess,"run",return_value=subprocess.CompletedProcess([],0,
+                    stdout=b"release: 1.91.0\nhost: x86_64-unknown-linux-gnu\n")):
+                with self.assertRaisesRegex(ValueError,"team-ui-rustc-identity"):
+                    launcher.verify_isolated_rustc(env)
+
+    def test_fixed_environment_failure_categories_and_source_command(self):
+        for stage,exc,expected in (
+            ("source-context",subprocess.CalledProcessError(1,("rustc","private-arg"),output=b"sensitive"),"team-ui-check-source-context-command-rustc"),
+            ("source-context",ValueError("product-build-rust-host"),"product-build-rust-host"),
+            ("namespace",subprocess.CalledProcessError(2,["ip","private-path"]),"team-ui-check-namespace-command-ip"),
+            ("display",FileNotFoundError("private-path"),"team-ui-check-display-missing-file"),
+            ("tools",PermissionError("private-path"),"team-ui-check-tools-permission"),
+            ("gi",ImportError("private-name"),"team-ui-check-gi-import"),
+            ("listeners",ValueError("webdriver-listener-set"),"webdriver-listener-set"),
+            ("listeners",ValueError("private-content"),"team-ui-check-listeners-invalid-value"),
+            ("namespace",KeyError("private-name"),"team-ui-check-namespace-missing-field"),
+            ("tools",subprocess.TimeoutExpired(["private-command"],1),"team-ui-check-tools-timeout"),
+            ("tools",subprocess.CalledProcessError(2,["private-command"]),"team-ui-check-tools-command"),
+        ):
+            with self.subTest(stage=stage),self.assertRaises(ValueError) as cm:
+                with driver.environment_check(stage):
+                    raise exc
+            self.assertEqual(str(cm.exception),expected)
+            self.assertEqual(driver.refusal_code(cm.exception),expected)
+        with patch.object(driver,"verify_isolated_rustc"),patch.object(driver,"source_context",side_effect=subprocess.CalledProcessError(1,("rustc","-vV"))), \
+             patch.object(driver,"native_environment") as check:
+            with self.assertRaisesRegex(ValueError,"^team-ui-check-source-context-command-rustc$"):
+                driver.environment_preflight()
+            check.assert_not_called()
+
     def test_driver_environment_preflight_never_launches_application(self):
-        with patch.object(driver,"source_context",return_value=CTX), \
+        with patch.object(driver,"verify_isolated_rustc") as compiler,patch.object(driver,"source_context",return_value=CTX), \
              patch.object(driver,"native_environment") as checks, \
              patch.object(driver,"run_installed") as run,patch.object(driver,"serve") as serve:
             self.assertEqual(driver.environment_preflight(),RECEIPT)
-            checks.assert_called_once_with(CTX);run.assert_not_called();serve.assert_not_called()
+            compiler.assert_called_once_with(os.environ);checks.assert_called_once_with(CTX);run.assert_not_called();serve.assert_not_called()
 
 
 if __name__=="__main__":unittest.main()

@@ -5,7 +5,7 @@ provider, key or setup bypass. Must run inside a reviewed fresh loopback-only
 network namespace with private display/session bus; installer owner invokes
 while the exact package is installed. No standalone install/uninstall.
 """
-from contextlib import closing
+from contextlib import closing,contextmanager
 import json
 import os
 from pathlib import Path
@@ -24,6 +24,7 @@ from private_normal_launch import fresh_profile, cleanup_identity, profile_ident
 from native_smoke_ci import enable_linux_subreaper, wait_linux_group_quiescent
 from reset_candidate_policy import canonical,sha
 from team_execution_acceptance import build_record,MAX_ASSET,INTENT
+from team_execution_linux_launch import verify_isolated_rustc
 from team_execution_loopback_fixture import *
 from team_execution_linux_ui import (
     TEAM,SETTINGS,PORT as DRIVER_PORT,NATIVE_PORT,WebDriver,NativeDialogs,
@@ -201,23 +202,71 @@ def exercise(client,dialogs,fixture,root,recheck):
     return tuple(tasks),member,run,result
 
 
+# Diagnostic scope labels are from this reviewed driver alone. Exception
+# text, command arguments, paths, output and environment values are never
+# included in the fallback. Preserve all previously fixed assertion codes.
+def refusal_code(exc):
+    reason=exc.args[0] if isinstance(exc,ValueError) and len(exc.args)==1 else ""
+    if type(reason) is str and reason in (
+        "product-build-hosted-ci","product-build-runner","product-build-source",
+        "product-build-rust-host","product-build-run","product-build-execution-mode",
+        "product-build-execution-admission"):
+        return reason
+    return (reason if type(reason) is str and len(reason)<=96 and re.fullmatch(
+        r"(?:team-[a-z0-9-]+|webdriver-[a-z0-9-]+|linux-product-ui-[a-z0-9-]+|fixture-[a-z0-9-]+|native-[a-z0-9-]+)",reason)
+        else None)
+
+
+@contextmanager
+def environment_check(stage):
+    require(stage in ("rustc","source-context","namespace","display","tools","gi","listeners"),
+            "team-ui-check-stage")
+    try:
+        yield
+    except Exception as exc:
+        code=refusal_code(exc)
+        if code:
+            raise
+        if isinstance(exc,subprocess.CalledProcessError):
+            # Only identify a reviewed fixed executable, never argv or output.
+            cmd=exc.cmd
+            name=cmd[0] if isinstance(cmd,(list,tuple)) and cmd and type(cmd[0]) is str else None
+            category="command-"+name if name in ("git","rustc","ip","gdbus","ss","dpkg","dpkg-query") else "command"
+        elif isinstance(exc,FileNotFoundError):category="missing-file"
+        elif isinstance(exc,PermissionError):category="permission"
+        elif isinstance(exc,ImportError):category="import"
+        elif isinstance(exc,KeyError):category="missing-field"
+        elif isinstance(exc,subprocess.TimeoutExpired):category="timeout"
+        elif isinstance(exc,ValueError):category="invalid-value"
+        elif isinstance(exc,OSError):category="os"
+        else:category="unexpected"
+        raise ValueError("team-ui-check-"+stage+"-"+category) from None
+
 def native_environment(context):
     require(context["intent"]==INTENT and context["target"]=="linux-x64"
             and context["linuxLoopbackRequested"] is True,"team-ui-private-intent")
-    namespace=verify_namespace(os.environ)
-    display_pid=private_display(os.environ,namespace)
-    driver,webkit,tools=exact_tools(os.environ)
-    import gi
-    gi.require_version("Atspi","2.0")
-    from gi.repository import Atspi
-    verify_atspi_api(Atspi)
-    listeners({})
+    with environment_check("namespace"):
+        namespace=verify_namespace(os.environ)
+    with environment_check("display"):
+        display_pid=private_display(os.environ,namespace)
+    with environment_check("tools"):
+        driver,webkit,tools=exact_tools(os.environ)
+    with environment_check("gi"):
+        import gi
+        gi.require_version("Atspi","2.0")
+        from gi.repository import Atspi
+        verify_atspi_api(Atspi)
+    with environment_check("listeners"):
+        listeners({})
     print("PIXH_TEAM_UI_STAGE environment-verified",file=sys.stderr,flush=True)
     return namespace,display_pid,driver,webkit,tools,Atspi
 
 
 def environment_preflight():
-    context=source_context("linux-x64")
+    with environment_check("rustc"):
+        verify_isolated_rustc(os.environ)
+    with environment_check("source-context"):
+        context=source_context("linux-x64")
     native_environment(context)
     # Scope/tool/display checks only; no app/HTTP fixture or install.
     return {"schema":"pixh-team-ui-environment-preflight-v1",**{k:context[k] for k in
@@ -227,7 +276,10 @@ def environment_preflight():
 
 
 def run_installed(native,installer):
-    context=source_context("linux-x64")
+    with environment_check("rustc"):
+        verify_isolated_rustc(os.environ)
+    with environment_check("source-context"):
+        context=source_context("linux-x64")
     require(context["intent"]==INTENT and context["target"]=="linux-x64" and context["linuxLoopbackRequested"] is True,"team-ui-private-intent")
     require(native==Path("/usr/bin/pixh") and native.resolve(strict=True)==native
             and command("dpkg-query","-S",str(native)).decode().strip()=="pixh: /usr/bin/pixh",
@@ -345,8 +397,4 @@ if __name__=="__main__":
         result=environment_preflight() if args.environment_preflight else run_installed(args.installed_native,args.installer)
         print(canonical(result).decode(),end="")
     except Exception as exc:
-        reason=exc.args[0] if isinstance(exc,ValueError) and len(exc.args)==1 else ""
-        safe=(reason if type(reason) is str and re.fullmatch(
-            r"(?:team-[a-z0-9-]+|webdriver-[a-z0-9-]+|linux-product-ui-[a-z0-9-]+|fixture-[a-z0-9-]+|native-[a-z0-9-]+)",reason)
-            and len(reason)<=96 else "unclassified")
-        raise SystemExit("PIXH_INSTALLED_TEAM_EXECUTION_REFUSED "+safe) from None
+        raise SystemExit("PIXH_INSTALLED_TEAM_EXECUTION_REFUSED "+(refusal_code(exc) or "unclassified")) from None

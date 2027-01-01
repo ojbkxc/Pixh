@@ -1,0 +1,109 @@
+import copy
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+import team_execution_windows_preflight as p
+
+
+class WindowsPreflightPolicyTests(unittest.TestCase):
+    def test_w3c_launch_only_and_fixed_controls(self):
+        exe=Path("C:/owned/Pixh/pixh.exe")
+        body=p.session_payload(exe)
+        self.assertEqual(body,{"capabilities":{"alwaysMatch":{"browserName":"webview2",
+                         "ms:edgeOptions":{"binary":str(exe)}},"firstMatch":[{}]}})
+        self.assertTrue(p.permitted("POST","/session",body,exe,None,None))
+        bad=copy.deepcopy(body);bad["capabilities"]["alwaysMatch"]["ms:edgeOptions"]["debuggerAddress"]="localhost:1234"
+        self.assertFalse(p.permitted("POST","/session",bad,exe,None,None))
+        for endpoint,verb,raw in [
+            ("/execute/sync","POST",{"script":"return 1","args":[]}),
+            ("/url","POST",{"url":"http://127.0.0.1:4446"}),
+            ("/elements","POST",{"using":"css selector","value":"#provider-create-submit"}),
+            ("/element/a/value","POST",{"text":"secret"}),
+            ("/element/a/click","POST",{}),
+        ]:
+            self.assertFalse(p.permitted(verb,"/session/s"+endpoint,raw,exe,"s",None))
+        self.assertTrue(p.permitted("POST","/session/s/element/a/click",{},exe,"s","a"))
+        self.assertFalse(p.permitted("POST","/session/s/element/b/click",{},exe,"s","a"))
+        self.assertTrue(p.permitted("POST","/session/s/elements",{"using":"css selector","value":p.TEAM},exe,"s",None))
+
+    def test_exact_driver_provenance_signature_version_and_digest(self):
+        c={"sourceCommit":"a"*40,"sourceTree":"b"*40,"runId":"12","runAttempt":"1","target":"windows-x64"}
+        version="123.0.4567.8";sha="a"*64
+        d={**c,"schema":"pixh-windows-webview2-driver-provision-v1",
+           "provenance":"microsoft-official-webdriver","runtimeVersion":version,"driverVersion":version,
+           "driverBytes":123,"driverSha256":sha}
+        auth={"valid":True,"productVersion":version,"fileVersion":version}
+        self.assertEqual(p.validate_driver(c,d,sha,(123,sha),{version},auth),version)
+        for bad,pin,dig,vs,proof in [
+            ({**d,"runId":"13"},sha,(123,sha),{version},auth),
+            (d,"b"*64,(123,sha),{version},auth),
+            ({**d,"driverBytes":True},sha,(1,sha),{version},auth),
+            (d,sha,(124,sha),{version},auth),
+            (d,sha,(123,sha),{version,"123.0.4567.9"},auth),
+            (d,sha,(123,sha),{version},{**auth,"valid":False}),
+            (d,sha,(123,sha),{version},{**auth,"fileVersion":"123.0.4567.9"}),
+        ]:
+            with self.assertRaises(ValueError):p.validate_driver(c,bad,pin,dig,vs,proof)
+
+    def test_owned_process_tree_and_nonloopback_listener_refusal(self):
+        row=lambda pid,parent,stamp:{"pid":pid,"parent":parent,"creation":stamp,"image":"C:/owned/test.exe","runtimeVersion":None}
+        d={"processes":[row(10,1,"100"),row(11,10,"101"),row(12,11,"102")],
+           "listeners":[{"pid":10,"port":4444,"loopback":True}],"nonLoopbackTcp":3,"udpEndpoints":2}
+        rows,tcp,udp=p.snapshot_facts(d,10,"100")
+        self.assertEqual((set(rows),tcp,udp),({10,11,12},3,2))
+        for bad in [
+            {**d,"listeners":[{"pid":10,"port":4444,"loopback":False}]},
+            {**d,"listeners":[{"pid":99,"port":4444,"loopback":True}]},
+            {**d,"processes":[row(10,1,"100"),row(11,12,"101"),row(12,11,"102")]},
+            {**d,"processes":[row(10,1,"100"),row(11,10,"99")]},
+            {**d,"processes":[row(10,1,"100"),row(10,1,"100")]},
+        ]:
+            with self.assertRaises(ValueError):p.snapshot_facts(bad,10,"100")
+        with self.assertRaises(ValueError):p.snapshot_facts(d,10,"99")
+
+    def test_environment_and_exact_consent_body(self):
+        env={"SYSTEMROOT":"C:/Windows","PATH":"C:/Windows","USERPROFILE":"C:/owned","LOCALAPPDATA":"C:/owned/local",
+             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS":"--remote-debugging-port=99","HTTPS_PROXY":"private",
+             "GITHUB_TOKEN":"private","TAURI_CONFIG":"private"}
+        result=p.safe_environment(env,Path("C:/fixture"))
+        for forbidden in ("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS","HTTPS_PROXY","GITHUB_TOKEN","TAURI_CONFIG"):
+            self.assertNotIn(forbidden,result)
+        self.assertIn("Catalog revision: 7",p.expected_body(7))
+        self.assertIn("does not enable model runtime",p.expected_body(7))
+        with self.assertRaises(ValueError):p.expected_body(True)
+
+    def test_native_probe_fixed_refusal_only(self):
+        kwargs={"ProductPid":123,"Main":"456","Creation":"789"}
+        with patch.object(p.subprocess,"run",return_value=SimpleNamespace(returncode=1,stdout=b'{"refused":"win-team-dialog-body"}',stderr=b"private")):
+            with self.assertRaisesRegex(ValueError,"^win-team-dialog-body$"):p.probe("dialog",{"SYSTEMROOT":"/owned/windows"},**kwargs)
+        with patch.object(p.subprocess,"run",return_value=SimpleNamespace(returncode=1,stdout=b'{"refused":"private raw output"}',stderr=b"private")):
+            with self.assertRaisesRegex(ValueError,"^win-team-native-probe$"):p.probe("dialog",{"SYSTEMROOT":"/owned/windows"},**kwargs)
+
+
+class ProvisionTests(unittest.TestCase):
+    def test_only_exact_vendor_version(self):
+        from team_execution_windows_provision import vendor_path
+        self.assertEqual(vendor_path("159.0.4402.78"),"/159.0.4402.78/edgedriver_win64.zip")
+        for version in ("../latest","1.2.3","https://example.test/a","1.2.3.4?x=1",None):
+            with self.subTest(version=version),self.assertRaises(ValueError):vendor_path(version)
+
+    def test_extract_only_named_file_never_other_entries(self):
+        from team_execution_windows_provision import extract_driver
+        import tempfile,zipfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            d=Path(td);z=d/"archive.zip";out=d/"driver.exe"
+            with zipfile.ZipFile(z,"w") as archive:
+                archive.writestr("msedgedriver.exe",b"synthetic never executed")
+                archive.writestr("../escape.txt",b"must not extract")
+            extract_driver(z,out)
+            self.assertEqual(out.read_bytes(),b"synthetic never executed")
+            self.assertFalse((d.parent/"escape.txt").exists())
+            with self.assertRaises(FileExistsError):extract_driver(z,out)
+            with zipfile.ZipFile(z,"w") as archive:archive.writestr("untrusted.exe",b"refuse")
+            with self.assertRaises(ValueError):extract_driver(z,d/"other.exe")
+
+
+if __name__=="__main__":
+    unittest.main()
