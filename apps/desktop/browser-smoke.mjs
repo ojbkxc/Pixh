@@ -158,7 +158,10 @@ try{
       await prompt.fill(text);
       await prompt.press("Enter");
     }
-    await prompt.fill("留在原对话的草稿");
+    const draft = "留在原对话的草稿\n".repeat(8);
+    await prompt.fill(draft);
+    await prompt.evaluate(el => el.setSelectionRange(2, 4));
+    const height = await prompt.evaluate(el => el.offsetHeight);
     const fork = page.getByRole("button", {name: "从第 2 条消息创建分支"});
     await page.evaluate(() => {
       const original = Storage.prototype.setItem;
@@ -169,15 +172,18 @@ try{
     });
     await fork.click();
     assert.equal(await page.locator(".history-row").count(), 1);
-    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    assert.equal(await prompt.inputValue(), draft);
     await fork.press("Enter");
     assert.equal(await prompt.inputValue(), "");
     assert.deepEqual(await texts(), ["原记录", "分支起点"]);
     await prompt.fill("仅分支");
     await prompt.press("Enter");
     await page.locator("#open-nav").click();
+    await page.locator('[data-view="settings"]').click();
+    await page.locator("#open-nav").click();
     await page.getByRole("button", {name:"打开对话 原记录", exact:true}).click();
-    assert.equal(await prompt.inputValue(), "留在原对话的草稿");
+    assert.deepEqual(await prompt.evaluate(el => [el.offsetHeight, el.selectionStart, el.selectionEnd]), [height, 2, 4]);
+    assert.equal(await prompt.inputValue(), draft);
     assert.deepEqual(await texts(), ["原记录", "分支起点", "仅原对话"]);
     await page.locator("#open-nav").click();
     await page.getByRole("button", {name:"打开对话 分支 · 原记录", exact:true}).click();

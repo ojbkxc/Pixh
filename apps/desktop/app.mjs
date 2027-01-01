@@ -64,14 +64,16 @@ const noteDrafts = new Map();
 function switchConversation(next) {
   const previous = state.active;
   const input = $("prompt");
-  const text = input.value;
+  const {value, selectionStart, selectionEnd} = input;
   if (!commit(next)) return false;
   if (previous !== state.active && previous !== null) {
-    if (text) noteDrafts.set(previous, text);
+    if (value) noteDrafts.set(previous, {value, selectionStart, selectionEnd});
     else noteDrafts.delete(previous);
-    input.value = noteDrafts.get(state.active) ?? "";
+    const restored = noteDrafts.get(state.active);
+    input.value = restored?.value ?? "";
+    if (restored) input.setSelectionRange(restored.selectionStart, restored.selectionEnd);
     noteDrafts.delete(state.active);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
+    resizePrompt();
   }
   return true;
 }
@@ -353,6 +355,7 @@ function show(next, focus = true) {
   for (const p of document.querySelectorAll("[data-panel]")) {
     p.hidden = p.id !== next;
   }
+  if (next === "chat") resizePrompt();
   updateNavigationLabels();
   closeNav(false);
   transcriptView?.update();
@@ -1383,11 +1386,17 @@ $("composer").onsubmit = (e) => {
   }
 };
 
-$("prompt").addEventListener("input", (e) => {
-  const p = e.target;
+function resizePrompt() {
+  if ($("chat").hidden) return;
+  const p = $("prompt");
+  if (!p.value) {
+    p.style.height = "";
+    return;
+  }
   p.style.height = "auto";
   p.style.height = Math.min(p.scrollHeight, window.innerHeight * 0.36) + "px";
-});
+}
+$("prompt").addEventListener("input", resizePrompt);
 
 $("prompt").addEventListener("keydown", (e) => {
   if (e.isComposing) return;
