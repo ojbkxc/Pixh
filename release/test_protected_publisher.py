@@ -1,5 +1,6 @@
 """Offline synthetic publisher checks. No actual signing, network or key."""
 import hashlib
+from contextlib import ExitStack
 import io
 from pathlib import Path
 import unittest
@@ -156,6 +157,44 @@ class PublisherTests(unittest.TestCase):
         release["assets"][0].pop("content_type")
         with self.assertRaises(ValueError):
             rollback.restoration_record(release)
+
+    def test_only_exact_pinned_crlf_restoration_maps_to_original_metadata(self):
+        original={"id":rollback.OLD_RELEASE,"tag_name":rollback.TAG,"draft":False,
+                  "prerelease":False,"immutable":False,"name":"fixture","body":"one\n二\nthree\n",
+                  "target_commitish":"main",
+                  "assets":[{"id":aid,"name":name,"size":size,"digest":"sha256:"+sha,
+                             "state":"uploaded","label":None,"content_type":"application/octet-stream"}
+                            for aid,(name,size,sha) in rollback.ASSETS.items()]}
+        restored={**original,"body":original["body"].replace("\n","\r\n")}
+        def metadata(row):
+            return hashlib.sha256(canonical({k:row[k] for k in rollback.META_FIELDS})).hexdigest()
+        def body(row):
+            return row["body"].encode("utf-8")
+        pins={"OLD_RELEASE_METADATA_SHA256":metadata(original),
+              "RESTORED_CRLF_METADATA_SHA256":metadata(restored),
+              "ORIGINAL_LF_BODY_SHA256":hashlib.sha256(body(original)).hexdigest(),
+              "RESTORED_CRLF_BODY_SHA256":hashlib.sha256(body(restored)).hexdigest(),
+              "ORIGINAL_LF_BODY_BYTES":len(body(original)),"RESTORED_CRLF_BODY_BYTES":len(body(restored)),
+              "RESTORED_CRLF_PAIRS":3}
+        with ExitStack() as stack:
+            for key,value in pins.items():
+                stack.enter_context(patch.object(rollback,key,value))
+            self.assertEqual(rollback.release_metadata_digest(original),metadata(original))
+            self.assertEqual(rollback.release_metadata_digest(restored),metadata(original))
+            for changed in ({**restored,"body":restored["body"]+"x"},
+                            {**restored,"body":restored["body"].replace("\r\n","\n",1)},
+                            {**restored,"body":restored["body"]+"\r"},
+                            {**restored,"name":"changed"}):
+                self.assertNotEqual(rollback.release_metadata_digest(changed),metadata(original))
+            raw_original=canonical(rollback.restoration_record(original))
+            raw_restored=canonical(rollback.restoration_record(restored))
+            self.assertEqual(rollback.restoration_record(restored)["body"],restored["body"])
+            self.assertNotEqual(hashlib.sha256(raw_original).digest(),hashlib.sha256(raw_restored).digest())
+            for key,value in (("RESTORED_CRLF_PAIRS",2),("RESTORED_CRLF_BODY_BYTES",999),
+                              ("RESTORED_CRLF_BODY_SHA256","0"*64),("ORIGINAL_LF_BODY_SHA256","0"*64),
+                              ("ORIGINAL_LF_BODY_BYTES",999),("OLD_RELEASE_METADATA_SHA256","0"*64)):
+                with patch.object(rollback,key,value),self.assertRaises(ValueError):
+                    rollback.release_metadata_digest(restored)
 
     def test_execution_job_distinct_owner_readiness_and_dispatch_gate(self):
         owner={"GITHUB_JOB":"execute_publication","PIXH_EXECUTE_PUBLICATION":"true",

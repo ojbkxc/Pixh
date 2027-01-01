@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,11 +37,24 @@ OID=re.compile(r"[0-9a-f]{40}\Z")
 SHA=re.compile(r"[0-9a-f]{64}\Z")
 NUMBER=re.compile(r"[1-9][0-9]{0,18}\Z")
 META=256*1024
+VISIBILITY_SECONDS=45
+VISIBILITY_INTERVAL=5
+VISIBILITY_MAX_OBSERVATIONS=8
+ANONYMOUS_RESERVE=48
+AUTHENTICATED_RESERVE=700
+MUTATION_INTERVAL=1
 OLD_FIELDS=("name","body","target_commitish","draft","prerelease","immutable","tag_name","id")
 
 
 class Refused(ValueError):
     pass
+
+
+class ReadUnavailable(Refused):
+    """Only fixed categories for transient GET failures during readback."""
+    def __init__(self,category):
+        super().__init__(category)
+        self.category=category
 
 
 def check(value,reason):
@@ -103,6 +117,16 @@ def state_from(release,tag_object,source,tree):
     check(len({a.id for a in assets})==len(assets)==len({a.name for a in assets}),"asset-duplicates")
     return State(OLD_RELEASE,release["name"],release["body"],release["target_commitish"],
                  release["draft"],release["prerelease"],False,TAG,tag_object,source,tree,assets)
+
+
+def release_view(state):
+    """Exact release metadata/assets, independently of the Git ref read."""
+    return (state.release_id,state.name,state.body,state.target_commitish,state.draft,
+            state.prerelease,state.immutable,state.tag_name,state.assets)
+
+
+def tag_view(state):
+    return (state.tag_object,state.source,state.tree)
 
 
 def with_assets(state,assets):
@@ -219,11 +243,37 @@ class LiveBackend:
         self.workspace=workspace
         self.ctx=ctx
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        self._read_deadline=None
+        self._read_sequence=0
+        self._rate_remaining={True:None,False:None}
 
     def headers(self,auth=True,accept="application/vnd.github+json"):
-        h={"Accept":accept,"X-GitHub-Api-Version":"2026-03-10","User-Agent":"Pixh-protected-publisher"}
+        h={"Accept":accept,"X-GitHub-Api-Version":"2026-03-10","User-Agent":"Pixh-protected-publisher",
+           "Cache-Control":"no-cache, no-store","Pragma":"no-cache"}
         if auth:h["Authorization"]="Bearer "+self.token
         return h
+
+    @contextmanager
+    def read_budget(self,deadline):
+        # Only GETs are allowed in this scope. Monotonic time is shared by
+        # every request of the complete visibility-observation loop.
+        check(self._read_deadline is None,"nested-read-budget")
+        self._read_deadline=deadline
+        try:yield
+        finally:self._read_deadline=None
+
+    def read_timeout(self):
+        if self._read_deadline is None:return 90
+        remaining=self._read_deadline-time.monotonic()
+        if remaining<=0:raise ReadUnavailable("READ_DEADLINE")
+        return min(6,remaining)
+
+    def fresh_url(self,url):
+        # Bounded, nonsecret cache-bust only on our fixed metadata GETs.
+        self._read_sequence+=1
+        suffix=urllib.parse.urlencode({"pixh_readback":
+                f"{self.ctx['runId']}-{self.ctx['runAttempt']}-{self._read_sequence}"})
+        return url+("&" if "?" in url else "?")+suffix
 
     @contextmanager
     def request(self,method,url,*,auth=True,headers=None,data=None,allow_cdn=False,missing=False):
@@ -234,24 +284,47 @@ class LiveBackend:
                         or (method=="GET" and u.path=="/repos/"+REPO))
                    or (not auth and method=="GET" and u.hostname=="github.com"
                        and u.path.startswith("/"+REPO+"/releases/download/"+TAG+"/"))),"request-scope")
+        check(self._read_deadline is None or method=="GET","write-during-read-budget")
         req=urllib.request.Request(url,method=method,headers=headers or self.headers(auth),data=data)
         try:
-            r=self.opener.open(req,timeout=90)
+            r=self.opener.open(req,timeout=self.read_timeout())
         except urllib.error.HTTPError as e:
             if missing and e.code==404:
+                raw=e.headers.get("X-RateLimit-Remaining","")
+                if u.hostname=="api.github.com":
+                    self._rate_remaining[auth]=int(raw) if re.fullmatch(r"[0-9]{1,9}",raw) else None
                 e.close();yield None;return
             if not allow_cdn or method!="GET" or e.code not in (302,303,307,308):
-                e.close();raise Refused("github-http-refused") from None
+                code=e.code
+                remaining=e.headers.get("X-RateLimit-Remaining","")
+                retry=e.headers.get("Retry-After","")
+                e.close()
+                if method=="GET" and code in (403,429):
+                    # A quota exhaustion, absent/invalid budget indicator, or
+                    # a long server-provided delay is terminal; never hammer.
+                    if not re.fullmatch(r"[0-9]{1,9}",remaining) or int(remaining)==0:
+                        raise Refused("read-rate-exhausted-or-unknown") from None
+                    if retry and (not re.fullmatch(r"[0-9]{1,9}",retry) or int(retry)>VISIBILITY_INTERVAL):
+                        raise Refused("read-rate-wait-refused") from None
+                    # GitHub secondary limits can require >=60s delay; never
+                    # poll a 403/429 again within this maintenance window.
+                    raise Refused("read-rate-or-forbidden") from None
+                if method=="GET" and 500<=code<600:raise ReadUnavailable("READ_HTTP_TRANSIENT") from None
+                raise Refused("github-http-refused") from None
             loc=e.headers.get("Location","");e.close()
             check(cdn(loc),"cdn-refused")
             try:
                 r=self.opener.open(urllib.request.Request(loc,method="GET",
-                  headers={"User-Agent":"Pixh-protected-publisher"}),timeout=90)
+                  headers={"User-Agent":"Pixh-protected-publisher"}),timeout=self.read_timeout())
             except urllib.error.URLError:
                 raise Refused("cdn-download-refused") from None
-        except urllib.error.URLError:
+        except (urllib.error.URLError,TimeoutError):
+            if method=="GET":raise ReadUnavailable("READ_NETWORK") from None
             raise Refused("github-network-refused") from None
         with r:
+            if method=="GET" and u.hostname=="api.github.com" and not allow_cdn and r.status==200:
+                raw=getattr(r,"headers",{}).get("X-RateLimit-Remaining","")
+                self._rate_remaining[auth]=int(raw) if re.fullmatch(r"[0-9]{1,9}",raw) else None
             yield r
 
     def json(self,path,method="GET",value=None,auth=True,missing=False):
@@ -259,19 +332,18 @@ class LiveBackend:
         data=None
         if value is not None:
             headers["Content-Type"]="application/json";data=canonical(value)
-        with self.request(method,API+path,auth=auth,headers=headers,data=data,missing=missing) as r:
+        url=API+path
+        if method=="GET" and self._read_deadline is not None:url=self.fresh_url(url)
+        with self.request(method,url,auth=auth,headers=headers,data=data,missing=missing) as r:
             if r is None:return None
             if method=="DELETE":
                 check(r.status==204,"delete-status");return None
             check(r.status in (200,201),"json-status")
             raw=r.read(META+1);check(len(raw)<=META,"json-size")
+            if self._read_deadline is not None:self.read_timeout()
         return strict_json(raw)
 
-    def snapshot(self,public=False):
-        # Public endpoint is only used after hide/publish; auth snapshot by ID.
-        rel=self.json("/releases/tags/"+TAG if public else f"/releases/{OLD_RELEASE}",
-                      auth=not public,missing=public)
-        if rel is None:return None
+    def tag_identity(self,public=False):
         ref=self.json("/git/ref/tags/"+TAG,auth=not public)
         check(ref.get("ref")=="refs/tags/"+TAG and ref.get("object",{}).get("type")=="tag","tag-ref")
         tag=ref["object"]["sha"]
@@ -281,18 +353,62 @@ class LiveBackend:
         source=obj["object"]["sha"];check(OID.fullmatch(source),"tag-source")
         commit=self.json("/git/commits/"+source,auth=not public)
         check(commit.get("sha")==source,"commit-scope")
-        return state_from(rel,tag,source,commit["tree"]["sha"])
+        tree=commit["tree"]["sha"];check(OID.fullmatch(tree),"commit-tree")
+        return tag,source,tree
+
+    def public_release_views(self):
+        # Separate anonymous by-tag AND by-id GETs. Do not combine a cached
+        # release record with a newer tag read to manufacture a hybrid state.
+        out=[]
+        for path in ("/releases/tags/"+TAG,f"/releases/{OLD_RELEASE}"):
+            rel=self.json(path,auth=False,missing=True)
+            out.append(None if rel is None else release_view(state_from(rel,OLD_TAG,OLD_COMMIT,OLD_TREE)))
+        return tuple(out)
+
+    def snapshot(self,public=False):
+        rel=self.json("/releases/tags/"+TAG if public else f"/releases/{OLD_RELEASE}",
+                      auth=not public,missing=public)
+        if rel is None:return None
+        return state_from(rel,*self.tag_identity(public=public))
 
     def verify_repository(self,public_check=False):
         for auth in ((True,False) if public_check else (True,)):
-            with self.request("GET",API,auth=auth,headers=self.headers(auth)) as r:
+            url=self.fresh_url(API) if self._read_deadline is not None else API
+            with self.request("GET",url,auth=auth,headers=self.headers(auth)) as r:
                 check(r.status==200,"repository-status")
                 raw=r.read(META+1);check(len(raw)<=META,"repository-size")
+                if self._read_deadline is not None:self.read_timeout()
             repo=strict_json(raw);owner=repo.get("owner",{})
             check(repo.get("id")==REPO_ID and repo.get("full_name")==REPO
                   and repo.get("visibility")=="public" and repo.get("private") is False
                   and repo.get("archived") is False and owner.get("login")=="ojbkxc"
                   and owner.get("id")==OWNER_ID,"repository-visibility-owner")
+
+    def admit_maintenance(self):
+        # Fresh actual response headers from both scopes immediately before
+        # HIDE. Conservative reserve: ~440 forward auth calls, ~200 rollback,
+        # plus bounded probes; anonymous visibility/public/rollback reserve.
+        self.verify_repository(public_check=True)
+        check(type(self._rate_remaining[True]) is int and
+              self._rate_remaining[True]>=AUTHENTICATED_RESERVE and
+              type(self._rate_remaining[False]) is int and
+              self._rate_remaining[False]>=ANONYMOUS_RESERVE,"rate-reserve-insufficient")
+
+    def admit_phase(self,auth_min,anonymous_min):
+        check(type(self._rate_remaining[True]) is int and self._rate_remaining[True]>=auth_min
+              and type(self._rate_remaining[False]) is int and self._rate_remaining[False]>=anonymous_min,
+              "phase-rate-reserve-insufficient")
+
+    def guard_probe_budget(self,mode,rollback=False,pre_repo=False):
+        # Preserve enough for a bounded rollback entry + second hidden proof
+        # and old public readback. Do not spend the last reserve on polling.
+        # Missing budget headers are refusal, not a guessed allowance.
+        auth,anon=self._rate_remaining[True],self._rate_remaining[False]
+        check(type(auth) is int and type(anon) is int,"visibility-rate-budget-unknown")
+        normal_hidden=mode=="HIDDEN" and not rollback
+        anon_min=29 if normal_hidden else 18 if mode=="HIDDEN" else 6
+        auth_min=205 if normal_hidden else 6
+        return auth>=auth_min+int(pre_repo) and anon>=anon_min+int(pre_repo)
 
     def verify_owner_run(self):
         self.verify_repository(public_check=True)
@@ -393,8 +509,10 @@ class LiveBackend:
 
 
 class Engine:
-    def __init__(self,b,p,progress=None):
+    def __init__(self,b,p,progress=None,now=time.monotonic,sleep=time.sleep):
         self.b=b;self.p=p;self.current=p.old;self.progress=progress
+        self.now=now;self.sleep=sleep;self.public_waited=False
+        self.hidden_exact_stale_only=False
         self.prefix=f"pixh-v101-maint-{p.context['runId']}-{p.context['runAttempt']}-"
         self.old_names={a.id:self.prefix+"old-"+a.name for a in p.old.assets}
         self.new_names={n:self.prefix+"new-"+n for n in p.new_records}
@@ -407,6 +525,7 @@ class Engine:
         self.rollback_publish_attempted=False
         self.rollback_started=False
         self.pending=None
+        self.last_write=None
 
     def progress_state(self,phase,state,pending=None):
         if self.progress is None:return
@@ -440,25 +559,151 @@ class Engine:
     def state(self,expected):
         check(self.b.snapshot()==expected,"state-changed")
 
-    def hidden(self):
-        self.b.verify_repository(public_check=True)
-        check(self.current.draft and self.b.snapshot(public=True) is None,"release-not-hidden")
+    def visibility_observation(self,mode,category,count,started):
+        if self.progress is not None:
+            self.progress({"schema":"pixh-v101-visibility-observation-v1",**self.p.context,
+                  "mode":mode,"category":category,"observation":count,
+                  "elapsedMs":max(0,int((self.now()-started)*1000))})
 
-    def transition(self,expected,call,upload_spec=None):
+    def wait_visibility(self,mode,expected,prior=None):
+        """Bounded GET-only confirmation. No write is ever retried here."""
+        started=self.now();deadline=started+VISIBILITY_SECONDS
+        old_public=release_view(self.p.old)
+        stale_old={old_public}
+        # Only the two independently pinned public old-body variants from
+        # owner restoration are admitted as *stale* anonymous reads. Exact
+        # authenticated state and exact new public success remain unchanged.
+        raw_body=self.p.old.body
+        if (sha(raw_body.encode("utf-8"))=="256c184b6d49bc9d7c0f1814032028bf9dacdd25093e1e0ca89bb50f5fb05b72"
+                and raw_body.count("\r\n")==37):
+            alternate=raw_body.replace("\r\n","\n")
+            if sha(alternate.encode("utf-8"))=="99846bf894a180bec163c5a4feaead0638e4bb3f175ffea38f29ac70d2e49905":
+                stale_old.add(release_view(replace(self.p.old,body=alternate)))
+        elif (sha(raw_body.encode("utf-8"))=="99846bf894a180bec163c5a4feaead0638e4bb3f175ffea38f29ac70d2e49905"
+              and raw_body.count("\n")==37 and "\r" not in raw_body):
+            alternate=raw_body.replace("\n","\r\n")
+            if sha(alternate.encode("utf-8"))=="256c184b6d49bc9d7c0f1814032028bf9dacdd25093e1e0ca89bb50f5fb05b72":
+                stale_old.add(release_view(replace(self.p.old,body=alternate)))
+        expected_public=release_view(expected)
+        stale_tags={tag_view(self.p.old),tag_view(expected),
+                    (self.p.new_tag,self.p.context["sourceCommit"],self.p.context["sourceTree"])}
+        if prior is not None:stale_tags.add(tag_view(prior))
+        check(mode in ("HIDDEN","PUBLIC"),"visibility-mode")
+        check(expected.draft if mode=="HIDDEN" else not expected.draft,"visibility-state")
+        only_exact_stale=True;stale_count=0
+        with self.b.read_budget(deadline):
+            for n in range(1,VISIBILITY_MAX_OBSERVATIONS+1):
+                if self.now()>=deadline:break
+                try:
+                    if not self.b.guard_probe_budget(mode,self.rollback_started,pre_repo=True):
+                        self.visibility_observation(mode,"PRESERVE_RECOVERY_RESERVE",n,started)
+                        break
+                    self.b.verify_repository(public_check=True)
+                    if not self.b.guard_probe_budget(mode,self.rollback_started):
+                        self.visibility_observation(mode,"PRESERVE_RECOVERY_RESERVE",n,started)
+                        break
+                    authenticated=self.b.snapshot()
+                    allowed=(expected,) if mode=="HIDDEN" else (expected,prior)
+                    check(authenticated in allowed,"visibility-auth-foreign")
+                    views=self.b.public_release_views()
+                    check(type(views) is tuple and len(views)==2,"visibility-public-pair")
+                    permitted=(None,*stale_old) if mode=="HIDDEN" else (None,*stale_old,expected_public)
+                    check(all(v in permitted for v in views),"visibility-public-foreign")
+                    if mode=="HIDDEN":
+                        if views==(None,None):
+                            check(self.now()<deadline,"visibility-deadline")
+                            self.visibility_observation(mode,"CONFIRMED_BOTH_404",n,started)
+                            return
+                        reason="STALE_OLD_PUBLIC"
+                    elif authenticated!=expected:
+                        reason="STALE_AUTH_DRAFT"
+                    elif views!=(expected_public,expected_public):
+                        reason="STALE_PUBLIC_METADATA"
+                    else:
+                        observed_tag=self.b.tag_identity(public=True)
+                        check(observed_tag in stale_tags,"visibility-tag-foreign")
+                        if observed_tag==tag_view(expected):
+                            check(self.now()<deadline,"visibility-deadline")
+                            self.visibility_observation(mode,"CONFIRMED_EXACT_PUBLIC",n,started)
+                            return
+                        reason="STALE_PUBLIC_TAG"
+                except ReadUnavailable as e:
+                    if e.category=="READ_RATE_OR_FORBIDDEN":
+                        self.visibility_observation(mode,"READ_RATE_OR_FORBIDDEN",n,started)
+                        raise
+                    reason=e.category if e.category in ("READ_HTTP_TRANSIENT","READ_NETWORK","READ_DEADLINE") else "READ_UNAVAILABLE"
+                except TimeoutError:
+                    reason="READ_NETWORK"
+                except Refused as e:
+                    categories={"visibility-auth-foreign":"AUTH_FOREIGN",
+                                "visibility-public-foreign":"PUBLIC_FOREIGN",
+                                "visibility-tag-foreign":"TAG_FOREIGN",
+                                "repository-visibility-owner":"REPOSITORY_IDENTITY",
+                                "visibility-deadline":"READ_DEADLINE",
+                                "read-rate-exhausted-or-unknown":"READ_RATE_EXHAUSTED_OR_UNKNOWN",
+                                "read-rate-wait-refused":"READ_RATE_WAIT_REFUSED",
+                                "read-rate-or-forbidden":"READ_RATE_OR_FORBIDDEN",
+                                "phase-rate-reserve-insufficient":"RATE_RESERVE_INSUFFICIENT",
+                                "visibility-rate-budget-unknown":"RATE_RESERVE_UNKNOWN"}
+                    self.visibility_observation(mode,categories.get(str(e),"READ_REFUSED"),n,started)
+                    raise
+                except Exception:
+                    self.visibility_observation(mode,"UNCLASSIFIED_READ_FAILURE",n,started)
+                    raise
+                if reason=="STALE_OLD_PUBLIC":stale_count+=1
+                else:only_exact_stale=False
+                self.visibility_observation(mode,reason,n,started)
+                remaining=deadline-self.now()
+                if n==VISIBILITY_MAX_OBSERVATIONS or remaining<=0:break
+                self.sleep(min(VISIBILITY_INTERVAL,remaining))
+        self.visibility_observation(mode,"DEADLINE_OR_OBSERVATION_LIMIT",n,started)
+        if mode=="HIDDEN" and only_exact_stale and stale_count>0:
+            self.hidden_exact_stale_only=True
+        raise Refused("visibility-confirmation-incomplete")
+
+    def hidden(self):
+        self.wait_visibility("HIDDEN",self.current)
+
+    def phase_reserve(self,auth_min,anonymous_min):
+        try:self.b.admit_phase(auth_min,anonymous_min)
+        except Exception:
+            self.visibility_observation("ADMISSION","RATE_RESERVE_INSUFFICIENT",1,self.now())
+            raise
+
+    def confirm_public_visibility(self,expected,prior):
+        check(not self.public_waited,"public-visibility-already-attempted")
+        self.public_waited=True
+        self.wait_visibility("PUBLIC",expected,prior)
+        self.current=expected
+        self.pending=None
+        self.progress_state("confirmed-public-write",self.current)
+
+    def transition(self,expected,call,upload_spec=None,defer_public=False):
+        if self.last_write is not None:
+            delay=MUTATION_INTERVAL-(self.now()-self.last_write)
+            if delay>0:self.sleep(delay)
         self.b.verify_repository()
         self.state(self.current)
         # Persist exact expected pre/post state in memory BEFORE any call.
         # Dynamic upload result may add exactly one new expected asset only.
         check(self.pending is None,"pending-operation")
         check((upload_spec is not None)==callable(expected),"pending-operation-shape")
+        if defer_public:
+            check(upload_spec is None and self.current.draft and expected==replace(self.current,draft=False)
+                  and (self.publish_attempted or self.rollback_publish_attempted),"deferred-public-shape")
         self.pending={"before":self.current,
                       "after":None if upload_spec is not None else expected,
                       "upload":upload_spec,"acknowledged":False}
         self.progress_state("before-write",self.current,self.pending)
+        self.last_write=self.now()
         result=call()
         self.pending["acknowledged"]=True
         after=expected(result) if upload_spec is not None else expected
         self.pending["after"]=after
+        if defer_public:
+            # The exact one-shot public PATCH is followed by the single bounded
+            # visibility loop. No preliminary read can discard a foreign state.
+            return result
         self.state(after)
         self.current=after
         self.pending=None
@@ -547,11 +792,16 @@ class Engine:
             check(self.b.snapshot(public=True)==self.p.old,"old-public-state")
             self.all_download(self.p.old.assets)
             self.state(self.p.old)
+            try:self.b.admit_maintenance()
+            except Exception:
+                self.visibility_observation("ADMISSION","RATE_RESERVE_INSUFFICIENT_OR_UNKNOWN",1,self.now())
+                raise
             self.stage="HIDE"
             self.hide_attempted=True
             self.patch(draft=True)
             self.hidden()
             self.hidden_owned=True
+            self.phase_reserve(620,39)
             self.stage="STAGE_NEW"
             for name,r in self.p.new_records.items():
                 new=self.upload(self.new_names[name],self.p.new_paths[name],r)
@@ -559,12 +809,14 @@ class Engine:
                 self.new_assets[name]=new
             self.all_download([get_asset(self.current,id) for id in self.new_ids.values()])
             self.state(self.current);self.hidden()
+            self.phase_reserve(490,33)
             self.stage="RENAME_OLD"
             for old in self.p.old.assets:self.rename(get_asset(self.current,old.id),self.old_names[old.id])
             self.stage="PROMOTE_NEW"
             for name,id in self.new_ids.items():self.rename(get_asset(self.current,id),name)
             self.check_canonical_new(allow_old=True)
             self.b.main_exact()
+            self.phase_reserve(340,30)
             self.stage="MOVE_TAG"
             self.tag(self.p.new_tag,self.p.context["sourceCommit"],self.p.context["sourceTree"])
             self.patch(name=self.p.new_name,body=self.p.new_body)
@@ -572,35 +824,53 @@ class Engine:
             # hidden draft, old backups still present and rollback bytes local.
             self.check_canonical_new(allow_old=True);self.hidden()
             self.b.main_exact()
+            self.phase_reserve(260,27)
             self.stage="REMOVE_OLD_TEMP"
             for old in self.p.old.assets:self.delete(get_asset(self.current,old.id))
             self.check_canonical_new(allow_old=False);self.hidden()
             self.b.main_exact()
+            self.phase_reserve(210,18)
             self.stage="PUBLISH"
             # Irreversible attempt fence, even if API call never acknowledges.
             # No mutation can safely follow ambiguous publication visibility.
             self.publish_attempted=True
-            self.patch(draft=False)
+            before=self.current;after=replace(before,draft=False)
+            self.transition(after,lambda:self.b.patch_release(draft=False),defer_public=True)
             self.stage="PUBLIC_READBACK"
+            self.confirm_public_visibility(after,before)
             self.public_success()
             return self.receipt("verified-replacement-published",False)
         except Exception:
             # A stale draft GET + public 404 can precede a delayed PATCH
             # publishing the release. This path is exclusively read-only.
             if self.publish_attempted:
-                # If the write acknowledged or a public verification already
-                # ran, any stale/failed readback is a terminal uncertainty.
-                # Only an unacknowledged write gets one read-only reconciliation.
-                if self.pending is None or self.pending["acknowledged"]:
+                # At most one bounded read-only visibility loop for this
+                # publish attempt, whether or not PATCH acknowledged. Any
+                # earlier foreign/failed byte proof is terminal uncertainty.
+                if self.public_waited or self.pending is None or self.pending["after"] is None:
                     return self.receipt("publication-state-uncertain-maintenance-required",False)
                 try:
-                    self.current=self.b.snapshot()
+                    before,after=self.pending["before"],self.pending["after"]
+                    check(before.draft and after==replace(before,draft=False),
+                          "public-pending-shape")
+                    self.confirm_public_visibility(after,before)
                     self.public_success()
                     return self.receipt("verified-replacement-published",False)
                 except Exception:
                     return self.receipt("publication-state-uncertain-maintenance-required",False)
             if self.hide_attempted and not self.hidden_owned:
-                # A latent hide may still land after stale public pre-state.
+                # Only acknowledged exact old draft, unchanged old assets/ref,
+                # and exclusively known stale anonymous old-public observations
+                # allow one narrowly scoped old-public restore. Unknown hide,
+                # foreign state, rate/network failure never causes this write.
+                if (self.hidden_exact_stale_only and self.stage=="HIDE"
+                        and self.pending is None and not self.new_ids
+                        and self.current==replace(self.p.old,draft=True)):
+                    try:
+                        self.restore_old_after_stale_hide()
+                        return self.receipt("replacement-rolled-back",True)
+                    except Exception:
+                        return self.receipt("publication-state-uncertain-maintenance-required",self.rollback_started)
                 return self.receipt("publication-state-uncertain-maintenance-required",False)
             try:
                 self.b.verify_repository()
@@ -619,8 +889,33 @@ class Engine:
             except Exception:
                 return self.receipt("publication-state-uncertain-maintenance-required",self.rollback_started)
 
-    def public_success(self):
+    def restore_old_after_stale_hide(self):
+        """One draft=false only; no asset/ref/name/body mutation."""
+        check(self.hidden_exact_stale_only and self.pending is None and not self.new_ids
+              and self.current==replace(self.p.old,draft=True)
+              and not self.publish_attempted and not self.rollback_publish_attempted,
+              "stale-hide-restore-scope")
         self.b.verify_repository(public_check=True)
+        self.state(self.current)
+        self.phase_reserve(100,18)
+        self.all_download(self.current.assets)
+        self.state(self.current)
+        self.rollback_started=True
+        self.rollback_publish_attempted=True
+        before=self.current;after=self.p.old
+        try:
+            self.transition(after,lambda:self.b.patch_release(draft=False),defer_public=True)
+        except Exception:
+            # Even a timed-out restoring publish is never retried. Only an
+            # exact pending old draft->public attempt permits read-only proof.
+            check(self.pending is not None and self.pending["before"]==before
+                  and self.pending["after"]==after,"stale-hide-restore-unknown")
+        self.confirm_public_visibility(after,before)
+        self.all_download(self.current.assets,public=True)
+        self.state(self.current)
+
+    def public_success(self):
+        self.b.verify_repository()
         check(self.current.release_id==self.p.old.release_id and self.current.tag_name==self.p.old.tag_name
               and self.current.target_commitish==self.p.old.target_commitish
               and not self.current.prerelease and not self.current.immutable
@@ -628,7 +923,9 @@ class Engine:
               and self.current.source==self.p.context["sourceCommit"] and self.current.tree==self.p.context["sourceTree"]
               and self.current.name==self.p.new_name and self.current.body==self.p.new_body,"published-new-state")
         self.check_canonical_new(allow_old=False)
-        check(self.b.snapshot(public=True)==self.current,"public-state")
+        # The shared read-only loop already proved both public metadata
+        # endpoints and annotated tag. Verify actual anonymous package bytes.
+        check(self.public_waited,"public-visibility-not-confirmed")
         self.all_download(self.current.assets,public=True)
         self.state(self.current)
 
@@ -664,6 +961,7 @@ class Engine:
         check(observed==self.current and self.pending is None,"rollback-confirmed-state")
         self.b.verify_repository()
         self.hidden()
+        self.phase_reserve(200,24)
         # Preserve all local backup bytes and remove only identified new assets.
         for a in new:self.delete(a)
         for old in p.old.assets:
@@ -684,8 +982,9 @@ class Engine:
                   "rollback-byte-identity")
         self.all_download(self.current.assets);self.hidden()
         self.rollback_publish_attempted=True
-        self.patch(draft=False)
-        check(self.b.snapshot(public=True)==self.current,"rollback-public-state")
+        before=self.current;after=replace(before,draft=False)
+        self.transition(after,lambda:self.b.patch_release(draft=False),defer_public=True)
+        self.confirm_public_visibility(after,before)
         self.all_download(self.current.assets,public=True);self.state(self.current)
 
     def receipt(self,status,rollback):

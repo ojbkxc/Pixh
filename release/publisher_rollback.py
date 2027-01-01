@@ -27,6 +27,15 @@ from sign_verified_candidate import digest, read_small
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 OLD_TREE = "c6ca21a4cd49339c05f0c94565619aff1876ea83"
 OLD_RELEASE_METADATA_SHA256 = "18ef679822b32f06e3809da0b94f93240e255fcec280f0b84db730581a070b65"
+# The owner restored the exact old public release after a failed draft transition.
+# GitHub UI round-tripped its body from LF to exactly 37 CRLF pairs; accept only
+# this independently pinned representation of the same original metadata.
+RESTORED_CRLF_METADATA_SHA256 = "9c3cdf58cbf02e70c1ed7f91bafe2ffb61c21b842a51fb61f6aff968996d7665"
+RESTORED_CRLF_BODY_SHA256 = "256c184b6d49bc9d7c0f1814032028bf9dacdd25093e1e0ca89bb50f5fb05b72"
+ORIGINAL_LF_BODY_SHA256 = "99846bf894a180bec163c5a4feaead0638e4bb3f175ffea38f29ac70d2e49905"
+RESTORED_CRLF_BODY_BYTES = 1957
+ORIGINAL_LF_BODY_BYTES = 1920
+RESTORED_CRLF_PAIRS = 37
 MAX_META = 256 * 1024
 CDN = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 META_FIELDS = ("name","body","target_commitish","draft","prerelease","immutable","tag_name","id")
@@ -54,7 +63,26 @@ def release_metadata_digest(release):
             and (release["body"] is None or type(release["body"]) is str)
             and type(release["target_commitish"]) is str,
             "rollback-release-restoration-fields")
-    return sha(canonical({k:release[k] for k in META_FIELDS}))
+    fields={k:release[k] for k in META_FIELDS}
+    raw_digest=sha(canonical(fields))
+    if raw_digest!=RESTORED_CRLF_METADATA_SHA256:
+        return raw_digest
+    # This is not a generalized line-ending equivalence rule: both whole
+    # metadata digests and both exact body bytes/digests must match the pins.
+    body=fields["body"]
+    require(type(body) is str,"rollback-restored-body-type")
+    raw_body=body.encode("utf-8")
+    normalized=body.replace("\r\n","\n")
+    normalized_body=normalized.encode("utf-8")
+    require(len(raw_body)==RESTORED_CRLF_BODY_BYTES
+            and raw_body.count(b"\r\n")==RESTORED_CRLF_PAIRS
+            and b"\r" not in normalized_body
+            and sha(raw_body)==RESTORED_CRLF_BODY_SHA256
+            and len(normalized_body)==ORIGINAL_LF_BODY_BYTES
+            and sha(normalized_body)==ORIGINAL_LF_BODY_SHA256
+            and sha(canonical({**fields,"body":normalized}))==OLD_RELEASE_METADATA_SHA256,
+            "rollback-restored-metadata-not-exact-original")
+    return OLD_RELEASE_METADATA_SHA256
 
 
 ASSET_RESTORATION_FIELDS=("id","name","size","digest","state","label","content_type")
