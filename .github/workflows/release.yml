@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       intent:
-        description: 'Verification only; never uploads or publishes'
+        description: 'Verification or explicitly approved ciphertext-only handoff; never publishes'
         required: true
         default: verify-only
         type: choice
         options:
           - verify-only
           - verify-replacement-v1.0.1
+          - encrypt-replacement-v1.0.1
       source_commit:
         description: 'Required exact 40-hex commit SHA of selected workflow ref'
         required: true
@@ -31,6 +32,16 @@ on:
           - macos-x64
           - macos-arm64
 
+      handoff_source_tree:
+        description: 'Exact independently reviewed main source tree; encrypted handoff only'
+        required: false
+        type: string
+        default: ''
+      handoff_recipient_sha256:
+        description: 'Independently approved native PQ public recipient fingerprint; encrypted handoff only'
+        required: false
+        type: string
+        default: ''
       old_tag_object:
         description: 'Annotated old v1.0.1 tag object SHA; replacement only'
         required: false
@@ -57,6 +68,22 @@ on:
         type: string
         default: ''
 
+      sign_after_encryption:
+        description: 'Prepare verified signed ciphertext in protected signer environment; never publishes'
+        required: true
+        type: boolean
+        default: false
+      publish_recipient_sha256:
+        description: 'Approved distinct publishing PQ public recipient fingerprint; signing only'
+        required: false
+        type: string
+        default: ''
+      updater_key_fingerprint:
+        description: 'Approved Pixh Minisign public key fingerprint; signing only'
+        required: false
+        type: string
+        default: ''
+
 permissions:
   contents: read
 
@@ -73,6 +100,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
+      tree: ${{ steps.meta.outputs.tree }}
       matrix: ${{ steps.meta.outputs.matrix }}
       tag_object: ${{ steps.meta.outputs.tag_object }}
       intent: ${{ steps.guard.outputs.intent }}
@@ -90,6 +118,13 @@ jobs:
           OLD_RELEASE_ID: ${{ inputs.old_release_id }}
           BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
           BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+          HANDOFF_TREE: ${{ inputs.handoff_source_tree }}
+          HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+          HANDOFF_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          SIGN_AFTER: ${{ inputs.sign_after_encryption }}
+          SIGNING_READY: ${{ vars.PIXH_SIGNING_READY }}
+          PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+          UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
         run: |
           set -euo pipefail
           test "$GITHUB_EVENT_NAME" = workflow_dispatch
@@ -98,9 +133,9 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           case "$RELEASE_INTENT" in
             verify-only)
-              test -z "$OLD_TAG_OBJECT$OLD_COMMIT$OLD_RELEASE_ID$BACKUP_MANIFEST$BACKUP_ARCHIVE"
+              test -z "$OLD_TAG_OBJECT$OLD_COMMIT$OLD_RELEASE_ID$BACKUP_MANIFEST$BACKUP_ARCHIVE$HANDOFF_TREE$HANDOFF_RECIPIENT_SHA256"
               ;;
-            verify-replacement-v1.0.1)
+            verify-replacement-v1.0.1|encrypt-replacement-v1.0.1)
               test "$RELEASE_TAG" = v1.0.1
               test "$TARGET_SELECTION" = all
               [[ "$OLD_TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]]
@@ -109,9 +144,31 @@ jobs:
               [[ "$BACKUP_MANIFEST" =~ ^[0-9a-f]{64}$ ]]
               [[ "$BACKUP_ARCHIVE" =~ ^[0-9a-f]{64}$ ]]
               test "$EXPECTED_COMMIT" != "$OLD_COMMIT"
+              if [ "$RELEASE_INTENT" = encrypt-replacement-v1.0.1 ]; then
+                test "$GITHUB_REF" = refs/heads/main
+                test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+                test "$GITHUB_REPOSITORY_ID" = 1519224815
+                test "$HANDOFF_READY" = true
+                [[ "$HANDOFF_TREE" =~ ^[0-9a-f]{40}$ ]]
+                [[ "$HANDOFF_RECIPIENT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+                [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+                [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+              else
+                test -z "$HANDOFF_TREE$HANDOFF_RECIPIENT_SHA256"
+              fi
               ;;
             *) exit 1 ;;
           esac
+          if [ "$SIGN_AFTER" = true ]; then
+            test "$RELEASE_INTENT" = encrypt-replacement-v1.0.1
+            test "$SIGNING_READY" = true
+            [[ "$PUBLISH_RECIPIENT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            [[ "$UPDATER_KEY_FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
+            test "$PUBLISH_RECIPIENT_SHA256" != "$HANDOFF_RECIPIENT_SHA256"
+          else
+            test "$SIGN_AFTER" = false
+            test -z "$PUBLISH_RECIPIENT_SHA256$UPDATER_KEY_FINGERPRINT"
+          fi
           printf 'intent=%s\n' "$RELEASE_INTENT" >> "$GITHUB_OUTPUT"
           printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           printf 'commit=%s\n' "$EXPECTED_COMMIT" >> "$GITHUB_OUTPUT"
@@ -140,12 +197,21 @@ jobs:
           OLD_RELEASE_ID: ${{ inputs.old_release_id }}
           BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
           BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+          HANDOFF_TREE: ${{ inputs.handoff_source_tree }}
+          HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+          HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
         run: |
           set -euo pipefail
           HEAD_COMMIT="$(git rev-parse HEAD)"
           test "$EXPECTED_COMMIT" = "$HEAD_COMMIT"
           test "$GITHUB_SHA" = "$HEAD_COMMIT"
-          if [ "$RELEASE_INTENT" = verify-replacement-v1.0.1 ]; then
+          SOURCE_TREE="$(git rev-parse HEAD^{tree})"
+          if [ "$RELEASE_INTENT" = encrypt-replacement-v1.0.1 ]; then
+            test "$SOURCE_TREE" = "$HANDOFF_TREE"
+            test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$HEAD_COMMIT")"
+            python3 -c 'import hashlib,os,re; r=os.environ["HANDOFF_RECIPIENT"]; assert re.fullmatch(r"age1pq1[023456789acdefghjklmnpqrstuvwxyz]{100,4096}",r) and hashlib.sha256(r.encode("ascii")).hexdigest()==os.environ["HANDOFF_RECIPIENT_SHA256"]'
+          fi
+          if [ "$RELEASE_INTENT" = verify-replacement-v1.0.1 ] || [ "$RELEASE_INTENT" = encrypt-replacement-v1.0.1 ]; then
             python3 release/replacement_preflight.py --source-commit "$EXPECTED_COMMIT" \
               --old-tag-object "$OLD_TAG_OBJECT" \
               --old-commit "$OLD_COMMIT" \
@@ -164,6 +230,7 @@ jobs:
           printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
           printf 'commit=%s\n' "$HEAD_COMMIT" >> "$GITHUB_OUTPUT"
+          printf 'tree=%s\n' "$SOURCE_TREE" >> "$GITHUB_OUTPUT"
           printf 'matrix=%s\n' "$MATRIX_JSON" >> "$GITHUB_OUTPUT"
       - name: Run release, frontend, and workspace verification
         shell: bash
@@ -195,7 +262,7 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.verify.outputs.commit }}
       - name: Verify replacement reservation before native work
-        if: needs.verify.outputs.intent == 'verify-replacement-v1.0.1'
+        if: needs.verify.outputs.intent == 'verify-replacement-v1.0.1' || needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -205,8 +272,15 @@ jobs:
           OLD_RELEASE_ID: ${{ inputs.old_release_id }}
           BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
           BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+          RELEASE_INTENT: ${{ needs.verify.outputs.intent }}
+          HANDOFF_TREE: ${{ needs.verify.outputs.tree }}
         run: |
           set -euo pipefail
+          if [ "$RELEASE_INTENT" = encrypt-replacement-v1.0.1 ]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$(git rev-parse HEAD^{tree})" = "$HANDOFF_TREE"
+            test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$EXPECTED_COMMIT")"
+          fi
           python release/replacement_preflight.py --source-commit "$EXPECTED_COMMIT" \
             --old-tag-object "$OLD_TAG_OBJECT" \
             --old-commit "$OLD_COMMIT" \
@@ -285,9 +359,15 @@ jobs:
           OLD_RELEASE_ID: ${{ inputs.old_release_id }}
           BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
           BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+          HANDOFF_TREE: ${{ needs.verify.outputs.tree }}
         run: |
           set -euo pipefail
-          if [ "$RELEASE_INTENT" = verify-replacement-v1.0.1 ]; then
+          if [ "$RELEASE_INTENT" = encrypt-replacement-v1.0.1 ]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$(git rev-parse HEAD^{tree})" = "$HANDOFF_TREE"
+            test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$EXPECTED_COMMIT")"
+          fi
+          if [ "$RELEASE_INTENT" = verify-replacement-v1.0.1 ] || [ "$RELEASE_INTENT" = encrypt-replacement-v1.0.1 ]; then
             test "$TAG_OBJECT" = "$OLD_TAG_OBJECT"
             python release/replacement_preflight.py --source-commit "$EXPECTED_COMMIT" \
               --old-tag-object "$OLD_TAG_OBJECT" \
@@ -298,3 +378,223 @@ jobs:
           else
             python release/release_verify_only.py --verify-tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --tag-object "$TAG_OBJECT"
           fi
+      # Unlike the two verify-only intents, this explicit owner-approved handoff
+      # exports exactly one age ciphertext. No raw assets, receipt archives,
+      # signing credentials, decryption identities, or publication authority.
+      - name: Encrypt verified installer handoff
+        if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1'
+        id: encrypt
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_HANDOFF_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          PIXH_HANDOFF_RECIPIENT: ${{ vars.PIXH_HANDOFF_AGE_RECIPIENT }}
+          PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+        run: python release/hosted_encrypted_target.py encrypt
+      - name: Upload encrypted target only
+        if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1'
+        id: encrypted_upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-encrypted-v1.0.1-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/pixh-encrypted-output/${{ matrix.platform }}.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: false
+          include-hidden-files: false
+      - name: Record ciphertext artifact identity
+        if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1'
+        shell: bash
+        env:
+          PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+          PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+          PIXH_HANDOFF_INTENT: ${{ needs.verify.outputs.intent }}
+          PIXH_HANDOFF_TRANSFER_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
+          PIXH_HANDOFF_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+          PIXH_ENVELOPE_SHA256: ${{ steps.encrypt.outputs.envelope_sha256 }}
+          PIXH_ARTIFACT_ID: ${{ steps.encrypted_upload.outputs.artifact-id }}
+          PIXH_ARTIFACT_DIGEST: ${{ steps.encrypted_upload.outputs.artifact-digest }}
+          PIXH_ARTIFACT_NAME: pixh-encrypted-v1.0.1-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.platform }}
+        run: python release/hosted_encrypted_target.py record
+
+  sign:
+    name: Verify and sign encrypted replacement candidate
+    needs: [verify, build]
+    if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1' && inputs.sign_after_encryption == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: pixh-production-signing
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+      PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+      PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
+      PIXH_SIGNING_READY: ${{ vars.PIXH_SIGNING_READY }}
+      PIXH_SIGN_AFTER_ENCRYPTION: ${{ inputs.sign_after_encryption }}
+      PIXH_CI_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+      PIXH_PUBLISH_RECIPIENT: ${{ vars.PIXH_PUBLISH_AGE_RECIPIENT }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_PUBLIC_KEY: ${{ vars.PIXH_TAURI_UPDATER_PUBLIC_KEY }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+    steps:
+      - name: Checkout exact reviewed main for signer
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify exact main and old replacement reservation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$PIXH_EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$PIXH_EXPECTED_TREE"
+          test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$PIXH_EXPECTED_SOURCE")"
+          python release/replacement_preflight.py --source-commit "$PIXH_EXPECTED_SOURCE" \
+            --old-tag-object "$OLD_TAG_OBJECT" --old-commit "$OLD_COMMIT" \
+            --old-release-id "$OLD_RELEASE_ID" --backup-manifest-sha256 "$BACKUP_MANIFEST" \
+            --backup-archive-sha256 "$BACKUP_ARCHIVE"
+      - name: Prepare independently pinned Linux signer tools and public policy
+        run: python release/hosted_protected_signer.py setup
+      - name: Collect exact authenticated ciphertext artifacts
+        shell: bash
+        env:
+          PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python release/actions_ciphertext_intake.py --expected-source "$PIXH_EXPECTED_SOURCE" \
+            --expected-tree "$PIXH_EXPECTED_TREE" --recipient-sha256 "$PIXH_CI_RECIPIENT_SHA256" \
+            --age-digests-json "$RUNNER_TEMP/pixh-signing-tools/age-digests.json" \
+            --output "$RUNNER_TEMP/pixh-ciphertext-intake"
+      - name: Verify all incoming native PQ ciphertexts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python release/hosted_protected_signer.py incoming
+          mkdir -m 700 "$RUNNER_TEMP/pixh-decrypted-intake"
+      - name: Decrypt only trusted ciphertext in protected custody
+        shell: bash
+        env:
+          PIXH_HANDOFF_AGE_IDENTITY: ${{ secrets.PIXH_HANDOFF_AGE_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for target in windows-x64 linux-x64 macos-x64 macos-arm64; do
+            case "$target" in
+              windows-x64) encrypt_age_sha=9524968f96e3295ff5366c722aa60270e6833f3e4f6886660558fba34fc377a7 ;;
+              linux-x64) encrypt_age_sha=6626cb0c408c915ed7a0142e07a372407b7026acc851ae9850bdfed17f5707af ;;
+              macos-x64) encrypt_age_sha=25b244c6fca260dd487b6374b735cee50846462a2c8a9c15c476decd275bfca4 ;;
+              macos-arm64) encrypt_age_sha=07af3c9eb6db71ff3a59ab89a08fa7af08bd80bbf4d8295b1c5fe0a61de2dc81 ;;
+              *) exit 1 ;;
+            esac
+            python release/encrypted_handoff.py decrypt-target \
+              --trusted-envelope-file "$RUNNER_TEMP/pixh-ciphertext-intake/trusted/$target.envelope.json" \
+              --ciphertext "$RUNNER_TEMP/pixh-ciphertext-intake/ciphertext/$target.age" \
+              --destination "$RUNNER_TEMP/pixh-decrypted-intake/$target" \
+              --expected-source "$PIXH_EXPECTED_SOURCE" \
+              --trusted-recipient-sha256 "$PIXH_CI_RECIPIENT_SHA256" \
+              --trusted-encrypt-age-sha256 "$encrypt_age_sha" \
+              --age "$RUNNER_TEMP/pixh-signing-tools/age" \
+              --age-sha256 6626cb0c408c915ed7a0142e07a372407b7026acc851ae9850bdfed17f5707af
+          done
+      - name: Verify all four decrypted product candidates before signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python release/signing_handoff.py verify-intake \
+            --root "$RUNNER_TEMP/pixh-decrypted-intake" \
+            --trusted-digests-json "$RUNNER_TEMP/pixh-ciphertext-intake/trusted/handoff-digests.json" \
+            --expected-source "$PIXH_EXPECTED_SOURCE"
+      - name: Sign exact installers with independent Pixh updater key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          set -C
+          umask 077
+          for target in windows-x64 linux-x64 macos-x64 macos-arm64; do
+            case "$target" in
+              windows-x64) ext=exe ;;
+              linux-x64) ext=deb ;;
+              macos-x64|macos-arm64) ext=dmg ;;
+              *) exit 1 ;;
+            esac
+            d="$RUNNER_TEMP/pixh-decrypted-intake/$target"
+            python release/sign_verified_candidate.py --platform "$target" \
+              --expected-source "$PIXH_EXPECTED_SOURCE" \
+              --asset "$d/Pixh-1.0.1-$target.$ext" --receipt-path "$d/$target.receipt.json" \
+              --signer "$RUNNER_TEMP/pixh-signing-tools/cargo-tauri" \
+              --signer-sha256 936be007aec41d768b98e86b2fabff1388cf1720f43053294a1d4966be735563 \
+              --public-key "$RUNNER_TEMP/pixh-signing-tools/updater-public.key" \
+              --key-fingerprint "$PIXH_UPDATER_KEY_FINGERPRINT" \
+              --verifier "$RUNNER_TEMP/pixh-signing-tools/minisign" \
+              --verifier-sha256 2c74dffcc1c9a5ee55957c60971998ace2b89f22585631594ec2152c588af8db \
+              > "$d/$target.signed.json"
+          done
+      - name: Verify complete signed set without private keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -C
+          umask 077
+          python release/signing_handoff.py verify-signed \
+            --root "$RUNNER_TEMP/pixh-decrypted-intake" \
+            --trusted-digests-json "$RUNNER_TEMP/pixh-ciphertext-intake/trusted/handoff-digests.json" \
+            --expected-source "$PIXH_EXPECTED_SOURCE" \
+            --signer-sha256 936be007aec41d768b98e86b2fabff1388cf1720f43053294a1d4966be735563 \
+            --public-key "$RUNNER_TEMP/pixh-signing-tools/updater-public.key" \
+            --key-fingerprint "$PIXH_UPDATER_KEY_FINGERPRINT" \
+            --verifier "$RUNNER_TEMP/pixh-signing-tools/minisign" \
+            --verifier-sha256 2c74dffcc1c9a5ee55957c60971998ace2b89f22585631594ec2152c588af8db \
+            > "$RUNNER_TEMP/signed-set.json"
+      - name: Encrypt complete signed set to distinct publishing recipient only
+        run: python release/hosted_protected_signer.py encrypt-final
+      - name: Recheck exact old reservation before ciphertext transfer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$PIXH_EXPECTED_SOURCE")"
+          python release/replacement_preflight.py --source-commit "$PIXH_EXPECTED_SOURCE" \
+            --old-tag-object "$OLD_TAG_OBJECT" --old-commit "$OLD_COMMIT" \
+            --old-release-id "$OLD_RELEASE_ID" --backup-manifest-sha256 "$BACKUP_MANIFEST" \
+            --backup-archive-sha256 "$BACKUP_ARCHIVE"
+      - name: Upload signed ciphertext only
+        id: signed_ciphertext
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pixh-signed-encrypted-v1.0.1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pixh-publishing-ciphertext/pixh-v1.0.1-signed.age
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+          compression-level: 0
+      - name: Record signed ciphertext artifact identity
+        env:
+          PIXH_ARTIFACT_NAME: pixh-signed-encrypted-v1.0.1-${{ github.run_id }}-${{ github.run_attempt }}
+          PIXH_ARTIFACT_ID: ${{ steps.signed_ciphertext.outputs.artifact-id }}
+          PIXH_ARTIFACT_DIGEST: ${{ steps.signed_ciphertext.outputs.artifact-digest }}
+        run: python release/hosted_protected_signer.py record
