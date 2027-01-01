@@ -11,7 +11,7 @@ import subprocess
 import zipfile
 
 from team_execution_windows_preflight import (TARGET, VERSION, MAX_DRIVER, require,
-    safe_environment, probe, guarded_driver)
+    safe_environment, probe, guarded_driver, SignatureProbeTimeout)
 
 
 def vendor_path(version):
@@ -53,6 +53,7 @@ FIXED_CODES=frozenset(("win-team-provision-version","win-team-provision-zip-coun
 
 
 def failure_category(error):
+    if isinstance(error,SignatureProbeTimeout):return "SIGNATURE_TIMEOUT_"+error.phase
     if isinstance(error,subprocess.TimeoutExpired):return "SUBPROCESS_TIMEOUT"
     if isinstance(error,subprocess.CalledProcessError):return "SUBPROCESS_EXIT"
     if isinstance(error,ssl.SSLCertVerificationError):return "TLS_CERTIFICATE"

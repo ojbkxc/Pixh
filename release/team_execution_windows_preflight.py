@@ -24,6 +24,8 @@ PORT = 4444
 MAX_RESPONSE = 128 * 1024
 MAX_DRIVER = 64 * 1024 * 1024
 HELPER = Path(__file__).with_name("team_execution_windows_probe.ps1")
+SIGNATURE_HELPER = Path(__file__).with_name("team_execution_windows_signature.ps1")
+SIGNATURE_TIMEOUT = 90
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 DECIMAL = re.compile(r"[1-9][0-9]{0,19}")
@@ -214,13 +216,32 @@ class Client:
         finally:self.action=None
 
 
+class SignatureProbeTimeout(TimeoutError):
+    """Fixed stage only; never retain subprocess command or output."""
+    def __init__(self,stderr):
+        lines=stderr.splitlines() if isinstance(stderr,bytes) else ()
+        if b"PIXH_WIN_SIGNATURE_VERSION_END" in lines:self.phase="AFTER_VERSION"
+        elif b"PIXH_WIN_SIGNATURE_END" in lines:self.phase="VERSION"
+        elif b"PIXH_WIN_SIGNATURE_BEGIN" in lines:self.phase="OS_TRUST"
+        else:self.phase="STARTUP"
+        super().__init__("win-team-signature-probe-timeout")
+
+
 def probe(action,env,**args):
     system=Path(env.get("SYSTEMROOT",""))
     require(system.is_absolute(),"win-team-powershell-path")
     powershell=system/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
-    cmd=[str(powershell),"-NoProfile","-NonInteractive","-STA","-File",str(HELPER),"-Action",action]
+    signature=action in ("tool","runtime")
+    if signature:require(set(args)=={"DriverPath"},"win-team-signature-arguments")
+    helper=SIGNATURE_HELPER if signature else HELPER
+    cmd=[str(powershell),"-NoProfile","-NonInteractive","-STA","-File",str(helper),"-Action",action]
     for k,v in args.items():cmd.extend(("-"+k,str(v)))
-    done=subprocess.run(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=25)
+    try:
+        done=subprocess.run(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                            timeout=SIGNATURE_TIMEOUT if signature else 25)
+    except subprocess.TimeoutExpired as error:
+        if signature:raise SignatureProbeTimeout(error.stderr) from None
+        raise
     require(len(done.stdout)<=MAX_RESPONSE,"win-team-probe-output")
     try:data=json.loads(done.stdout,object_pairs_hook=unique)
     except (ValueError,UnicodeError):raise ValueError("win-team-native-probe") from None
@@ -228,6 +249,10 @@ def probe(action,env,**args):
         code=data.get("refused") if type(data) is dict else None
         raise ValueError(code if type(code) is str and re.fullmatch(r"win-team-[a-z0-9-]{1,74}",code) else "win-team-native-probe")
     require(type(data) is dict and "refused" not in data,"win-team-native-probe")
+    if signature:
+        require(set(data)=={"valid","productVersion","fileVersion"} and type(data["valid"]) is bool
+                and all(type(data[k]) is str and VERSION.fullmatch(data[k]) for k in ("productVersion","fileVersion")),
+                "win-team-signature-response")
     return data
 
 

@@ -73,6 +73,41 @@ class WindowsPreflightPolicyTests(unittest.TestCase):
         self.assertIn("does not enable model runtime",p.expected_body(7))
         with self.assertRaises(ValueError):p.expected_body(True)
 
+    def test_signature_probe_separate_bounded_path_and_parsing(self):
+        import subprocess
+        env={"SYSTEMROOT":"/owned/windows"}
+        signature=p.SIGNATURE_HELPER.read_text()
+        self.assertIn("Get-AuthenticodeSignature -LiteralPath $DriverPath",signature)
+        self.assertIn("Microsoft Corporation",signature)
+        self.assertIn("$sig.Status -eq 'Valid'",signature)
+        for forbidden in ("Add-Type","Get-CimInstance","UIAutomation","SkipCertificateCheck","Get-AuthenticodeSignature"):
+            if forbidden=="Get-AuthenticodeSignature":
+                self.assertNotIn(forbidden,p.HELPER.read_text())
+            else:
+                self.assertNotIn(forbidden,signature.split("param(",1)[1])
+        response=b'{"valid":true,"productVersion":"159.0.4402.78","fileVersion":"159.0.4402.78"}'
+        with patch.object(p.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=response,stderr=b"")) as run:
+            self.assertTrue(p.probe("tool",env,DriverPath="/owned/msedgedriver.exe")["valid"])
+            args,kwargs=run.call_args
+            self.assertIn(str(p.SIGNATURE_HELPER),args[0])
+            self.assertEqual(kwargs["timeout"],90)
+        with patch.object(p.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b'{"valid":"true"}',stderr=b"")):
+            with self.assertRaisesRegex(ValueError,"win-team-signature-response"):
+                p.probe("runtime",env,DriverPath="/owned/msedgewebview2.exe")
+        timeout=subprocess.TimeoutExpired(["private-secret"],90,stderr=b"private-secret\nPIXH_WIN_SIGNATURE_BEGIN\n")
+        with patch.object(p.subprocess,"run",side_effect=timeout):
+            with self.assertRaises(p.SignatureProbeTimeout) as raised:
+                p.probe("tool",env,DriverPath="/owned/msedgedriver.exe")
+        self.assertEqual(raised.exception.phase,"OS_TRUST")
+        self.assertNotIn("private-secret",str(raised.exception))
+        from team_execution_windows_provision import failure_category
+        self.assertEqual(failure_category(raised.exception),"SIGNATURE_TIMEOUT_OS_TRUST")
+        with patch.object(p.subprocess,"run",return_value=SimpleNamespace(returncode=0,stdout=b'{"free":true}',stderr=b"")) as run:
+            self.assertTrue(p.probe("port",env)["free"])
+            args,kwargs=run.call_args
+            self.assertIn(str(p.HELPER),args[0])
+            self.assertEqual(kwargs["timeout"],25)
+
     def test_native_probe_fixed_refusal_only(self):
         kwargs={"ProductPid":123,"Main":"456","Creation":"789"}
         with patch.object(p.subprocess,"run",return_value=SimpleNamespace(returncode=1,stdout=b'{"refused":"win-team-dialog-body"}',stderr=b"private")):

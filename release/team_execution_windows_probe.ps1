@@ -1,6 +1,6 @@
 # Source-only Windows native ownership/denial preflight. Fixed actions only.
 param(
- [Parameter(Mandatory=$true)][ValidateSet('tool','runtime','port','stamp','facts','main','dialog','deny','close')][string]$Action,
+ [Parameter(Mandatory=$true)][ValidateSet('port','stamp','facts','main','dialog','deny','close')][string]$Action,
  [string]$DriverPath='', [int]$RootPid=0, [int]$ProductPid=0,
  [UInt64]$Main=0, [UInt64]$Dialog=0, [string]$Creation='', [string]$ExpectedBody=''
 )
@@ -14,16 +14,6 @@ trap {
  if($code -cnotmatch '^win-team-[a-z0-9-]{1,74}$'){$code='win-team-native-probe'}
  OutputJson @{refused=$code}
  exit 1
-}
-if($Action -in @('tool','runtime')) {
- $name=if($Action -eq 'tool'){'msedgedriver.exe'}else{'msedgewebview2.exe'}
- Require ([IO.Path]::IsPathRooted($DriverPath) -and [IO.Path]::GetFileName($DriverPath) -ieq $name) 'win-team-driver-path'
- $sig=Get-AuthenticodeSignature -LiteralPath $DriverPath
- $item=Get-Item -LiteralPath $DriverPath
- $signer=$sig.SignerCertificate
- $microsoft=$null -ne $signer -and $signer.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) -ceq 'Microsoft Corporation'
- OutputJson @{valid=($sig.Status -eq 'Valid' -and $microsoft); productVersion=$item.VersionInfo.ProductVersion; fileVersion=$item.VersionInfo.FileVersion}
- exit 0
 }
 if($Action -eq 'port') {
  $seen=@(Get-NetTCPConnection -ErrorAction Stop|Where-Object {$_.LocalPort -eq 4444})
