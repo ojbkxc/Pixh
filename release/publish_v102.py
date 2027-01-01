@@ -141,6 +141,39 @@ def cdn(url):
             and u.port in (None,443) and not u.username and not u.password and bool(u.path))
 
 
+def endpoint_category(method,u):
+    """Fixed endpoint class only (no raw path, query, id, URL or header)."""
+    if u.hostname=="uploads.github.com":return "UPLOAD_ASSET"
+    if u.hostname=="github.com":return "PUBLIC_ASSET_DOWNLOAD"
+    path=u.path.removeprefix("/repos/"+REPO)
+    if path=="":return "REPOSITORY"
+    if path=="/git/ref/heads/main":return "MAIN_REF"
+    if path=="/git/ref/tags/"+TAG:return "NEW_TAG_REF"
+    if path=="/git/refs":return "CREATE_TAG_REF"
+    if path=="/git/tags":return "CREATE_TAG_OBJECT"
+    if re.fullmatch(r"/git/tags/[0-9a-f]{40}",path):return "ANNOTATED_TAG"
+    if re.fullmatch(r"/git/commits/[0-9a-f]{40}",path):return "SOURCE_COMMIT"
+    if re.fullmatch(r"/actions/runs/[1-9][0-9]*",path):return "OWNER_RUN"
+    if path=="/releases/tags/"+TAG:return "NEW_RELEASE_BY_TAG"
+    if path=="/releases":return "CREATE_DRAFT" if method=="POST" else "RELEASE_LIST"
+    if re.fullmatch(r"/releases/assets/[1-9][0-9]*",path):return "ASSET_BY_ID"
+    if re.fullmatch(r"/releases/[1-9][0-9]*",path):return "PUBLISH_RELEASE" if method=="PATCH" else "RELEASE_BY_ID"
+    return "OTHER_SCOPED_API"
+
+
+def rate_indicators(headers):
+    # Numeric metadata or unknown only; Retry-After date/other strings never
+    # logged or interpreted as authority. HTTP403/429 remains terminal.
+    result={}
+    for key,header in (("rateRemaining","X-RateLimit-Remaining"),
+                       ("rateResetEpoch","X-RateLimit-Reset"),
+                       ("retryAfterSeconds","Retry-After")):
+        raw=headers.get(header,"")
+        result[key]=int(raw) if isinstance(raw,str) and re.fullmatch(r"[0-9]{1,10}",raw) else None
+    result["retryAfterPresent"]=bool(headers.get("Retry-After"))
+    return result
+
+
 class LiveBackend:
     """Scoped GET and narrowly listed create/publish operations only."""
     def __init__(self,token,context,progress=emit,now=time.monotonic,sleep=time.sleep,release_body=BODY):
@@ -194,7 +227,7 @@ class LiveBackend:
         req=urllib.request.Request(url,method=method,data=data,headers=h)
         try:r=self.opener.open(req,timeout=timeout)
         except urllib.error.HTTPError as e:
-            status=e.code;loc=e.headers.get("Location","");e.close()
+            status=e.code;loc=e.headers.get("Location","");rate=rate_indicators(e.headers);e.close()
             if missing and status==404:return None
             if allow_cdn and method=="GET" and status in (302,303,307,308):
                 require(cdn(loc),"CDN_SCOPE")
@@ -202,10 +235,11 @@ class LiveBackend:
                 try:return self.opener.open(urllib.request.Request(loc,method="GET",
                           headers={"User-Agent":"Pixh-v102-protected-publisher"}),timeout=timeout)
                 except Exception:raise Refused("CDN_GET_REFUSED") from None
-            self.log("HTTP_REFUSED",method=method,httpStatus=status if 100<=status<=599 else 0)
+            self.log("HTTP_REFUSED",method=method,httpStatus=status if 100<=status<=599 else 0,
+                     endpoint=endpoint_category(method,u),authenticated=auth,**rate)
             raise Refused("HTTP_REFUSED") from None
         except (urllib.error.URLError,TimeoutError,OSError):
-            self.log("NETWORK_REFUSED",method=method)
+            self.log("NETWORK_REFUSED",method=method,endpoint=endpoint_category(method,u),authenticated=auth)
             raise Refused("NETWORK_REFUSED") from None
         return r
 
@@ -268,9 +302,10 @@ class LiveBackend:
         require(obj.get("sha")==self.context["sourceCommit"] and
                 obj.get("tree",{}).get("sha")==self.context["sourceTree"],"NEW_TAG_TREE")
 
-    def absent_release(self):
-        require(self.json("/releases/tags/"+TAG,missing=True) is None
-                and self.json("/releases/tags/"+TAG,auth=False,missing=True) is None,"NEW_RELEASE_EXISTS")
+    def absent_release(self,*,public_check=True):
+        require(self.json("/releases/tags/"+TAG,missing=True) is None,"NEW_RELEASE_EXISTS")
+        if public_check:
+            require(self.json("/releases/tags/"+TAG,auth=False,missing=True) is None,"NEW_RELEASE_EXISTS")
         # Authenticated list includes drafts for a contents-authorized owner
         # token. No reliance on tag endpoint alone for hidden draft absence.
         for page in range(1,MAX_PAGES+1):
@@ -281,10 +316,13 @@ class LiveBackend:
             if len(rows)<100:return
         raise Refused("RELEASE_LIST_BOUND")
 
-    def preflight(self):
-        self.verify_main();self.verify_repo(public=True)
-        require(self.new_tag() is None and self.new_tag(public=True) is None,"NEW_TAG_EXISTS")
-        self.absent_release()
+    def preflight(self,*,public_check=True):
+        self.verify_main()
+        require(self.new_tag() is None,"NEW_TAG_EXISTS")
+        if public_check:
+            self.verify_repo(public=True)
+            require(self.new_tag(public=True) is None,"NEW_TAG_EXISTS")
+        self.absent_release(public_check=public_check)
 
     def mutation_ready(self):
         if self.last_write is not None:
@@ -524,8 +562,14 @@ def main():
                  "PIXH_HANDOFF_AGE_IDENTITY"} for k in env),"PREFLIGHT_TOKEN_SCOPE")
             token=env.pop("GH_TOKEN","")
             backend=LiveBackend(token,context)
-            backend.verify_owner_run();backend.preflight()
-            emit({"category":"NEW_VERSION_ABSENT",**context,"version":VERSION})
+            backend.verify_owner_run()
+            # Read-only build/sign/proof workers do not spend a shared
+            # anonymous IP quota repeatedly. Initial verify and final protected
+            # executor (including execute() itself) keep both visibility scopes.
+            public_check=env["GITHUB_JOB"] in ("verify","execute_publication")
+            backend.preflight(public_check=public_check)
+            emit({"category":"NEW_VERSION_ABSENT",**context,"version":VERSION,
+                  "authenticatedChecked":True,"anonymousChecked":public_check})
             return 0
         token=env.pop("PIXH_PUBLICATION_WRITE_TOKEN","")
         require(args.signed_set_sha256 and SHA.fullmatch(args.signed_set_sha256)

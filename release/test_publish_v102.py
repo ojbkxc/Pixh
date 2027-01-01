@@ -237,6 +237,51 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(p.main(),0)
         self.assertEqual(server.writes[-1],("PATCH","/releases/333"))
 
+    def test_worker_preflight_authenticated_only_and_full_guards_retained(self):
+        # Same actual CLI path per job, not a separate weakened preflight.
+        for job in ("verify","build","sign","publish","execute_publication"):
+            with self.subTest(job=job):
+                env=self.hosted_env();server=Server(self)
+                env.update(GITHUB_JOB=job,GH_TOKEN="synthetic-read")
+                with patch.dict(os.environ,env,clear=True),patch.object(sys,"argv",["publish_v102.py","--preflight"]),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch("builtins.print"):
+                    self.assertEqual(p.main(),0)
+                self.assertEqual(server.writes,[])
+                relative=[(path.removeprefix("/repos/"+p.REPO),auth) for _,path,auth in server.events]
+                self.assertIn(("/git/ref/tags/"+p.TAG,True),relative)
+                self.assertIn(("/releases/tags/"+p.TAG,True),relative)
+                self.assertIn(("/releases",True),relative)
+                if job in ("verify","execute_publication"):
+                    self.assertIn(("/git/ref/tags/"+p.TAG,False),relative)
+                    self.assertIn(("/releases/tags/"+p.TAG,False),relative)
+                else:self.assertTrue(all(auth for _,auth in relative))
+        # Auth-only workers still reject a hidden draft and no retry on errors.
+        server=Server(self);server.fail="draft-conflict"
+        b=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)
+        with patch.object(b.opener,"open",side_effect=server.open):
+            with self.assertRaisesRegex(p.Refused,"NEW_RELEASE_EXISTS"):b.preflight(public_check=False)
+        self.assertEqual(server.writes,[])
+
+    def test_http_refusal_sanitized_scope_and_numeric_rate_indicators(self):
+        rows=[];b=p.LiveBackend("synthetic-token",self.ctx,progress=rows.append)
+        cases=[(True,"/actions/runs/123","OWNER_RUN",{"X-RateLimit-Remaining":"0","X-RateLimit-Reset":"1798800000","Retry-After":"60"},
+                (0,1798800000,60,True)),
+               (False,"/git/ref/tags/"+p.TAG,"NEW_TAG_REF",{"X-RateLimit-Remaining":"secret-rate","X-RateLimit-Reset":"secret-reset","Retry-After":"secret-http-date"},
+                (None,None,None,True)),
+               (True,"/releases?per_page=100&page=1","RELEASE_LIST",{},(None,None,None,False))]
+        for auth,path,endpoint,headers,expected in cases:
+            rows.clear();calls=[]
+            def refuse(req,timeout):
+                calls.append(req.get_method())
+                raise urllib.error.HTTPError(req.full_url,403,"private error",headers,io.BytesIO(b"private body"))
+            with patch.object(b.opener,"open",side_effect=refuse),self.assertRaisesRegex(p.Refused,"HTTP_REFUSED"):
+                b.json(path,auth=auth,missing=True)
+            self.assertEqual(calls,["GET"])
+            row=rows[0]
+            self.assertEqual((row["endpoint"],row["authenticated"],row["httpStatus"]),(endpoint,auth,403))
+            self.assertEqual(tuple(row[k] for k in ("rateRemaining","rateResetEpoch","retryAfterSeconds","retryAfterPresent")),expected)
+            for forbidden in ("synthetic-token","https://","secret-","private error","private body","per_page"):
+                self.assertNotIn(forbidden,repr(row))
+
     def test_no_old_release_mutation_paths(self):
         backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)
         backend.release_id=p.OLD_RELEASE_ID
