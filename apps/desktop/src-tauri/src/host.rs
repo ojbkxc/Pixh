@@ -701,6 +701,118 @@ mod tests {
         );
         reopened.shutdown();
     }
+    #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
+    #[test]
+    fn ordinary_native_host_preserves_explicitly_migrated_catalog_without_activation() {
+        use pixh_host::HostError;
+        use pixh_store::StoreError;
+
+        // Read only this synthetic catalog while holding the actual sole
+        // profile lock. Comparing bytes detects an implicit codec version
+        // change even if the ordinary snapshot looks identical.
+        fn catalog_bytes(path: &Path) -> Vec<u8> {
+            let profile = HostProfile::open(path).unwrap();
+            fs::read(profile.root().join("catalog-v2.sqlite3")).unwrap()
+        }
+        let scratch = Scratch::new();
+        let path = scratch.0.join("app");
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        let caps = HostCapabilities {
+            runtime: false,
+            teams: true,
+        };
+        let host = NativeHost::open(&path).unwrap();
+        let message = host
+            .append_user_message("1", "1", 2, "legacy inline")
+            .unwrap();
+        let before = host.snapshot().unwrap();
+        let initial_page = host.read_transcript("1", "1", 3, 0, 10).unwrap();
+        assert_eq!(initial_page.entries[0].id, message.message_id);
+        // An explicit upgrade must never obtain a second owner while the
+        // ordinary host holds the disposable profile.
+        assert!(matches!(HostProfile::open(&path), Err(HostError::Occupied)));
+        host.shutdown();
+
+        // Ordinary restart must not implicitly admit body or team storage.
+        let host = NativeHost::open(&path).unwrap();
+        assert_eq!(host.snapshot().unwrap(), before);
+        assert_eq!(
+            host.read_transcript("1", "1", 3, 0, 10).unwrap(),
+            initial_page
+        );
+        host.shutdown();
+        assert!(matches!(
+            CatalogActor::open_with_team_catalog(HostProfile::open(&path).unwrap(), caps),
+            Err(StoreError::MigrationRequired)
+        ));
+        let ordinary = CatalogActor::open(HostProfile::open(&path).unwrap(), caps).unwrap();
+        let long_text = "😀".repeat(MAX_TRANSCRIPT_TEXT_BYTES / 4 + 1);
+        assert!(matches!(
+            ordinary.append_user_message_body_local(3, scope, &long_text),
+            Err(StoreError::MigrationRequired)
+        ));
+        assert_eq!(ordinary.snapshot().unwrap(), before);
+        ordinary.shutdown().unwrap();
+
+        // Only the trusted, explicit test upgrade can admit body storage.
+        let body =
+            CatalogActor::open_with_body_storage(HostProfile::open(&path).unwrap(), caps).unwrap();
+        assert_eq!(body.snapshot().unwrap(), before);
+        let long_receipt = body
+            .append_user_message_body_local(3, scope, &long_text)
+            .unwrap();
+        let upgraded = body.snapshot().unwrap();
+        assert_eq!(upgraded.revision, 4);
+        assert_eq!(long_receipt.intent, None);
+        body.shutdown().unwrap();
+        let body_bytes = catalog_bytes(&path);
+
+        let host = NativeHost::open(&path).unwrap();
+        let page = host.read_transcript("1", "1", 4, 0, 10).unwrap();
+        assert_eq!(host.snapshot().unwrap(), upgraded);
+        assert_eq!(page.entries[0], initial_page.entries[0]);
+        assert_eq!(
+            page.entries[1].id,
+            long_receipt.request_id.get().to_string()
+        );
+        assert_eq!(page.entries[1].text, long_text);
+        assert_eq!(
+            host.append_user_message("1", "1", 4, &long_text),
+            Err("native message text refused")
+        );
+        assert_eq!(host.snapshot().unwrap(), upgraded);
+        host.shutdown();
+        assert_eq!(catalog_bytes(&path), body_bytes);
+
+        // Explicit v3 -> v4 admission keeps journal and transcript intact.
+        // The subsequent ordinary native open remains runtime-disabled and
+        // does not expose the optional team catalog capability.
+        let team =
+            CatalogActor::open_with_team_catalog(HostProfile::open(&path).unwrap(), caps).unwrap();
+        assert_eq!(team.snapshot().unwrap(), upgraded);
+        team.shutdown().unwrap();
+        let team_bytes = catalog_bytes(&path);
+        assert_ne!(team_bytes, body_bytes);
+        let host = NativeHost::open(&path).unwrap();
+        assert_eq!(host.snapshot().unwrap(), upgraded);
+        assert_eq!(host.read_transcript("1", "1", 4, 0, 10).unwrap(), page);
+        let wire = host.snapshot_wire().unwrap();
+        assert_eq!(wire["capabilities"]["runtime"], false);
+        assert_eq!(wire["capabilities"]["teams"], true); // local queue only
+        assert!(wire["capabilities"].get("teamCatalog").is_none());
+        assert_eq!(wire["capabilities"]["transcript"], true);
+        assert!(matches!(HostProfile::open(&path), Err(HostError::Occupied)));
+        host.shutdown();
+        let reopened = NativeHost::open(&path).unwrap();
+        assert_eq!(reopened.snapshot().unwrap(), upgraded);
+        assert_eq!(reopened.read_transcript("1", "1", 4, 0, 10).unwrap(), page);
+        reopened.shutdown();
+        assert_eq!(catalog_bytes(&path), team_bytes);
+    }
+
     #[cfg(all(feature = "native-smoke", not(feature = "native-transcript-smoke")))]
     #[test]
     fn private_smoke_does_not_advertise_transcript() {

@@ -192,6 +192,56 @@ def inspect_dmg(artifact, work, identity, platform, expected_digest, copy_app=Fa
     finally:
         command("hdiutil", "detach", str(mount))
 
+
+def inspect_package_payload(artifact, work, identity, platform, notice_plan, *,
+                            expected_digest=None, published_native_sha=None, copy_app=False):
+    """Read back one package with either a compiled tuple or a pinned public SHA.
+
+    Callers establish their own source/asset/job authority before reaching this
+    common inspector. A public SHA-only audit must copy the macOS app so its
+    actual native size and bytes can be independently checked after detaching.
+    The private exact-tuple path may inspect a mounted DMG without copying it.
+    """
+    require(platform in POLICY and notice_plan is not None, "package-inspection-target")
+    exact = expected_digest is not None
+    if exact:
+        require(published_native_sha is None and type(expected_digest) is tuple
+                and len(expected_digest) == 2 and type(expected_digest[0]) is int
+                and 0 < expected_digest[0] <= LIMIT
+                and isinstance(expected_digest[1], str)
+                and re.fullmatch("[0-9a-f]{64}", expected_digest[1]),
+                "package-inspection-compiled-digest")
+    else:
+        require(isinstance(published_native_sha, str)
+                and re.fullmatch("[0-9a-f]{64}", published_native_sha),
+                "package-inspection-public-digest")
+    _, _, _, bundle = POLICY[platform]
+    if bundle == "deb":
+        payload = inspect_deb(artifact, work, identity["version"], notice_plan)
+        notices = verify_notice_readback(work / "notice-readback", notice_plan, "linux")
+    elif bundle == "nsis":
+        payload, notices = inspect_nsis(artifact, work, notice_plan)
+    else:
+        require(bundle == "dmg", "package-inspection-bundle")
+        require(exact or copy_app, "package-inspection-public-dmg-copy")
+        payload, notices = inspect_dmg(artifact, work, identity, platform,
+                                       expected_digest, copy_app, notice_plan,
+                                       published_native_sha=published_native_sha)
+        if exact:
+            # inspect_dmg validated the mounted native architecture and exact
+            # tuple, plus the copied payload/notice bytes when requested.
+            require((payload is not None) == copy_app, "package-inspection-dmg-copy")
+            return payload, expected_digest, notices
+
+    assert_arch(payload, platform)
+    actual = file_digest(payload)
+    if exact:
+        require(actual == expected_digest, f"{bundle}-payload-byte-mismatch")
+    else:
+        require(actual[1] == published_native_sha, "public-audit-native-digest")
+    return payload, actual, notices
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", required=True, choices=POLICY)
@@ -264,17 +314,9 @@ def main():
         asset_name = f"Pixh-{ident['version']}-{platform}.{extension}"
         candidate = work / asset_name
         shutil.copyfile(actual, candidate)
-        if bundle == "deb":
-            payload = inspect_deb(candidate, work, ident["version"],notice_plan)
-            notice_result = verify_notice_readback(work/"notice-readback",notice_plan,"linux")
-            assert_arch(payload, platform)
-            require(file_digest(payload) == before, "deb-payload-byte-mismatch")
-        elif bundle == "nsis":
-            payload,notice_result = inspect_nsis(candidate, work, notice_plan)
-            assert_arch(payload, platform)
-            require(file_digest(payload) == before, "nsis-payload-byte-mismatch")
-        else:
-            payload,notice_result = inspect_dmg(candidate, work, ident, platform, before, args.normal_launch,notice_plan)
+        payload, _, notice_result = inspect_package_payload(
+            candidate, work, ident, platform, notice_plan,
+            expected_digest=before, copy_app=args.normal_launch)
         record = {"schemaVersion":1,"version":ident["version"],"tag":"v"+ident["version"],"sourceCommit":source,"target":platform,"asset":asset_name,"bytes":size,"sha256":digest}
         manifest = work / "candidate.json"
         manifest.write_text(json.dumps(record, separators=(",",":")),encoding="utf-8")

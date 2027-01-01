@@ -19,8 +19,8 @@ import subprocess
 import tempfile
 
 from private_candidate import (ROOT, POLICY, assert_arch, command, file_digest,
-                               inspect_deb, inspect_dmg, inspect_nsis, require)
-from private_notice_resources import prepare_notice_resources, verify_notice_readback
+                               inspect_package_payload, require)
+from private_notice_resources import prepare_notice_resources
 import private_normal_launch as normal_launch
 from private_normal_launch import verify_normal_launch, cleanup_identity
 from private_system_install import ordinary, _install_after_verified_guard
@@ -375,18 +375,9 @@ def check_same_asset(candidate, identity, asset):
 
 
 def extract_public(candidate, target, work, identity, plan, asset):
-    host, _, _, bundle = POLICY[target]
-    if bundle == "deb":
-        native = inspect_deb(candidate, work, identity["version"], plan)
-        notices = verify_notice_readback(work / "notice-readback", plan, "linux")
-    elif bundle == "nsis":
-        native, notices = inspect_nsis(candidate, work, plan)
-    else:
-        native, notices = inspect_dmg(candidate, work, identity, target, None, True, plan,
-                                      published_native_sha=asset["nativeSha256"])
-    assert_arch(native, target)
-    expected = file_digest(native)
-    require(expected[1] == asset["nativeSha256"], "public-audit-native-digest")
+    native, expected, notices = inspect_package_payload(
+        candidate, work, identity, target, plan,
+        published_native_sha=asset["nativeSha256"], copy_app=True)
     require(notices.get("inventorySha256") == NOTICE
             and notices.get("projectLicenseVerified") is True
             and notices.get("licenseComplianceVerified") is False,

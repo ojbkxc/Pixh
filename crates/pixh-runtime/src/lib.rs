@@ -270,26 +270,45 @@ impl<'a> RuntimeOwner<'a> {
         {
             return Err(RuntimeError::BindingMismatch);
         }
-        let request_sha256 = prepared.request_sha256();
         let selection = ModelSelection {
             profile_id: profile_version.id().get(),
             profile_revision: profile_version.revision(),
             model: prepared.model().as_str().to_owned(),
             context_sha256,
         };
-        let receipt = self.actor.admit_model_run(
-            expected_revision,
+        let receipt =
+            self.actor
+                .admit_model_run(expected_revision, scope, user_message, selection.clone());
+        self.finish_admission(
+            receipt,
             scope,
             user_message,
-            selection.clone(),
-        )?;
+            expected_revision,
+            selection,
+            prepared,
+        )
+    }
+
+    // Consumes the same unique, never-polled preparation used for this
+    // fresh admission. A missing/unknown receipt is not local no-send
+    // authority for any durable run; do not reconstruct it from readback.
+    fn finish_admission(
+        &self,
+        receipt: Result<CommitReceipt, StoreError>,
+        scope: TranscriptScope,
+        user_message: RequestId,
+        expected_revision: u64,
+        selection: ModelSelection,
+        prepared: PreparedExecution,
+    ) -> Result<ActiveRun<'_>, RuntimeError> {
+        let receipt = receipt?;
         let Some(Intent::Launch { key, fence }) = receipt.intent else {
             return Err(RuntimeError::BindingMismatch);
         };
         if receipt.disposition != Disposition::Committed
             || key.workspace != scope.workspace
             || key.epoch != scope.epoch
-            || receipt.revision != expected_revision + 1
+            || expected_revision.checked_add(1) != Some(receipt.revision)
         {
             return Err(RuntimeError::BindingMismatch);
         }
@@ -299,8 +318,20 @@ impl<'a> RuntimeOwner<'a> {
             authorized_revision: expected_revision,
             selection,
         };
-        let status = self.binding_at(&binding, receipt.revision)?;
-        require_live(&status, fence)?;
+        if self
+            .binding_at(&binding, receipt.revision)
+            .and_then(|status| require_live(&status, fence))
+            .is_err()
+        {
+            // Only this positively acknowledged fresh Launch receipt and
+            // the original unpolled preparation prove local NotAttempted.
+            // A concurrent global CAS (including a real cancel latch) may
+            // invalidate the original read. end_once re-establishes the
+            // exact binding/fence at the current revision or fails closed;
+            // no provider poll, admission retry or reconstructible owner.
+            return Err(self.end_once(&binding, fence, ModelEndReason::NotAttempted, None));
+        }
+        let request_sha256 = prepared.request_sha256();
         Ok(ActiveRun {
             owner: self,
             prepared,

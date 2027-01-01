@@ -766,6 +766,176 @@ mod tests {
         Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
     }
     #[test]
+    fn committed_admission_readback_movement_settles_only_exact_unpolled_owner() {
+        use pixh_core::{DispatchFence, Intent};
+        use pixh_store::{Disposition, ModelSelection};
+        use serde_json::json;
+
+        for case in ["cancel", "other-cas", "stale-fence", "unknown-receipt"] {
+            let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "pixh-worker-admission-readback-{}-{case}",
+                std::process::id()
+            ));
+            let builder = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut b = fs::DirBuilder::new();
+                    b.mode(0o700);
+                    b
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::DirBuilder::new()
+                }
+            };
+            // Own the temporary directory before creating its deletion guard.
+            builder.create(&path).unwrap();
+            let scratch = Scratch(path);
+            let actor = CatalogActor::open_with_body_storage(
+                HostProfile::open(&scratch.0.join("profile")).unwrap(),
+                HostCapabilities {
+                    runtime: true,
+                    teams: true,
+                },
+            )
+            .unwrap();
+            let scope = TranscriptScope {
+                workspace: WorkspaceId::new(1).unwrap(),
+                epoch: WorkspaceEpoch::new(1).unwrap(),
+            };
+            actor
+                .create_workspace(0, scope.workspace, scope.epoch, "Fixture", 1)
+                .unwrap();
+            let user = actor
+                .append_user_message_local(1, scope, "readback race input")
+                .unwrap()
+                .request_id;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut registry = ProviderRegistry::new();
+            let profile = registry
+                .create(ApprovedProfile::confirmed_by_host(
+                    Endpoint::loopback_http(&format!(
+                        "http://{}/v1/chat/completions",
+                        listener.local_addr().unwrap()
+                    ))
+                    .unwrap(),
+                    ModelId::new("fixture").unwrap(),
+                    AuthenticationMode::Anonymous,
+                ))
+                .unwrap();
+            let transport = Transport::new(Timeouts {
+                connect: Duration::from_secs(3),
+                idle: Duration::from_secs(5),
+                overall: Duration::from_secs(10),
+            })
+            .unwrap();
+            let owner = RuntimeOwner::new(&actor, &registry, &transport);
+            let context = actor.read_model_context(scope, user, 2).unwrap();
+            let messages = owner.messages(scope, user, 2).unwrap();
+            let prepared = registry
+                .prepare_execution(
+                    registry.confirmed_approval(profile.version, Operation::Dispatch),
+                    context.sha256,
+                    profile.model.clone(),
+                    json!({"model":profile.model.as_str(),"messages":messages,"stream":true,"n":1}),
+                )
+                .unwrap();
+            let selection = ModelSelection {
+                profile_id: profile.version.id().get(),
+                profile_revision: profile.version.revision(),
+                model: prepared.model().as_str().to_owned(),
+                context_sha256: context.sha256,
+            };
+            let receipt = actor
+                .admit_model_run(2, scope, user, selection.clone())
+                .unwrap();
+            let Some(Intent::Launch { key, fence }) = receipt.intent else {
+                panic!("expected exact fresh launch receipt");
+            };
+            assert_eq!(receipt.disposition, Disposition::Committed);
+            assert_eq!(receipt.revision, 3);
+
+            // Deterministically place trusted durable actor movement between
+            // the actual admission commit and the exact handoff readback.
+            // No external provider future is ever polled.
+            let received = match case {
+                "cancel" => {
+                    assert_eq!(actor.cancel_model_admission(3, key).unwrap().revision, 4);
+                    Ok(receipt)
+                }
+                "other-cas" => {
+                    assert_eq!(
+                        actor
+                            .create_workspace(
+                                3,
+                                WorkspaceId::new(2).unwrap(),
+                                WorkspaceEpoch::new(1).unwrap(),
+                                "Other",
+                                1
+                            )
+                            .unwrap(),
+                        4
+                    );
+                    Ok(receipt)
+                }
+                "stale-fence" => Ok(CommitReceipt {
+                    intent: Some(Intent::Launch {
+                        key,
+                        fence: DispatchFence::from_persisted(fence.get() + 1).unwrap(),
+                    }),
+                    ..receipt
+                }),
+                "unknown-receipt" => Err(StoreError::OutcomeUnknown),
+                _ => unreachable!(),
+            };
+            let err =
+                match owner.finish_admission(received, scope, user, 2, selection.clone(), prepared)
+                {
+                    Ok(_) => panic!("stale/unknown admission must not return execution authority"),
+                    Err(err) => err,
+                };
+            let snapshot = actor.snapshot().unwrap();
+            let status = actor
+                .read_model_for_user(scope, user, snapshot.revision)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.run.key, key);
+            assert_eq!(status.run.fence, Some(fence));
+            assert_eq!(status.binding.selection, selection);
+            assert!(status.run.result_id.is_none());
+            if matches!(case, "cancel" | "other-cas") {
+                assert!(matches!(err, RuntimeError::Ended {
+                    reason: ModelEndReason::NotAttempted, receipt: terminal, provider: None,
+                } if terminal.revision == 5 && terminal.disposition == Disposition::Committed && terminal.intent.is_none()));
+                assert_eq!(status.run.phase, RunPhase::Closed);
+                assert_eq!(status.termination, Some(ModelEndReason::NotAttempted));
+                assert_eq!(status.run.cancel_requested, case == "cancel");
+                assert!(matches!(
+                    actor.admit_model_run(5, scope, user, selection),
+                    Err(StoreError::RequestConflict)
+                ));
+            } else {
+                assert!(matches!(
+                    (case, err),
+                    ("stale-fence", RuntimeError::UnconfirmedCompletion)
+                        | (
+                            "unknown-receipt",
+                            RuntimeError::Store(StoreError::OutcomeUnknown)
+                        )
+                ));
+                assert_eq!(snapshot.revision, 3);
+                assert_eq!(status.run.phase, RunPhase::DispatchUncertain);
+                assert!(status.termination.is_none());
+            }
+            assert!(
+                matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+            );
+            actor.shutdown().unwrap();
+        }
+    }
+    #[test]
     fn consent_expiry_and_lost_ack_never_dispatch() {
         let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "pixh-worker-consent-expired-{}",

@@ -246,22 +246,28 @@ impl Decoder {
         if choices.len() > MAX_CHOICES {
             return Err(DecodeError::InvalidChunk);
         }
-        // Validate the complete JSON record before emitting any part of it.
-        let mut next_choices = self.choices.clone();
+        // Stage bounded choice updates on the stack. The common one-choice
+        // token record needs neither a cloned stream map nor a duplicate-set
+        // allocation. Commit only after validation of the complete record.
+        let mut updates = [(0, false); MAX_CHOICES];
+        let mut total_choices = self.choices.len();
         let mut events = Vec::new();
-        let mut indexes = std::collections::BTreeSet::new();
-        for choice in choices {
+        for (slot, choice) in choices.iter().enumerate() {
             let index = index_at(choice)?;
-            if !indexes.insert(index) {
+            if updates[..slot].iter().any(|&(seen, _)| seen == index) {
                 return Err(DecodeError::InvalidChunk);
             }
-            if next_choices.get(&index) == Some(&true) {
-                return Err(DecodeError::DuplicateFinish);
+            match self.choices.get(&index) {
+                Some(true) => return Err(DecodeError::DuplicateFinish),
+                Some(false) => {}
+                None => {
+                    total_choices += 1;
+                    if total_choices > MAX_CHOICES {
+                        return Err(DecodeError::InvalidChunk);
+                    }
+                }
             }
-            next_choices.entry(index).or_insert(false);
-            if next_choices.len() > MAX_CHOICES {
-                return Err(DecodeError::InvalidChunk);
-            }
+            updates[slot] = (index, false);
             let delta = parse_delta(index, choice.get("delta").ok_or(DecodeError::InvalidChunk)?)?;
             if delta.role.is_some()
                 || delta.content.is_some()
@@ -275,7 +281,7 @@ impl Decoder {
                 if reason.is_empty() {
                     return Err(DecodeError::InvalidChunk);
                 }
-                next_choices.insert(index, true);
+                updates[slot].1 = true;
                 events.push(Event::Finish { index, reason });
             }
         }
@@ -294,7 +300,9 @@ impl Decoder {
         if choices.is_empty() && events.is_empty() {
             return Err(DecodeError::InvalidChunk);
         }
-        self.choices = next_choices;
+        for &(index, finished) in &updates[..choices.len()] {
+            self.choices.insert(index, finished);
+        }
         self.usage_seen = usage_seen;
         for event in events {
             emit(event);
@@ -512,6 +520,65 @@ mod tests {
         }
         let mut d = Decoder::new();
         assert_eq!(d.feed(b":\xff\n", |_| {}), Err(DecodeError::InvalidUtf8));
+    }
+
+    #[test]
+    fn choice_updates_commit_only_after_complete_record_validation() {
+        // The record stages both an existing choice finish and a new choice;
+        // neither is committed when a later choice or usage field is invalid.
+        for (record, expected) in [
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{}},{\"index\":1,\"delta\":{}}]}\n\n",
+                DecodeError::InvalidChunk,
+            ),
+            (
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{}}],\"usage\":{}}\n\n",
+                DecodeError::InvalidChunk,
+            ),
+        ] {
+            let mut d = Decoder::new();
+            d.feed(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n",
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                d.feed(record.as_bytes(), |_| panic!("partial event")),
+                Err(expected)
+            );
+            assert_eq!(d.choices, BTreeMap::from([(0, false)]));
+            assert!(!d.usage_seen);
+        }
+    }
+
+    #[test]
+    fn staged_choice_limit_counts_existing_and_new_distinct_indexes() {
+        let mut d = Decoder::new();
+        // Sparse IDs including zero and u32::MAX remain valid and must not
+        // alias the unused stack slots or count existing indexes twice.
+        let choices: Vec<_> = (0..MAX_CHOICES - 1)
+            .map(|index| serde_json::json!({"index": index, "delta": {}}))
+            .collect();
+        let record = format!("data: {}\n\n", serde_json::json!({"choices": choices}));
+        d.feed(record.as_bytes(), |_| {}).unwrap();
+        let record = format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices": [
+                {"index": 0, "delta": {}},
+                {"index": u32::MAX, "delta": {}}
+            ]})
+        );
+        d.feed(record.as_bytes(), |_| {}).unwrap();
+        assert_eq!(d.choices.len(), MAX_CHOICES);
+        let existing = d.choices.clone();
+        assert_eq!(
+            d.feed(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"},{\"index\":100,\"delta\":{}}]}\n\n",
+                |_| panic!("partial event")
+            ),
+            Err(DecodeError::InvalidChunk)
+        );
+        assert_eq!(d.choices, existing);
     }
 
     #[test]

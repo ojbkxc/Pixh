@@ -44,17 +44,29 @@ try {
 }
 
 function commit(next) {
+  // Persistence and presentation have different completion boundaries. Once
+  // the local state is accepted, a render/notice failure must not invite a resend.
+  const report = message => {
+    try { notify(message); } catch { /* Notification failure does not change the commit result. */ }
+  };
   try {
     validateWorkspace(next);
     if (readable) writeLocal(localStorage, key, next);
-    state = next;
-    render();
-    notify(readable ? "已保存到本地。" : "仅在内存中修改，尚未持久化。");
-    return true;
   } catch {
-    notify("保存失败，未改变原有记录。请释放浏览器空间或导出。");
+    report("保存失败，未改变原有记录。请释放浏览器空间或导出。");
     return false;
   }
+  state = next;
+  try {
+    render();
+  } catch {
+    report(readable
+      ? "已保存到本地，但界面刷新失败。请重新打开工作区核对，不要重复提交。"
+      : "仅在内存中修改，界面刷新失败，尚未持久化。请先导出，不要重复提交。");
+    return true;
+  }
+  report(readable ? "已保存到本地。" : "仅在内存中修改，尚未持久化。");
+  return true;
 }
 
 function el(tag, content, cls) {

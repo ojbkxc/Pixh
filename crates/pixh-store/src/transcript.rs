@@ -152,12 +152,11 @@ impl TranscriptWrite {
 }
 
 fn read_body(conn: &Connection, request: RequestId, length: u64) -> Result<Vec<u8>, StoreError> {
+    let request_id = request.get().to_string();
+    let sql_length = sql_int(length)?;
     let body = conn
-        .query_row(
-            "SELECT body FROM transcript_body WHERE request_id=?1 AND length(body)=?2",
-            params![request.get().to_string(), sql_int(length)?],
-            |r| r.get::<_, Vec<u8>>(0),
-        )
+        .prepare_cached("SELECT body FROM transcript_body WHERE request_id=?1 AND length(body)=?2")?
+        .query_row(params![request_id, sql_length], |r| r.get::<_, Vec<u8>>(0))
         .optional()?
         .ok_or(StoreError::CorruptState)?;
     if body.len() as u64 != length {
@@ -172,10 +171,8 @@ pub(super) fn insert_body(
     request: RequestId,
     body: &[u8],
 ) -> Result<(), StoreError> {
-    tx.execute(
-        "INSERT INTO transcript_body(request_id,body) VALUES(?1,?2)",
-        params![request.get().to_string(), body],
-    )?;
+    tx.prepare_cached("INSERT INTO transcript_body(request_id,body) VALUES(?1,?2)")?
+        .execute(params![request.get().to_string(), body])?;
     verify_body(tx, request, body)
 }
 
@@ -347,4 +344,82 @@ pub(super) fn page(catalog: &Catalog, read: TranscriptRead) -> Result<Transcript
         },
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_body_read_preserves_length_conversion_error_priority() {
+        let conn = Connection::open_in_memory().unwrap();
+        let id = RequestId::new(1).unwrap();
+        // No table exists: an unrepresentable length must fail before SQL.
+        assert!(matches!(
+            read_body(&conn, id, u64::MAX),
+            Err(StoreError::Bound)
+        ));
+        assert!(matches!(read_body(&conn, id, 1), Err(StoreError::Sql(_))));
+    }
+
+    #[test]
+    fn cached_body_statements_preserve_exact_bindings_and_rollback() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        conn.execute_batch(JOURNAL).unwrap();
+        conn.execute_batch(BODY_TABLE).unwrap();
+        // Synthetic journal parents; this test exercises only the body helpers.
+        for n in 1..=4 {
+            conn.execute(
+                "INSERT INTO request_journal VALUES(?1,?2,0,0,0,x'04',zeroblob(32))",
+                params![n, n.to_string()],
+            )
+            .unwrap();
+        }
+        let id = |n| RequestId::new(n).unwrap();
+        let first = vec![b'a'; MAX_REPLY_BODY_BYTES];
+        let second = vec![b'b'; MAX_REPLY_BODY_BYTES];
+        let third = vec![b'c'; 2];
+        {
+            let tx = conn.transaction().unwrap();
+            insert_body(&tx, id(1), &first).unwrap();
+            insert_body(&tx, id(2), &second).unwrap();
+            tx.commit().unwrap();
+        }
+        // Same prepared SQL but different IDs, lengths and contents.
+        for _ in 0..4 {
+            verify_body(&conn, id(1), &first).unwrap();
+            verify_body(&conn, id(2), &second).unwrap();
+            assert!(matches!(
+                verify_body(&conn, id(1), &second),
+                Err(StoreError::CorruptState)
+            ));
+            assert!(matches!(
+                read_body(&conn, id(1), 2),
+                Err(StoreError::CorruptState)
+            ));
+            assert!(matches!(
+                read_body(&conn, id(4), 2),
+                Err(StoreError::CorruptState)
+            ));
+        }
+        {
+            let tx = conn.transaction().unwrap();
+            insert_body(&tx, id(3), &third).unwrap();
+            tx.rollback().unwrap();
+        }
+        assert!(matches!(
+            read_body(&conn, id(3), 2),
+            Err(StoreError::CorruptState)
+        ));
+        {
+            let tx = conn.transaction().unwrap();
+            insert_body(&tx, id(4), &third).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.flush_prepared_statement_cache();
+        verify_body(&conn, id(4), &third).unwrap();
+        verify_body(&conn, id(1), &first).unwrap();
+        verify_body(&conn, id(2), &second).unwrap();
+    }
 }
