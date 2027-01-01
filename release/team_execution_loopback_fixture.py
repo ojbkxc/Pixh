@@ -154,8 +154,11 @@ def verify_records(rows,bodies,task_ids,member_id,post_hashes):
             and type(member_id) is int and member_id>0
             and post_hashes==[digest(request_bytes(i)) for i in (0,1)],"team-fixture-wire-digest")
     records=[(seq,rid,raw) for seq,rid,raw in rows if raw and raw[0] in (10,11,12,13,14,15,16)]
-    require([raw[0] for _,_,raw in records] in ([10,12,13,15,10,12,14],
-                [10,12,13,15,10,12,16,14]),"team-fixture-record-sequence")
+    # This acceptance exercises an explicit cancellation, not a passive
+    # unknown settlement from EOF. Require the committed fenced cancel
+    # record before the remote-unknown terminal record.
+    require([raw[0] for _,_,raw in records] == [10,12,13,15,10,12,16,14],
+            "team-fixture-record-sequence")
     results={};scope_profile=None
     for i,task in enumerate(task_ids):
         group=records[:4] if i==0 else records[4:]
@@ -192,7 +195,8 @@ def verify_records(rows,bodies,task_ids,member_id,post_hashes):
         else:
             end=group[-1][2]
             require(len(end)==106 and end[105]==2
-                    and (len(group)==3 or len(group[2][2])==105),"team-fixture-remote-unknown")
+                    and len(group)==4 and group[2][2][0]==16 and len(group[2][2])==105,
+                    "team-fixture-remote-unknown")
             results[task]=(key[2],None,None)
     require(results[task_ids[0]][0]!=results[task_ids[1]][0]
             and set(bodies)=={results[task_ids[0]][2]},"team-fixture-no-fabricated-body")

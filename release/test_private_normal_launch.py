@@ -838,27 +838,72 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 self.assertFalse(root.exists())
 
     def test_windows_cleanup_preferences_uuid_unlink_race(self):
+        for name in ("Preferences4bb2d939-ac7d-4559-9c20-2e98926399c5.tmp",
+                     "Preferences.bak70b0548f-f501-45af-a1b6-5481d7ef3823.tmp"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root=Path(tmp).resolve()/"owned"
+                    parent=root/"EBWebView"/"Default"
+                    parent.mkdir(parents=True)
+                    leaf=parent/name
+                    leaf.write_bytes(b"temporary")
+                    observed=normal.cleanup_identity(root,"windows-x64")
+                    original=normal.shutil.rmtree
+                    def raced(path,*,onerror):
+                        if attempt.call_count==1:
+                            leaf.unlink()
+                            err=self.vanished(leaf)
+                            onerror(os.unlink,str(leaf),(type(err),err,None))
+                            self.fail("callback must trigger bounded retry")
+                        original(path)
+                    with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+                         patch.object(normal.time,"sleep") as sleep:
+                        normal.remove_owned_profile(root,"windows-x64",observed)
+                        self.assertEqual(attempt.call_count,2)
+                        sleep.assert_called_once_with(0.2)
+                    self.assertFalse(root.exists())
+
+    def test_windows_cleanup_preferences_backup_uuid_foreign_and_changed_root_refused(self):
+        name="Preferences.bak70b0548f-f501-45af-a1b6-5481d7ef3823.tmp"
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp).resolve()/"owned"
-            parent=root/"EBWebView"/"Default"
-            parent.mkdir(parents=True)
-            leaf=parent/"Preferences4bb2d939-ac7d-4559-9c20-2e98926399c5.tmp"
-            leaf.write_bytes(b"temporary")
+            base=Path(tmp).resolve()
+            root=base/"owned"
+            leaf=root/"EBWebView"/"Default"/name
+            leaf.parent.mkdir(parents=True)
             observed=normal.cleanup_identity(root,"windows-x64")
-            original=normal.shutil.rmtree
-            def raced(path,*,onerror):
-                if attempt.call_count==1:
-                    leaf.unlink()
-                    err=self.vanished(leaf)
-                    onerror(os.unlink,str(leaf),(type(err),err,None))
-                    self.fail("callback must trigger bounded retry")
-                original(path)
-            with patch.object(normal.shutil,"rmtree",side_effect=raced) as attempt, \
+            foreign=base/"foreign"/"EBWebView"/"Default"/name
+            foreign.parent.mkdir(parents=True)
+            sentinel=foreign.parent/"untouched"
+            sentinel.write_bytes(b"keep")
+            error=self.vanished(foreign)
+            def foreign_race(_,*,onerror):
+                onerror(os.unlink,str(foreign),(type(error),error,None))
+            with patch.object(normal.shutil,"rmtree",side_effect=foreign_race) as remove, \
                  patch.object(normal.time,"sleep") as sleep:
-                normal.remove_owned_profile(root,"windows-x64",observed)
-                self.assertEqual(attempt.call_count,2)
+                with self.assertRaises(FileNotFoundError):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_not_called()
+            self.assertEqual(sentinel.read_bytes(),b"keep")
+
+            error=self.vanished(leaf)
+            def owned_race(_,*,onerror):
+                onerror(os.unlink,str(leaf),(type(error),error,None))
+            old=base/"original-owned"
+            replacement=root/"untouched"
+            def replace_root(_):
+                root.rename(old)
+                root.mkdir()
+                replacement.write_bytes(b"keep replacement")
+            with patch.object(normal.shutil,"rmtree",side_effect=owned_race) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=replace_root) as sleep:
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-identity"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
                 sleep.assert_called_once_with(0.2)
-            self.assertFalse(root.exists())
+            self.assertEqual(replacement.read_bytes(),b"keep replacement")
+            self.assertTrue(old.is_dir())
+            self.assertEqual(sentinel.read_bytes(),b"keep")
 
     def test_windows_cleanup_local_state_uuid_unlink_race(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -957,6 +1002,15 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 root/"lockfile",
                 root/"EBWebView"/"Default"/"Preferences.tmp",
                 root/"EBWebView"/"Default"/("Preferences-"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/"Preferences.bak",
+                root/"EBWebView"/"Default"/"Preferences.bak.tmp",
+                root/"EBWebView"/"Default"/"Preferences.baknot-a-uuid.tmp",
+                root/"EBWebView"/"Default"/("Preferences.bak-"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("Preferences.bak"+uuid+".tmp-wal"),
+                root/"EBWebView"/"Default"/"Cache"/("Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/"Network"/("Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Profile 1"/("Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/("Preferences.bak"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/("Other"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/("Preferences"+uuid+".tmp-wal"),
                 root/"EBWebView"/"Default"/("bookmarkmergedsurfaceordering"+uuid+".tmp-wal"),

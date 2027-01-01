@@ -14,6 +14,7 @@ import select
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -191,9 +192,38 @@ def exercise(client,dialogs,fixture,root,recheck):
     # Hold the second actual stream and request cancellation; native worker
     # settles remote outcome unknown, never a synthetic result.
     click(f"#team-action-cancel-{tasks[1]}")
+    # A click alone is not a committed cancellation. A natural EOF or
+    # refused/unknown acknowledgement must not pass as a cancel proof.
+    wait_text("#catalog-board","取消请求已记录，不代表远端已停止。")
+    counts(2)
     refresh_until(tasks[1],("远端结果未知","已关闭"));counts(2)
     require(not content_contains(client,"#catalog-board",("任务运行记录已核验。","待审核")),"team-ui-unknown-result")
     return tuple(tasks),member,run,result
+
+
+def native_environment(context):
+    require(context["intent"]==INTENT and context["target"]=="linux-x64"
+            and context["linuxLoopbackRequested"] is True,"team-ui-private-intent")
+    namespace=verify_namespace(os.environ)
+    display_pid=private_display(os.environ,namespace)
+    driver,webkit,tools=exact_tools(os.environ)
+    import gi
+    gi.require_version("Atspi","2.0")
+    from gi.repository import Atspi
+    verify_atspi_api(Atspi)
+    listeners({})
+    print("PIXH_TEAM_UI_STAGE environment-verified",file=sys.stderr,flush=True)
+    return namespace,display_pid,driver,webkit,tools,Atspi
+
+
+def environment_preflight():
+    context=source_context("linux-x64")
+    native_environment(context)
+    # Scope/tool/display checks only; no app/HTTP fixture or install.
+    return {"schema":"pixh-team-ui-environment-preflight-v1",**{k:context[k] for k in
+            ("sourceCommit","sourceTree","target","runId","runAttempt","entrypoint")},
+            "environmentVerified":True,"nativeLaunched":False,
+            "providerListenerOpened":False,"publicationAuthorized":False}
 
 
 def run_installed(native,installer):
@@ -211,12 +241,8 @@ def run_installed(native,installer):
     native_digest=file_digest(native)
     raw=receipt_path(context).read_bytes();build=json.loads(raw)
     require(build==build_record(context,build["baselineNativeSha256"],native),"team-ui-build-receipt")
-    namespace=verify_namespace(os.environ);display_pid=private_display(os.environ,namespace)
-    driver,webkit,tools=exact_tools(os.environ)
-    import gi
-    gi.require_version("Atspi","2.0")
-    from gi.repository import Atspi
-    verify_atspi_api(Atspi);enable_linux_subreaper()
+    namespace,display_pid,driver,webkit,tools,Atspi=native_environment(context)
+    enable_linux_subreaper()
     app_names={"PATH","LANG","LC_ALL","DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","USER","LOGNAME"}
     app_env={k:v for k,v in os.environ.items() if k in app_names}
     with tempfile.TemporaryDirectory(prefix="pixh-installed-team-",dir=temp) as tmp:
@@ -306,11 +332,18 @@ def run_installed(native,installer):
 
 if __name__=="__main__":
     import argparse
+    print("PIXH_TEAM_UI_STAGE python-imports-ready",file=sys.stderr,flush=True)
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--installed-native",required=True,type=Path)
-    parser.add_argument("--installer",required=True,type=Path)
+    parser.add_argument("--environment-preflight",action="store_true")
+    parser.add_argument("--installed-native",type=Path)
+    parser.add_argument("--installer",type=Path)
     args=parser.parse_args()
-    try:print(canonical(run_installed(args.installed_native,args.installer)).decode(),end="")
+    try:
+        require((args.environment_preflight and args.installed_native is None and args.installer is None)
+                or (not args.environment_preflight and args.installed_native is not None and args.installer is not None),
+                "team-ui-driver-mode")
+        result=environment_preflight() if args.environment_preflight else run_installed(args.installed_native,args.installer)
+        print(canonical(result).decode(),end="")
     except Exception as exc:
         reason=exc.args[0] if isinstance(exc,ValueError) and len(exc.args)==1 else ""
         safe=(reason if type(reason) is str and re.fullmatch(

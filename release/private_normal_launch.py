@@ -197,13 +197,14 @@ def _canonical_descendant(root, path, filename):
                and re.fullmatch(
                    r"sdch dictionaries[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
                    folded[-1]) is not None)
-    # WebView2 also atomically replaces Default/Preferences through this
-    # exact prefixed UUID temporary basename (hosted Windows WinError 2).
-    # The durable Preferences file, other prefixes and all other directories
+    # WebView2 atomically replaces Default/Preferences through two exact
+    # observed prefixed UUID temporary basenames (including Preferences.bak
+    # plus UUID during installed Windows shutdown). The durable Preferences
+    # and Preferences.bak files, other prefixes and all other directories
     # remain refused; only the existing absent-leaf identity checks can retry.
     preferences_temp=(len(folded)==3 and folded[:2]==("ebwebview","default")
                       and re.fullmatch(
-                          r"preferences[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
+                          r"preferences(?:\.bak)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp",
                           folded[-1]) is not None)
     # Hosted WebView2 shutdown also observed a vanished Default profile
     # bookmark surface ordering through this exact prefixed UUID temporary

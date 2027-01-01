@@ -65,7 +65,7 @@ class Tests(unittest.TestCase):
         result=verify_records(rows,bodies,tasks,member,posts)
         self.assertEqual(result[tasks[0]],(1,4,"3"))
         self.assertEqual(result[tasks[1]],(2,None,None))
-        for index,offset in ((0,145),(1,81),(2,41),(3,113),(7,105)):
+        for index,offset in ((0,145),(1,81),(2,41),(3,113),(6,41),(7,105)):
             rows,bodies,tasks,member,posts=record_fixture()
             seq,rid,raw=rows[index];changed=bytearray(raw);changed[offset]^=1
             rows[index]=(seq,rid,bytes(changed))
@@ -73,6 +73,22 @@ class Tests(unittest.TestCase):
                 verify_records(rows,bodies,tasks,member,posts)
         rows,bodies,tasks,member,posts=record_fixture();bodies["8"]=b"fake"
         with self.assertRaises(ValueError):verify_records(rows,bodies,tasks,member,posts)
+
+    def test_unknown_settlement_without_exact_committed_cancel_is_not_acceptance(self):
+        rows,bodies,tasks,member,posts=record_fixture()
+        # Queue + arm + remote-unknown alone may be valid after natural EOF,
+        # but is not evidence of the actual user cancellation exercised here.
+        missing=[row for row in rows if row[2][0]!=16]
+        with self.assertRaisesRegex(ValueError,"team-fixture-record-sequence"):
+            verify_records(missing,bodies,tasks,member,posts)
+        # Even a valid-looking cancel after closure cannot satisfy acceptance.
+        late=[*rows[:6],rows[7],rows[6]]
+        with self.assertRaisesRegex(ValueError,"team-fixture-record-sequence"):
+            verify_records(late,bodies,tasks,member,posts)
+        seq,rid,raw=rows[6]
+        oversize=rows.copy();oversize[6]=(seq,rid,raw+b"\x00")
+        with self.assertRaisesRegex(ValueError,"team-fixture-remote-unknown"):
+            verify_records(oversize,bodies,tasks,member,posts)
 
     def test_no_generic_webdriver_script_or_navigation(self):
         native=Path("/usr/bin/pixh")

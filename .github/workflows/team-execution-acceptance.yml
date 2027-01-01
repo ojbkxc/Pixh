@@ -124,6 +124,12 @@ jobs:
           test "$(dpkg-query -W -f='${Version}' webkit2gtk-driver)" = "$(dpkg-query -W -f='${Version}' libwebkit2gtk-4.1-0)"
           test ! -e "$RUNNER_TEMP/pixh-webdriver-tools" && test ! -L "$RUNNER_TEMP/pixh-webdriver-tools"
           cargo install --locked --version '=2.1.0' --registry crates-io --root "$RUNNER_TEMP/pixh-webdriver-tools" tauri-driver
+      - name: Verify isolated Linux UI environment before compilation
+        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.linux_loopback)
+        shell: bash
+        env:
+          PIXH_RUN_INSTALLED_TEAM_LOOPBACK: '1'
+        run: python release/team_execution_linux_launch.py --environment-preflight
       - name: Compile normal baseline native binary
         run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
       - name: Compile and test exact execution product feature

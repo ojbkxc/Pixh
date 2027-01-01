@@ -27,6 +27,7 @@ ENV_FIELDS=("GITHUB_ACTIONS","CI","RUNNER_ENVIRONMENT","RUNNER_OS","RUNNER_ARCH"
             "PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT","PIXH_EXPECTED_SOURCE","PIXH_EXPECTED_TREE",
             "PATH","CARGO_HOME","RUSTUP_HOME","USER","LOGNAME")
 MAX_RECEIPT=16*1024
+MAX_DIAGNOSTIC=1024*1024
 
 def validate(receipt,context,build,asset):
     expected={k:context[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt",
@@ -48,6 +49,87 @@ def validate(receipt,context,build,asset):
             "team-ui-tool-receipt")
     return receipt
 
+STAGES=("netns-entered","loopback-up","privileges-dropped","xvfb-ready",
+        "dbus-ready","python-imports-ready","environment-verified")
+_STAGE_PREFIX="PIXH_TEAM_UI_STAGE "
+_REFUSAL_PREFIX="PIXH_INSTALLED_TEAM_EXECUTION_REFUSED "
+
+
+def stage_result(stderr,returncode):
+    """Return only fixed ordered stage facts, never raw command output."""
+    require(type(stderr) is bytes and len(stderr)<=MAX_DIAGNOSTIC,"team-ui-launch-diagnostic-bound")
+    lines=stderr.decode("ascii","replace").splitlines()
+    observed=[line[len(_STAGE_PREFIX):] for line in lines if line.startswith(_STAGE_PREFIX)]
+    refused=[line[len(_REFUSAL_PREFIX):] for line in lines if line.startswith(_REFUSAL_PREFIX)]
+    require(observed==list(STAGES[:len(observed)]) and len(observed)<=len(STAGES)
+            and len(refused)<=1 and all(re.fullmatch(r"[a-z0-9-]{1,96}",r) for r in refused),
+            "team-ui-launch-stage-marker-invalid")
+    last=observed[-1] if observed else "before-netns"
+    if returncode!=0:
+        category=refused[0] if refused else "child-exit"
+        raise ValueError("team-ui-launch-refused-"+last+"-"+category)
+    require(observed==list(STAGES) and not refused,"team-ui-launch-stage-incomplete")
+    return last
+
+
+def namespace_argv(env,work,uid,gid,parent,args):
+    clean={k:env[k] for k in ENV_FIELDS if k in env}
+    clean.update(HOME=str(work),XDG_RUNTIME_DIR=str(work),TMPDIR=str(work),LANG="C.UTF-8",LC_ALL="C.UTF-8",
+                 DBUS_SYSTEM_BUS_ADDRESS="unix:path="+str(work/"no-system-bus"),
+                 PIXH_WEBDRIVER_PARENT_NETNS=parent)
+    # Every shell fragment is fixed; path/argument values are passed only via
+    # argv. Marker emission does not grant permission or replace a live check.
+    return ["sudo","-n","/usr/bin/unshare","--net","--fork","--kill-child=SIGKILL","--",
+            "/bin/bash","-euc",
+            'printf "%s\n" "PIXH_TEAM_UI_STAGE netns-entered" >&2; /usr/sbin/ip link set dev lo up; printf "%s\n" "PIXH_TEAM_UI_STAGE loopback-up" >&2; exec /usr/bin/setpriv "$@"',"--",
+            f"--reuid={uid}",f"--regid={gid}","--clear-groups","--no-new-privs",
+            "--bounding-set=-all","--inh-caps=-all","--ambient-caps=-all","--",
+            "/usr/bin/env","-i",*[f"{k}={v}" for k,v in clean.items()],
+            "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE privileges-dropped" >&2; exec "$@"',"--",
+            "/usr/bin/xvfb-run","--auto-servernum","--server-args=-screen 0 1600x1000x24 -nolisten tcp",
+            "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE xvfb-ready" >&2; exec "$@"',"--",
+            "/usr/bin/dbus-run-session","--",
+            "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE dbus-ready" >&2; exec "$@"',"--",
+            "/usr/bin/python3",str(ROOT/"release/team_execution_installed_linux.py"),*args]
+
+
+def verified_namespace_process(env,args,timeout):
+    uid,gid=os.getuid(),os.getgid()
+    require(uid!=0 and gid!=0,"team-ui-launch-nonroot")
+    parent=os.readlink("/proc/self/ns/net")
+    temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="pixh-team-loopback-scope-",dir=temp) as loc:
+        work=Path(loc).resolve(strict=True)
+        require(stat.S_IMODE(work.stat().st_mode)==0o700,"team-ui-launch-scratch")
+        argv=namespace_argv(env,work,uid,gid,parent,args)
+        proc=subprocess.run(argv,cwd=ROOT,env={"PATH":env["PATH"],"LANG":"C.UTF-8"},
+                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False,timeout=timeout)
+        stage_result(proc.stderr,proc.returncode)
+        require(0<len(proc.stdout)<=MAX_RECEIPT,"team-ui-launch-proof-unavailable")
+        result=json.loads(proc.stdout)
+    require(os.readlink("/proc/self/ns/net")==parent,"team-ui-launch-namespace-change")
+    return result
+
+
+def preflight():
+    """Same actual sandbox/tool checks, before expensive native builds.
+    No app, fixture listener, install or external request is created.
+    """
+    env=os.environ.copy();no_secret_env(env)
+    context=source_context("linux-x64")
+    require(context["intent"]==INTENT and context["linuxLoopbackRequested"] is True
+            and env.get("PIXH_RUN_INSTALLED_TEAM_LOOPBACK")=="1","team-ui-preflight-admission")
+    result=verified_namespace_process(env,["--environment-preflight"],90)
+    expected={k:context[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","entrypoint")}
+    expected.update(schema="pixh-team-ui-environment-preflight-v1",environmentVerified=True,
+                    nativeLaunched=False,providerListenerOpened=False,publicationAuthorized=False)
+    require(type(result) is dict and set(result)==set(expected)
+            and all(type(result[k]) is type(v) and result[k]==v for k,v in expected.items()),
+            "team-ui-preflight-receipt")
+    print("PIXH_TEAM_UI_ENVIRONMENT_PREFLIGHT_V1 "+canonical(result).decode("ascii").rstrip("\n"))
+    return result
+
+
 def launch(native,installer,expected):
     env=os.environ.copy();no_secret_env(env)
     context=source_context("linux-x64")
@@ -61,39 +143,15 @@ def launch(native,installer,expected):
     asset=file_digest(installer)
     raw=receipt_path(context).read_bytes();build=json.loads(raw)
     require(build==build_record(context,build["baselineNativeSha256"],native),"team-ui-launch-build")
-    uid,gid=os.getuid(),os.getgid()
-    require(uid!=0 and gid!=0,"team-ui-launch-nonroot")
-    parent=os.readlink("/proc/self/ns/net")
-    # No ambient secrets or inherited user display. App/profile, D-Bus and
-    # Xauthority are created under this exclusive owned temp root.
-    with tempfile.TemporaryDirectory(prefix="pixh-team-loopback-scope-",dir=temp) as loc:
-        work=Path(loc).resolve(strict=True)
-        require(stat.S_IMODE(work.stat().st_mode)==0o700,"team-ui-launch-scratch")
-        clean={k:env[k] for k in ENV_FIELDS if k in env}
-        clean.update(HOME=str(work),XDG_RUNTIME_DIR=str(work),TMPDIR=str(work),LANG="C.UTF-8",LC_ALL="C.UTF-8",
-                     DBUS_SYSTEM_BUS_ADDRESS="unix:path="+str(work/"no-system-bus"),
-                     PIXH_WEBDRIVER_PARENT_NETNS=parent)
-        # Fixed argv only; parent namespace remains unchanged. Bring up only
-        # the isolated lo, drop all capabilities before display and drivers.
-        argv=["sudo","-n","/usr/bin/unshare","--net","--fork","--kill-child=SIGKILL","--",
-              "/bin/bash","-euc",'/usr/sbin/ip link set dev lo up; exec /usr/bin/setpriv "$@"',"--",
-              f"--reuid={uid}",f"--regid={gid}","--clear-groups","--no-new-privs",
-              "--bounding-set=-all","--inh-caps=-all","--ambient-caps=-all","--",
-              "/usr/bin/env","-i",*[f"{k}={v}" for k,v in clean.items()],
-              "/usr/bin/xvfb-run","--auto-servernum","--server-args=-screen 0 1600x1000x24 -nolisten tcp",
-              "/usr/bin/dbus-run-session","--","/usr/bin/python3",
-              str(ROOT/"release/team_execution_installed_linux.py"),"--installed-native",str(native),
-              "--installer",str(installer)]
-        proc=subprocess.run(argv,cwd=ROOT,env={"PATH":env["PATH"],"LANG":"C.UTF-8"},
-                            stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False,timeout=300)
-        if proc.returncode!=0:
-            lines=proc.stderr[-MAX_RECEIPT:].decode("ascii","replace").splitlines()
-            markers=[line for line in lines if re.fullmatch(
-                r"PIXH_INSTALLED_TEAM_EXECUTION_REFUSED [a-z0-9-]{1,96}",line)]
-            raise ValueError(markers[0] if len(markers)==1 else "team-ui-launch-proof-unavailable")
-        require(0<len(proc.stdout)<=MAX_RECEIPT,"team-ui-launch-proof-unavailable")
-        result=json.loads(proc.stdout)
-    require(os.readlink("/proc/self/ns/net")==parent and file_digest(native)==expected
-            and file_digest(installer)==asset and receipt_path(context).read_bytes()==raw,
-            "team-ui-launch-byte-or-namespace-change")
+    result=verified_namespace_process(env,["--installed-native",str(native),"--installer",str(installer)],300)
+    require(file_digest(native)==expected and file_digest(installer)==asset
+            and receipt_path(context).read_bytes()==raw,"team-ui-launch-byte-change")
     return validate(result,context,build,asset)
+
+
+if __name__=="__main__":
+    import argparse
+    parser=argparse.ArgumentParser(description="Private Linux native UI environment preflight only.")
+    parser.add_argument("--environment-preflight",required=True,action="store_true")
+    args=parser.parse_args()
+    preflight()
