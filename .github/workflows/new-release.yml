@@ -368,7 +368,7 @@ jobs:
           PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python release/actions_ciphertext_intake.py --intent publish-new-v1.0.2 --version 1.0.2 --expected-source "$PIXH_EXPECTED_SOURCE" \
+          python release/actions_ciphertext_intake.py --intent publish-new-v1.0.2 --expected-source "$PIXH_EXPECTED_SOURCE" \
             --expected-tree "$PIXH_EXPECTED_TREE" --recipient-sha256 "$PIXH_CI_RECIPIENT_SHA256" \
             --age-digests-json "$RUNNER_TEMP/pixh-signing-tools/age-digests.json" \
             --output "$RUNNER_TEMP/pixh-ciphertext-intake"
