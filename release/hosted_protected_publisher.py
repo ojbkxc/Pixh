@@ -24,10 +24,26 @@ from signing_handoff import canonical,owned_directory,verify_signed_intake
 import urllib.request
 
 
+def require_publication_job(env,inputs):
+    require(env.get("GITHUB_JOB") in ("publish","execute_publication"),"publisher-job-identity")
+    if env.get("GITHUB_JOB")=="execute_publication":
+        require(env.get("PIXH_EXECUTE_PUBLICATION")=="true"
+                and env.get("PIXH_PUBLISH_READY")=="true"
+                and env.get("GITHUB_ACTOR")=="ojbkxc"
+                and env.get("GITHUB_ACTOR_ID")=="48278853"
+                and env.get("GITHUB_TRIGGERING_ACTOR")=="ojbkxc"
+                and env.get("GITHUB_RUN_ATTEMPT")=="1"
+                and inputs.get("execute_publication") in ("true",True),"publisher-execution-owner-approval")
+    else:
+        require("PIXH_EXECUTE_PUBLICATION" not in env and "PIXH_PUBLISH_READY" not in env,
+                "publisher-proof-only-context")
+
+
 def context(env,mode):
     allowed={"collect":{"PIXH_ACTIONS_READ_TOKEN"},"decrypt":{PUBLISH_IDENTITY},
              "rollback-plan":{"GH_TOKEN"},"setup":set(),"inspect":set()}[mode]
-    restricted={"PIXH_ACTIONS_READ_TOKEN",PUBLISH_IDENTITY,INTAKE_IDENTITY,"GH_TOKEN","GITHUB_TOKEN"}
+    restricted={"PIXH_ACTIONS_READ_TOKEN",PUBLISH_IDENTITY,INTAKE_IDENTITY,"GH_TOKEN","GITHUB_TOKEN",
+                "PIXH_PUBLICATION_WRITE_TOKEN"}
     require(not any(k.upper().startswith("TAURI_SIGNING_") or
                     (k.upper() in restricted and k.upper() not in allowed) for k in env),
             "publisher-secret-scope")
@@ -40,7 +56,7 @@ def context(env,mode):
             and env.get("GITHUB_REF")=="refs/heads/main"
             and env.get("GITHUB_WORKFLOW")==actions.WORKFLOW
             and env.get("GITHUB_WORKFLOW_REF")=="ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main"
-            and env.get("GITHUB_JOB")=="publish"
+            and env.get("GITHUB_JOB") in ("publish","execute_publication")
             and env.get("PIXH_PREPARE_PUBLICATION")=="true"
             and env.get("PIXH_SIGN_AFTER_ENCRYPTION")=="true"
             and env.get("PIXH_SIGNING_INTENT")==actions.INTENT
@@ -59,6 +75,7 @@ def context(env,mode):
             and inputs.get("source_commit")==source and inputs.get("tag")=="v1.0.1"
             and inputs.get("targets")=="all" and inputs.get("prepare_publication") in ("true",True)
             and inputs.get("sign_after_encryption") in ("true",True),"publisher-dispatch")
+    require_publication_job(env,inputs)
     git_env={"PATH":env.get("PATH",""),"GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null","LC_ALL":"C"}
     def git(*argv):
         return subprocess.run(["git","-c","core.fsmonitor=false","-C",str(workspace),*argv],

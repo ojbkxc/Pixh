@@ -44,12 +44,15 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
                     GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_SHA=C,
                     GITHUB_REF="refs/heads/main", GITHUB_REPOSITORY="ojbkxc/Pixh",
                     GITHUB_REPOSITORY_ID="1519224815", GITHUB_RUN_ID="1234",
-                    GITHUB_RUN_ATTEMPT="1", EXPECTED_COMMIT=C,
+                    GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="ojbkxc",
+                    GITHUB_ACTOR_ID="48278853", GITHUB_TRIGGERING_ACTOR="ojbkxc",
+                    EXPECTED_COMMIT=C,
                     RELEASE_INTENT="verify-only", RELEASE_TAG=TAG,
                     TARGET_SELECTION="all", OLD_TAG_OBJECT="", OLD_COMMIT="",
                     OLD_RELEASE_ID="", BACKUP_MANIFEST="", BACKUP_ARCHIVE="",
                     HANDOFF_TREE="", HANDOFF_RECIPIENT_SHA256="", HANDOFF_READY="",
                     SIGN_AFTER="false", SIGNING_READY="",
+                    PREPARE_PUBLICATION="false", EXECUTE_PUBLICATION="false",
                     PUBLISH_RECIPIENT_SHA256="", UPDATER_KEY_FINGERPRINT="")
 
     @classmethod
@@ -85,8 +88,8 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
         source = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("permissions:\n  contents: read\n", source)
         self.assertEqual(re.findall(r"(?m)^\s+(?:contents|actions): (\S+)$", source),
-                         ["read", "read", "read"])
-        for forbidden in ("contents: write", "actions: write", "  push:", "  publish:",
+                         ["read", "read", "read", "read", "read", "write", "read"])
+        for forbidden in ("actions: write", "  push:",
                           "gh release", "unsigned-draft", "unsigned-release",
                           "actions/download-artifact", "--clobber", "GITHUB_SHA:",
                           "git push", "git tag ", "git update-ref"):
@@ -94,8 +97,16 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
         self.assertIn("fetch-depth: 0", source)
         self.assertEqual(source.count("release/release_verify_only.py --verify-tag"), 2)
         self.assertIn('--tag-object "$TAG_OBJECT"', source)
-        # Signer adds two independent old-release reservation checks.
-        self.assertEqual(source.count("release/replacement_preflight.py --source-commit"), 5)
+        # Signer and read-only publisher add independent old-release reservation checks.
+        self.assertEqual(source.count("release/replacement_preflight.py --source-commit"), 7)
+        self.assertEqual(source.count("\n  execute_publication:\n"), 1)
+        proof_side, executor = source.split("\n  execute_publication:\n", 1)
+        self.assertNotIn("contents: write", proof_side)
+        self.assertEqual(executor.count("contents: write"), 1)
+        self.assertIn("group: pixh-release-${{ inputs.tag }}", source)
+        self.assertIn("cancel-in-progress: false", source)
+        self.assertNotIn("cancel-in-progress: true", source)
+        self.assertEqual(source.count("\n  publish:\n"), 1)
         self.assertIn('test "$TARGET_SELECTION" = all', source)
 
     def test_only_approved_ciphertext_can_leave_the_runner(self):
@@ -127,7 +138,7 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
         self.assertIn("include-hidden-files: false", target)
         # No signer or target upload is reachable from either verify-only
         # intent; final upload is inside the protected, opt-in sign job.
-        signer = source.split("\n  sign:\n", 1)[1]
+        signer = source.split("\n  sign:\n", 1)[1].split("\n  publish:\n", 1)[0]
         self.assertIn("if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1' && inputs.sign_after_encryption == true",
                       signer.split("    steps:\n", 1)[0])
         self.assertIn("environment: pixh-production-signing", signer)
@@ -149,7 +160,9 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
 
     def test_private_keys_only_in_protected_signer_steps(self):
         source = WORKFLOW.read_text(encoding="utf-8")
-        unsigned, signer = source.split("\n  sign:\n", 1)
+        unsigned, signed_and_publisher = source.split("\n  sign:\n", 1)
+        signer, publisher_and_executor = signed_and_publisher.split("\n  publish:\n", 1)
+        publisher, executor = publisher_and_executor.split("\n  execute_publication:\n", 1)
         self.assertNotIn("secrets.", unsigned)
         self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", signer), [
             "PIXH_HANDOFF_AGE_IDENTITY", "TAURI_SIGNING_PRIVATE_KEY",
@@ -161,10 +174,174 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
         self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", sign),
                          ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"])
         self.assertNotIn("secrets.", signer.split("    steps:\n", 1)[0])
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", publisher),
+                         ["PIXH_PUBLISH_AGE_IDENTITY"])
+        publisher_decrypt = self._workflow_step(
+            publisher, "Decrypt and independently verify signed set in protected publisher custody")
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", publisher_decrypt),
+                         ["PIXH_PUBLISH_AGE_IDENTITY"])
+        self.assertNotIn("secrets.", publisher.split("    steps:\n", 1)[0])
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", executor),
+                         ["PIXH_PUBLISH_AGE_IDENTITY"])
+        executor_decrypt = self._workflow_step(
+            executor, "Decrypt and independently verify signed set in protected publisher custody")
+        self.assertEqual(re.findall(r"secrets\.([A-Z_]+)", executor_decrypt),
+                         ["PIXH_PUBLISH_AGE_IDENTITY"])
+        self.assertNotIn("secrets.", executor.split("    steps:\n", 1)[0])
         self.assertLess(signer.index("name: Verify all incoming native PQ ciphertexts"),
                         signer.index("name: Decrypt only trusted ciphertext in protected custody"))
         self.assertLess(signer.index("name: Verify all four decrypted product candidates before signing"),
                         signer.index("name: Sign exact installers with independent Pixh updater key"))
+
+    def test_protected_publisher_prepares_read_only_plan_without_mutation(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        publisher = source.split("\n  publish:\n", 1)[1].split("\n  execute_publication:\n", 1)[0]
+        header = publisher.split("    steps:\n", 1)[0]
+        self.assertIn("needs: [verify, build, sign]", header)
+        self.assertIn("if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1' && inputs.sign_after_encryption == true && inputs.prepare_publication == true",
+                      header)
+        self.assertIn("environment: pixh-production-publishing", header)
+        self.assertIn("permissions:\n      contents: read\n      actions: read", header)
+        self.assertNotIn("actions/upload-artifact", publisher)
+        self.assertNotIn("actions/download-artifact", publisher)
+        self.assertNotIn("TAURI_SIGNING_PRIVATE_KEY", publisher)
+        self.assertNotIn("PIXH_HANDOFF_AGE_IDENTITY", publisher)
+        self.assertNotIn("git push", publisher)
+        self.assertNotIn("gh release", publisher)
+        self.assertNotIn("--execute", publisher)
+        prepare_input = source.split("      prepare_publication:\n", 1)[1].split(
+            "      publish_recipient_sha256:", 1)[0]
+        self.assertIn("type: boolean", prepare_input)
+        self.assertIn("default: false", prepare_input)
+        # This stage has a closed, read-only step set. A later mutation stage
+        # must be explicitly added and tested separately, not inferred here.
+        self.assertEqual(re.findall(r"(?m)^      - name: (.+)$", publisher), [
+            "Checkout exact reviewed main for publisher",
+            "Verify exact main and old replacement reservation",
+            "Prepare independently pinned publisher tools and public policy",
+            "Collect only exact authenticated signed ciphertext and original handoff digests",
+            "Verify incoming signed native PQ ciphertext",
+            "Decrypt and independently verify signed set in protected publisher custody",
+            "Verify fresh exact old rollback bytes and read-only final replacement plan",
+        ])
+        self.assertEqual(re.findall(
+            r"(?m)^\s*(?:run: )?python release/hosted_protected_publisher\.py (\S+)$",
+            publisher), ["setup", "collect", "inspect", "decrypt", "rollback-plan"])
+        checkout = self._workflow_step(publisher, "Checkout exact reviewed main for publisher")
+        self.assertIn("persist-credentials: false", checkout)
+        self.assertIn("ref: ${{ needs.verify.outputs.commit }}", checkout)
+        check = self._workflow_step(publisher, "Verify exact main and old replacement reservation")
+        self.assertIn('test "$GITHUB_REF" = refs/heads/main', check)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$PIXH_EXPECTED_SOURCE"', check)
+        self.assertIn('test "$(git rev-parse HEAD^{tree})" = "$PIXH_EXPECTED_TREE"', check)
+        self.assertIn("release/replacement_preflight.py --source-commit", check)
+        self.assertEqual(publisher.count(
+            "git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main"), 2)
+        self.assertLess(publisher.index("name: Verify incoming signed native PQ ciphertext"),
+                        publisher.index("name: Decrypt and independently verify signed set in protected publisher custody"))
+        self.assertLess(publisher.index("name: Decrypt and independently verify signed set in protected publisher custody"),
+                        publisher.index("name: Verify fresh exact old rollback bytes and read-only final replacement plan"))
+
+    def test_execution_is_separate_owner_approved_write_job(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        readonly, executor = source.split("\n  execute_publication:\n", 1)
+        header = executor.split("    steps:\n", 1)[0]
+        self.assertIn("needs: [verify, build, sign, publish]", header)
+        self.assertIn("if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1' && inputs.sign_after_encryption == true && inputs.prepare_publication == true && inputs.execute_publication == true",
+                      header)
+        self.assertIn("environment: pixh-production-publishing", header)
+        self.assertIn("permissions:\n      contents: write\n      actions: read", header)
+        self.assertIn("PIXH_PUBLISH_READY: ${{ vars.PIXH_PUBLISH_READY }}", header)
+        self.assertNotIn("contents: write", readonly)
+        self.assertNotIn("PIXH_PUBLICATION_WRITE_TOKEN", readonly)
+        self.assertNotIn("execute_v101_publication.py", readonly)
+        self.assertNotIn("actions/upload-artifact", executor)
+        self.assertNotIn("actions/download-artifact", executor)
+        self.assertNotIn("TAURI_SIGNING_PRIVATE_KEY", executor)
+        self.assertNotIn("PIXH_HANDOFF_AGE_IDENTITY", executor)
+        execute_input = source.split("      execute_publication:\n", 1)[1].split(
+            "      publish_recipient_sha256:", 1)[0]
+        self.assertIn("type: boolean", execute_input)
+        self.assertIn("default: false", execute_input)
+        checkout = self._workflow_step(executor, "Checkout exact reviewed main for publisher")
+        self.assertIn("persist-credentials: false", checkout)
+        self.assertIn("ref: ${{ needs.verify.outputs.commit }}", checkout)
+        self.assertEqual(re.findall(r"(?m)^      - name: (.+)$", executor), [
+            "Require separately approved owner maintenance and verified proof digests",
+            "Checkout exact reviewed main for publisher",
+            "Verify exact main and old replacement reservation",
+            "Prepare independently pinned publisher tools and public policy",
+            "Collect only exact authenticated signed ciphertext and original handoff digests",
+            "Verify incoming signed native PQ ciphertext",
+            "Decrypt and independently verify signed set in protected publisher custody",
+            "Verify fresh exact old rollback bytes and read-only final replacement plan",
+            "Require independently reconstructed plan equal to prior protected proof",
+            "Execute explicitly authorized maintenance against exact verified plan",
+        ])
+        self.assertEqual(re.findall(
+            r"(?m)^\s*(?:run: )?python release/hosted_protected_publisher\.py (\S+)$",
+            executor), ["setup", "collect", "inspect", "decrypt", "rollback-plan"])
+        final = self._workflow_step(
+            executor, "Execute explicitly authorized maintenance against exact verified plan")
+        self.assertEqual(executor.count("PIXH_PUBLICATION_WRITE_TOKEN"), 1)
+        self.assertIn("PIXH_PUBLICATION_WRITE_TOKEN: ${{ github.token }}", final)
+        self.assertIn("PIXH_PUBLICATION_ENVIRONMENT: pixh-production-publishing", final)
+        self.assertIn("release/execute_v101_publication.py --execute-publication", final)
+        for arg, value in (("plan-sha256", "PROOF_PLAN_SHA256"),
+                           ("rollback-receipt-sha256", "PROOF_ROLLBACK_SHA256"),
+                           ("signed-set-sha256", "PROOF_SIGNED_SET_SHA256")):
+            self.assertIn(f'--{arg} "${value}"', final)
+        self.assertEqual(executor.count("release/execute_v101_publication.py"), 1)
+        # GitHub's token is job-scoped: every alias in this execution job is
+        # write-capable, despite its name. The independent proof job is read
+        # only. Here require exact earlier read-only helpers, no credential
+        # persistence, and the named executor alias only in the final step;
+        # never pretend these names create narrower step-level token scopes.
+        self.assertEqual(re.findall(r"(?m)^          ([A-Z_]+): \$\{\{ github.token \}\}$",
+                                    executor),
+                         ["GH_TOKEN", "PIXH_ACTIONS_READ_TOKEN", "GH_TOKEN",
+                          "PIXH_PUBLICATION_WRITE_TOKEN"])
+        self.assertIn("GH_TOKEN: ${{ github.token }}",
+                      self._workflow_step(executor, "Verify exact main and old replacement reservation"))
+        self.assertIn("PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}",
+                      self._workflow_step(executor, "Collect only exact authenticated signed ciphertext and original handoff digests"))
+        self.assertIn("GH_TOKEN: ${{ github.token }}",
+                      self._workflow_step(executor, "Verify fresh exact old rollback bytes and read-only final replacement plan"))
+        proof = readonly.split("\n  publish:\n", 1)[1]
+        for key in ("plan_sha256", "rollback_receipt_sha256", "signed_set_sha256"):
+            self.assertIn(f"{key}: ${{{{ steps.publisher_plan.outputs.{key} }}}}", proof)
+            self.assertIn(f"${{{{ needs.publish.outputs.{key} }}}}", final)
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "POSIX Bash required")
+    def test_execution_maintenance_and_independent_proof_digests_fail_closed(self):
+        source = WORKFLOW.read_text(encoding="utf-8")
+        executor = source.split("\n  execute_publication:\n", 1)[1]
+        maintenance = self._workflow_script(
+            executor, "Require separately approved owner maintenance and verified proof digests")
+        match = self._workflow_script(
+            executor, "Require independently reconstructed plan equal to prior protected proof")
+        base = self._encrypted_env() | dict(
+            PIXH_PUBLISH_READY="true", PIXH_EXECUTE_PUBLICATION="true",
+            PROOF_PLAN_SHA256="1" * 64, PROOF_ROLLBACK_SHA256="2" * 64,
+            PROOF_SIGNED_SET_SHA256="3" * 64, CURRENT_PLAN_SHA256="1" * 64,
+            CURRENT_ROLLBACK_SHA256="2" * 64, CURRENT_SIGNED_SET_SHA256="3" * 64)
+        for script, changes in (
+            (maintenance, ({"PIXH_PUBLISH_READY": "false"}, {"PIXH_PUBLISH_READY": ""},
+                           {"PIXH_EXECUTE_PUBLICATION": "false"}, {"GITHUB_ACTOR": "other"},
+                           {"GITHUB_ACTOR_ID": "48278854"}, {"GITHUB_TRIGGERING_ACTOR": "other"},
+                           {"GITHUB_RUN_ATTEMPT": "2"}, {"PROOF_PLAN_SHA256": ""},
+                           {"PROOF_ROLLBACK_SHA256": "A" * 64},
+                           {"PROOF_SIGNED_SET_SHA256": "0" * 63})),
+            (match, ({"CURRENT_PLAN_SHA256": "0" * 64}, {"CURRENT_ROLLBACK_SHA256": "0" * 64},
+                     {"CURRENT_SIGNED_SET_SHA256": "0" * 64}, {"PROOF_PLAN_SHA256": ""},
+                     {"PROOF_ROLLBACK_SHA256": "A" * 64}, {"PROOF_SIGNED_SET_SHA256": "0" * 63})),
+        ):
+            for change in ({}, *changes):
+                with self.subTest(change=change):
+                    result = subprocess.run(
+                        [shutil.which("bash"), "--noprofile", "--norc", "-c", script],
+                        env=base | change, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode == 0, not change)
 
     def test_product_install_and_strict_local_receipts_preserved(self):
         source = WORKFLOW.read_text(encoding="utf-8")
@@ -200,7 +377,9 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
                        {"SIGN_AFTER": "true", "SIGNING_READY": "true",
                         "PUBLISH_RECIPIENT_SHA256": "1" * 64,
                         "UPDATER_KEY_FINGERPRINT": "2" * 64},
-                       {"SIGN_AFTER": ""}, {"PUBLISH_RECIPIENT_SHA256": "1" * 64},
+                       {"SIGN_AFTER": ""}, {"PREPARE_PUBLICATION": "true"},
+                       {"PREPARE_PUBLICATION": ""}, {"EXECUTE_PUBLICATION": "true"},
+                       {"EXECUTE_PUBLICATION": ""}, {"PUBLISH_RECIPIENT_SHA256": "1" * 64},
                        {"UPDATER_KEY_FINGERPRINT": "2" * 64}):
             with self.subTest(change=change):
                 self._assert_dispatch(script, self._dispatch_env() | change, False)
@@ -217,7 +396,9 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
                  {"HANDOFF_TREE": "c" * 40}, {"HANDOFF_RECIPIENT_SHA256": "f" * 64},
                  {"SIGN_AFTER": "true", "SIGNING_READY": "true",
                   "PUBLISH_RECIPIENT_SHA256": "1" * 64, "UPDATER_KEY_FINGERPRINT": "2" * 64},
-                 {"UPDATER_KEY_FINGERPRINT": "2" * 64})
+                 {"UPDATER_KEY_FINGERPRINT": "2" * 64},
+                 {"PREPARE_PUBLICATION": "true"}, {"PREPARE_PUBLICATION": ""},
+                 {"EXECUTE_PUBLICATION": "true"}, {"EXECUTE_PUBLICATION": ""})
         for mutations in cases:
             with self.subTest(mutations=mutations):
                 self._assert_dispatch(script, base | mutations, not mutations)
@@ -240,6 +421,9 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
             {"GITHUB_RUN_ID": "0"}, {"GITHUB_RUN_ID": "01"},
             {"GITHUB_RUN_ATTEMPT": ""}, {"GITHUB_RUN_ATTEMPT": "0"},
             {"SIGN_AFTER": ""}, {"SIGN_AFTER": "True"},
+            {"PREPARE_PUBLICATION": "true"}, {"PREPARE_PUBLICATION": ""},
+            {"PREPARE_PUBLICATION": "True"}, {"EXECUTE_PUBLICATION": "true"},
+            {"EXECUTE_PUBLICATION": ""}, {"EXECUTE_PUBLICATION": "True"},
             {"PUBLISH_RECIPIENT_SHA256": "1" * 64}, {"UPDATER_KEY_FINGERPRINT": "2" * 64},
         ):
             with self.subTest(change=change):
@@ -250,6 +434,22 @@ class ReleaseWorkflowGuardTests(unittest.TestCase):
                              PUBLISH_RECIPIENT_SHA256="1" * 64,
                              UPDATER_KEY_FINGERPRINT="2" * 64)
         self._assert_dispatch(script, signed, True)
+        self._assert_dispatch(script, signed | {"PREPARE_PUBLICATION": "true"}, True)
+        self._assert_dispatch(script, signed | {"EXECUTE_PUBLICATION": "true"}, False)
+        execute = signed | {"PREPARE_PUBLICATION": "true", "EXECUTE_PUBLICATION": "true"}
+        self._assert_dispatch(script, execute, True)
+        for change in ({"EXECUTE_PUBLICATION": ""}, {"EXECUTE_PUBLICATION": "True"},
+                       {"PREPARE_PUBLICATION": "false"}, {"SIGN_AFTER": "false"},
+                       {"GITHUB_ACTOR": "other"}, {"GITHUB_ACTOR_ID": "48278854"},
+                       {"GITHUB_TRIGGERING_ACTOR": "other"}, {"GITHUB_RUN_ATTEMPT": "2"},
+                       {"GITHUB_REF": "refs/heads/review"}):
+            with self.subTest(executor_change=change):
+                self._assert_dispatch(script, execute | change, False)
+        for change in ({"PREPARE_PUBLICATION": ""}, {"PREPARE_PUBLICATION": "True"},
+                       {"PREPARE_PUBLICATION": "true", "SIGN_AFTER": "false"},
+                       {"PREPARE_PUBLICATION": "true", "SIGNING_READY": "false"}):
+            with self.subTest(publisher_change=change):
+                self._assert_dispatch(script, signed | change, False)
         for change in ({"SIGNING_READY": "false"}, {"SIGNING_READY": ""},
                        {"PUBLISH_RECIPIENT_SHA256": "f" * 64},
                        {"PUBLISH_RECIPIENT_SHA256": ""},

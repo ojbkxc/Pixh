@@ -10,6 +10,7 @@ import actions_ciphertext_intake as actions
 import publisher_actions_intake as collector
 import publisher_intake as gate
 import publisher_rollback as rollback
+import hosted_protected_publisher as driver
 from signing_handoff import canonical
 
 
@@ -133,6 +134,45 @@ class PublisherTests(unittest.TestCase):
             rollback.verify_checksums(raw+b"0"*64+b"  foreign.exe\n")
         with self.assertRaises(ValueError):
             rollback.verify_checksums(raw+raw)
+
+    def test_reconstructed_rollback_metadata_is_deterministic_not_lossy(self):
+        release={"id":rollback.OLD_RELEASE,"tag_name":rollback.TAG,"draft":False,
+                 "prerelease":False,"immutable":False,"name":"fixture","body":"body",
+                 "target_commitish":"main","published_at":"one",
+                 "assets":[{"id":aid,"name":name,"size":size,"digest":"sha256:"+sha,
+                            "state":"uploaded","label":None,"content_type":"application/octet-stream",
+                            "download_count":1,"updated_at":"one"}
+                          for aid,(name,size,sha) in rollback.ASSETS.items()]}
+        first=rollback.restoration_record(release)
+        release["published_at"]="irrelevant"
+        release["assets"].reverse()
+        for row in release["assets"]:
+            row["download_count"]+=1
+            row["updated_at"]="irrelevant"
+        self.assertEqual(first,rollback.restoration_record(release))
+        release["assets"][0]["label"]="meaningful"
+        self.assertNotEqual(first,rollback.restoration_record(release))
+        self.assertEqual(first["assets"][0]["content_type"],"application/octet-stream")
+        release["assets"][0].pop("content_type")
+        with self.assertRaises(ValueError):
+            rollback.restoration_record(release)
+
+    def test_execution_job_distinct_owner_readiness_and_dispatch_gate(self):
+        owner={"GITHUB_JOB":"execute_publication","PIXH_EXECUTE_PUBLICATION":"true",
+               "PIXH_PUBLISH_READY":"true","GITHUB_ACTOR":"ojbkxc",
+               "GITHUB_ACTOR_ID":"48278853","GITHUB_TRIGGERING_ACTOR":"ojbkxc",
+               "GITHUB_RUN_ATTEMPT":"1"}
+        driver.require_publication_job(owner,{"execute_publication":"true"})
+        driver.require_publication_job({"GITHUB_JOB":"publish"},{"execute_publication":"true"})
+        for key in owner:
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                driver.require_publication_job({**owner,key:"wrong"},{"execute_publication":"true"})
+        for value in (False,"false",None):
+            with self.assertRaises(ValueError):
+                driver.require_publication_job(owner,{"execute_publication":value})
+        with self.assertRaises(ValueError):
+            driver.require_publication_job({"GITHUB_JOB":"publish","PIXH_EXECUTE_PUBLICATION":"true"},
+                                           {"execute_publication":"true"})
 
 
 if __name__=="__main__":

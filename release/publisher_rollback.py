@@ -57,6 +57,22 @@ def release_metadata_digest(release):
     return sha(canonical({k:release[k] for k in META_FIELDS}))
 
 
+ASSET_RESTORATION_FIELDS=("id","name","size","digest","state","label","content_type")
+
+
+def restoration_record(release):
+    """Keep actual restoration fields; omit dynamic counts/timestamps from cross-job plan binding."""
+    release_metadata_digest(release)
+    assets=[]
+    for row in sorted(release["assets"],key=lambda item:item["id"]):
+        require(all(k in row for k in ASSET_RESTORATION_FIELDS)
+                and (row["label"] is None or type(row["label"]) is str)
+                and type(row["content_type"]) is str and bool(row["content_type"]),
+                "rollback-asset-restoration-fields")
+        assets.append({k:row[k] for k in ASSET_RESTORATION_FIELDS})
+    return {**{k:release[k] for k in META_FIELDS},"assets":assets}
+
+
 def approved_redirect(location):
     require(type(location) is str and 0 < len(location) <= 8192
             and not any(ord(c) < 32 for c in location), "rollback-redirect-shape")
@@ -158,6 +174,7 @@ def capture_fresh_rollback(*, destination: Path, source_commit, trusted_release_
     release=api_read(f"/releases/{OLD_RELEASE}",token,opener)
     require(release_metadata_digest(release)==trusted_release_metadata_sha256,
             "rollback-old-metadata-changed")
+    release=restoration_record(release)
     # Existing preflight binds local and authoritative remote annotated refs.
     git_env={"PATH":os.environ.get("PATH",""),"GIT_CONFIG_NOSYSTEM":"1","GIT_CONFIG_GLOBAL":"/dev/null","LC_ALL":"C"}
     tree=subprocess.run(["git","-c","core.fsmonitor=false","rev-parse",OLD_COMMIT+"^{tree}"],cwd=root,env=git_env,
@@ -176,8 +193,7 @@ def capture_fresh_rollback(*, destination: Path, source_commit, trusted_release_
     verify_checksums(read_small(asset_dir/"SHA256SUMS.txt",4096))
     # Recheck all old external state after real downloads, before issuing proof.
     require(old_preflight(source_commit,root,opener)==preflight
-            and release_metadata_digest(api_read(f"/releases/{OLD_RELEASE}",token,opener))
-                ==trusted_release_metadata_sha256,"rollback-old-state-changed")
+            and restoration_record(api_read(f"/releases/{OLD_RELEASE}",token,opener))==release,"rollback-old-state-changed")
     with (destination/"release-restoration.json").open("xb") as f:
         f.write(canonical(release))
     with (destination/"tag-object.raw").open("xb") as f:
@@ -214,7 +230,8 @@ def verify_fresh_rollback(root, source_commit, trusted_receipt_sha256, trusted_r
     restoration=read_small(root/"release-restoration.json",MAX_META)
     from encrypted_handoff import strict_json
     release=strict_json(restoration)
-    require(release_metadata_digest(release)==trusted_release_metadata_sha256,"rollback-local-metadata")
+    require(release_metadata_digest(release)==trusted_release_metadata_sha256
+            and restoration==canonical(restoration_record(release)),"rollback-local-metadata")
     raw_tag=read_small(root/"tag-object.raw",MAX_META)
     verify_raw_tag(raw_tag)
     raw=read_small(root/"rollback-receipt.json",MAX_META)

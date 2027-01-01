@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       intent:
-        description: 'Verification or explicitly approved ciphertext-only handoff; never publishes'
+        description: 'Verification or explicitly approved ciphertext-only release workflow'
         required: true
         default: verify-only
         type: choice
@@ -78,6 +78,11 @@ on:
         required: true
         type: boolean
         default: false
+      execute_publication:
+        description: 'Owner explicitly authorizes temporary hidden maintenance and guarded v1.0.1 replacement after independent proof'
+        required: true
+        type: boolean
+        default: false
       publish_recipient_sha256:
         description: 'Approved distinct publishing PQ public recipient fingerprint; signing only'
         required: false
@@ -128,6 +133,7 @@ jobs:
           HANDOFF_READY: ${{ vars.PIXH_HANDOFF_TRANSFER_READY }}
           SIGN_AFTER: ${{ inputs.sign_after_encryption }}
           PREPARE_PUBLICATION: ${{ inputs.prepare_publication }}
+          EXECUTE_PUBLICATION: ${{ inputs.execute_publication }}
           SIGNING_READY: ${{ vars.PIXH_SIGNING_READY }}
           PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
           UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
@@ -180,6 +186,17 @@ jobs:
             test "$RELEASE_INTENT" = encrypt-replacement-v1.0.1
           else
             test "$PREPARE_PUBLICATION" = false
+          fi
+          if [ "$EXECUTE_PUBLICATION" = true ]; then
+            test "$PREPARE_PUBLICATION" = true
+            test "$SIGN_AFTER" = true
+            test "$RELEASE_INTENT" = encrypt-replacement-v1.0.1
+            test "$GITHUB_ACTOR" = ojbkxc
+            test "$GITHUB_ACTOR_ID" = 48278853
+            test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          else
+            test "$EXECUTE_PUBLICATION" = false
           fi
           printf 'intent=%s\n' "$RELEASE_INTENT" >> "$GITHUB_OUTPUT"
           printf 'tag=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
@@ -621,6 +638,10 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      plan_sha256: ${{ steps.publisher_plan.outputs.plan_sha256 }}
+      rollback_receipt_sha256: ${{ steps.publisher_plan.outputs.rollback_receipt_sha256 }}
+      signed_set_sha256: ${{ steps.publisher_plan.outputs.signed_set_sha256 }}
     env:
       PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
       PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
@@ -679,3 +700,122 @@ jobs:
           set -euo pipefail
           test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$PIXH_EXPECTED_SOURCE")"
           python release/hosted_protected_publisher.py rollback-plan
+
+  execute_publication:
+    name: Execute separately approved verified v1.0.1 replacement
+    needs: [verify, build, sign, publish]
+    if: needs.verify.outputs.intent == 'encrypt-replacement-v1.0.1' && inputs.sign_after_encryption == true && inputs.prepare_publication == true && inputs.execute_publication == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: pixh-production-publishing
+    permissions:
+      contents: write
+      actions: read
+    env:
+      PIXH_EXPECTED_SOURCE: ${{ needs.verify.outputs.commit }}
+      PIXH_EXPECTED_TREE: ${{ needs.verify.outputs.tree }}
+      PIXH_SIGNING_INTENT: ${{ needs.verify.outputs.intent }}
+      PIXH_SIGN_AFTER_ENCRYPTION: ${{ inputs.sign_after_encryption }}
+      PIXH_PREPARE_PUBLICATION: ${{ inputs.prepare_publication }}
+      PIXH_EXECUTE_PUBLICATION: ${{ inputs.execute_publication }}
+      PIXH_PUBLISH_READY: ${{ vars.PIXH_PUBLISH_READY }}
+      PIXH_CI_RECIPIENT_SHA256: ${{ inputs.handoff_recipient_sha256 }}
+      PIXH_PUBLISH_RECIPIENT: ${{ vars.PIXH_PUBLISH_AGE_RECIPIENT }}
+      PIXH_PUBLISH_RECIPIENT_SHA256: ${{ inputs.publish_recipient_sha256 }}
+      PIXH_UPDATER_PUBLIC_KEY: ${{ vars.PIXH_TAURI_UPDATER_PUBLIC_KEY }}
+      PIXH_UPDATER_KEY_FINGERPRINT: ${{ inputs.updater_key_fingerprint }}
+    steps:
+      - name: Require separately approved owner maintenance and verified proof digests
+        shell: bash
+        env:
+          PROOF_PLAN_SHA256: ${{ needs.publish.outputs.plan_sha256 }}
+          PROOF_ROLLBACK_SHA256: ${{ needs.publish.outputs.rollback_receipt_sha256 }}
+          PROOF_SIGNED_SET_SHA256: ${{ needs.publish.outputs.signed_set_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$PIXH_PUBLISH_READY" = true
+          test "$PIXH_EXECUTE_PUBLICATION" = true
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$PROOF_PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PROOF_ROLLBACK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PROOF_SIGNED_SET_SHA256" =~ ^[0-9a-f]{64}$ ]]
+      - name: Checkout exact reviewed main for publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+      - name: Verify exact main and old replacement reservation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_TAG_OBJECT: ${{ inputs.old_tag_object }}
+          OLD_COMMIT: ${{ inputs.old_commit }}
+          OLD_RELEASE_ID: ${{ inputs.old_release_id }}
+          BACKUP_MANIFEST: ${{ inputs.backup_manifest_sha256 }}
+          BACKUP_ARCHIVE: ${{ inputs.backup_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$PIXH_EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$PIXH_EXPECTED_TREE"
+          test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$PIXH_EXPECTED_SOURCE")"
+          python release/replacement_preflight.py --source-commit "$PIXH_EXPECTED_SOURCE" \
+            --old-tag-object "$OLD_TAG_OBJECT" --old-commit "$OLD_COMMIT" \
+            --old-release-id "$OLD_RELEASE_ID" --backup-manifest-sha256 "$BACKUP_MANIFEST" \
+            --backup-archive-sha256 "$BACKUP_ARCHIVE"
+      - name: Prepare independently pinned publisher tools and public policy
+        run: python release/hosted_protected_publisher.py setup
+      - name: Collect only exact authenticated signed ciphertext and original handoff digests
+        env:
+          PIXH_ACTIONS_READ_TOKEN: ${{ github.token }}
+        run: python release/hosted_protected_publisher.py collect
+      - name: Verify incoming signed native PQ ciphertext
+        run: python release/hosted_protected_publisher.py inspect
+      - name: Decrypt and independently verify signed set in protected publisher custody
+        env:
+          PIXH_PUBLISH_AGE_IDENTITY: ${{ secrets.PIXH_PUBLISH_AGE_IDENTITY }}
+        run: python release/hosted_protected_publisher.py decrypt
+      - name: Verify fresh exact old rollback bytes and read-only final replacement plan
+        id: publisher_plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote --exit-code https://github.com/ojbkxc/Pixh.git refs/heads/main)" = "$(printf '%s\trefs/heads/main' "$PIXH_EXPECTED_SOURCE")"
+          python release/hosted_protected_publisher.py rollback-plan
+      - name: Require independently reconstructed plan equal to prior protected proof
+        shell: bash
+        env:
+          PROOF_PLAN_SHA256: ${{ needs.publish.outputs.plan_sha256 }}
+          PROOF_ROLLBACK_SHA256: ${{ needs.publish.outputs.rollback_receipt_sha256 }}
+          PROOF_SIGNED_SET_SHA256: ${{ needs.publish.outputs.signed_set_sha256 }}
+          CURRENT_PLAN_SHA256: ${{ steps.publisher_plan.outputs.plan_sha256 }}
+          CURRENT_ROLLBACK_SHA256: ${{ steps.publisher_plan.outputs.rollback_receipt_sha256 }}
+          CURRENT_SIGNED_SET_SHA256: ${{ steps.publisher_plan.outputs.signed_set_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$PROOF_PLAN_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PROOF_ROLLBACK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$PROOF_SIGNED_SET_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$PROOF_PLAN_SHA256" = "$CURRENT_PLAN_SHA256"
+          test "$PROOF_ROLLBACK_SHA256" = "$CURRENT_ROLLBACK_SHA256"
+          test "$PROOF_SIGNED_SET_SHA256" = "$CURRENT_SIGNED_SET_SHA256"
+      - name: Execute explicitly authorized maintenance against exact verified plan
+        shell: bash
+        env:
+          PIXH_PUBLICATION_ENVIRONMENT: pixh-production-publishing
+          PIXH_PUBLICATION_WRITE_TOKEN: ${{ github.token }}
+          PROOF_PLAN_SHA256: ${{ needs.publish.outputs.plan_sha256 }}
+          PROOF_ROLLBACK_SHA256: ${{ needs.publish.outputs.rollback_receipt_sha256 }}
+          PROOF_SIGNED_SET_SHA256: ${{ needs.publish.outputs.signed_set_sha256 }}
+        run: |
+          set -euo pipefail
+          python release/execute_v101_publication.py --execute-publication \
+            --plan-sha256 "$PROOF_PLAN_SHA256" \
+            --rollback-receipt-sha256 "$PROOF_ROLLBACK_SHA256" \
+            --signed-set-sha256 "$PROOF_SIGNED_SET_SHA256"

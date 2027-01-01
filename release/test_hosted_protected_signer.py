@@ -74,6 +74,7 @@ class ProtectedSignerTests(unittest.TestCase):
     def test_protected_job_has_no_raw_upload_or_job_level_secret(self):
         text=(Path(__file__).resolve().parents[1]/".github/workflows/release.yml").read_text()
         build,sign=text.split("\n  sign:\n",1)
+        sign=sign.split("\n  publish:\n",1)[0]
         self.assertNotIn("secrets.TAURI_SIGNING_PRIVATE_KEY",build)
         self.assertNotIn("secrets.PIXH_HANDOFF_AGE_IDENTITY",build)
         self.assertIn("environment: pixh-production-signing",sign)
