@@ -194,7 +194,8 @@ impl FixtureMetadata {
         Ok(fixture)
     }
 
-    fn digest(&self) -> [u8; 32] {
+    /// Public immutable fixture identity, not a grant or effect receipt.
+    pub fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"PIXH/fixture-metadata/v1\0");
         frame(&mut hash, self.name.as_bytes());

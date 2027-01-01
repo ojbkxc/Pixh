@@ -760,4 +760,196 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH persistent verified model context PASS",width);
   }
+  // Existing Team page: setup → model runtime → member configuration.
+  // Synthetic IPC exactly mirrors the native DTO; no dispatch or model call.
+  for(const [width,lost] of [[1280,false],[390,false],[320,false],[390,true]]){
+    const context=await browser.newContext({viewport:{width,height:850}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team workspace"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:false,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true}};
+      const calls=[],bindings=[];const catalog={workspaceId:"1",workspaceEpoch:"7",revision:8,members:[{id:"4",kind:"agent-seat",name:"Planner",roleLabel:"Plan",configRevision:3},{id:"5",kind:"human",name:"Reviewer",roleLabel:"Review",configRevision:4}],tasks:[]};
+      let execution=false;window.__execution={s,calls,bindings,deny:true,lost:false};
+      const teams=()=>s.capabilities.teamCatalog===true,
+        setup=()=>({revision:s.revision,teamEnabled:teams(),bodyStorage:teams(),teamStorage:teams(),runtimeEnabled:s.capabilities.runtime}),
+        exec=()=>({revision:s.revision,teamEnabled:teams(),executionStorage:execution,executionSetupEnabled:execution,runtimeEnabled:s.capabilities.runtime,teamExecution:false}),
+        profiles=()=>({runtimeEnabled:s.capabilities.runtime,transcriptBody:teams(),sessionUncertain:false,catalogRevision:s.capabilities.runtime?3:null,
+          profiles:s.capabilities.runtime?[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"missing"}]:[],activeProfileId:null,activeProfileRevision:null});
+      const checkScope=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("bad scope")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles")return profiles();
+        if(c==="read_transcript"){checkScope(p);return {workspaceId:"1",workspaceEpoch:"7",revision:s.revision,entries:[],nextAfterRevision:null}}
+        if(c==="get_team_catalog_setup")return setup();
+        if(c==="enable_team_catalog"&&!teams()&&!s.capabilities.runtime&&p.expectedRevision===8){
+          s.capabilities.teamCatalog=true;s.capabilities.teamManualLifecycle=true;const {runtimeEnabled,...receipt}=setup();return {status:"enabled",...receipt};
+        }
+        if(c==="get_team_execution_setup")return exec();
+        if(c==="enable_team_execution_setup"&&teams()&&!execution&&!s.capabilities.runtime&&p.expectedRevision===8){
+          execution=true;return {status:"enabled",revision:8,executionStorage:true,executionSetupEnabled:true,teamExecution:false};
+        }
+        if(c==="enable_model_runtime"&&execution&&!s.capabilities.runtime&&p.expectedRevision===8){
+          s.capabilities.runtime=true;return {status:"enabled",revision:8,transcriptBody:true};
+        }
+        if(c==="get_team_catalog_capabilities"&&teams())return {schema:1,workspaceId:"1",workspaceEpoch:"7",revision:s.revision,capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"&&teams()){checkScope(p);return structuredClone(catalog)}
+        if(c==="read_team_member_profiles"&&execution){checkScope(p);return {workspaceId:"1",workspaceEpoch:"7",revision:s.revision,bindings:structuredClone(bindings),teamExecution:false}}
+        if(c==="bind_team_member_profile"&&execution&&s.capabilities.runtime){
+          checkScope(p);if(p.memberId!=="4"||p.memberRevision!==3||p.expectedBindingRevision!==null||p.expectedProviderCatalogRevision!==3||p.profileId!=="10"||p.profileRevision!==3||Object.keys(p).length!==9)throw Error("bad binding");
+          if(window.__execution.deny)return {status:"denied",revision:s.revision};
+          catalog.revision=++s.revision;const binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:s.revision,
+            providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};bindings.push(binding);
+          if(window.__execution.lost)throw Error("synthetic lost binding acknowledgement");
+          return {status:"bound",revision:s.revision,binding,teamExecution:false};
+        }
+        throw Error("unexpected native request");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    const nav=async(name)=>{if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name,exact:true}).click()};
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();await nav("团队任务");
+    await page.locator("#team-execution-refresh").click();await page.getByText("请先启用原生团队目录。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#team-execution-enable").isVisible(),false);
+    await page.locator("#team-setup-refresh").click();await page.locator("#team-setup-enable").click();await page.getByText("原生团队目录已启用。请读取所选工作区目录。",{exact:true}).waitFor();
+    await page.locator("#team-execution-refresh").click();await page.locator("#team-execution-enable").click();await page.getByText("执行配置已启用；现在可启用模型服务，再读取成员绑定。",{exact:true}).waitFor();
+    await page.locator("#team-member-profiles summary").click();await page.locator("#team-member-profiles-refresh").click();
+    await page.getByText("已读取成员绑定。启用模型服务并读取模型配置后，可选择已启用的配置。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#team-member-profile-save").isDisabled(),true);
+    await nav("设置");await page.locator("#provider-enable").click();await page.getByText("原生模型服务已启用。",{exact:true}).waitFor();
+    await nav("团队任务");await page.locator("#team-member-profiles-refresh").click();
+    await page.locator("#team-member-choice").selectOption("4");
+    assert.equal(await page.locator("#team-member-choice option[value='5']").count(),0);
+    await page.locator("#team-profile-choice").selectOption("10");
+    await page.locator("#team-member-profile-save").click();await page.locator("#team-member-profiles-status").getByText("未批准绑定成员模型配置。",{exact:true}).waitFor();
+    await page.evaluate(lost=>{window.__execution.deny=false;window.__execution.lost=lost},lost);await page.locator("#team-member-profile-save").click();
+    if(lost){
+      await page.getByText("绑定操作结果尚未核验。仅可读取，不会自动重试。",{exact:true}).waitFor();
+      await page.locator("#team-member-profiles-refresh").click();
+      await page.getByText("绑定操作结果尚未核验。仅可读取，不会自动重试。",{exact:true}).waitFor();
+    }else await page.locator("#team-member-profiles-status").getByText("成员模型绑定已核验；启动前仍需重新核验，尚未运行。",{exact:true}).waitFor();
+    await page.getByText("fixture-model · #10 / v3 · 配置已记录，启动前仍需核验",{exact:true}).waitFor();
+    assert.equal(await page.locator("#team-member-profile-save").isDisabled(),true);
+    const writes=await page.evaluate(()=>window.__execution.calls.filter(({c})=>c.startsWith("enable_")||c==="bind_team_member_profile"||c==="send_model_message"||c==="queue_run"));
+    assert.deepEqual(writes.map(({c})=>c),["enable_team_catalog","enable_team_execution_setup","enable_model_runtime","bind_team_member_profile","bind_team_member_profile"]);
+    assert.deepEqual(writes.at(-1).p,{workspaceId:"1",workspaceEpoch:"7",expectedRevision:8,memberId:"4",memberRevision:3,expectedBindingRevision:null,expectedProviderCatalogRevision:3,profileId:"10",profileRevision:3});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic native member model configuration PASS (not execution)",width);
+  }
+  // True capability, actual UI against a synthetic native protocol only.
+  // Worker may finish before renderer readback; never repeat a mutation.
+  for(const [width,lost] of [[1280,false],[390,false],[320,true]]){
+    const context=await browser.newContext({viewport:{width,height:850}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team workspace"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true,teamCatalog:true,teamManualLifecycle:true}};
+      const calls=[],member={id:"4",kind:"agent-seat",name:"Planner",roleLabel:"Plan",configRevision:3},
+        task={id:"5",kind:"planned-execution",title:"Plan task",description:"Prepare plan",assignee:"4",assignmentRevision:6,dependencies:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:"execution-prerequisites-met",blockedBy:[]},
+        binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
+      let row=null;
+      window.__action={calls,deny:true,lost:false};
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:true,bodyStorage:true,teamStorage:true,runtimeEnabled:true};
+        if(c==="get_team_execution_setup")return {revision:s.revision,teamEnabled:true,executionStorage:true,executionSetupEnabled:true,runtimeEnabled:true,teamExecution:false};
+        if(c==="get_team_catalog_capabilities")return {schema:1,...scope(),capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"){check(p);return {...scope(),members:[member],tasks:[task]}}
+        if(c==="read_team_member_profiles"){check(p);return {...scope(),bindings:[binding],teamExecution:false}}
+        if(c==="read_team_execution"){check(p);if(p.taskId!=="5")throw Error();return row?{...row,...scope()}:null}
+        if(c==="send_team_task"){
+          check(p);if(p.taskId!=="5"||p.bindingRevision!==7||row||Object.keys(p).length!==5)throw Error();
+          if(window.__action.deny)return {status:"denied",revision:s.revision};
+          const revision=s.revision+2;
+          s.revision=revision+1;
+          s.runs=[{id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"closed",cancelRequested:false,resultState:"unreviewed"}];
+          row={...scope(),taskId:"5",runId:"20",phase:"closed",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:{id:"21",body:"<b>fixture result</b>",review:"unreviewed"}};
+          if(window.__action.lost)throw Error("lost ACK");
+          return {status:"admitted",revision,taskId:"5",runId:"20"};
+        }
+        if(c==="review_team_result"){
+          check(p);if(p.taskId!=="5"||p.runId!=="20"||p.resultId!=="21"||!p.accept||row?.result.review!=="unreviewed")throw Error();
+          row.result.review="accepted";s.runs[0].resultState="accepted";s.revision++;
+          return {status:"reviewed",revision:s.revision,resultId:"21",accepted:true};
+        }
+        throw Error("unexpected fixture native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    await page.locator("#catalog-refresh").click();
+    await page.locator("#team-action-read-5").click();
+    await page.locator("#team-action-send-5").click();
+    await page.getByText("未批准本次操作。",{exact:true}).waitFor();
+    await page.evaluate(lost=>{window.__action.deny=false;window.__action.lost=lost},lost);
+    await page.locator("#team-action-send-5").click();
+    if(lost){
+      await page.getByText("操作结果未确认。仅可读取，重启前不再执行变更。",{exact:true}).waitFor();
+      await page.locator("#team-action-read-5").click();
+      await page.getByText("<b>fixture result</b>",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-review-accept-5").isDisabled(),true);
+    }else{
+      await page.getByText("任务运行记录已核验。请以实际结果为准。",{exact:true}).waitFor();
+      await page.getByText("<b>fixture result</b>",{exact:true}).waitFor();
+      assert.equal(await page.locator(".team-result-body b").count(),0);
+      await page.locator("#team-action-review-accept-5").click();
+      await page.getByText("审核接受已核验。",{exact:true}).waitFor();
+    }
+    assert.equal(await page.locator("#team-action-send-5").count(),0);
+    const writes=await page.evaluate(()=>window.__action.calls.filter(({c})=>["send_team_task","review_team_result","queue_run","send_model_message"].includes(c)));
+    assert.deepEqual(writes.map(({c})=>c),lost?["send_team_task","send_team_task"]:["send_team_task","send_team_task","review_team_result"]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic native Team action PASS (not real dispatch)",width,lost);
+  }
+  // Cold restart recovery is visible with catalog/runtime inactive; only a
+  // true native prior cohort can produce a closure action.
+  {
+    const context=await browser.newContext({viewport:{width:390,height:844}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:10,workspaces:[{id:"1",workspaceEpoch:"7",title:"Prior workspace"}],selectedWorkspaceId:"1",
+        runs:[{id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"}],
+        capabilities:{runtime:false,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true}};
+      const calls=[],row={workspaceId:"1",workspaceEpoch:"7",revision:10,taskId:"5",runId:"20",phase:"dispatch-uncertain",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:null};
+      let closed=false;window.__priorAction={calls,deny:true};
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:true,sessionUncertain:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="prior_team_candidates"){check(p);return {...scope(),candidates:closed?[]:[{...row,...scope()}]}}
+        if(c==="read_team_execution"){check(p);if(p.taskId!=="5")throw Error();return {...row,...scope()}}
+        if(c==="reconcile_prior_team"){
+          check(p);if(p.taskId!=="5"||p.runId!=="20"||closed)throw Error();
+          if(window.__priorAction.deny)return {status:"denied",revision:s.revision};
+          s.revision++;closed=true;s.runs[0].phase="closed";row.phase="closed";row.termination="remote-outcome-unknown";
+          return {status:"closed",revision:s.revision,taskId:"5",runId:"20",termination:row.termination};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    assert.equal(await page.locator("#team-catalog").isVisible(),false);
+    await page.locator("#team-prior-refresh").click();await page.locator("#team-prior-close-5").click();
+    await page.locator("#team-prior-close-5").waitFor({state:"visible"});
+    await page.evaluate(()=>window.__priorAction.deny=false);await page.locator("#team-prior-close-5").click();
+    await page.getByText("已核验本地关闭：远端结果未知。不会自动重发。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#team-prior-close-5").count(),0);
+    const writes=await page.evaluate(()=>window.__priorAction.calls.filter(({c})=>["reconcile_prior_team","send_team_task","send_model_message"].includes(c)));
+    assert.deepEqual(writes.map(({c})=>c),["reconcile_prior_team","reconcile_prior_team"]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic prior Team recovery PASS (not real dispatch)");
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

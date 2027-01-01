@@ -1,6 +1,6 @@
 import {renderMarkdown} from "./markdown.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -899,8 +899,8 @@ function createProviderView(){
     controls.hidden=!confirmed()||!providers.runtimeEnabled;
     $("provider-status").textContent=bridgeBusy?"等待原生服务…":sessionUncertain()?"原生模型会话状态不确定。请重启应用并核对记录，不会自动重连或重试。":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生模型配置不可用，请读取核对。":!confirmed()?"模型配置与当前原生状态尚未核验，请读取配置。":durableBusy()?"仍有运行中或结果未确认的原生任务，结束后才能更改模型连接。":message|| (providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。"));
     if(confirmed()&&!providers.runtimeEnabled&&!bridgeBusy&&!bridgeUncertain&&!sessionUncertain()&&
-      snapshot.capabilities.teamSetup===true&&snapshot.capabilities.teamCatalog!==true)
-      $("provider-status").textContent+=" 如需同时使用团队，请先在团队任务中启用原生团队目录。";
+      snapshot.capabilities.teamSetup===true&&(snapshot.capabilities.teamCatalog!==true||snapshot.capabilities.teamExecutionSetup===true))
+      $("provider-status").textContent+=snapshot.capabilities.teamExecutionSetup===true?" 如需配置智能体，请依次启用团队目录、执行配置，再启用模型服务。":" 如需同时使用团队，请先在团队任务中启用原生团队目录。";
     if(lifecyclePending&&!bridgeBusy&&!sessionUncertain())$("provider-status").textContent="模型配置状态变更尚未核验。请读取配置；不会自动重试。若无法核验，请重启后检查已有配置。";
     const lifecycle=lifecycleAvailable();
     if(rendered!==providers||renderedLifecycle!==lifecycle){
@@ -1481,7 +1481,7 @@ function createTeamCatalogView(){
   const setupFresh=()=>ordinary()&&teamSetup?.revision===snapshot.revision&&
     teamSetup.runtimeEnabled===snapshot.capabilities.runtime&&teamSetup.teamEnabled===
       (snapshot.capabilities.teamCatalog===true&&snapshot.capabilities.teamManualLifecycle===true);
-  const setupLocked=()=>bridgeBusy||bridgeUncertain||setupUnknown||teamMutationUnknown||sessionUncertain()||
+  const setupLocked=()=>bridgeBusy||bridgeUncertain||setupUnknown||teamMutationUnknown||actionUnknown||sessionUncertain()||
     !setupFresh()||teamSetup.teamEnabled||teamSetup.runtimeEnabled||durableBusy()||!!transcriptView?.hasActiveModel();
   function updateSetup(){
     setupPanel.hidden=!ordinary();
@@ -1491,7 +1491,7 @@ function createTeamCatalogView(){
     setupEnable.hidden=!setupFresh()||teamSetup.teamEnabled;
     setupEnable.disabled=setupLocked()||setupEnable.hidden;
     $("team-setup-status").textContent=bridgeBusy?"等待读取原生团队设置…":
-      setupUnknown||teamMutationUnknown||sessionUncertain()?"上次团队操作结果或会话未确认。请读取核对并重启应用，系统不会重试。":
+      setupUnknown||teamMutationUnknown||actionUnknown||sessionUncertain()?"上次团队操作结果或会话未确认。请读取核对并重启应用，系统不会重试。":
       !setupFresh()?"请读取当前原生团队设置。":teamSetup.teamEnabled?(setupMessage||"团队目录已启用。不会自动启动智能体。"):
       teamSetup.runtimeEnabled?"模型服务已启用。请重启应用并先启用团队，再启用模型服务。":
       durableBusy()?"仍有未结束的原生任务，请核对后再启用团队。":setupMessage||"需要原生确认后启用团队目录。";
@@ -1530,7 +1530,288 @@ function createTeamCatalogView(){
   const scope=()=>teamCatalogScope(snapshot);
   const fresh=()=>loaded&&keyOf(loaded)===shownKey&&loaded.revision===snapshot?.revision;
   const draft=()=>drafts.get(shownKey);
-  const locked=()=>bridgeBusy||bridgeUncertain||!fresh()||durableBusy()||sessionUncertain()||setupUnknown||teamMutationUnknown||!!draft()?.pending||!!(draft()&&draft().revision!==loaded?.revision);
+  const locked=()=>bridgeBusy||bridgeUncertain||!fresh()||durableBusy()||sessionUncertain()||setupUnknown||teamMutationUnknown||executionUnknown||actionUnknown||!!draft()?.pending||!!(draft()&&draft().revision!==loaded?.revision);
+  // Optional binding setup lives in the existing team view and reuses the
+  // authoritative catalog snapshot. A profile binding is not an agent run.
+  let executionSetup=null,bindings=null,bindingProviders=null,executionUnknown=false,executionMessage="",bindingRendered=null;
+  const executionPanel=$("team-execution-setup"),executionRefresh=$("team-execution-refresh"),executionEnable=$("team-execution-enable"),
+    bindingPanel=$("team-member-profiles"),bindingRead=$("team-member-profiles-refresh"),bindingForm=$("team-member-profile-form"),
+    memberChoice=$("team-member-choice"),profileChoice=$("team-profile-choice"),bindingSave=$("team-member-profile-save");
+  const executionAvailable=()=>snapshot?.capabilities?.teamExecutionSetup===true;
+  const executionFresh=()=>executionAvailable()&&executionSetup?.revision===snapshot.revision&&
+    executionSetup.teamEnabled===(snapshot.capabilities.teamCatalog===true&&snapshot.capabilities.teamManualLifecycle===true)&&executionSetup.runtimeEnabled===snapshot.capabilities.runtime;
+  const executionLocked=()=>bridgeBusy||bridgeUncertain||executionUnknown||actionUnknown||setupUnknown||teamMutationUnknown||sessionUncertain()||durableBusy()||!!transcriptView?.hasActiveModel();
+  const bindingsFresh=()=>executionFresh()&&executionSetup.executionSetupEnabled&&fresh()&&bindings?.revision===snapshot.revision&&keyOf(bindings)===shownKey;
+  const profileFresh=()=>bindingsFresh()&&executionSetup.runtimeEnabled&&bindingProviders?.runtimeEnabled===true&&bindingProviders.sessionUncertain===false&&providers?.runtimeEnabled===true&&providers.sessionUncertain===false&&providers.catalogRevision===bindingProviders.catalogRevision;
+  const memberTarget=()=>loaded?.members.find(m=>m.id===memberChoice.value&&m.kind==="agent-seat"),
+    profileTarget=()=>bindingProviders?.profiles.find(p=>p.id===profileChoice.value&&p.state==="enabled");
+  function sameCurrentBinding(member,profile,prior){
+    return !!prior&&prior.memberRevision===member.configRevision&&prior.providerCatalogRevision===bindingProviders.catalogRevision&&
+      prior.profileId===profile.id&&prior.profileRevision===profile.revision&&prior.model===profile.model;
+  }
+  function updateExecution(){
+    executionPanel.hidden=!executionAvailable();
+    bindingPanel.hidden=!executionAvailable()||!scope();
+    if(!executionAvailable()){executionEnable.hidden=true;executionEnable.disabled=true;bindingSave.disabled=true;return}
+    executionRefresh.disabled=bridgeBusy;
+    executionEnable.hidden=!executionFresh()||!executionSetup.teamEnabled||executionSetup.executionSetupEnabled;
+    executionEnable.disabled=executionEnable.hidden||executionLocked()||executionSetup?.runtimeEnabled;
+    $("team-execution-status").textContent=bridgeBusy?"等待读取原生执行配置…":executionUnknown||sessionUncertain()?"配置操作结果尚未核验。可读取核对；不会重试，请重启后再操作。":
+      !executionFresh()?"读取当前原生执行配置。":!executionSetup.teamEnabled?"请先启用原生团队目录。":
+      executionSetup.executionSetupEnabled?(executionMessage||"执行配置已启用；仅绑定成员和模型，不启动任务。"):
+      executionSetup.runtimeEnabled?"模型服务已启用。请重启，按团队目录 → 执行配置 → 模型服务的顺序启用。":
+      executionMessage||"启用执行配置需要原生确认，不会启动智能体。";
+    bindingRead.disabled=bridgeBusy||!executionAvailable()||!scope();
+    bindingPanel.hidden=!executionAvailable()||!scope()||executionSetup?.executionSetupEnabled!==true;
+    const freshBindings=bindingsFresh(),freshProfiles=profileFresh();
+    if(!bindingPanel.hidden){
+      $("team-member-profiles-status").textContent=executionUnknown?"绑定操作结果尚未核验。仅可读取，不会自动重试。":!freshBindings?"请读取当前工作区的成员绑定。":
+        !freshProfiles?"已读取成员绑定。启用模型服务并读取模型配置后，可选择已启用的配置。":executionMessage||
+        (!loaded.members.some(m=>m.kind==="agent-seat")?"请先在成员目录中创建计划智能体席位。":!bindingProviders.profiles.some(p=>p.state==="enabled")?"没有已启用的模型配置，请先到模型设置中配置。":"当前工作区的绑定只记录配置，不连接模型或启动智能体。");
+      const signature=[loaded,bindings,bindingProviders,freshBindings,freshProfiles,shownKey];
+      if(!bindingRendered?.every((v,i)=>v===signature[i])){
+        const previousMember=memberChoice.value,previousProfile=profileChoice.value,list=$("team-member-profile-list");
+        list.replaceChildren();memberChoice.replaceChildren();profileChoice.replaceChildren();
+        const option=(control,id,text)=>{const o=el("option",text);o.value=id;control.append(o)};
+        option(memberChoice,"","选择计划智能体席位");option(profileChoice,"","选择已启用的模型配置");
+        for(const m of freshBindings?loaded.members.filter(m=>m.kind==="agent-seat"):[]){
+          option(memberChoice,m.id,m.name+" · #"+m.id);
+          const row=bindings.bindings.find(b=>b.memberId===m.id),item=el("li");
+          const current=freshProfiles&&row?bindingProviders.profiles.find(p=>p.id===row.profileId&&p.state==="enabled"):null;
+          const matches=current&&sameCurrentBinding(m,current,row);
+          item.append(el("strong",m.name+" · #"+m.id),el("p",row?row.model+" · #"+row.profileId+" / v"+row.profileRevision+
+            (matches?" · 配置已记录，启动前仍需核验":" · 历史绑定，需重新核验"):"尚未绑定模型配置"));list.append(item);
+        }
+        for(const row of freshBindings?bindings.bindings:[])if(!loaded.members.some(m=>m.id===row.memberId&&m.kind==="agent-seat"))
+          list.append(el("li","历史绑定 · 成员 #"+row.memberId+" · "+row.model+" · 需重新核验"));
+        if(!list.children.length)list.append(el("li",freshBindings?"暂无计划智能体席位。请在成员目录中创建席位。":"尚未核验当前工作区的绑定。","section-hint"));
+        for(const p of freshProfiles?bindingProviders.profiles.filter(p=>p.state==="enabled"):[])
+          option(profileChoice,p.id,p.model+" · #"+p.id+" / v"+p.revision);
+        memberChoice.value=freshBindings&&loaded.members.some(m=>m.kind==="agent-seat"&&m.id===previousMember)?previousMember:"";
+        profileChoice.value=freshProfiles&&bindingProviders.profiles.some(p=>p.state==="enabled"&&p.id===previousProfile)?previousProfile:"";
+        bindingRendered=signature;
+      }
+    }
+    const locked=executionLocked()||!freshProfiles||!!draft();
+    memberChoice.disabled=profileChoice.disabled=locked;
+    const member=memberTarget(),profile=profileTarget(),prior=bindings?.bindings.find(b=>b.memberId===member?.id);
+    bindingSave.disabled=locked||!member||!profile||sameCurrentBinding(member,profile,prior);
+  }
+  async function readExecution(next,readBindings){
+    executionSetup=await bridge.teamExecutionSetup(next);
+    bindings=null;bindingProviders=null;
+    if(readBindings&&executionSetup.executionSetupEnabled&&teamCatalogScope(next)){
+      // Reuse the same team catalog view, never maintain a separate member model.
+      loaded=await bridge.readTeamCatalog(next);
+      bindings=await bridge.readTeamMemberProfiles(next,executionSetup);
+      if(executionSetup.runtimeEnabled&&!next.runs.some(r=>r.phase!=="closed")){
+        bindingProviders=await readProviders(next)
+      }
+    }
+  }
+  executionRefresh.onclick=()=>{
+    if(!executionAvailable()||bridgeBusy)return;executionMessage="";
+    return nativeOperation(async()=>{const next=await bridge.snapshot();executionSetup=null;bindings=null;bindingProviders=null;
+      if(next.capabilities.teamExecutionSetup===true)await readExecution(next,false);return next});
+  };
+  executionEnable.onclick=()=>{
+    if(executionEnable.hidden||executionEnable.disabled||executionLocked())return;
+    const before=snapshot,known=executionSetup;
+    return nativeOperation(async()=>{
+      try{
+        const receipt=await bridge.enableTeamExecutionSetup(before,known),next=await bridge.snapshot();
+        if(next.capabilities.teamExecutionSetup!==true||next.revision!==known.revision)throw Error();
+        const actual=await bridge.teamExecutionSetup(next);
+        if(actual.revision!==receipt.revision||actual.teamEnabled!==known.teamEnabled||actual.runtimeEnabled!==known.runtimeEnabled||
+          actual.executionStorage!==receipt.executionStorage||actual.executionSetupEnabled!==(receipt.status==="enabled"))throw Error();
+        executionSetup=actual;bindings=null;bindingProviders=null;
+        executionMessage=receipt.status==="enabled"?"执行配置已启用；现在可启用模型服务，再读取成员绑定。":"未批准启用执行配置。";
+        return next;
+      }catch{executionUnknown=true;throw Error("execution setup outcome unconfirmed")}
+    },{mutation:true,label:"启用团队执行配置"});
+  };
+  bindingRead.onclick=()=>{
+    if(bindingRead.disabled||!executionAvailable()||bridgeBusy)return;executionMessage="";
+    return nativeOperation(async()=>{const next=await bridge.snapshot();if(next.capabilities.teamExecutionSetup!==true)throw Error();
+      await readExecution(next,true);return next});
+  };
+  memberChoice.onchange=profileChoice.onchange=updateExecution;
+  bindingForm.onsubmit=e=>{
+    e.preventDefault();if(bindingSave.disabled||executionLocked()||!profileFresh()||!!draft())return;
+    const before=snapshot,setup=executionSetup,catalog=loaded,prior=bindings,known=bindingProviders,member=memberTarget(),profile=profileTarget();
+    if(!member||!profile)return;
+    return nativeOperation(async()=>{
+      try{
+        const receipt=await bridge.bindTeamMemberProfile(before,setup,catalog,prior,known,member.id,profile.id),next=await bridge.snapshot();
+        if(next.revision!==receipt.revision||keyOf(teamCatalogScope(next))!==keyOf(prior)||next.capabilities.teamExecutionSetup!==true)throw Error();
+        await readExecution(next,true);
+        if(!bindingProviders||!teamMemberBindingReadback(prior,bindings,receipt)||
+          JSON.stringify(loaded.members)!==JSON.stringify(catalog.members)||JSON.stringify(loaded.tasks)!==JSON.stringify(catalog.tasks)||
+          JSON.stringify(bindingProviders)!==JSON.stringify(known))throw Error();
+        executionMessage=receipt.status==="bound"?"成员模型绑定已核验；启动前仍需重新核验，尚未运行。":"未批准绑定成员模型配置。";
+        return next;
+      }catch{executionUnknown=true;throw Error("member binding outcome unconfirmed")}
+    },{mutation:true,label:"绑定成员模型配置"});
+  };
+  // This is deliberately a single selected task's readback, not an independent
+  // catalog or optimistic run queue. No action is offered on setup-only builds.
+  let actionTask=null,actionRead=null,actionUnknown=false,actionMessage="",renderedAction=null,priorTeam=null,priorScopeKey=null,priorMessage="";
+  const actionScope=()=>teamActionScope(snapshot);
+  const actionAvailable=()=>!!actionScope();
+  const actionFresh=()=>actionRead?.revision===snapshot?.revision&&actionRead?.key===keyOf(actionScope())&&actionRead?.taskId===actionTask;
+  const actionLock=()=>bridgeBusy||bridgeUncertain||actionUnknown||sessionUncertain()||setupUnknown||teamMutationUnknown||executionUnknown||!!draft();
+  function exactRun(a,b){return !!a&&!!b&&a.taskId===b.taskId&&a.runId===b.runId&&a.profileId===b.profileId&&a.profileRevision===b.profileRevision&&a.model===b.model}
+  function sameOutcome(a,b){return a===null?b===null:exactRun(a,b)&&a.phase===b.phase&&a.cancelRequested===b.cancelRequested&&a.termination===b.termination&&JSON.stringify(a.result)===JSON.stringify(b.result)}
+  async function readTask(next,taskId,withPrerequisites){
+    const as=teamActionScope(next);if(!as)throw Error();
+    const row=await bridge.readTeamExecution(next,taskId);
+    let eligible=null;
+    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!next.runs.some(r=>r.phase!=="closed")){
+      await readExecution(next,true);
+    }
+    if(withPrerequisites&&row===null&&next.capabilities.runtime&&!next.runs.some(r=>r.phase!=="closed")){
+      const task=loaded?.tasks.find(t=>t.id===taskId&&t.kind==="planned-execution"),
+        member=loaded?.members.find(m=>m.id===task?.assignee&&m.kind==="agent-seat"),
+        profile=activeModelProfile(bindingProviders),binding=bindings?.bindings.find(b=>b.memberId===member?.id);
+      if(task&&member&&profile&&binding&&sameCurrentBinding(member,profile,binding)&&executionSetup?.executionSetupEnabled){
+        let all=true;
+        // A planned dependency only counts when its own durable actual result
+        // was accepted. The catalog's old prerequisite-only label is not proof.
+        for(const dep of task.dependencies){
+          const other=loaded.tasks.find(t=>t.id===dep);
+          if(other?.kind==="human-manual"){if(other.manualCompletedRevision===null)all=false}
+          else if(other?.kind==="planned-execution"){
+            const actual=await bridge.readTeamExecution(next,dep);
+            if(!actual||actual.phase!=="closed"||actual.cancelRequested||actual.result?.review!=="accepted")all=false;
+          }else all=false;
+          if(!all)break;
+        }
+        if(all)eligible={bindingRevision:binding.bindingRevision,profileId:profile.id,profileRevision:profile.revision,model:profile.model};
+      }
+    }
+    return {key:keyOf(as),revision:next.revision,taskId,row,eligible};
+  }
+  async function refreshTask(taskId){
+    if(!actionAvailable()||bridgeBusy)return;
+    actionTask=taskId;actionRead=null;actionMessage="";
+    return nativeOperation(async()=>{const next=await bridge.snapshot();const as=teamActionScope(next);
+      if(!as||keyOf(as)!==keyOf(actionScope()))throw Error();
+      if(next.capabilities.teamCatalog===true)loaded=await bridge.readTeamCatalog(next);
+      actionRead=await readTask(next,taskId,true);return next});
+  }
+  async function afterTaskMutation(before,receipt,taskId){
+    // A worker may commit a terminal result between the admission ACK and
+    // the renderer's read. Only repeat bounded READS, never the mutation.
+    for(let i=0;i<3;i++){
+      const next=await bridge.snapshot();
+      if(keyOf(teamActionScope(next))!==keyOf(teamActionScope(before))||next.revision<receipt.revision)throw Error();
+      try{
+        const actual=await readTask(next,taskId,true);
+        if(next.capabilities.teamCatalog===true)loaded=await bridge.readTeamCatalog(next);
+        return {next,actual};
+      }catch{if(i===2)throw Error()}
+    }
+    throw Error();
+  }
+  function mutateTask(kind,accept){
+    if(actionLock()||!actionFresh())return;
+    const before=snapshot,known=actionRead,old=known.row;
+    if(kind==="send"&&(!known.eligible||old!==null||durableBusy()||!fresh()))return;
+    if(kind==="cancel"&&(!old||old.phase!=="dispatch-uncertain"||old.cancelRequested||!snapshot.capabilities.runtime))return;
+    if(kind==="review"&&(!old||old.phase!=="closed"||old.cancelRequested||old.result?.review!=="unreviewed"||durableBusy()||!executionFresh()||!executionSetup.executionSetupEnabled))return;
+    return nativeOperation(async()=>{
+      try{
+        const receipt=kind==="send"?await bridge.sendTeamTask(before,known.taskId,known.eligible.bindingRevision):
+          kind==="cancel"?await bridge.cancelTeamTask(before,old):await bridge.reviewTeamResult(before,old,accept);
+        const {next,actual}=await afterTaskMutation(before,receipt,known.taskId),row=actual.row;
+        if(receipt.status==="denied"){
+          if(next.revision!==before.revision||!sameOutcome(old,row))throw Error();
+          actual.eligible=known.eligible;actionMessage="未批准本次操作。";
+        }else if(kind==="send"){
+          if(!row||row.runId!==receipt.runId||row.taskId!==known.taskId||row.profileId!==known.eligible.profileId||
+            row.profileRevision!==known.eligible.profileRevision||row.model!==known.eligible.model)throw Error();
+          actionMessage="任务运行记录已核验。请以实际结果为准。";
+        }else if(kind==="cancel"){
+          if(!exactRun(old,row)||!row.cancelRequested)throw Error();
+          actionMessage="取消请求已记录，不代表远端已停止。";
+        }else{
+          if(!exactRun(old,row)||row.phase!=="closed"||row.result?.id!==old.result.id||row.result?.body!==old.result.body||
+            row.result?.review!==(accept?"accepted":"rejected"))throw Error();
+          actionMessage=accept?"审核接受已核验。":"审核拒绝已核验。";
+        }
+        actionRead=actual;return next;
+      }catch{actionUnknown=true;throw Error("team action outcome unconfirmed")}
+    },{mutation:true,label:"团队任务操作"});
+  }
+  const phaseLabels={"queued":"已排队","dispatch-uncertain":"执行结果待确认","closed":"已关闭"},
+    terminationLabels={"not-attempted":"未发出请求","remote-outcome-unknown":"远端结果未知","cancelled-before-dispatch":"派发前已取消"},
+    reviewLabels={unreviewed:"待审核",accepted:"已接受",rejected:"已拒绝"};
+  function renderTaskActions(t,content,actions){
+    if(!actionAvailable()||t.kind!=="planned-execution")return;
+    const selected=actionTask===t.id,info=selected&&actionFresh()?actionRead:null,row=info?.row;
+    const read=button(selected?"刷新运行状态":"查看运行状态","team-action-read-"+t.id,()=>refreshTask(t.id));
+    read.disabled=bridgeBusy;actions.append(read);
+    if(!selected)return;
+    const detail=el("div",undefined,"team-action-detail");detail.setAttribute("role","status");
+    detail.append(el("p",actionUnknown?"操作结果未确认。仅可读取，重启前不再执行变更。":actionMessage||
+      (!info?"状态已变更，请刷新。":row?"运行 #"+row.runId+" · "+phaseLabels[row.phase]:
+      info.eligible?"成员、模型和依赖已核验，需原生确认后运行。":"无运行记录。请核对模型服务、成员绑定和依赖。")));
+    if(row){
+      detail.append(el("p","模型 "+row.model+" · #"+row.profileId+" / v"+row.profileRevision+" · "+phaseLabels[row.phase]));
+      if(row.cancelRequested)detail.append(el("p","已请求取消；不代表远端停止。"));
+      if(row.termination)detail.append(el("p",terminationLabels[row.termination]));
+      if(row.result){detail.append(el("p","结果 #"+row.result.id+" · "+reviewLabels[row.result.review]));detail.append(el("pre",row.result.body,"team-result-body"))}
+      if(row.phase==="dispatch-uncertain"&&!row.cancelRequested&&snapshot.capabilities.runtime){
+        const cancel=button("请求取消运行","team-action-cancel-"+t.id,()=>mutateTask("cancel"));cancel.disabled=actionLock();actions.append(cancel);
+      }
+      if(row.phase==="closed"&&!row.cancelRequested&&row.result?.review==="unreviewed"&&executionFresh()&&executionSetup.executionSetupEnabled){
+        for(const accept of [true,false]){const control=button(accept?"接受结果":"拒绝结果","team-action-review-"+(accept?"accept-":"reject-")+t.id,()=>mutateTask("review",accept));control.disabled=actionLock()||durableBusy();actions.append(control)}
+      }
+    }else if(info?.eligible){
+      const run=button("运行任务","team-action-send-"+t.id,()=>mutateTask("send"));run.disabled=actionLock()||durableBusy();actions.append(run);
+    }
+    content.append(detail);
+  }
+  // Prior-run recovery has to be outside the catalog panel: on restart the
+  // actual catalog/runtime capability is disabled until explicit enablement.
+  const priorPanel=$("team-prior-recovery"),priorRefresh=$("team-prior-refresh"),priorList=$("team-prior-list");
+  const priorFresh=()=>priorTeam?.revision===snapshot?.revision&&keyOf(priorTeam)===keyOf(actionScope());
+  function priorAvailable(){return actionAvailable()&&!snapshot.capabilities.runtime&&snapshot.runs.some(r=>r.workspaceId===actionScope().workspaceId&&r.workspaceEpoch===actionScope().workspaceEpoch&&r.phase!=="closed")}
+  function updatePrior(){
+    const key=keyOf(actionScope());
+    if(priorScopeKey!==key){priorScopeKey=key;priorTeam=null;priorMessage="";}
+    priorPanel.hidden=!priorAvailable()&&!(actionAvailable()&&priorFresh()&&priorMessage);
+    priorRefresh.disabled=bridgeBusy;
+    priorList.replaceChildren();
+    if(priorPanel.hidden)return;
+    $("team-prior-status").textContent=actionUnknown?"结果未确认；仅可读取，重启前不会再次提交。":priorFresh()?(priorMessage||"已读取实际上次会话的待处理记录。"):"请读取上次会话遗留的团队运行。";
+    if(priorFresh())for(const row of priorTeam.candidates){
+      const item=el("li",undefined,"catalog-row"),label=el("div");
+      label.append(el("strong","任务 #"+row.taskId+" · 运行 #"+row.runId),el("p",phaseLabels[row.phase]+" · "+row.model));
+      const close=button("确认关闭上次运行","team-prior-close-"+row.taskId,()=>closePrior(row));close.disabled=actionLock();item.append(label,close);priorList.append(item);
+    }
+    if(priorFresh()&&!priorTeam.candidates.length)priorList.append(el("li","没有已核验的团队遗留记录。"));
+  }
+  priorRefresh.onclick=()=>nativeOperation(async()=>{
+    const next=await bridge.snapshot();priorTeam=null;priorMessage="";
+    if(teamActionScope(next)&&!next.capabilities.runtime)priorTeam=await bridge.priorTeamCandidates(next);
+    return next;
+  });
+  function closePrior(row){
+    if(!priorFresh()||actionLock()||!priorAvailable())return;
+    const before=snapshot,known=priorTeam;
+    return nativeOperation(async()=>{
+      try{
+        const receipt=await bridge.reconcilePriorTeam(before,known,row.taskId),next=await bridge.snapshot();
+        if(keyOf(teamActionScope(next))!==keyOf(teamActionScope(before))||next.revision!==receipt.revision||next.capabilities.runtime)throw Error();
+        const actual=await bridge.readTeamExecution(next,row.taskId),prior=await bridge.priorTeamCandidates(next);
+        if(receipt.status==="denied"){
+          if(!sameOutcome(row,actual)||!prior.candidates.some(c=>sameOutcome(row,c)))throw Error();
+        }else if(!exactRun(row,actual)||actual.phase!=="closed"||actual.result!==null||actual.termination!==receipt.termination||prior.candidates.some(c=>c.taskId===row.taskId))throw Error();
+        priorTeam=prior;priorMessage=receipt.status==="denied"?"未批准关闭上次运行。":"已核验本地关闭："+terminationLabels[receipt.termination]+"。不会自动重发。";return next;
+      }catch{actionUnknown=true;throw Error("prior task outcome unconfirmed")}
+    },{mutation:true,label:"关闭上次团队运行"});
+  }
   const names={"human":"人工成员","agent-seat":"计划智能体席位","human-manual":"人工任务","planned-execution":"计划执行任务","unassigned":"待分配","dependency-blocked":"等待依赖","ready-manual":"人工任务就绪","execution-prerequisites-met":"执行条件已满足（未启动）","manual-completed":"人工已完成","manual-in-progress":"人工进行中（本地记录）","manual-canceled":"人工已取消（依赖仍未满足）"};
   function button(label,id,handler){const b=el("button",label);b.type="button";b.id=id;b.onclick=handler;return b}
   function begin(type,item=null){
@@ -1576,7 +1857,7 @@ function createTeamCatalogView(){
       if(t.blockedBy.length)content.append(el("p","等待："+t.blockedBy.map(id=>taskName(id)+" · #"+id).join("、")));
       const actions=el("div",undefined,"catalog-actions");
       for(const [type,label] of [["edit-task","编辑任务"],["assign","分配成员"],["set-dependencies","调整依赖"]]){
-        const b=button(label,"catalog-"+type+"-"+t.id,()=>begin(type,t));b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit||!manualTaskMutable(t);actions.append(b);
+        const b=button(label,"catalog-"+type+"-"+t.id,()=>begin(type,t));b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit||!manualTaskMutable(t)||(actionFresh()&&actionRead.taskId===t.id&&actionRead.row!==null);actions.append(b);
       }
       if(manualEnabled()&&t.kind==="human-manual"&&t.manualCompletedRevision===null&&!Object.hasOwn(t,"manualCanceledRevision")){
         for(const [type,label] of [["start-human-task","记录人工开始"],["cancel-human-task","记录人工取消"]]){
@@ -1585,6 +1866,7 @@ function createTeamCatalogView(){
           b.setAttribute("aria-label",label+" "+t.title+" · #"+t.id);b.disabled=!canEdit;actions.append(b);
         }
       }
+      renderTaskActions(t,content,actions);
       row.append(content,actions);taskList.append(row);
     }
   }
@@ -1643,19 +1925,21 @@ function createTeamCatalogView(){
     };
   }
   function update(){
-    updateSetup();
+    updateSetup();updatePrior();
     const s=scope(),key=keyOf(s),active=view==="team",wasFocused=panel.contains(document.activeElement);
     if(wasFocused&&document.activeElement.id)focusId=document.activeElement.id;
-    if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null}
+    if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null;bindings=null;bindingProviders=null;bindingRendered=null;memberChoice.value="";profileChoice.value="";actionTask=null;actionRead=null;renderedAction=null}
     panel.hidden=!s;
+    updateExecution();
     if(!s){board.replaceChildren();editor.replaceChildren();focusId=null;return}
     panel.setAttribute("aria-busy",String(bridgeBusy));
     const d=draft(),isFresh=fresh(),isLocked=locked();
-    $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":setupUnknown||teamMutationUnknown||sessionUncertain()?"原生会话未确认，请核对后重启应用。":durableBusy()?"仍有未结束的原生任务，团队目录暂为只读。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
+    $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":setupUnknown||teamMutationUnknown||executionUnknown||actionUnknown||sessionUncertain()?"原生会话未确认，请核对后重启应用。":durableBusy()?"仍有未结束的原生任务，团队目录暂为只读。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
     refresh.disabled=bridgeBusy;
     reconcile.hidden=!(d?.pending&&isFresh&&!bridgeBusy);
-    if(rendered!==loaded||renderedDraft!==d||renderedLocked!==isLocked){
-      renderBoard();renderEditor();rendered=loaded;renderedDraft=d;renderedLocked=isLocked;
+    const actionSignature=[actionTask,actionRead,actionUnknown,actionMessage,actionFresh(),executionFresh(),bridgeBusy,bridgeUncertain,snapshot];
+    if(rendered!==loaded||renderedDraft!==d||renderedLocked!==isLocked||!renderedAction?.every((v,i)=>v===actionSignature[i])){
+      renderBoard();renderEditor();rendered=loaded;renderedDraft=d;renderedLocked=isLocked;renderedAction=actionSignature;
     }
     if(active&&!bridgeBusy&&focusId&&(!document.activeElement||document.activeElement===document.body||panel.contains(document.activeElement))){const target=$(focusId);(target&&!target.matches(":disabled")&&!target.hidden?target:refresh).focus();focusId=null}
     else if(!active)focusId=null;

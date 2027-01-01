@@ -14,16 +14,22 @@ test("model-only and optional team product handlers, manifests, and capabilities
   const build = read("build.rs"), main = read("src/main.rs");
   const manifest = build.match(/macro_rules! model_manifest_commands[\s\S]*?=> \{\s*&\[([\s\S]*?)\]\s*\};\s*\}/);
   const normalArm = build.match(/let commands: &'static \[&'static str\] = if model_runtime \{([\s\S]*?)\} else if team_webview_smoke/);
-  const teamArm = normalArm?.[1].match(/if team_product \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\} else \{\s*model_manifest_commands!\(\)\s*\}/);
-  assert.ok(manifest && normalArm && teamArm, "model/optional team manifest missing");
-  const modelCommands = commands(manifest[1]), extraTeamCommands=commands(teamArm[1]);
+  const teamArm = build.match(/macro_rules! team_manifest_commands[\s\S]*?=> \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
+  const executionArm=normalArm?.[1].match(/if team_execution_product \{\s*team_manifest_commands!\(([\s\S]*?)\)\s*\} else if team_product/);
+  assert.ok(manifest && normalArm && teamArm && executionArm, "model/optional team manifest missing");
+  const modelCommands = commands(manifest[1]), extraTeamCommands=commands(teamArm[1]), executionCommands=commands(executionArm[1]);
   const handler=main.match(/macro_rules! model_native_handlers[\s\S]*?=> \{\s*tauri::generate_handler!\[([\s\S]*?)\]\s*\};\s*\}/);
-  const teamHandlers=main.match(/#\[cfg\(feature = "native-team-product"\)\]\s+let builder = builder\.invoke_handler\(model_native_handlers!\(([\s\S]*?)\)\);/);
-  assert.ok(handler && teamHandlers,"shared model and optional team handler registry missing");
+  const teamHandlers=main.match(/macro_rules! team_native_handlers[\s\S]*?=> \{\s*model_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
+  const executionHandlers=main.match(/#\[cfg\(feature = "native-team-execution-product"\)\]\s+let builder = builder\.invoke_handler\(team_native_handlers!\(([\s\S]*?)\)\);/);
+  assert.ok(handler && teamHandlers && executionHandlers,"shared model and optional team handler registry missing");
+  assert.match(main,/#\[cfg\(all\([\s\S]*?feature = "native-team-product",[\s\S]*?not\(feature = "native-team-execution-product"\)[\s\S]*?\)\)\]\s+let builder = builder\.invoke_handler\(team_native_handlers!\(\)\);/);
   assert.match(main,/#\[cfg\(all\(feature = "native-model-runtime", not\(feature = "native-team-product"\)\)\)\]\s+let builder = builder\.invoke_handler\(model_native_handlers!\(\)\);/);
-  const names=block=>block.replace(/\$\(\$extra\),\*/g,"").split(",").map(name=>name.trim()).filter(Boolean).map(name=>name.replace(/^model_host::(?:team_host::)?/,""));
+  const names=block=>block.replace(/\$\(\$extra\),\*/g,"").replace(/\$\(,\$extra\)\*/g,"").split(",").map(name=>name.trim()).filter(Boolean).map(name=>name.replace(/^model_host::(?:team_host::|team_execution_host::)?/,""));
   const nativeCommands=names(handler[1]), nativeTeam=names(teamHandlers[1]);
   const teamExpected=["get_team_catalog_setup","enable_team_catalog","get_team_catalog_capabilities","read_team_catalog","edit_team_catalog"];
+  const executionExpected=["get_team_execution_setup","enable_team_execution_setup","read_team_member_profiles","bind_team_member_profile","send_team_task","read_team_execution","cancel_team_task","review_team_result","prior_team_candidates","reconcile_prior_team"];
+  assert.deepEqual([...executionCommands].sort(),[...executionExpected].sort());
+  assert.deepEqual([...names(executionHandlers[1])].sort(),[...executionExpected].sort());
   assert.equal(new Set(modelCommands).size, modelCommands.length);
   assert.deepEqual([...modelCommands].sort(), [...nativeCommands].sort());
   assert.deepEqual([...extraTeamCommands].sort(), [...teamExpected].sort());
@@ -34,9 +40,12 @@ test("model-only and optional team product handlers, manifests, and capabilities
   const teamOverlay=json("tauri.team-product-overlay.json").app.security.capabilities;
   assert.deepEqual(overlay, [...base, "pixh-model"]);
   assert.deepEqual(teamOverlay,[...overlay,"pixh-team-product"]);
+  const executionOverlay=json("tauri.team-execution-product-overlay.json");
+  assert.deepEqual(executionOverlay.app.security.capabilities,[...teamOverlay,"pixh-team-execution-product"]);
   const baseAssets=json("tauri.conf.json").build.frontendDist;
   const teamAssets=json("tauri.team-product-overlay.json").build.frontendDist;
   assert.deepEqual(teamAssets,baseAssets,"team overlay must preserve exact branded frontend assets");
+  assert.deepEqual(executionOverlay.build.frontendDist,teamAssets);
   assert.equal(teamAssets.filter(x=>x==="../pixh.png").length,1);
   assert.equal(teamAssets.filter(x=>x==="../team-manual-lifecycle.mjs").length,1);
   assert.equal(teamAssets.filter(x=>x==="../markdown.mjs").length,1);
@@ -49,6 +58,8 @@ test("model-only and optional team product handlers, manifests, and capabilities
   });
   assert.deepEqual([...new Set(granted(overlay))].sort(), modelCommands.map(permission).sort());
   assert.deepEqual([...new Set(granted(teamOverlay))].sort(), [...modelCommands,...extraTeamCommands].map(permission).sort());
+  assert.deepEqual([...new Set(granted(executionOverlay.app.security.capabilities))].sort(),[...modelCommands,...extraTeamCommands,...executionCommands].map(permission).sort());
+  for(const command of executionExpected){for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-team-execution-product.json")assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),false,name);}
   for(const command of PRODUCT_ONLY){
     assert.equal(modelCommands.filter(name=>name===command).length,1);
     assert.ok(json("capabilities/pixh-model.json").permissions.includes(permission(command)));
@@ -120,6 +131,27 @@ test("actual injected product bridge admits only exact lifecycle, disconnect and
     await team.bridge.invoke(name,payload);
   }
   assert.deepEqual(team.calls,teamPayloads);
+  const executionReplacement=main.match(/let execution_replacement\s*=\s*r#"([\s\S]+?)"#;/)?.[1];
+  assert.ok(executionReplacement);
+  const execution=instantiate(modelScript.replace(" : null;",teamReplacement).replace(" : null;",executionReplacement));
+  const executionPayloads=[["get_team_execution_setup",{}],["enable_team_execution_setup",{expectedRevision:2}],
+    ["read_team_member_profiles",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2}],
+    ["bind_team_member_profile",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,memberId:"1",memberRevision:2,
+      expectedBindingRevision:null,expectedProviderCatalogRevision:3,profileId:"1",profileRevision:2}],
+    ["send_team_task",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,taskId:"3",bindingRevision:2}],
+    ["read_team_execution",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,taskId:"3"}],
+    ["cancel_team_task",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,taskId:"3",runId:"4"}],
+    ["review_team_result",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,taskId:"3",runId:"4",resultId:"5",accept:true}],
+    ["prior_team_candidates",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2}],
+    ["reconcile_prior_team",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,taskId:"3",runId:"4"}]];
+  for(const [name,payload] of executionPayloads){
+    await assert.rejects(normal.bridge.invoke(name,payload));
+    await assert.rejects(product.bridge.invoke(name,payload));
+    await assert.rejects(team.bridge.invoke(name,payload));
+    await assert.rejects(execution.bridge.invoke(name,{...payload,approved:true}));
+    await execution.bridge.invoke(name,payload);
+  }
+  assert.deepEqual(execution.calls,executionPayloads);
   assert.equal(normal.calls.length,0);
   assert.equal(product.calls.length,4);
 });

@@ -266,10 +266,9 @@ def _missing_owned_leaf(root, child, observed, expected_parents=None):
     return parents
 
 
-def _observed_no_vary_search(root, observed):
-    # Capture this one directory before rmtree begins. A directory created
-    # or replaced during traversal is not owned by this retry authority.
-    child=root/"EBWebView"/"Default"/"Cache"/"No_Vary_Search"
+def _observed_cleanup_directory(root, child, observed):
+    # Capture the exact nominated directory before rmtree begins. A directory
+    # created or replaced during traversal is not owned by this authority.
     try:
         parents=_existing_cleanup_parents(root,child,observed)
         identity=cleanup_identity(child,"windows-x64")
@@ -292,7 +291,7 @@ def _same_no_vary_search(root, observed, owned):
         return False
 
 
-def _no_vary_search_transients(root, child, observed, owned):
+def _no_vary_search_transients(root, child, observed, owned, *, strict_names=False):
     # Inspect only immediate names/metadata, never file contents. Observe
     # ordinary entries while they vanish naturally; an unknown name grants
     # no unlink authority. Nonregular, redirected and persistent unknown
@@ -312,6 +311,10 @@ def _no_vary_search_transients(root, child, observed, owned):
                     and not any(ord(c)<32 or c in (":","/","\\") for c in entry.name),
                     "profile-cleanup-cache-content-path")
             known=_canonical_descendant(root,path,path)==path
+            # The Default directory itself holds durable browser-profile
+            # files, not only cache snapshots. Only the already reviewed
+            # transient naming class may be observed during this new retry.
+            require(not strict_names or known,"profile-cleanup-cache-content-unknown-present")
             try:
                 # Windows DirEntry.stat can omit stable file identity fields;
                 # use the actual path's no-follow stat instead.
@@ -346,7 +349,7 @@ def _no_vary_search_transients(root, child, observed, owned):
     return entries
 
 
-def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
+def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error, *, strict_names=False):
     child,_,parents=owned
     prior=None
     def exhausted():
@@ -357,7 +360,7 @@ def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
         if time.monotonic()>=deadline:
             exhausted()
         require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
-        current=_no_vary_search_transients(root,child,observed,owned)
+        current=_no_vary_search_transients(root,child,observed,owned,strict_names=strict_names)
         require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
         # The observed transient inventory may only shrink. A new name,
         # replaced file at the same name or reappearing file is not ignored.
@@ -387,26 +390,31 @@ def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
         time.sleep(min(0.2,remaining))
 
 
-def _windows_cleanup_error(root, observed, func, path, exc_info, owned_cache=None, deadline=None):
+def _windows_cleanup_error(root, observed, func, path, exc_info, owned_cache=None, deadline=None, owned_default=None):
     error=exc_info[1]
     # Python 3.12 rmtree reports enumeration/unlink/rmdir separately.
     # Accept only a real vanished leaf at unlink, never a missing root/parent/scan.
-    # The one observed nonempty cache directory may receive its own atomic
-    # rmdir retry, never recursive removal of newly appeared contents.
+    # Only the exact pre-observed No_Vary_Search and Default directories may
+    # receive their own atomic rmdir retry, never recursive removal of contents.
     if func is os.unlink and isinstance(error,FileNotFoundError) and getattr(error,"winerror",None)==2:
         child=_canonical_descendant(root,path,error.filename)
         if child is not None:
             parents=_missing_owned_leaf(root,child,observed)
             if parents is not None:
                 raise _RetryMissingOwnedDescendant(child,error,parents) from error
+    owned=None
     if (func is os.rmdir and isinstance(error,OSError) and getattr(error,"winerror",None)==145
-            and owned_cache is not None and deadline is not None
-            and isinstance(path,(str,Path)) and isinstance(error.filename,(str,Path))
-            and Path(path)==owned_cache[0] and Path(error.filename)==owned_cache[0]):
+            and deadline is not None and isinstance(path,(str,Path))
+            and isinstance(error.filename,(str,Path))):
+        for candidate in (owned_cache,owned_default):
+            if candidate is not None and Path(path)==candidate[0] and Path(error.filename)==candidate[0]:
+                owned=candidate
+                break
+    if owned is not None:
         # A sharing violation inside this narrow directory retry must not
         # escape into the outer whole-tree sharing-violation retry.
         try:
-            _retry_no_vary_search_rmdir(root,observed,owned_cache,deadline,error)
+            _retry_no_vary_search_rmdir(root,observed,owned,deadline,error,strict_names=owned is owned_default)
         except PermissionError as retry:
             raise ValueError("profile-cleanup-cache-rmdir-refused") from retry
         return True
@@ -419,12 +427,16 @@ def remove_owned_profile(root, platform, observed):
     root=Path(root)
     deadline=time.monotonic()+5 if platform=="windows-x64" else None
     missing=None
-    owned_cache=_observed_no_vary_search(root,observed) if platform=="windows-x64" else None
+    owned_cache=owned_default=None
+    if platform=="windows-x64":
+        default=root/"EBWebView"/"Default"
+        owned_cache=_observed_cleanup_directory(root,default/"Cache"/"No_Vary_Search",observed)
+        owned_default=_observed_cleanup_directory(root,default,observed)
     narrow_removed=False
 
     def windows_onerror(func,path,info):
         nonlocal narrow_removed
-        if _windows_cleanup_error(root,observed,func,path,info,owned_cache,deadline):
+        if _windows_cleanup_error(root,observed,func,path,info,owned_cache,deadline,owned_default):
             narrow_removed=True
 
     while True:

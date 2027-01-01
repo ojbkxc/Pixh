@@ -380,6 +380,79 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 sleep.assert_called_once_with(0.2)
             self.assertFalse(root.exists())
 
+    def test_windows_cleanup_default_rmdir_waits_only_for_observed_temp_to_vanish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=root/"EBWebView"/"Default"
+            child.mkdir(parents=True)
+            leaf=child/"Preferences12345678-1234-1234-1234-123456789abc.tmp"
+            leaf.write_bytes(b"temporary")
+            error=self.no_vary_rmdir_error(child)
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+                self.assertFalse(child.exists())
+                original(path)
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.unlink()) as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_default_unknown_or_changed_content_never_removed(self):
+        for mode in ("unknown","new-leaf","replaced-dir","replaced-parent","persistent"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()/"owned"
+                child=root/"EBWebView"/"Default"
+                child.mkdir(parents=True)
+                leaf=child/("Preferences" if mode=="unknown" else "12345678-1234-1234-1234-123456789abc.tmp")
+                leaf.write_bytes(b"keep")
+                error=self.no_vary_rmdir_error(child)
+                def raced(_,*,onerror):
+                    onerror(os.rmdir,str(child),(type(error),error,None))
+                def mutate(_):
+                    if mode=="new-leaf":
+                        (child/"22345678-1234-1234-1234-123456789abc.tmp").write_bytes(b"new")
+                    elif mode in ("replaced-dir","replaced-parent"):
+                        replaced=child if mode=="replaced-dir" else child.parent
+                        replaced.rename(replaced.with_name("displaced"))
+                        child.mkdir(parents=True)
+                        leaf.write_bytes(b"foreign")
+                with self.windows_creation_identity_fixture(), \
+                     patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                     patch.object(normal.time,"sleep",side_effect=mutate) as sleep, \
+                     patch.object(normal.time,"monotonic",side_effect=[0,0,0.1,0.2,0.3,5.1]):
+                    observed=normal.cleanup_identity(root,"windows-x64")
+                    with self.assertRaises((OSError,ValueError)):
+                        normal.remove_owned_profile(root,"windows-x64",observed)
+                    self.assertEqual(remove.call_count,1)
+                    if mode=="unknown":sleep.assert_not_called()
+                self.assertTrue(leaf.exists())
+
+    def test_windows_cleanup_default_rmdir_no_late_recursive_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=root/"EBWebView"/"Default"
+            child.mkdir(parents=True)
+            original_error=self.no_vary_rmdir_error(child)
+            later=PermissionError(errno.EACCES,"synthetic sharing violation",str(root))
+            later.winerror=32
+            def raced(_,*,onerror):
+                onerror(os.rmdir,str(child),(type(original_error),original_error,None))
+                child.mkdir()
+                (child/"foreign.db").write_bytes(b"keep")
+                onerror(os.rmdir,str(root),(type(later),later,None))
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-rewalk-refused"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+            self.assertEqual((child/"foreign.db").read_bytes(),b"keep")
+
     def test_windows_cleanup_no_vary_rmdir_success_late_retry_refused(self):
         # A later sharing violation or vanished sibling must not rewalk the
         # tree after the narrow rmdir succeeded, even if it is still absent

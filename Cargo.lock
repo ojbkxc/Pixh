@@ -2502,6 +2502,7 @@ dependencies = [
  "pixh-host",
  "pixh-provider",
  "pixh-team",
+ "pixh-tool-broker",
  "rusqlite",
  "serde",
  "serde_json",

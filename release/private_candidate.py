@@ -250,11 +250,17 @@ def main():
     product_flags=parser.add_mutually_exclusive_group()
     product_flags.add_argument("--model-runtime-product", action="store_true", help="require exact same-job native model feature build receipt")
     product_flags.add_argument("--reset-team-product", action="store_true", help="require exact fresh-reset native team product build receipt")
+    product_flags.add_argument("--team-execution-acceptance", action="store_true",
+                               help="private exact team-execution build/install startup acceptance only")
     args = parser.parse_args()
-    from private_product_build import reset_requested, reset_context
+    from private_product_build import reset_requested, reset_context, execution_requested, execution_context
     require(args.reset_team_product is reset_requested(os.environ),"candidate-reset-product-mode")
-    product_requested=args.model_runtime_product or args.reset_team_product
+    require(args.team_execution_acceptance is execution_requested(os.environ),
+            "candidate-execution-acceptance-mode")
+    product_requested=args.model_runtime_product or args.reset_team_product or args.team_execution_acceptance
     require(not args.reset_team_product or args.system_install,"reset-product-requires-system-install")
+    require(not args.team_execution_acceptance or args.system_install,
+            "execution-acceptance-requires-system-install")
     require(not args.system_install or args.normal_launch, "system-install-requires-normal-launch")
     require(not product_requested or args.normal_launch, "product-requires-normal-launch")
     platform = args.platform
@@ -284,6 +290,8 @@ def main():
         from private_product_build import verify_product_build
         product = verify_product_build(platform, native, source, tree, before)
         require(reset_context(product) is args.reset_team_product,"candidate-product-receipt-mode")
+        require(execution_context(product) is args.team_execution_acceptance,
+                "candidate-execution-acceptance-receipt-mode")
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
     # Bundle only the normal release executable, not the dedicated smoke feature binary.
@@ -368,6 +376,15 @@ def main():
                         "product-installed-native-binding")
                 launch["nativeProductBuild"] = product
             print(json.dumps(installed, separators=(",", ":")))
+            if args.team_execution_acceptance:
+                # Separate opt-in startup/setup evidence, never an exportable
+                # candidate receipt pair and never full execution acceptance.
+                from private_product_build import source_context
+                from team_execution_acceptance import verify_installed_startup
+                acceptance=verify_installed_startup(source_context(platform),product,
+                        candidate_receipt,installed,candidate,native)
+                print(json.dumps(acceptance,separators=(",",":")))
+                return
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,
                 source=source, tree=tree, run_id=os.environ["GITHUB_RUN_ID"],

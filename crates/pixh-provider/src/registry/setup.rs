@@ -19,6 +19,14 @@ impl std::fmt::Display for SetupError {
 }
 impl std::error::Error for SetupError {}
 
+/// Exact user-selected setup policy. Local anonymous is deliberately not
+/// inferred from the endpoint, and cannot accept a borrowed external key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileSetupTransport {
+    PublicHttps,
+    LocalLoopbackAnonymous,
+}
+
 /// Private, borrowed review of the precise canonical destination and model.
 /// Show only in a trusted native dialog; the path may contain private routing
 /// information. No key, header, query, body, Debug or serialization.
@@ -26,6 +34,7 @@ pub struct ProfileSetupDisplay<'a> {
     endpoint: &'a Endpoint,
     model: &'a ModelId,
     mode: AuthenticationMode,
+    transport: ProfileSetupTransport,
 }
 impl ProfileSetupDisplay<'_> {
     pub fn canonical_destination(&self) -> &str {
@@ -55,6 +64,9 @@ impl ProfileSetupDisplay<'_> {
     pub fn mode(&self) -> AuthenticationMode {
         self.mode
     }
+    pub fn transport(&self) -> ProfileSetupTransport {
+        self.transport
+    }
 }
 
 /// Move-only candidate held by the native owner during actual user review.
@@ -66,6 +78,7 @@ pub struct ProfileSetupDraft {
     model: ModelId,
     mode: AuthenticationMode,
     credential: ActivationCredential,
+    transport: ProfileSetupTransport,
 }
 impl ProfileSetupDraft {
     /// The caller explicitly supplies the complete Chat Completions endpoint,
@@ -96,7 +109,48 @@ impl ProfileSetupDraft {
         mode: AuthenticationMode,
         credential: ActivationCredential,
     ) -> Result<Self, SetupError> {
-        let endpoint = Endpoint::https(destination).map_err(|_| SetupError::InvalidDestination)?;
+        Self::for_transport_with_credential(
+            ProfileSetupTransport::PublicHttps,
+            destination,
+            model,
+            mode,
+            credential,
+        )
+    }
+
+    /// Explicit local anonymous option. No API key is accepted or converted;
+    /// no implicit fallback from public HTTPS and no localhost/DNS lookup.
+    pub fn local_anonymous_with_credential(
+        destination: &str,
+        model: &str,
+        credential: ActivationCredential,
+    ) -> Result<Self, SetupError> {
+        Self::for_transport_with_credential(
+            ProfileSetupTransport::LocalLoopbackAnonymous,
+            destination,
+            model,
+            AuthenticationMode::Anonymous,
+            credential,
+        )
+    }
+
+    fn for_transport_with_credential(
+        transport: ProfileSetupTransport,
+        destination: &str,
+        model: &str,
+        mode: AuthenticationMode,
+        credential: ActivationCredential,
+    ) -> Result<Self, SetupError> {
+        let endpoint = match transport {
+            ProfileSetupTransport::PublicHttps => Endpoint::https(destination),
+            ProfileSetupTransport::LocalLoopbackAnonymous => {
+                if mode != AuthenticationMode::Anonymous {
+                    return Err(SetupError::Credential(CredentialError::AnonymousProfile));
+                }
+                Endpoint::local_model_http(destination)
+            }
+        }
+        .map_err(|_| SetupError::InvalidDestination)?;
         let canonical = endpoint.canonical_url();
         if canonical.as_str() != destination || canonical.path() == "/" {
             return Err(SetupError::InvalidDestination);
@@ -129,6 +183,7 @@ impl ProfileSetupDraft {
             model,
             mode,
             credential,
+            transport,
         })
     }
 
@@ -137,6 +192,7 @@ impl ProfileSetupDraft {
             endpoint: &self.endpoint,
             model: &self.model,
             mode: self.mode,
+            transport: self.transport,
         }
     }
 
@@ -148,6 +204,7 @@ impl ProfileSetupDraft {
         ConfirmedProfileSetup {
             approved,
             credential: self.credential,
+            transport: self.transport,
         }
     }
 }
@@ -158,6 +215,7 @@ impl ProfileSetupDraft {
 pub struct ConfirmedProfileSetup {
     approved: ApprovedProfile,
     credential: ActivationCredential,
+    transport: ProfileSetupTransport,
 }
 impl ConfirmedProfileSetup {
     pub fn display(&self) -> ProfileSetupDisplay<'_> {
@@ -165,6 +223,7 @@ impl ConfirmedProfileSetup {
             endpoint: &self.approved.endpoint,
             model: &self.approved.model,
             mode: self.approved.authentication,
+            transport: self.transport,
         }
     }
     pub fn into_activation_parts(self) -> (ApprovedProfile, ActivationCredential) {
@@ -263,6 +322,88 @@ mod tests {
             assert_eq!(error, SetupError::InvalidDestination);
             assert!(!format!("{error:?} {error}").contains("synthetic"));
         }
+    }
+
+    #[test]
+    fn explicit_local_only_setup_never_reuses_a_public_key_or_guesses_address() {
+        for url in [
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://[::1]:1234/v1/chat/completions",
+        ] {
+            let draft = ProfileSetupDraft::local_anonymous_with_credential(
+                url,
+                "fixture-model",
+                ActivationCredential::from_native_input(None),
+            )
+            .unwrap();
+            assert_eq!(
+                draft.display().transport(),
+                ProfileSetupTransport::LocalLoopbackAnonymous
+            );
+            assert_eq!(draft.display().mode(), AuthenticationMode::Anonymous);
+            assert_eq!(draft.display().canonical_destination(), url);
+            let approved = draft.into_parts_after_native_approval();
+            assert_eq!(
+                approved.display().transport(),
+                ProfileSetupTransport::LocalLoopbackAnonymous
+            );
+            let (profile, credential) = approved.into_activation_parts();
+            let registry =
+                ProviderRegistry::from_persisted_activation(scope(), profile, credential).unwrap();
+            assert_eq!(
+                registry.summary(scope().id()).unwrap().credential_status,
+                CredentialStatus::Anonymous
+            );
+            assert!(matches!(
+                ProfileSetupDraft::local_anonymous_with_credential(
+                    url,
+                    "fixture-model",
+                    ActivationCredential::from_native_input(Some("synthetic-fixture".into())),
+                ),
+                Err(SetupError::Credential(CredentialError::AnonymousProfile))
+            ));
+            assert!(matches!(
+                ProfileSetupDraft::https(url, "fixture-model", AuthenticationMode::Anonymous, None),
+                Err(SetupError::InvalidDestination)
+            ));
+        }
+        for url in [
+            URL,
+            "http://localhost:11434/v1/chat/completions",
+            "http://127.0.0.2:11434/v1/chat/completions",
+            "http://127.1:11434/v1/chat/completions",
+            "http://2130706433:11434/v1/chat/completions",
+            "http://[0:0:0:0:0:0:0:1]:11434/v1/chat/completions",
+            "http://[::ffff:127.0.0.1]:11434/v1/chat/completions",
+            "http://127.0.0.1/v1/chat/completions",
+            "http://127.0.0.1:80/v1/chat/completions",
+            "http://127.0.0.1:0/v1/chat/completions",
+            "http://127.0.0.1:11434/",
+            "http://127.0.0.1:11434/v1/../messages",
+            "http://127.0.0.1:11434/v1?key=synthetic",
+            "http://127.0.0.1:11434/v1#fragment",
+            "http://user:synthetic@127.0.0.1:11434/v1",
+            "http://192.168.1.2:11434/v1",
+        ] {
+            assert!(
+                matches!(
+                    ProfileSetupDraft::local_anonymous_with_credential(
+                        url,
+                        "fixture-model",
+                        ActivationCredential::from_native_input(None),
+                    ),
+                    Err(SetupError::InvalidDestination)
+                ),
+                "unexpected local admission"
+            );
+        }
+        let public =
+            ProfileSetupDraft::https(URL, "fixture-model", AuthenticationMode::Anonymous, None)
+                .unwrap();
+        assert_eq!(
+            public.display().transport(),
+            ProfileSetupTransport::PublicHttps
+        );
     }
 
     #[test]

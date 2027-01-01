@@ -19,7 +19,7 @@ use {
         NativeRuntimeHandle, NativeRuntimeWorker, PersistedGeneration, WorkerError,
         validate_worker_timeouts,
     },
-    pixh_provider::transport::Timeouts,
+    pixh_provider::{registry::ProfileSetupTransport, transport::Timeouts},
     pixh_store::{CatalogActor, purge::PurgeSettings},
     std::sync::{Arc, RwLock},
 };
@@ -185,6 +185,9 @@ pub struct ActivatedProfileWorker {
     worker: NativeRuntimeWorker,
     summary: ProfileSummary,
     catalog_revision: u64,
+    // Some only when the product supplied an explicit transport policy and
+    // the same actor positively read back the exact activated generation.
+    setup_transport: Option<ProfileSetupTransport>,
 }
 #[cfg(feature = "native-worker")]
 impl ActivatedProfileWorker {
@@ -196,6 +199,9 @@ impl ActivatedProfileWorker {
     }
     pub fn profile_version(&self) -> ProfileVersion {
         self.summary.version
+    }
+    pub fn setup_transport(&self) -> Option<ProfileSetupTransport> {
+        self.setup_transport
     }
     pub fn handle(&self) -> NativeRuntimeHandle {
         self.worker.handle()
@@ -224,6 +230,7 @@ pub fn activate_current_profile_worker(
         credential,
         timeouts,
         None,
+        None,
     )
 }
 
@@ -243,7 +250,51 @@ pub fn activate_current_profile_worker_with_purge(
         credential,
         timeouts,
         Some(purge),
+        None,
     )
+}
+
+/// Future product boundary: no automatic HTTPS/local fallthrough. The
+/// caller must already have shown the exact proper native consent, and the
+/// actor verifies that the explicitly selected transport matches the current
+/// durable generation before a worker or activation record is created.
+#[cfg(feature = "native-worker")]
+pub fn activate_current_profile_worker_for_transport_with_purge(
+    actor: Arc<CatalogActor>,
+    expected_catalog_revision: u64,
+    version: ProviderVersion,
+    credential: ActivationCredential,
+    timeouts: Timeouts,
+    purge: Arc<RwLock<PurgeSettings>>,
+    transport: ProfileSetupTransport,
+) -> Result<ActivatedProfileWorker, ActivationError> {
+    activate_current_profile_worker_inner(
+        actor,
+        expected_catalog_revision,
+        version,
+        credential,
+        timeouts,
+        Some(purge),
+        Some(transport),
+    )
+}
+
+#[cfg(feature = "native-worker")]
+fn verify_product_transport(
+    metadata: &ApprovedProviderMetadata,
+    transport: ProfileSetupTransport,
+) -> Result<(), ActivationError> {
+    match transport {
+        ProfileSetupTransport::PublicHttps => {
+            Endpoint::https(metadata.destination()).map_err(ActivationError::Endpoint)?;
+        }
+        ProfileSetupTransport::LocalLoopbackAnonymous => {
+            if !metadata.matches_local_anonymous() {
+                return Err(ActivationError::BindingMismatch);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "native-worker")]
@@ -254,6 +305,7 @@ fn activate_current_profile_worker_inner(
     credential: ActivationCredential,
     timeouts: Timeouts,
     purge: Option<Arc<RwLock<PurgeSettings>>>,
+    setup_transport: Option<ProfileSetupTransport>,
 ) -> Result<ActivatedProfileWorker, ActivationError> {
     if !actor.snapshot()?.capabilities.runtime {
         return Err(ActivationError::Worker(WorkerError::RuntimeDisabled));
@@ -262,11 +314,17 @@ fn activate_current_profile_worker_inner(
     // The actor retains the original HostProfile lease. Both metadata
     // reads are exact revision/state operations on that same sole writer.
     let metadata = actor.enabled_provider_metadata(expected_catalog_revision, version)?;
+    if let Some(transport) = setup_transport {
+        verify_product_transport(&metadata, transport)?;
+    }
     let (registry, summary) = prepare_registry(&metadata, version, credential)?;
     let receipt = actor.activate_provider_profile(expected_catalog_revision, version)?;
     verify_receipt(expected_catalog_revision, summary.version, receipt)?;
     let current = actor.enabled_provider_metadata(receipt.catalog_revision, receipt.version)?;
     verify_metadata(&metadata, &current)?;
+    if let Some(transport) = setup_transport {
+        verify_product_transport(&current, transport)?;
+    }
     // A lost activation acknowledgement or worker startup failure never
     // causes an activation retry or a recovered key; reconcile metadata.
     let generation = PersistedGeneration {
@@ -284,6 +342,7 @@ fn activate_current_profile_worker_inner(
         worker,
         summary,
         catalog_revision: receipt.catalog_revision,
+        setup_transport,
     })
 }
 
@@ -361,6 +420,81 @@ mod tests {
     fn no_tcp(listener: &TcpListener) {
         assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     }
+    #[cfg(feature = "native-worker")]
+    #[test]
+    fn explicit_local_worker_transport_rejects_cross_mode_and_key_before_activation() {
+        let scratch = Scratch::new();
+        let listener = listener();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let actor = Arc::new(
+            CatalogActor::open(
+                HostProfile::open(&scratch.app()).unwrap(),
+                HostCapabilities::default(),
+            )
+            .unwrap(),
+        );
+        actor.enable_model_runtime(0).unwrap();
+        let created = actor
+            .create_provider_profile(
+                0,
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(&url, "fixture-model")
+                    .unwrap(),
+            )
+            .unwrap();
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let timeout = Timeouts {
+            connect: std::time::Duration::from_secs(1),
+            idle: std::time::Duration::from_secs(2),
+            overall: std::time::Duration::from_secs(3),
+        };
+        let purge = Arc::new(RwLock::new(PurgeSettings::default()));
+        let activate = |credential, mode| {
+            activate_current_profile_worker_for_transport_with_purge(
+                actor.clone(),
+                2,
+                enabled.version,
+                credential,
+                timeout,
+                purge.clone(),
+                mode,
+            )
+        };
+        assert!(matches!(
+            activate(absent(), ProfileSetupTransport::PublicHttps),
+            Err(ActivationError::Endpoint(_))
+        ));
+        assert!(matches!(
+            activate(
+                key("synthetic-fixture"),
+                ProfileSetupTransport::LocalLoopbackAnonymous
+            ),
+            Err(ActivationError::Registry(_))
+        ));
+        assert_eq!(actor.provider_snapshot().unwrap().revision, 2);
+        no_tcp(&listener);
+        let worker = activate(absent(), ProfileSetupTransport::LocalLoopbackAnonymous).unwrap();
+        assert_eq!(
+            worker.setup_transport(),
+            Some(ProfileSetupTransport::LocalLoopbackAnonymous)
+        );
+        assert_eq!(worker.catalog_revision(), 3);
+        assert_eq!(worker.profile_version().revision(), 3);
+        assert_eq!(
+            worker.summary().credential_status,
+            CredentialStatus::Anonymous
+        );
+        no_tcp(&listener);
+        worker.shutdown().unwrap();
+        let actor = Arc::try_unwrap(actor).ok().unwrap();
+        actor.shutdown().unwrap();
+        no_tcp(&listener);
+    }
+
     #[test]
     fn exact_enabled_activation_single_generation_and_restart_secret_unavailable() {
         let scratch = Scratch::new();

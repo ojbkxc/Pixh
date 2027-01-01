@@ -16,6 +16,7 @@ from private_candidate import ROOT, assert_arch, command, file_digest, require
 from repo_identity import same_repository
 from target_policy import POLICY
 from product_build_policy import resolve_product_policy, verified_overlay
+import team_execution_acceptance as execution
 from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
     WORKFLOW_PATH as RESET_WORKFLOW_PATH, candidate_context, pinned_baseline,
     canonical as reset_canonical, unique as reset_unique, sha as reset_sha)
@@ -38,11 +39,27 @@ def reset_requested(env):
             or RESET_WORKFLOW_PATH in env.get("GITHUB_WORKFLOW_REF",""))
 
 
+def execution_requested(env):
+    return ("PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT" in env
+            or env.get("GITHUB_WORKFLOW")==execution.WORKFLOW
+            or execution.WORKFLOW_PATH in env.get("GITHUB_WORKFLOW_REF",""))
+
+
+def execution_context(context):
+    return type(context) is dict and (context.get("intent")==execution.INTENT
+            or context.get("schema") in ("pixh-team-execution-acceptance-context-v1",
+                                         "pixh-native-team-execution-acceptance-build-v1"))
+
+
 def reset_context(context):
-    return type(context) is dict and any(k in context for k in _RESET_CONTEXT)
+    return (type(context) is dict and not execution_context(context)
+            and any(k in context for k in _RESET_CONTEXT))
 
 
 def policy_for_context(context):
+    if execution_context(context):
+        execution._check_context(context)
+        return resolve_product_policy(context["version"], execution.INTENT)
     if not reset_context(context):
         require(context is None or set(context)==_BASE_CONTEXT,"product-build-context-shape")
         return None  # preserve historical model-only receipt schema/path
@@ -90,6 +107,23 @@ def reset_product_admission(root, source, tree, *, command_fn=command, env=None,
     return admission
 
 
+def execution_product_admission(root,source,tree,*,command_fn=command,env=None):
+    if env is None:env=os.environ
+    require(execution_requested(env) and not reset_requested(env),"product-build-execution-mode")
+    root=Path(root)
+    raw=read_reset_file(root/"release/identity.json",8192)
+    identity=json.loads(raw,object_pairs_hook=reset_unique)
+    tracked=json.loads(command_fn("git","show","HEAD:release/identity.json",cwd=root),
+                       object_pairs_hook=reset_unique)
+    require(identity==tracked,"product-build-execution-identity-blob")
+    policy=resolve_product_policy(identity.get("version"),execution.INTENT)
+    overlay=read_reset_file(root/policy.overlay,4096)
+    tracked_overlay=command_fn("git","show","HEAD:"+policy.overlay,cwd=root)
+    event=json.loads(read_reset_file(Path(env["GITHUB_EVENT_PATH"]),256*1024),object_pairs_hook=reset_unique)
+    return execution.admit(env,event,{"commit":source,"tree":tree,"trackedClean":True},
+                           identity,overlay,tracked_overlay)
+
+
 def source_context(platform):
     host_os, arch, triple, _ = POLICY[platform]
     require(os.environ.get("GITHUB_ACTIONS") == "true"
@@ -112,6 +146,12 @@ def source_context(platform):
             "product-build-run")
     context = {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
                "runAttempt": attempt, "target": platform}
+    if execution_requested(os.environ):
+        require(not reset_requested(os.environ),"product-build-execution-mode")
+        admission=execution_product_admission(ROOT,source,tree,command_fn=command)
+        require(all(admission[k]==v for k,v in context.items()),"product-build-execution-admission")
+        policy_for_context(admission)
+        return admission
     if reset_requested(os.environ):
         admission=reset_product_admission(ROOT,source,tree,command_fn=command)
         require(admission["target"]==platform and all(admission[k]==v for k,v in context.items()),
@@ -150,6 +190,9 @@ def native_path(platform):
 
 
 def build_record(context, overlay_sha, baseline, native):
+    if execution_context(context):
+        require(context["overlaySha256"]==overlay_sha,"product-build-execution-overlay")
+        return execution.build_record_from_digest(context,baseline,native)
     require(isinstance(baseline, str) and re.fullmatch(r"[0-9a-f]{64}", baseline)
             and baseline != native[1], "product-build-output-not-distinct")
     policy=policy_for_context(context)
@@ -173,22 +216,27 @@ def verify_product_build(platform, native, source, tree, digest):
     require(size <= 4096, "product-build-receipt-size")
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == receipt_sha, "product-build-receipt-changed")
-    actual = json.loads(raw,object_pairs_hook=reset_unique) if reset_context(context) else json.loads(raw)
+    actual = json.loads(raw,object_pairs_hook=reset_unique) if (reset_context(context) or execution_context(context)) else json.loads(raw)
     require(type(actual) is dict, "product-build-receipt-shape")
     expected = build_record(context, overlay_sha, actual.get("baselineNativeSha256"), digest)
-    require(type(actual.get("schemaVersion")) is int and type(actual.get("nativeBytes")) is int
-            and actual == expected, "product-build-receipt-mismatch")
+    require((execution_context(context) or type(actual.get("schemaVersion")) is int)
+            and type(actual.get("nativeBytes")) is int and actual == expected,
+            "product-build-receipt-mismatch")
     return expected
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", required=True, choices=POLICY)
-    parser.add_argument("--reset-team-product",action="store_true")
+    modes=parser.add_mutually_exclusive_group()
+    modes.add_argument("--reset-team-product",action="store_true")
+    modes.add_argument("--team-execution-acceptance",action="store_true")
     args = parser.parse_args()
     context = source_context(args.platform)
     policy=policy_for_context(context)
-    require(args.reset_team_product is (policy is not None),"product-build-reset-mode")
+    require(args.reset_team_product is reset_context(context),"product-build-reset-mode")
+    require(args.team_execution_acceptance is execution_context(context),
+            "product-build-execution-acceptance-mode")
     path = receipt_path(context)
     require(not path.exists() and not path.is_symlink(), "product-build-receipt-exists")
     overlay, overlay_sha = read_overlay(context)

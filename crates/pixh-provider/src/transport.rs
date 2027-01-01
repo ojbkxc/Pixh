@@ -122,6 +122,23 @@ impl Endpoint {
         Self::parse(url, true)
     }
 
+    /// Product local-model mode is more specific than the existing legacy
+    /// loopback test/transport constructor. The user chooses this mode and
+    /// enters the exact literal URL, including a nondefault port and path.
+    /// Do not silently normalize alternate address forms or guess a route.
+    pub fn local_model_http(input: &str) -> Result<Self, Failure> {
+        let endpoint = Self::loopback_http(input)?;
+        let url = endpoint.canonical_url();
+        if url.as_str() != input
+            || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            || url.port().is_none()
+            || url.path() == "/"
+        {
+            return Err(Failure::before(FailureKind::InvalidEndpoint));
+        }
+        Ok(endpoint)
+    }
+
     fn parse(input: &str, local: bool) -> Result<Self, Failure> {
         let invalid = || Failure::before(FailureKind::InvalidEndpoint);
         if input.len() > 4096

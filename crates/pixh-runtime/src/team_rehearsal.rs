@@ -17,13 +17,13 @@ use pixh_store::{
 };
 use serde_json::json;
 
-struct Context {
-    task: TeamTaskExpectation,
-    text: String,
-    digest: [u8; 32],
+pub(crate) struct Context {
+    pub(crate) task: TeamTaskExpectation,
+    pub(crate) text: String,
+    pub(crate) digest: [u8; 32],
 }
 
-fn context(
+pub(crate) fn context(
     actor: &CatalogActor,
     scope: Scope,
     task_id: TaskId,

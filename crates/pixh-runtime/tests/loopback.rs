@@ -1834,7 +1834,7 @@ fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
 }
 
 #[cfg(feature = "native-team-execution-rehearsal")]
-fn team_fixture(
+fn team_fixture_setup(
     scratch: &Scratch,
 ) -> (
     CatalogActor,
@@ -1929,8 +1929,22 @@ fn team_fixture(
             }),
         )
         .unwrap();
-    actor.enable_team_queue_fixture(7).unwrap();
     (actor, scope, first.id, second.id, 7)
+}
+
+#[cfg(feature = "native-team-execution-rehearsal")]
+fn team_fixture(
+    scratch: &Scratch,
+) -> (
+    CatalogActor,
+    pixh_store::team_domain::Scope,
+    pixh_store::team_domain::TaskId,
+    pixh_store::team_domain::TaskId,
+    u64,
+) {
+    let fixture = team_fixture_setup(scratch);
+    fixture.0.enable_team_queue_fixture(fixture.4).unwrap();
+    fixture
 }
 
 #[cfg(feature = "native-team-execution-rehearsal")]
@@ -2103,4 +2117,199 @@ async fn actual_private_team_incomplete_response_is_unknown_no_dependency_or_ret
     assert_eq!(status, ended);
     no_request(&listen);
     reopened.shutdown().unwrap();
+}
+
+// Actual product-owned registry/actor/worker path, literal loopback only.
+// This is a trusted synthetic decision seam, not evidence of an OS modal.
+#[cfg(feature = "native-team-execution-product")]
+#[test]
+fn product_team_worker_dispatches_once_from_bound_active_seat() {
+    use pixh_provider::registry::ActivationCredential;
+    use pixh_runtime::{
+        profile_activation::activate_current_profile_worker, team_product::TeamConsentRequest,
+    };
+    use pixh_store::{
+        ApprovedProviderMetadata, ProfileMode, ProfileState, ProviderVersion,
+        TeamMemberProfileRequest,
+    };
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, scope, task, _, revision) = team_fixture_setup(&scratch);
+    let actor = Arc::new(actor);
+    actor.enable_team_execution(revision).unwrap();
+    actor.enable_model_runtime(revision).unwrap();
+    let listen = listener();
+    let created = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                &format!(
+                    "http://{}/v1/chat/completions",
+                    listen.local_addr().unwrap()
+                ),
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let enabled = actor
+        .set_provider_profile_state(
+            created.catalog_revision,
+            created.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+    let worker = activate_current_profile_worker(
+        actor.clone(),
+        enabled.catalog_revision,
+        enabled.version,
+        ActivationCredential::from_native_input(None),
+        worker_timeouts(),
+    )
+    .unwrap();
+    let version = worker.profile_version();
+    let team = actor.read_team(scope, revision).unwrap();
+    let member = &team.members[0];
+    let preview = actor
+        .preview_team_member_profile(TeamMemberProfileRequest {
+            scope,
+            expected_revision: revision,
+            member: member.id,
+            member_revision: member.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: worker.catalog_revision(),
+            profile: ProviderVersion {
+                id: version.id().get(),
+                revision: version.revision(),
+            },
+        })
+        .unwrap();
+    let (binding_receipt, binding) = actor.bind_team_member_profile(preview).unwrap();
+    let request = TeamConsentRequest {
+        scope,
+        task,
+        expected_revision: binding_receipt.revision,
+        binding_revision: binding.binding_revision,
+    };
+    let handle = worker.handle();
+    let mut wrong = request;
+    wrong.binding_revision -= 1;
+    assert!(handle.preview_team_consent(wrong).is_err());
+    let prompt = handle.preview_team_consent(request).unwrap();
+    assert_eq!(prompt.display().task_title, "First synthetic task");
+    assert_eq!(prompt.display().model, "fixture-model");
+    assert_eq!(prompt.display().host, "127.0.0.1");
+    assert_eq!(prompt.display().profile, version);
+    assert!(handle.preview_team_consent(request).is_err());
+    no_request(&listen);
+    handle.dismiss_team_consent(prompt).unwrap();
+    assert!(actor.snapshot().unwrap().runs.is_empty());
+    no_request(&listen);
+    let prompt = handle.preview_team_consent(request).unwrap();
+    let task_server = serve_once(&listen, move |mut socket| {
+        let request = read_post(&mut socket);
+        assert_eq!(request["model"], "fixture-model");
+        let context: Value =
+            serde_json::from_str(request["messages"][0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(context["taskTitle"], "First synthetic task");
+        assert_eq!(context["taskDescription"], "Local fixture");
+        assert_eq!(context["dependencies"], json!([]));
+        respond(
+            &mut socket,
+            &full_response("actual team worker fixture result"),
+        );
+    });
+    let ticket = handle.approve_team_consent_by_host(prompt).unwrap();
+    assert_eq!(ticket.task, task);
+    assert_eq!(ticket.revision, binding_receipt.revision + 2);
+    let result = ticket.wait(Duration::from_secs(15)).unwrap();
+    task_server.join().unwrap();
+    assert_eq!(result.run.phase, RunPhase::Closed);
+    let body = result.result.as_ref().unwrap();
+    assert_eq!(body.body, "actual team worker fixture result");
+    let reviewed = actor
+        .review_team_execution(scope, result.revision, task, body.id, true)
+        .unwrap();
+    let accepted = actor
+        .read_team_execution(scope, reviewed.revision, task)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        accepted.run.review,
+        pixh_core::Review::Accepted(_)
+    ));
+    let before = actor.read_team(scope, reviewed.revision).unwrap();
+    let bound_task = &before
+        .tasks
+        .iter()
+        .find(|r| r.task.id == task)
+        .unwrap()
+        .task;
+    assert!(
+        actor
+            .mutate_team(
+                scope,
+                reviewed.revision,
+                pixh_store::TeamAction::Change(pixh_store::team_domain::Command::EditTask {
+                    task,
+                    expected_task_revision: bound_task.modified_revision,
+                    title: "Cannot alter prior result input".into(),
+                    description: "".into()
+                })
+            )
+            .is_err()
+    );
+    let next = actor
+        .mutate_team(
+            scope,
+            reviewed.revision,
+            pixh_store::TeamAction::CreateTask {
+                kind: pixh_store::team_domain::TaskKind::PlannedExecution,
+                title: "New task after result".into(),
+                description: "Depends on accepted result".into(),
+                dependencies: vec![task],
+            },
+        )
+        .unwrap();
+    let fresh = next
+        .snapshot
+        .tasks
+        .iter()
+        .find(|row| row.task.title == "New task after result")
+        .unwrap();
+    let assigned = actor
+        .mutate_team(
+            scope,
+            next.receipt.revision,
+            pixh_store::TeamAction::Change(pixh_store::team_domain::Command::Assign {
+                task: fresh.task.id,
+                expected_assignment_revision: fresh.task.assignment_revision,
+                member: Some(member.id),
+            }),
+        )
+        .unwrap();
+    let prompt = handle
+        .preview_team_consent(TeamConsentRequest {
+            scope,
+            task: fresh.task.id,
+            expected_revision: assigned.receipt.revision,
+            binding_revision: binding.binding_revision,
+        })
+        .unwrap();
+    assert_eq!(prompt.display().dependency_count, 1);
+    handle.dismiss_team_consent(prompt).unwrap();
+    assert!(result.termination.is_none());
+    assert!(handle.preview_team_consent(request).is_err()); // stale + no replay
+    assert!(
+        handle
+            .preview_team_consent(TeamConsentRequest {
+                expected_revision: assigned.receipt.revision,
+                ..request
+            })
+            .is_err()
+    ); // fresh revision still cannot replay a retained task
+    no_request(&listen);
+    worker.shutdown().unwrap();
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
 }

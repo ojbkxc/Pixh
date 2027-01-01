@@ -497,6 +497,71 @@ pub(super) fn local_record(
     };
     Ok(Record::Team(TeamWrite::new(scope, command)?))
 }
+/// Retained agent runs pin their original task graph. No edits race any
+/// nonclosed team run; after closure independent work remains editable.
+/// This is the same replay rule as live admission, not a UI-only check.
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
+pub(super) fn verify_retained_team_edit(
+    catalog: &Catalog,
+    write: &TeamWrite,
+) -> Result<(), StoreError> {
+    use std::collections::{BTreeSet, VecDeque};
+    for desk in catalog.desks.values() {
+        for binding in desk.team_runs.bindings() {
+            if desk.workspace.get(binding.key)?.phase != RunPhase::Closed {
+                return Err(StoreError::Core(CoreError::InvalidPhase));
+            }
+        }
+    }
+    let desk = catalog
+        .desks
+        .get(&write.scope.workspace)
+        .ok_or(StoreError::WorkspaceNotFound)?;
+    if desk.team_runs.is_empty() {
+        return Ok(());
+    }
+    let snapshot = desk
+        .team
+        .read(write.scope, catalog.revision, catalog.revision)
+        .map_err(domain_error)?;
+    let tasks: BTreeMap<_, _> = snapshot
+        .tasks
+        .iter()
+        .map(|row| (row.task.id, &row.task))
+        .collect();
+    let mut protected_tasks = BTreeSet::new();
+    let mut protected_members = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    for binding in desk.team_runs.bindings() {
+        queue.push_back(binding.task.task);
+        protected_members.insert(binding.task.member);
+    }
+    while let Some(id) = queue.pop_front() {
+        if !protected_tasks.insert(id) {
+            continue;
+        }
+        let task = tasks.get(&id).ok_or(StoreError::CorruptState)?;
+        if let Some(member) = task.assignee {
+            protected_members.insert(member);
+        }
+        queue.extend(task.dependencies.iter().copied());
+    }
+    let refused = match &write.command {
+        TeamCommand::CreateMember { .. } | TeamCommand::CreateTask { .. } => false,
+        TeamCommand::EditMember { id, .. } => protected_members.contains(id),
+        TeamCommand::EditTask { task, .. }
+        | TeamCommand::Assign { task, .. }
+        | TeamCommand::SetDependencies { task, .. }
+        | TeamCommand::CompleteHumanTask { task, .. }
+        | TeamCommand::StartHumanTask { task, .. }
+        | TeamCommand::CancelHumanTask { task, .. } => protected_tasks.contains(task),
+    };
+    if refused {
+        return Err(StoreError::Core(CoreError::InvalidPhase));
+    }
+    Ok(())
+}
+
 pub(super) fn apply(catalog: &mut Catalog, write: &TeamWrite) -> Result<bool, StoreError> {
     let scope = write.scope;
     let projection = selected(catalog, scope)?;

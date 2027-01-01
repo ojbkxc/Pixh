@@ -26,6 +26,13 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+#[cfg(feature = "native-team-execution-product")]
+use crate::team_product::{self, TeamConsentDisplay, TeamConsentRequest, TeamPreparation};
+#[cfg(feature = "native-team-execution-product")]
+use pixh_provider::transport::Cancellation;
+#[cfg(feature = "native-team-execution-product")]
+use pixh_store::{TeamExecutionReadback, TeamSettlement};
+
 const MAILBOX: usize = 16;
 const ACK_WAIT: Duration = Duration::from_secs(30);
 const CONSENT_TTL: Duration = Duration::from_secs(90);
@@ -132,6 +139,40 @@ impl NativeConsentPrompt {
     }
 }
 
+#[cfg(feature = "native-team-execution-product")]
+pub struct NativeTeamConsentPrompt {
+    identity: ConsentIdentity,
+    display: TeamConsentDisplay,
+}
+#[cfg(feature = "native-team-execution-product")]
+impl NativeTeamConsentPrompt {
+    pub fn display(&self) -> &TeamConsentDisplay {
+        &self.display
+    }
+}
+#[cfg(feature = "native-team-execution-product")]
+struct PendingTeamConsent {
+    slot: Arc<()>,
+    deadline: tokio::time::Instant,
+    prepared: TeamPreparation,
+}
+#[cfg(feature = "native-team-execution-product")]
+pub struct TeamRunTicket {
+    pub key: RunKey,
+    pub task: pixh_store::team_domain::TaskId,
+    pub revision: u64,
+    completion: sync::Receiver<Result<TeamExecutionReadback, RuntimeError>>,
+}
+#[cfg(feature = "native-team-execution-product")]
+impl TeamRunTicket {
+    pub fn wait(self, timeout: Duration) -> Result<TeamExecutionReadback, WorkerError> {
+        self.completion
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)?
+            .map_err(WorkerError::Runtime)
+    }
+}
+
 struct PendingConsent {
     slot: Arc<()>,
     deadline: tokio::time::Instant,
@@ -191,6 +232,12 @@ enum Message {
     Dismiss(ConsentIdentity, Reply<()>),
     Cancel(RunKey, u64, Reply<CommitReceipt>),
     Profiles(Reply<Vec<ProfileSummary>>),
+    #[cfg(feature = "native-team-execution-product")]
+    TeamPreview(TeamConsentRequest, Reply<NativeTeamConsentPrompt>),
+    #[cfg(feature = "native-team-execution-product")]
+    TeamApprove(ConsentIdentity, Reply<TeamRunTicket>),
+    #[cfg(feature = "native-team-execution-product")]
+    TeamDismiss(ConsentIdentity, Reply<()>),
 }
 impl Message {
     fn closed(self) {
@@ -208,6 +255,18 @@ impl Message {
                 let _ = reply.send(Err(WorkerError::Closed));
             }
             Self::Profiles(reply) => {
+                let _ = reply.send(Err(WorkerError::Closed));
+            }
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamPreview(_, reply) => {
+                let _ = reply.send(Err(WorkerError::Closed));
+            }
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamApprove(_, reply) => {
+                let _ = reply.send(Err(WorkerError::Closed));
+            }
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamDismiss(_, reply) => {
                 let _ = reply.send(Err(WorkerError::Closed));
             }
         }
@@ -303,6 +362,26 @@ impl NativeRuntimeHandle {
     ) -> Result<CommitReceipt, WorkerError> {
         self.call(|reply| Message::Cancel(key, expected_revision, reply))
     }
+    /// Native-only exact team prompt; no network or durable admission.
+    #[cfg(feature = "native-team-execution-product")]
+    pub fn preview_team_consent(
+        &self,
+        request: TeamConsentRequest,
+    ) -> Result<NativeTeamConsentPrompt, WorkerError> {
+        self.call(|reply| Message::TeamPreview(request, reply))
+    }
+    /// Only after actual affirmative OS dialog, never renderer boolean.
+    #[cfg(feature = "native-team-execution-product")]
+    pub fn approve_team_consent_by_host(
+        &self,
+        prompt: NativeTeamConsentPrompt,
+    ) -> Result<TeamRunTicket, WorkerError> {
+        self.call(|reply| Message::TeamApprove(prompt.identity, reply))
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    pub fn dismiss_team_consent(&self, prompt: NativeTeamConsentPrompt) -> Result<(), WorkerError> {
+        self.call(|reply| Message::TeamDismiss(prompt.identity, reply))
+    }
     pub fn profiles(&self) -> Result<Vec<ProfileSummary>, WorkerError> {
         self.call(Message::Profiles)
     }
@@ -332,6 +411,13 @@ impl WorkerGeneration {
                 .enabled_provider_metadata(generation.catalog_revision, generation.version)
                 .map(|_| ())
                 .map_err(WorkerError::Store),
+        }
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    fn persisted_team(&self) -> Result<&PersistedGeneration, WorkerError> {
+        match self {
+            Self::Persisted(generation) => Ok(generation),
+            Self::Fixture => Err(WorkerError::RuntimeDisabled),
         }
     }
     fn requires_native_consent(&self) -> bool {
@@ -536,16 +622,22 @@ async fn run_worker(
         purge,
     } = policy;
     let mut pending: Option<PendingConsent> = None;
+    #[cfg(feature = "native-team-execution-product")]
+    let mut team_pending: Option<PendingTeamConsent> = None;
     loop {
         if *stop.borrow() {
             break;
         }
         let expires = pending.as_ref().map(|p| p.deadline);
+        #[cfg(feature = "native-team-execution-product")]
+        let expires = expires.or_else(|| team_pending.as_ref().map(|p| p.deadline));
         let message = tokio::select! {
             biased;
             _=stop.changed()=>break,
             _=async { if let Some(expires)=expires {tokio::time::sleep_until(expires).await} }, if expires.is_some()=>{
                 pending=None;
+                #[cfg(feature = "native-team-execution-product")]
+                {team_pending=None;}
                 continue;
             },
             message=receiver.recv()=>match message{Some(message)=>message,None=>break},
@@ -554,7 +646,109 @@ async fn run_worker(
             .as_ref()
             .and_then(|settings| settings.read().ok().map(|guard| (*guard).clone()));
         let owner = RuntimeOwner::new(&actor, &registry, &transport).with_purge(governed);
+        #[cfg(feature = "native-team-execution-product")]
+        let team_busy = team_pending.is_some();
+        #[cfg(not(feature = "native-team-execution-product"))]
+        let team_busy = false;
         let (run, user, reply) = match message {
+            #[cfg(feature = "native-team-execution-product")]
+            Message::TeamPreview(request, reply) => {
+                if pending.is_some() || team_busy {
+                    let _ = reply.send(Err(WorkerError::Busy));
+                    continue;
+                }
+                if *stop.borrow() {
+                    let _ = reply.send(Err(WorkerError::Closed));
+                    break;
+                }
+                let result = (|| {
+                    generation.verify_current(&actor)?;
+                    let persisted = generation.persisted_team()?;
+                    team_product::prepare(
+                        &actor,
+                        &registry,
+                        request,
+                        persisted.catalog_revision,
+                        persisted.version,
+                    )
+                    .map_err(WorkerError::Runtime)
+                })();
+                match result {
+                    Ok((prepared, display)) => {
+                        let slot = Arc::new(());
+                        let prompt = NativeTeamConsentPrompt {
+                            identity: ConsentIdentity {
+                                worker: identity.clone(),
+                                slot: slot.clone(),
+                            },
+                            display,
+                        };
+                        if reply.send(Ok(prompt)).is_ok() {
+                            team_pending = Some(PendingTeamConsent {
+                                slot,
+                                deadline: tokio::time::Instant::now() + consent_ttl,
+                                prepared,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+                continue;
+            }
+            #[cfg(feature = "native-team-execution-product")]
+            Message::TeamDismiss(decision, reply) => {
+                let result = take_team_pending(&mut team_pending, &identity, decision).map(|_| ());
+                let _ = reply.send(result);
+                continue;
+            }
+            #[cfg(feature = "native-team-execution-product")]
+            Message::TeamApprove(decision, reply) => {
+                if *stop.borrow() {
+                    let _ = reply.send(Err(WorkerError::Closed));
+                    break;
+                }
+                let approved = match take_team_pending(&mut team_pending, &identity, decision) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                if let Err(error) = generation.verify_current(&actor) {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
+                if tokio::time::Instant::now() >= approved.deadline {
+                    let _ = reply.send(Err(WorkerError::ConsentInactive));
+                    continue;
+                }
+                let run =
+                    match team_product::admit(&actor, &registry, &transport, approved.prepared) {
+                        Ok(run) => run,
+                        Err(error) => {
+                            let _ = reply.send(Err(WorkerError::Runtime(error)));
+                            continue;
+                        }
+                    };
+                let deadline = approved.deadline;
+                if execute_team_owned(
+                    &actor,
+                    &registry,
+                    &generation,
+                    &mut receiver,
+                    &mut stop,
+                    run,
+                    reply,
+                    deadline,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
             Message::Profiles(reply) => {
                 let _ = reply.send(generation.verify_current(&actor).map(|_| registry.list()));
                 continue;
@@ -564,7 +758,7 @@ async fn run_worker(
                 continue;
             }
             Message::Preview(draft, reply) => {
-                if pending.is_some() {
+                if pending.is_some() || team_busy {
                     let _ = reply.send(Err(WorkerError::Busy));
                     continue;
                 }
@@ -683,7 +877,7 @@ async fn run_worker(
                 }
                 // Legacy trusted fixture API does not bypass a live native
                 // consent prompt. No renderer start command is registered.
-                if pending.is_some() {
+                if pending.is_some() || team_busy {
                     let _ = reply.send(Err(WorkerError::Busy));
                     continue;
                 }
@@ -758,6 +952,12 @@ async fn run_worker(
                         Some(Message::Start(_,reply) | Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                        #[cfg(feature = "native-team-execution-product")]
+                        Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        #[cfg(feature = "native-team-execution-product")]
+                        Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        #[cfg(feature = "native-team-execution-product")]
+                        Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                         Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(&actor).map(|_| registry.list()));}
                         Some(Message::Cancel(target,revision,reply))=>{
                             let result=if target==key{
@@ -782,6 +982,113 @@ async fn run_worker(
         }
     }
     close_queue(&mut receiver);
+}
+
+#[cfg(feature = "native-team-execution-product")]
+fn take_team_pending(
+    pending: &mut Option<PendingTeamConsent>,
+    worker: &Arc<()>,
+    identity: ConsentIdentity,
+) -> Result<PendingTeamConsent, WorkerError> {
+    if !Arc::ptr_eq(worker, &identity.worker) {
+        return Err(WorkerError::WrongWorker);
+    }
+    let current = pending.as_ref().ok_or(WorkerError::ConsentInactive)?;
+    if !Arc::ptr_eq(&current.slot, &identity.slot) {
+        return Err(WorkerError::ConsentInactive);
+    }
+    let current = pending.take().ok_or(WorkerError::ConsentInactive)?;
+    if tokio::time::Instant::now() >= current.deadline {
+        return Err(WorkerError::ConsentInactive);
+    }
+    Ok(current)
+}
+
+/// Same native worker slot/registry/receiver; no second task runner.
+#[cfg(feature = "native-team-execution-product")]
+#[allow(clippy::too_many_arguments)]
+async fn execute_team_owned(
+    actor: &CatalogActor,
+    registry: &ProviderRegistry,
+    generation: &WorkerGeneration,
+    receiver: &mut mpsc::Receiver<Message>,
+    stop: &mut watch::Receiver<bool>,
+    run: team_product::ActiveTeam<'_>,
+    reply: Reply<TeamRunTicket>,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let target = run.target;
+    let (completion_tx, completion) = sync::sync_channel(1);
+    let ticket = TeamRunTicket {
+        key: target.key,
+        task: target.task,
+        revision: run.admission.revision,
+        completion,
+    };
+    if reply.send(Ok(ticket)).is_err() {
+        let _ = run.abandon();
+        return false;
+    }
+    if *stop.borrow()
+        || tokio::time::Instant::now() >= deadline
+        || generation.verify_current(actor).is_err()
+    {
+        let _ = completion_tx.send(run.abandon());
+        return *stop.borrow();
+    }
+    let cancellation = Cancellation::new();
+    let execution = run.execute(&cancellation);
+    tokio::pin!(execution);
+    let mut closing = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            _=stop.changed(),if !closing=>{
+                closing=true;close_queue(receiver);
+                if let Ok(snapshot)=actor.snapshot(){
+                    let _=actor.settle_team_execution(snapshot.revision,TeamSettlement::Cancel{target});
+                }
+                cancellation.cancel();
+            }
+            result=&mut execution=>break result,
+            message=receiver.recv(),if !closing=>{
+                match message{
+                    Some(Message::Start(_,reply)|Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(actor).map(|_|registry.list()));}
+                    Some(Message::Cancel(key,revision,reply))=>{
+                        let result=if key==target.key{
+                            match actor.settle_team_execution(revision,TeamSettlement::Cancel{target}) {
+                                Ok(receipt) if receipt.intent.is_none()=>{
+                                    cancellation.cancel();
+                                    Ok(receipt)
+                                }
+                                Ok(_)|Err(StoreError::OutcomeUnknown)=>{
+                                    cancellation.cancel();
+                                    Err(WorkerError::Runtime(RuntimeError::CancellationUnknown))
+                                }
+                                Err(error)=>Err(WorkerError::Store(error)),
+                            }
+                        }else{Err(WorkerError::Inactive)};
+                        let _=reply.send(result);
+                    }
+                    None=>{
+                        closing=true;
+                        if let Ok(snapshot)=actor.snapshot(){
+                            let _=actor.settle_team_execution(snapshot.revision,TeamSettlement::Cancel{target});
+                        }
+                        cancellation.cancel();
+                    }
+                }
+            }
+        }
+    };
+    let _ = completion_tx.send(result);
+    closing
 }
 
 #[cfg(test)]

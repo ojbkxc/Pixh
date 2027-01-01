@@ -19,6 +19,41 @@ pub struct ModelIdentity {
     pub selection_sha256: [u8; 32],
 }
 
+/// A private isolated fixture has no model provider or fabricated user
+/// transcript binding. Its identity is scoped to the real local core run
+/// and the immutable nonsecret fixture digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixtureIdentity {
+    pub key: RunKey,
+    pub fence: DispatchFence,
+    pub fixture_sha256: [u8; 32],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionIdentity {
+    Model(ModelIdentity),
+    Fixture(FixtureIdentity),
+}
+impl ExecutionIdentity {
+    pub fn key(self) -> RunKey {
+        match self {
+            Self::Model(m) => m.key,
+            Self::Fixture(f) => f.key,
+        }
+    }
+    pub fn fence(self) -> DispatchFence {
+        match self {
+            Self::Model(m) => m.fence,
+            Self::Fixture(f) => f.fence,
+        }
+    }
+    fn valid(self) -> bool {
+        match self {
+            Self::Model(m) => m.user_message != 0 && valid_digest(m.selection_sha256),
+            Self::Fixture(f) => valid_digest(f.fixture_sha256),
+        }
+    }
+}
+
 /// Future project grant authority has to supply this exact committed fact.
 /// It is not a bearer capability or proof just because a struct exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,14 +69,14 @@ pub struct ProjectFact {
 pub struct Context {
     pub revision: u64,
     pub run: RunView,
-    pub model: ModelIdentity,
+    pub identity: ExecutionIdentity,
     pub grant: Option<ProjectFact>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admission {
     pub expected_revision: u64,
-    pub model: ModelIdentity,
+    pub identity: ExecutionIdentity,
     pub grant: ProjectFact,
     pub call_id: String,
     pub field: Field,
@@ -72,7 +107,7 @@ pub enum End {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settlement {
     pub expected_revision: u64,
-    pub model: ModelIdentity,
+    pub identity: ExecutionIdentity,
     pub call_id: String,
     pub admission_sha256: [u8; 32],
     pub end: End,
@@ -106,14 +141,13 @@ fn valid_revision(n: u64) -> bool {
 fn valid_digest(d: [u8; 32]) -> bool {
     d != [0; 32]
 }
-fn valid_model(m: ModelIdentity) -> bool {
-    m.user_message != 0 && valid_digest(m.selection_sha256)
-}
 fn valid_grant(g: ProjectFact) -> bool {
     g.grant_id != 0 && valid_revision(g.revision) && valid_digest(g.scope_sha256)
 }
-fn model_match(ctx: Context, model: ModelIdentity) -> bool {
-    ctx.model == model && ctx.run.key == model.key && ctx.run.fence == Some(model.fence)
+fn identity_match(ctx: Context, identity: ExecutionIdentity) -> bool {
+    ctx.identity == identity
+        && ctx.run.key == identity.key()
+        && ctx.run.fence == Some(identity.fence())
 }
 
 impl Admission {
@@ -121,20 +155,29 @@ impl Admission {
     /// separate live host custody; a digest alone never authorizes execution.
     pub fn expected_review_sha256(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"PIXH/durable-fixture-tool-review/v1\0");
+        h.update(b"PIXH/durable-fixture-tool-review/v2\0");
         for n in [
             self.expected_revision,
-            self.model.key.workspace.get(),
-            self.model.key.epoch.get(),
-            self.model.key.run.get(),
-            self.model.fence.get(),
-            self.model.user_message,
+            self.identity.key().workspace.get(),
+            self.identity.key().epoch.get(),
+            self.identity.key().run.get(),
+            self.identity.fence().get(),
             self.grant.grant_id,
             self.grant.revision,
         ] {
             h.update(n.to_le_bytes());
         }
-        h.update(self.model.selection_sha256);
+        match self.identity {
+            ExecutionIdentity::Model(m) => {
+                h.update([1]);
+                h.update(m.user_message.to_le_bytes());
+                h.update(m.selection_sha256);
+            }
+            ExecutionIdentity::Fixture(f) => {
+                h.update([2]);
+                h.update(f.fixture_sha256);
+            }
+        }
         h.update(self.grant.scope_sha256);
         frame(&mut h, TOOL_NAME.as_bytes());
         frame(&mut h, self.call_id.as_bytes());
@@ -146,7 +189,7 @@ impl Admission {
     /// digest is not a live execution token and must never be restored as one.
     pub fn admission_sha256(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(b"PIXH/durable-fixture-tool-admission/v1\0");
+        h.update(b"PIXH/durable-fixture-tool-admission/v2\0");
         h.update(self.expected_review_sha256());
         h.update(self.review_sha256);
         h.finalize().into()
@@ -227,7 +270,9 @@ impl Ledger {
         record: &Record,
         body: Option<&[u8]>,
     ) -> Result<Self, ProtocolError> {
-        if !valid_revision(ctx.revision) || !valid_model(ctx.model) || !model_match(ctx, ctx.model)
+        if !valid_revision(ctx.revision)
+            || !ctx.identity.valid()
+            || !identity_match(ctx, ctx.identity)
         {
             return Err(ProtocolError::Scope);
         }
@@ -237,7 +282,7 @@ impl Ledger {
                 if a.expected_revision != ctx.revision {
                     return Err(ProtocolError::Stale);
                 }
-                if !model_match(ctx, a.model)
+                if !identity_match(ctx, a.identity)
                     || ctx.run.phase != RunPhase::Running
                     || ctx.run.cancel_requested
                     || ctx.run.result_id.is_some()
@@ -273,7 +318,11 @@ impl Ledger {
                     return Err(ProtocolError::Capacity);
                 }
                 // This per-run projection must never be reused for another run.
-                if next.entries.values().any(|e| e.admission.model != a.model) {
+                if next
+                    .entries
+                    .values()
+                    .any(|e| e.admission.identity != a.identity)
+                {
                     return Err(ProtocolError::Scope);
                 }
                 next.entries.insert(
@@ -295,8 +344,8 @@ impl Ledger {
                 if e.terminal.is_some() {
                     return Err(ProtocolError::AlreadySettled);
                 }
-                if !model_match(ctx, s.model)
-                    || e.admission.model != s.model
+                if !identity_match(ctx, s.identity)
+                    || e.admission.identity != s.identity
                     || e.admission.admission_sha256() != s.admission_sha256
                 {
                     return Err(ProtocolError::Scope);
@@ -349,7 +398,7 @@ mod tests {
         };
         Context {
             revision: 7,
-            model,
+            identity: ExecutionIdentity::Model(model),
             run: RunView {
                 key: model.key,
                 phase: RunPhase::Running,
@@ -369,7 +418,7 @@ mod tests {
     fn admission(ctx: Context, id: &str) -> Admission {
         let mut a = Admission {
             expected_revision: ctx.revision,
-            model: ctx.model,
+            identity: ctx.identity,
             grant: ctx.grant.unwrap(),
             call_id: id.into(),
             field: Field::Summary,
@@ -382,7 +431,7 @@ mod tests {
     fn settlement(ctx: Context, a: &Admission, end: End) -> Settlement {
         Settlement {
             expected_revision: ctx.revision,
-            model: a.model,
+            identity: a.identity,
             call_id: a.call_id.clone(),
             admission_sha256: a.admission_sha256(),
             end,
@@ -498,7 +547,9 @@ mod tests {
         later.run.cancel_requested = true;
         let unknown = settlement(later, &a, End::Unknown);
         let mut wrong = unknown.clone();
-        wrong.model.fence = DispatchFence::from_persisted(99).unwrap();
+        if let ExecutionIdentity::Model(ref mut model) = wrong.identity {
+            model.fence = DispatchFence::from_persisted(99).unwrap();
+        }
         assert_eq!(
             replay.propose(later, &Record::Settle(wrong), None),
             Err(ProtocolError::Scope)

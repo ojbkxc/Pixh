@@ -427,6 +427,9 @@ fn exact_task(
 }
 
 impl TeamRunBindings {
+    pub(super) fn bindings(&self) -> impl Iterator<Item = &Binding> {
+        self.0.values()
+    }
     pub(super) fn get(&self, task: TaskId) -> Option<&Binding> {
         self.0.get(&task)
     }

@@ -1,0 +1,165 @@
+"""Private team-execution acceptance contract (not a release/signer entrypoint).
+
+The current feature only provides execution *setup*. There is deliberately no
+workflow dispatch, fixture launcher, network adapter or success marker here.
+A future hosted runner must execute real native OS dialogs, a reviewed local
+provider fixture, and actual same-binary persisted readback before final proof.
+Synthetic test receipts exercise only this predicate.
+"""
+from __future__ import annotations
+
+
+from product_build_policy import (
+    TEAM_EXECUTION_ACCEPTANCE_INTENT as INTENT,
+    resolve_product_policy, verified_overlay,
+)
+from reset_candidate_policy import (
+    REPO, REPO_ID, OWNER, OWNER_ID, OID, SHA, ID, matches, require, canonical, sha,
+    no_secret_env,
+)
+from sign_verified_candidate import digest
+from target_policy import POLICY, ARTIFACT_EXTENSIONS
+
+WORKFLOW = "Pixh private native team execution acceptance"
+WORKFLOW_PATH = ".github/workflows/team-execution-acceptance.yml"
+MAX_BINARY=128*1024*1024
+MAX_ASSET=128*1024*1024
+NORMAL_FLAGS=("normalBinaryExecution","normalWindowObserved","normalExitVerified",
+              "profileReopenVerified","profileRemoved","productStartupNoMigration",
+              "productStartupNoProviderMetadata")
+
+
+def admit(env,event,checkout,identity,overlay_raw,overlay_git):
+    """Pure permission-neutral policy; authenticated exact Git reads required."""
+    no_secret_env(env)
+    source,tree=env.get("GITHUB_SHA"),env.get("PIXH_EXPECTED_TREE")
+    target=env.get("PIXH_TARGET_PLATFORM")
+    require(target in POLICY and all(matches(OID,x) for x in (source,tree))
+            and env.get("GITHUB_ACTIONS")=="true" and env.get("CI")=="true"
+            and env.get("RUNNER_ENVIRONMENT")=="github-hosted"
+            and env.get("GITHUB_REPOSITORY")==REPO and env.get("GITHUB_REPOSITORY_ID")==str(REPO_ID)
+            and env.get("GITHUB_ACTOR")==OWNER and env.get("GITHUB_ACTOR_ID")==str(OWNER_ID)
+            and env.get("GITHUB_TRIGGERING_ACTOR")==OWNER
+            and env.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and env.get("GITHUB_REF")=="refs/heads/main"
+            and env.get("GITHUB_WORKFLOW")==WORKFLOW
+            and env.get("GITHUB_WORKFLOW_REF")==REPO+"/"+WORKFLOW_PATH+"@refs/heads/main"
+            and env.get("GITHUB_WORKFLOW_SHA")==source==env.get("PIXH_EXPECTED_SOURCE")
+            and env.get("GITHUB_JOB")=="build" and env.get("GITHUB_RUN_ATTEMPT")=="1"
+            and matches(ID,env.get("GITHUB_RUN_ID"))
+            and env.get("PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT")==INTENT
+            and (env.get("RUNNER_OS"),env.get("RUNNER_ARCH"))==POLICY[target][:2],
+            "team-execution-acceptance-scope")
+    version=identity.get("version")
+    policy=resolve_product_policy(version,INTENT)
+    require(event.get("inputs")=={"intent":INTENT,"source_commit":source,"source_tree":tree,
+                                  "targets":"all","version":version}
+            and checkout=={"commit":source,"tree":tree,"trackedClean":True}
+            and checkout["trackedClean"] is True
+            and identity.get("repository")==REPO and identity.get("product")=="Pixh"
+            and identity.get("appIdentifier")=="com.ojbkxc.pixh"
+            and identity.get("artifactExtensions")==dict(ARTIFACT_EXTENSIONS)
+            and identity.get("publication")=={"state":"disabled","updateEndpoint":None,
+                                             "updaterPublicKey":None,"signingEnabled":False},
+            "team-execution-acceptance-source")
+    _,overlay_sha=verified_overlay(policy,overlay_raw,overlay_git)
+    return {"schema":"pixh-team-execution-acceptance-context-v1","intent":INTENT,"version":version,
+            "sourceCommit":source,"sourceTree":tree,"target":target,"runId":env["GITHUB_RUN_ID"],
+            "runAttempt":"1","features":policy.features,"overlaySha256":overlay_sha,
+            "publicationAuthorized":False}
+
+
+def _check_context(context):
+    require(type(context) is dict and set(context)=={"schema","intent","version","sourceCommit",
+            "sourceTree","target","runId","runAttempt","features","overlaySha256","publicationAuthorized"}
+            and context["schema"]=="pixh-team-execution-acceptance-context-v1" and context["intent"]==INTENT
+            and context["publicationAuthorized"] is False and context["target"] in POLICY
+            and matches(ID,context["runId"]) and context["runAttempt"]=="1"
+            and all(matches(OID,context[k]) for k in ("sourceCommit","sourceTree"))
+            and matches(SHA,context["overlaySha256"])
+            and context["features"]==resolve_product_policy(context["version"],INTENT).features,
+            "team-execution-acceptance-context")
+
+
+def build_record_from_digest(context,baseline_native_sha,observed):
+    _check_context(context)
+    size,checksum=observed
+    require(type(size) is int and 0<size<=MAX_BINARY and matches(SHA,checksum)
+            and matches(SHA,baseline_native_sha) and baseline_native_sha!=checksum,
+            "team-execution-acceptance-distinct-binary")
+    return {"schema":"pixh-native-team-execution-acceptance-build-v1",
+            **{k:context[k] for k in ("intent","version","sourceCommit","sourceTree","target",
+                 "runId","runAttempt","features","overlaySha256")},
+            "baselineNativeSha256":baseline_native_sha,"nativeBytes":size,"nativeSha256":checksum,
+            "publicationAuthorized":False}
+
+
+def build_record(context,baseline_native_sha,native):
+    return build_record_from_digest(context,baseline_native_sha,digest(native,MAX_BINARY))
+
+
+def verify_installed_startup(context,build,extracted,installed,installer,native):
+    """Bind actual package bytes and installed binary observation to private
+    compile/start/reopen/remove receipts from one exact native hosted job.
+    This deliberately does NOT prove team execution, setup migration or consent.
+    """
+    require(build==build_record(context,build["baselineNativeSha256"],native)
+            and type(build["nativeBytes"]) is int,"team-execution-acceptance-build")
+    name=f"Pixh-{context['version']}-{context['target']}.{ARTIFACT_EXTENSIONS[context['target']]}"
+    size,checksum=digest(installer,MAX_ASSET)
+    expected={"schemaVersion":1,"version":context["version"],"tag":"v"+context["version"],
+              "sourceCommit":context["sourceCommit"],"target":context["target"],
+              "asset":name,"bytes":size,"sha256":checksum}
+    require(installer.name==name and extracted.get("candidate")==expected
+            and type(extracted["candidate"]["bytes"]) is int
+            and extracted.get("status")=="verified-unsigned-candidate-byte-inspection"
+            and extracted.get("actualSystemInstallation") is False
+            and extracted.get("systemInstallationPerformed") is False
+            and extracted.get("scope")=="private-extracted-normal-executable"
+            and extracted.get("signatureStatus")=="not-verified"
+            and all(extracted.get(k)==context[k] for k in ("sourceTree","runId","runAttempt"))
+            and all(extracted.get(flag) is True for flag in NORMAL_FLAGS)
+            and extracted.get("nativeSha256")==build["nativeSha256"]
+            and extracted.get("nativeProductBuild")==build and extracted.get("publication")=="disabled",
+            "team-execution-acceptance-extracted")
+    launch=installed.get("normalLaunch",{})
+    require(installed.get("status")=="disposable-runner-system-install-and-remove-verified"
+            and installed.get("systemInstallationPerformed") is True
+            and installed.get("publication")=="disabled" and installed.get("signatureStatus")=="not-verified"
+            and installed.get("assetSha256")==checksum
+            and all(installed.get(k)==context[k] for k in ("sourceCommit","target"))
+            and launch.get("scope")=="system-installed-normal-executable"
+            and all(launch.get(flag) is True for flag in NORMAL_FLAGS)
+            and launch.get("nativeProductBuild")==build and type(launch.get("nativeBytes")) is int
+            and (launch["nativeBytes"],launch.get("nativeSha256"))==(build["nativeBytes"],build["nativeSha256"])
+            and digest(installer,MAX_ASSET)==(size,checksum)
+            and digest(native,MAX_BINARY)==(build["nativeBytes"],build["nativeSha256"]),
+            "team-execution-acceptance-installed")
+    notices=extracted.get("noticeResources",{})
+    require(matches(SHA,notices.get("inventorySha256"))
+            and installed.get("noticeInventorySha256")==notices["inventorySha256"],
+            "team-execution-acceptance-notices")
+    return {"schema":"pixh-team-execution-installed-startup-v1",**{k:context[k] for k in
+            ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256")},
+            "buildReceiptSha256":sha(canonical(build)),"assetSha256":checksum,
+            "nativeSha256":build["nativeSha256"],"installedStartupVerified":True,
+            "installedProfileReopenVerified":True,"nativeConsentVerified":False,
+            "controlledExecutionVerified":False,"teamExecution":False,"publicationAuthorized":False}
+
+
+def require_full_acceptance(startup_receipt):
+    """Fail closed while the real native worker and OS-dialog fixture are absent.
+
+    Do not replace this with a boolean or static source check. A reviewed
+    same-installed-binary native acceptance driver must prove denial has zero
+    request, explicit approval has one exact local POST, correct task/run and
+    assistant durable completion, clean close/reopen and no replay. The
+    production local transport must be explicitly opted-in, literal loopback,
+    anonymous, and safe by policy; a separate debug/fixture binary cannot
+    masquerade as installed production bytes.
+    """
+    require(startup_receipt.get("schema")=="pixh-team-execution-installed-startup-v1"
+            and startup_receipt.get("installedStartupVerified") is True
+            and startup_receipt.get("installedProfileReopenVerified") is True
+            and startup_receipt.get("publicationAuthorized") is False,
+            "team-execution-acceptance-startup-required")
+    raise ValueError("team-execution-acceptance-real-native-worker-proof-unavailable")

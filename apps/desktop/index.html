@@ -228,11 +228,39 @@
           <button id="team-setup-refresh" type="button">读取团队设置</button>
           <button id="team-setup-enable" type="button" hidden>启用原生团队目录</button>
         </div>
+        <div id="team-execution-setup" class="settings-card" hidden role="region" aria-labelledby="team-execution-heading">
+          <h2 id="team-execution-heading">智能体执行配置</h2>
+          <p class="section-hint">为计划席位绑定已有模型。只记录配置，不启动任务、不连接模型。依次启用团队目录、执行配置，再启用模型服务。</p>
+          <p id="team-execution-status" role="status" aria-live="polite">尚未读取执行配置。</p>
+          <button id="team-execution-refresh" type="button">读取执行配置</button>
+          <button id="team-execution-enable" type="button" hidden>启用执行配置</button>
+        </div>
+        <div id="team-prior-recovery" class="settings-card" hidden role="region" aria-labelledby="team-prior-heading">
+          <h2 id="team-prior-heading">上次会话的团队运行</h2>
+          <p class="section-hint">仅核对和关闭确实遗留的运行，不重发请求或假定远端结果。</p>
+          <button id="team-prior-refresh" type="button">读取遗留团队运行</button>
+          <p id="team-prior-status" role="status" aria-live="polite"></p>
+          <ul id="team-prior-list" class="catalog-list"></ul>
+        </div>
         <div id="team-catalog" hidden role="region" aria-labelledby="team-catalog-heading">
           <div class="catalog-toolbar"><h2 id="team-catalog-heading">原生团队目录</h2><button id="catalog-refresh" type="button">读取团队目录</button></div>
-          <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；人工开始和取消只记录本地状态，当前不提供执行、审核或手工完成提交。</p>
+          <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；人工开始和取消只记录本地状态，模型执行与审核仅在原生能力可用时提供；不自动执行。</p>
           <p id="catalog-status" role="status" aria-live="polite"></p>
           <div id="catalog-board"></div>
+          <details id="team-member-profiles" hidden>
+            <summary>成员模型配置</summary>
+            <p class="section-hint">绑定只保存配置身份及版本；任何实际启动仍需重新核验，不会保存或读取 API Key。</p>
+            <button id="team-member-profiles-refresh" type="button">读取成员绑定</button>
+            <p id="team-member-profiles-status" role="status" aria-live="polite"></p>
+            <ul id="team-member-profile-list" class="catalog-list"></ul>
+            <form class="catalog-form" id="team-member-profile-form">
+              <label for="team-member-choice">计划智能体席位</label>
+              <select id="team-member-choice"></select>
+              <label for="team-profile-choice">已启用模型配置</label>
+              <select id="team-profile-choice"></select>
+              <button id="team-member-profile-save" type="submit" disabled>确认绑定模型配置</button>
+            </form>
+          </details>
           <div id="catalog-editor" tabindex="-1"></div>
           <button id="catalog-reconcile" type="button" hidden>已人工核对，关闭待确认编辑（不重发）</button>
         </div>

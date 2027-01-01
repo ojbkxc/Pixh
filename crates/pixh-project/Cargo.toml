@@ -7,5 +7,8 @@ publish.workspace = true
 license.workspace = true
 description = "Read-only, scope-bound native project grants with handle-relative containment"
 
+[features]
+private-windows-project-rehearsal = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.192"

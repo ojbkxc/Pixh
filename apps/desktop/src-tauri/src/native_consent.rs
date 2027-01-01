@@ -58,6 +58,16 @@ enum ConsentKind {
     ProfileState,
     #[cfg(feature = "native-team-product")]
     TeamEnable,
+    #[cfg(feature = "native-team-execution-product")]
+    TeamExecutionSetup,
+    #[cfg(feature = "native-team-execution-product")]
+    TeamMemberProfile,
+    #[cfg(feature = "native-team-execution-product")]
+    TeamTaskSend,
+    #[cfg(feature = "native-team-execution-product")]
+    TeamResultReview,
+    #[cfg(feature = "native-team-execution-product")]
+    TeamPriorClose,
 }
 
 pub(crate) struct ConsentText(String, ConsentKind);
@@ -77,6 +87,16 @@ impl ConsentKind {
             Self::ProfileState => "Pixh - Change provider configuration",
             #[cfg(feature = "native-team-product")]
             Self::TeamEnable => "Pixh - Enable native team catalog",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamExecutionSetup => "Pixh - Enable team execution storage",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamMemberProfile => "Pixh - Bind team member model",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamTaskSend => "Pixh - Confirm team task request",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamResultReview => "Pixh - Review team task result",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamPriorClose => "Pixh - End prior local team task",
         }
     }
     #[cfg(not(windows))]
@@ -95,6 +115,16 @@ impl ConsentKind {
             Self::ProfileState => "Confirm change",
             #[cfg(feature = "native-team-product")]
             Self::TeamEnable => "Enable local team catalog",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamExecutionSetup => "Enable local execution setup",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamMemberProfile => "Bind member model",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamTaskSend => "Send task once",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamResultReview => "Confirm review",
+            #[cfg(feature = "native-team-execution-product")]
+            Self::TeamPriorClose => "End local task",
         }
     }
 }
@@ -202,7 +232,7 @@ impl ConsentText {
         }
         Some(Self(
             format!(
-                "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\nThis may use provider quota. No automatic resend.",
+                "Send the selected conversation context to this provider once?\n\nDestination: {}://{}:{}{}\nProtocol: OpenAI Chat Completions\nModel: {}\nProfile: {} (revision {})\nWorkspace: {} / epoch {}\nUser message: {} / catalog revision {}\nContext: {} messages, {} content bytes\n\nThis may use provider quota. No automatic resend.",
                 view.scheme,
                 host,
                 view.port,
@@ -251,7 +281,7 @@ impl ConsentText {
             };
         Some(Self(
             format!(
-                "{operation}\n\nDestination: https://{host}:{port}{}\nModel: {model}\nAuthentication: {auth}\n\nNo model request will be sent by setup. A separate native approval is required before sending conversation context.",
+                "{operation}\n\nDestination: https://{host}:{port}{}\nProtocol: OpenAI Chat Completions\nModel: {model}\nAuthentication: {auth}\n\nNo model request will be sent by setup. A separate native approval is required before sending conversation context.",
                 destination.path()
             ),
             ConsentKind::Setup,
@@ -302,6 +332,124 @@ impl ConsentText {
                 "Enable local team catalog for this Pixh session?\n\nCatalog revision: {revision}\n{migration}\nExisting conversations remain local. This does not enable model runtime, launch an agent, execute a task, or contact an external provider. Enabling must be repeated after restart."
             ),
             ConsentKind::TeamEnable,
+        )
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    pub(crate) fn enable_team_execution(storage: bool, revision: u64) -> Self {
+        let migration = if storage {
+            "The profile already supports team execution records. No schema upgrade is required."
+        } else {
+            "Pixh will create and verify a private backup of the existing v4 catalog, then explicitly upgrade it to v5. Older builds that do not support v5 will refuse to open this profile."
+        };
+        Self(
+            format!(
+                "Enable local team execution setup for this session?\n\nCatalog revision: {revision}\n{migration}\nThis only enables local member/model configuration. It does not activate a provider, start an agent, execute a task, or send a request. Setup must be repeated after restart."
+            ),
+            ConsentKind::TeamExecutionSetup,
+        )
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    pub(crate) fn bind_team_member_profile(
+        preview: &pixh_store::TeamMemberProfilePreview,
+    ) -> Option<Self> {
+        if preview.member_name.trim().is_empty()
+            || preview.member_name.encode_utf16().count() > 80
+            || preview.member_name.chars().any(char::is_control)
+            || !valid_model(&preview.model)
+            || preview.destination.len() > 4096
+            || pixh_provider::transport::Endpoint::https(&preview.destination).is_err()
+        {
+            return None;
+        }
+        Some(Self(
+            format!(
+                "Bind this saved model configuration to a team member?\n\nMember: {} / id {} / revision {}\nProfile: {} / revision {}\nModel: {}\nDestination: {}\n\nThis only saves the exact local assignment. No credential is copied, model request sent, or agent started. Future execution requires a separate native approval.",
+                preview.member_name,
+                preview.request.member.get(),
+                preview.request.member_revision,
+                preview.request.profile.id,
+                preview.request.profile.revision,
+                preview.model,
+                preview.destination
+            ),
+            ConsentKind::TeamMemberProfile,
+        ))
+    }
+
+    #[cfg(feature = "native-team-execution-product")]
+    pub(crate) fn team_task_send(
+        view: &pixh_runtime::team_product::TeamConsentDisplay,
+    ) -> Option<Self> {
+        let (host, _) = canonical_host(&view.host)?;
+        let valid_label = |value: &str| {
+            !value.trim().is_empty()
+                && value.encode_utf16().count() <= 160
+                && !value.chars().any(char::is_control)
+        };
+        if view.scheme != "https"
+            || view.port == 0
+            || !valid_path(&view.path)
+            || !valid_model(&view.model)
+            || !valid_label(&view.task_title)
+            || !valid_label(&view.member_name)
+            || !(1..=1024 * 1024).contains(&view.content_bytes)
+        {
+            return None;
+        }
+        Some(Self(
+            format!(
+                "Send this selected team task to its assigned model once?\n\nTask: {} / id {}\nAssigned member: {} / id {}\nDestination: https://{}:{}{}\nModel: {}\nProfile: {} / revision {}\nWorkspace: {} / epoch {}\nContext: task description, member role and {} dependency records; {} content bytes\n\nOnly this exact prepared request is approved. This may use provider quota. No automatic resend or tool execution.",
+                view.task_title,
+                view.request.task.get(),
+                view.member_name,
+                view.member_id.get(),
+                host,
+                view.port,
+                view.path,
+                view.model,
+                view.profile.id().get(),
+                view.profile.revision(),
+                view.request.scope.workspace.get(),
+                view.request.scope.epoch.get(),
+                view.dependency_count,
+                view.content_bytes,
+            ),
+            ConsentKind::TeamTaskSend,
+        ))
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    pub(crate) fn team_result_review(
+        task: u64,
+        run: u64,
+        result: u64,
+        body_bytes: usize,
+        accept: bool,
+    ) -> Self {
+        let decision = if accept { "accept" } else { "reject" };
+        let consequence = if accept {
+            "This accepted result may satisfy declared task dependencies."
+        } else {
+            "This result does not satisfy task dependencies."
+        };
+        Self(
+            format!(
+                "Confirm the human review decision: {decision}?\n\nTask: {task}\nRun: {run}\nResult: {result}\nResult body: {body_bytes} bytes\n\n{consequence} No model request or new result will be created."
+            ),
+            ConsentKind::TeamResultReview,
+        )
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    pub(crate) fn team_prior_close(task: u64, run: u64, armed: bool) -> Self {
+        let consequence = if armed {
+            "The remote outcome is unknown. Pixh cannot confirm remote cancellation, success, or quota."
+        } else {
+            "The task was never armed for dispatch."
+        };
+        Self(
+            format!(
+                "End this prior local team task?\n\nTask: {task}\nRun: {run}\n\n{consequence}\nPixh will close the local slot only. It will not resend this task."
+            ),
+            ConsentKind::TeamPriorClose,
         )
     }
     #[cfg(feature = "native-model-runtime")]
@@ -679,6 +827,16 @@ mod tests {
         assert!(body.contains("Workspace: 1 / epoch 2"));
         assert!(body.contains("User message: 3 / catalog revision 4"));
         assert!(body.contains("Context: 7 messages, 8 content bytes"));
+        assert!(body.contains("Protocol: OpenAI Chat Completions"));
+        // Protocol is fixed by the actual legacy worker, never inferred
+        // from a provider's configurable route (even `/messages`).
+        let mut different = view();
+        different.path = "/v1/messages";
+        let alternate = ConsentText::from_display(different, DestinationPolicy::HttpsOnly)
+            .unwrap()
+            .0;
+        assert!(alternate.contains("Protocol: OpenAI Chat Completions"));
+        assert!(!alternate.contains("Anthropic"));
     }
     #[test]
     fn rejects_display_injection_and_ambiguity() {
@@ -765,6 +923,7 @@ mod tests {
                 .contains("https://example.com:443/v1/chat/completions")
         );
         assert!(setup.0.contains("memory only"));
+        assert!(setup.0.contains("Protocol: OpenAI Chat Completions"));
         assert!(!setup.0.contains("synthetic-fixture"));
         assert!(setup.0.contains("No model request"));
         for raw in [

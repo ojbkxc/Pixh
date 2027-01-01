@@ -5,3 +5,4 @@
 /third-party-notices/rust/** -text
 /apps/desktop/src-tauri/tauri.model-runtime-overlay.json -text
 /apps/desktop/src-tauri/tauri.team-product-overlay.json -text
+/apps/desktop/src-tauri/tauri.team-execution-product-overlay.json -text

@@ -1,0 +1,112 @@
+name: Pixh private native team execution acceptance
+
+# Same normal installed execution-feature binary startup and fresh catalog
+# reopen ONLY. No worker/OS-consent acceptance, release or signer input.
+on:
+  workflow_dispatch:
+    inputs:
+      intent:
+        description: 'Private installed startup only; no publish'
+        required: true
+        type: choice
+        options: [verify-team-execution-product-v1]
+      source_commit:
+        description: 'Exact reviewed main commit'
+        required: true
+        type: string
+      source_tree:
+        description: 'Exact reviewed main source tree'
+        required: true
+        type: string
+      targets:
+        required: true
+        type: choice
+        options: [all]
+      version:
+        description: 'Exact tracked project version'
+        required: true
+        type: choice
+        options: ['1.0.1', '1.0.2']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixh-private-team-execution-installed-startup
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Verify team execution product installed STARTUP ONLY (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+          - platform: windows-x64
+            runner: windows-2025
+          - platform: macos-x64
+            runner: macos-26-intel
+          - platform: macos-arm64
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+      PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT: ${{ inputs.intent }}
+      PIXH_EXPECTED_SOURCE: ${{ inputs.source_commit }}
+      PIXH_EXPECTED_TREE: ${{ inputs.source_tree }}
+    steps:
+      - name: Refuse unauthorized private startup dispatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_WORKFLOW_REF" = ojbkxc/Pixh/.github/workflows/team-execution-acceptance.yml@refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" = "$PIXH_EXPECTED_SOURCE"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT" = verify-team-execution-product-v1
+          [[ "$PIXH_EXPECTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PIXH_EXPECTED_TREE" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_commit }}
+          persist-credentials: false
+      - name: Verify exact source, runner and tracked feature overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c 'import sys,os; sys.path.insert(0,"release"); from private_product_build import source_context; source_context(os.environ["PIXH_TARGET_PLATFORM"])'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Compile normal baseline native binary
+        run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile and test exact execution product feature
+        shell: bash
+        run: python release/private_product_build.py --platform "$PIXH_TARGET_PLATFORM" --team-execution-acceptance
+      - name: Verify actual installer notices, install, ordinary startup and reopen
+        shell: bash
+        env:
+          PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL: '1'
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --system-install --team-execution-acceptance
+          else
+            python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --system-install --team-execution-acceptance
+          fi

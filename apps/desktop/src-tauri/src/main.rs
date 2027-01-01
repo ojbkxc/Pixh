@@ -231,6 +231,28 @@ fn team_bridge(script: String) -> String {
     script.replace(TAIL, team_replacement)
 }
 
+#[cfg(feature = "native-team-execution-product")]
+fn team_execution_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let execution_replacement = r#" :
+                command === 'get_team_execution_setup' ? [] :
+                command === 'enable_team_execution_setup' ? ['expectedRevision'] :
+                command === 'read_team_member_profiles' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'bind_team_member_profile' ? ['workspaceId','workspaceEpoch','expectedRevision','memberId','memberRevision','expectedBindingRevision','expectedProviderCatalogRevision','profileId','profileRevision'] :
+                command === 'send_team_task' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId','bindingRevision'] :
+                command === 'read_team_execution' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId'] :
+                command === 'cancel_team_task' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId','runId'] :
+                command === 'review_team_result' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId','runId','resultId','accept'] :
+                command === 'prior_team_candidates' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'reconcile_prior_team' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId','runId'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "team execution bridge anchor changed"
+    );
+    script.replace(TAIL, execution_replacement)
+}
+
 #[cfg(feature = "native-smoke")]
 fn main() {
     smoke::run();
@@ -281,12 +303,34 @@ fn main() {
     #[cfg(all(feature = "native-model-runtime", not(feature = "native-team-product")))]
     let builder = builder.invoke_handler(model_native_handlers!());
     #[cfg(feature = "native-team-product")]
-    let builder = builder.invoke_handler(model_native_handlers!(
-        model_host::team_host::get_team_catalog_setup,
-        model_host::team_host::enable_team_catalog,
-        model_host::team_host::get_team_catalog_capabilities,
-        model_host::team_host::read_team_catalog,
-        model_host::team_host::edit_team_catalog
+    macro_rules! team_native_handlers {
+        ($($extra:path),*) => {
+            model_native_handlers!(
+                model_host::team_host::get_team_catalog_setup,
+                model_host::team_host::enable_team_catalog,
+                model_host::team_host::get_team_catalog_capabilities,
+                model_host::team_host::read_team_catalog,
+                model_host::team_host::edit_team_catalog $(,$extra)*
+            )
+        };
+    }
+    #[cfg(all(
+        feature = "native-team-product",
+        not(feature = "native-team-execution-product")
+    ))]
+    let builder = builder.invoke_handler(team_native_handlers!());
+    #[cfg(feature = "native-team-execution-product")]
+    let builder = builder.invoke_handler(team_native_handlers!(
+        model_host::team_execution_host::get_team_execution_setup,
+        model_host::team_execution_host::enable_team_execution_setup,
+        model_host::team_execution_host::read_team_member_profiles,
+        model_host::team_execution_host::bind_team_member_profile,
+        model_host::team_execution_host::send_team_task,
+        model_host::team_execution_host::read_team_execution,
+        model_host::team_execution_host::cancel_team_task,
+        model_host::team_execution_host::review_team_result,
+        model_host::team_execution_host::prior_team_candidates,
+        model_host::team_execution_host::reconcile_prior_team
     ));
     #[cfg(not(feature = "native-model-runtime"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
@@ -308,6 +352,8 @@ fn main() {
         let script = model_bridge();
         #[cfg(feature = "native-team-product")]
         let script = team_bridge(script);
+        #[cfg(feature = "native-team-execution-product")]
+        let script = team_execution_bridge(script);
         #[cfg(not(feature = "native-model-runtime"))]
         let script = BRIDGE;
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

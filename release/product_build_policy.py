@@ -11,9 +11,11 @@ import json
 OLD_REPLACEMENT_INTENT = "encrypt-replacement-v1.0.1"
 NEW_V102_INTENT = "publish-new-v1.0.2"
 RESET_V101_INTENT = "new-reset-v1.0.1"
+TEAM_EXECUTION_ACCEPTANCE_INTENT = "verify-team-execution-product-v1"
 
 _MODEL_CAPABILITIES = ("pixh-main", "pixh-transcript", "pixh-model")
 _TEAM_CAPABILITIES = (*_MODEL_CAPABILITIES, "pixh-team-product")
+_EXECUTION_CAPABILITIES = (*_TEAM_CAPABILITIES, "pixh-team-execution-product")
 _TEAM_ASSETS = (
     "../index.html", "../styles.css", "../pixh.png", "../app.mjs",
     "../bridge.mjs", "../state.mjs", "../team-manual-lifecycle.mjs", "../markdown.mjs",
@@ -45,7 +47,18 @@ def _model(version, intent):
     )
 
 
+def _execution(version):
+    # A private acceptance intent, not a selected release or signing mode.
+    return ProductPolicy(version, TEAM_EXECUTION_ACCEPTANCE_INTENT,
+        "native-team-execution-product,tauri/custom-protocol",
+        "apps/desktop/src-tauri/tauri.team-execution-product-overlay.json",
+        "pixh-native-team-execution-acceptance-build-v1.json",
+        _EXECUTION_CAPABILITIES, _TEAM_ASSETS)
+
+
 _POLICIES = {
+    ("1.0.1", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.1"),
+    ("1.0.2", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.2"),
     ("1.0.1", OLD_REPLACEMENT_INTENT): _model("1.0.1", OLD_REPLACEMENT_INTENT),
     ("1.0.2", NEW_V102_INTENT): _model("1.0.2", NEW_V102_INTENT),
     ("1.0.1", RESET_V101_INTENT): ProductPolicy(

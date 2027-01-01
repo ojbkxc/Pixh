@@ -13,13 +13,13 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamExecutionActions" in s.capabilities&&typeof s.capabilities.teamExecutionActions!=="boolean")||(s.capabilities.teamExecutionActions===true&&s.capabilities.teamExecutionSetup!==true)||("teamExecutionSetup" in s.capabilities&&typeof s.capabilities.teamExecutionSetup!=="boolean")||(s.capabilities.teamExecutionSetup===true&&(s.capabilities.teamSetup!==true||s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
 }
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
 export function workspaceTitle(value){
@@ -202,6 +202,83 @@ function teamEnableReceipt(value,known){
     (value.status==="denied"&&(value.bodyStorage!==known.bodyStorage||value.teamStorage!==known.teamStorage||value.teamEnabled!==false)))teamError();
   return {...value};
 }
+/** Execution setup is configuration only; it never grants team execution. */
+export function validateTeamExecutionSetup(value,s){
+  if(s?.capabilities?.teamExecutionSetup!==true||
+    !exact(value,["revision","teamEnabled","executionStorage","executionSetupEnabled","runtimeEnabled","teamExecution"])||
+    value.revision!==s.revision||!["teamEnabled","executionStorage","executionSetupEnabled","runtimeEnabled"].every(k=>typeof value[k]==="boolean")||
+    value.teamExecution!==false||value.teamEnabled!==(s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle===true)||
+    value.runtimeEnabled!==s.capabilities.runtime||(value.executionSetupEnabled&&(!value.teamEnabled||!value.executionStorage)))teamError();
+  return {...value};
+}
+function executionSetupReceipt(value,known){
+  if(exact(value,["status","revision","executionStorage"])&&value.status==="denied"&&value.revision===known.revision&&value.executionStorage===known.executionStorage)return {...value};
+  if(!exact(value,["status","revision","executionStorage","executionSetupEnabled","teamExecution"])||value.status!=="enabled"||
+    value.revision!==known.revision||value.executionStorage!==true||value.executionSetupEnabled!==true||value.teamExecution!==false)teamError();
+  return {...value};
+}
+function memberBinding(row,scope,rev){
+  if(!exact(row,["workspaceId","workspaceEpoch","memberId","memberRevision","bindingRevision","providerCatalogRevision","profileId","profileRevision","model","requiresRevalidation"])||
+    row.workspaceId!==scope.workspaceId||row.workspaceEpoch!==scope.workspaceEpoch||!validId(row.memberId)||!positiveRevision(row.memberRevision)||
+    !positiveRevision(row.bindingRevision)||row.memberRevision>=row.bindingRevision||row.bindingRevision>rev||
+    !positiveRevision(row.providerCatalogRevision)||!validId(row.profileId)||!positiveRevision(row.profileRevision)||!modelName(row.model)||row.requiresRevalidation!==true)teamError();
+  return {...row};
+}
+export function validateTeamMemberProfiles(value,scope,rev=scope?.expectedRevision){
+  if(!scope||!exact(value,["workspaceId","workspaceEpoch","revision","bindings","teamExecution"])||!teamScopeMatch(value,scope,rev)||
+    value.teamExecution!==false||!Array.isArray(value.bindings)||value.bindings.length>128)teamError();
+  const ids=new Set(),bindings=value.bindings.map(row=>{const b=memberBinding(row,scope,rev);
+    if(ids.has(b.memberId))teamError();ids.add(b.memberId);return b});
+  return {workspaceId:scope.workspaceId,workspaceEpoch:scope.workspaceEpoch,revision:rev,bindings,teamExecution:false};
+}
+function sameBinding(a,b){return !!a&&!!b&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>a[k]===b[k])}
+export function teamMemberBindingReadback(before,after,receipt){
+  if(!before||!after||before.workspaceId!==after.workspaceId||before.workspaceEpoch!==after.workspaceEpoch||after.teamExecution!==false)return false;
+  const expected=new Map(before.bindings.map(row=>[row.memberId,row]));
+  if(receipt.status==="bound")expected.set(receipt.binding.memberId,receipt.binding);
+  else if(receipt.status!=="denied")return false;
+  return after.revision===receipt.revision&&after.bindings.length===expected.size&&after.bindings.every(row=>sameBinding(row,expected.get(row.memberId)));
+}
+// Read-only retained task scope also exists before catalog activation after restart.
+export function teamActionScope(s){
+  if(s?.capabilities?.teamExecutionActions!==true)return null;
+  const w=s.workspaces.find(x=>x.id===s.selectedWorkspaceId);
+  return w?{workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,expectedRevision:s.revision}:null;
+}
+export function validateTeamExecution(value,s,taskId){
+  s=validateSnapshot(s);const scope=teamActionScope(s);
+  if(!scope||!validId(taskId))teamError();
+  if(value===null)return null;
+  if(!exact(value,["workspaceId","workspaceEpoch","revision","taskId","runId","phase","cancelRequested","profileId","profileRevision","model","termination","result"])||
+    !teamScopeMatch(value,scope)||value.taskId!==taskId||!validId(value.runId)||!validId(value.profileId)||!positiveRevision(value.profileRevision)||
+    !modelName(value.model)||!["queued","dispatch-uncertain","closed"].includes(value.phase)||typeof value.cancelRequested!=="boolean")teamError();
+  const run=s.runs.find(r=>r.id===value.runId);
+  if(!run||run.workspaceId!==scope.workspaceId||run.workspaceEpoch!==scope.workspaceEpoch||run.phase!==value.phase||run.cancelRequested!==value.cancelRequested)teamError();
+  const result=value.result;
+  if(result!==null){
+    if(!exact(result,["id","body","review"])||!validId(result.id)||typeof result.body!=="string"||!result.body.length||
+      transcriptTextBytes(result.body)>262144||result.body.includes("\0")||!["unreviewed","accepted","rejected"].includes(result.review)||
+      value.phase!=="closed"||value.termination!==null||run.resultState!==result.review)teamError();
+  }else if(run.resultState!=="none"||(value.phase==="closed"?!["not-attempted","remote-outcome-unknown","cancelled-before-dispatch"].includes(value.termination):value.termination!==null))teamError();
+  return {...value,result:result===null?null:{...result}};
+}
+export function validatePriorTeamCandidates(value,s){
+  const scope=teamActionScope(s);
+  if(!scope||s.capabilities.runtime||!exact(value,["workspaceId","workspaceEpoch","revision","candidates"])||
+    !teamScopeMatch(value,scope)||!Array.isArray(value.candidates)||value.candidates.length>1024)teamError();
+  const ids=new Set(),runs=new Set(),candidates=value.candidates.map(row=>{
+    const r=validateTeamExecution(row,s,row?.taskId);
+    if(!r||r.phase==="closed"||ids.has(r.taskId)||runs.has(r.runId))teamError();
+    ids.add(r.taskId);runs.add(r.runId);return r;
+  });
+  return {...value,candidates};
+}
+function taskReceipt(value,s,status,keys,increment){
+  if(!exact(value,["status","revision",...keys])||value.status!==status||
+    !validRevision(value.revision)||value.revision!==s.revision+increment)teamError();
+  return {...value};
+}
+function taskDenied(value,s){return exact(value,["status","revision"])&&value.status==="denied"&&value.revision===s.revision}
 const modelName=x=>typeof x==="string"&&/^[A-Za-z0-9._:/-]{1,128}$/.test(x);
 const profileMode=x=>["anonymous","bearer-required"].includes(x);
 export function validateProviderProfiles(value,requireSessionUncertain){
@@ -346,6 +423,81 @@ export function createBridge(host){
       s=validateSnapshot(s);known=validateTeamSetup(known,s);
       if(known.teamEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
       return teamEnableReceipt(await invoke("enable_team_catalog",{expectedRevision:s.revision}),known);
+    },
+    async teamExecutionSetup(s){
+      s=validateSnapshot(s);if(s.capabilities.teamExecutionSetup!==true)teamError();
+      return validateTeamExecutionSetup(await invoke("get_team_execution_setup",{}),s);
+    },
+    async enableTeamExecutionSetup(s,known){
+      s=validateSnapshot(s);known=validateTeamExecutionSetup(known,s);
+      if(!known.teamEnabled||known.executionSetupEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
+      return executionSetupReceipt(await invoke("enable_team_execution_setup",{expectedRevision:s.revision}),known);
+    },
+    async readTeamMemberProfiles(s,setup){
+      s=validateSnapshot(s);setup=validateTeamExecutionSetup(setup,s);
+      const scope=teamCatalogScope(s);if(!scope||!setup.executionSetupEnabled)teamError();
+      return validateTeamMemberProfiles(await invoke("read_team_member_profiles",scope),scope);
+    },
+    async bindTeamMemberProfile(s,setup,catalog,bindings,known,memberId,profileId){
+      s=validateSnapshot(s);setup=validateTeamExecutionSetup(setup,s);
+      const scope=teamCatalogScope(s);
+      if(!scope||!setup.executionSetupEnabled||!setup.runtimeEnabled||s.runs.some(r=>r.phase!=="closed")||!validRevision(s.revision+1))teamError();
+      catalog=validateTeamCatalog(catalog,scope,scope.expectedRevision,true);
+      bindings=validateTeamMemberProfiles(bindings,scope);
+      known=validateProviderProfiles(known,true);
+      const member=catalog.members.find(m=>m.id===memberId&&m.kind==="agent-seat"),
+        profile=known.profiles.find(p=>p.id===profileId&&p.state==="enabled"),prior=bindings.bindings.find(row=>row.memberId===memberId);
+      if(!known.runtimeEnabled||known.sessionUncertain||!positiveRevision(known.catalogRevision)||!member||!profile||
+        (prior&&prior.memberRevision===member.configRevision&&prior.providerCatalogRevision===known.catalogRevision&&prior.profileId===profile.id&&prior.profileRevision===profile.revision&&prior.model===profile.model))teamError();
+      const payload={...scope,memberId,memberRevision:member.configRevision,expectedBindingRevision:prior?.bindingRevision??null,
+        expectedProviderCatalogRevision:known.catalogRevision,profileId,profileRevision:profile.revision};
+      const value=await invoke("bind_team_member_profile",payload);
+      if(exact(value,["status","revision"])&&value.status==="denied"&&value.revision===s.revision)return {...value};
+      if(!exact(value,["status","revision","binding","teamExecution"])||value.status!=="bound"||value.revision!==s.revision+1||value.teamExecution!==false)teamError();
+      const binding=memberBinding(value.binding,scope,value.revision);
+      if(binding.memberId!==memberId||binding.memberRevision!==member.configRevision||binding.bindingRevision!==value.revision||
+        binding.providerCatalogRevision!==known.catalogRevision||binding.profileId!==profileId||binding.profileRevision!==profile.revision||binding.model!==profile.model)teamError();
+      return {...value,binding};
+    },
+    async readTeamExecution(s,taskId){
+      s=validateSnapshot(s);const scope=teamActionScope(s);if(!scope||!validId(taskId))teamError();
+      return validateTeamExecution(await invoke("read_team_execution",{...scope,taskId}),s,taskId);
+    },
+    async sendTeamTask(s,taskId,bindingRevision){
+      s=validateSnapshot(s);const scope=teamActionScope(s);
+      if(!scope||!s.capabilities.runtime||s.capabilities.teamCatalog!==true||!validId(taskId)||!positiveRevision(bindingRevision)||bindingRevision>s.revision||s.runs.some(r=>r.phase!=="closed"))teamError();
+      const value=await invoke("send_team_task",{...scope,taskId,bindingRevision});
+      if(taskDenied(value,s))return {...value};
+      const receipt=taskReceipt(value,s,"admitted",["taskId","runId"],2);
+      if(receipt.taskId!==taskId||!validId(receipt.runId)||s.runs.some(r=>r.id===receipt.runId))teamError();
+      return receipt;
+    },
+    async cancelTeamTask(s,known){
+      s=validateSnapshot(s);const scope=teamActionScope(s),row=validateTeamExecution(known,s,known?.taskId);
+      if(!scope||!s.capabilities.runtime||!row||row.phase!=="dispatch-uncertain"||row.cancelRequested)teamError();
+      return taskReceipt(await invoke("cancel_team_task",{...scope,taskId:row.taskId,runId:row.runId}),s,"requested",[],1);
+    },
+    async reviewTeamResult(s,known,accept){
+      s=validateSnapshot(s);const scope=teamActionScope(s),row=validateTeamExecution(known,s,known?.taskId);
+      if(!scope||!row||row.phase!=="closed"||row.cancelRequested||row.result?.review!=="unreviewed"||typeof accept!=="boolean"||s.runs.some(r=>r.phase!=="closed"))teamError();
+      const value=await invoke("review_team_result",{...scope,taskId:row.taskId,runId:row.runId,resultId:row.result.id,accept});
+      if(taskDenied(value,s))return {...value};
+      const receipt=taskReceipt(value,s,"reviewed",["resultId","accepted"],1);
+      if(receipt.resultId!==row.result.id||receipt.accepted!==accept)teamError();
+      return receipt;
+    },
+    async priorTeamCandidates(s){
+      s=validateSnapshot(s);const scope=teamActionScope(s);if(!scope||s.capabilities.runtime)teamError();
+      return validatePriorTeamCandidates(await invoke("prior_team_candidates",scope),s);
+    },
+    async reconcilePriorTeam(s,candidates,taskId){
+      s=validateSnapshot(s);const scope=teamActionScope(s),prior=validatePriorTeamCandidates(candidates,s);
+      const row=prior.candidates.find(c=>c.taskId===taskId);if(!scope||!row)teamError();
+      const value=await invoke("reconcile_prior_team",{...scope,taskId,runId:row.runId});
+      if(taskDenied(value,s))return {...value};
+      const receipt=taskReceipt(value,s,"closed",["taskId","runId","termination"],1);
+      if(receipt.taskId!==taskId||receipt.runId!==row.runId||receipt.termination!==(row.phase==="queued"?"cancelled-before-dispatch":"remote-outcome-unknown"))teamError();
+      return receipt;
     },
     async readTeamCatalog(s){
       s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope)teamError();

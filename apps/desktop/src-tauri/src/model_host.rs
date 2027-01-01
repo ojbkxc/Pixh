@@ -1,6 +1,8 @@
 //! Explicit product-only model setup and execution adapter. One catalog actor
 //! owns the whole profile; secrets are move-only and volatile. No automatic
 //! activation, migration, retries, or renderer-supplied consent.
+#[cfg(feature = "native-team-execution-product")]
+pub(crate) mod team_execution_host;
 #[cfg(feature = "native-team-product")]
 pub(crate) mod team_host;
 
@@ -2651,5 +2653,100 @@ mod tests {
             )
             .is_ok()
         );
+    }
+    #[cfg(feature = "native-team-execution-product")]
+    #[test]
+    fn native_team_execution_setup_and_member_binding_consent_stays_local() {
+        use pixh_store::{
+            TeamAction, TeamMemberProfileRequest,
+            team_domain::{MemberKind, Scope},
+        };
+        let scratch = Scratch::new();
+        let host = NativeHost::open(&scratch.0.join("app")).unwrap();
+        let model = &host.model;
+        model.enable_team_with_decision(2, |_| Ok(true)).unwrap();
+        let scope = Scope {
+            workspace: pixh_core::WorkspaceId::new(1).unwrap(),
+            epoch: pixh_core::WorkspaceEpoch::new(1).unwrap(),
+        };
+        let member = {
+            let owned = model.actor().unwrap();
+            let actor = owned.as_ref().unwrap();
+            actor
+                .mutate_team(
+                    scope,
+                    2,
+                    TeamAction::CreateMember {
+                        kind: MemberKind::AgentSeat,
+                        name: "Fixture seat".into(),
+                        role_label: "Reviewer".into(),
+                    },
+                )
+                .unwrap()
+                .snapshot
+                .members[0]
+                .clone()
+        };
+        let denied = model
+            .enable_execution_with_decision(3, |_| Ok(false))
+            .unwrap();
+        assert_eq!(denied["status"], "denied");
+        assert_eq!(denied["executionStorage"], false);
+        let enabled = model
+            .enable_execution_with_decision(3, |_| Ok(true))
+            .unwrap();
+        assert_eq!(enabled["status"], "enabled");
+        assert_eq!(enabled["teamExecution"], false);
+        let (profile, provider_revision) = {
+            let owned = model.actor().unwrap();
+            let actor = owned.as_ref().unwrap();
+            actor.enable_model_runtime(3).unwrap();
+            let metadata = ApprovedProviderMetadata::confirmed_by_host(
+                "https://example.org/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap();
+            let created = actor.create_provider_profile(0, metadata).unwrap();
+            let enabled = actor
+                .set_provider_profile_state(
+                    created.catalog_revision,
+                    created.version,
+                    ProfileState::Enabled,
+                )
+                .unwrap();
+            (enabled.version, enabled.catalog_revision)
+        };
+        let request = TeamMemberProfileRequest {
+            expected_revision: 3,
+            scope,
+            member: member.id,
+            member_revision: member.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: provider_revision,
+            profile,
+        };
+        assert_eq!(
+            model
+                .bind_member_with_decision(request, |_| Ok(false))
+                .unwrap()["status"],
+            "denied"
+        );
+        let receipt = model
+            .bind_member_with_decision(request, |_| Ok(true))
+            .unwrap();
+        assert_eq!(receipt["status"], "bound");
+        assert_eq!(receipt["revision"], 4);
+        assert_eq!(receipt["binding"]["model"], "fixture-model");
+        assert_eq!(receipt["teamExecution"], false);
+        assert!(receipt.to_string().find("https://").is_none());
+        assert!(
+            model
+                .bind_member_with_decision(request, |_| panic!("stale request must not prompt"))
+                .is_err()
+        );
+        assert!(host.snapshot().unwrap().runs.is_empty());
+        assert!(model.lock().unwrap().worker.is_none());
+        model.shutdown().unwrap();
     }
 }

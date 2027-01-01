@@ -512,3 +512,7 @@ fn actual_local_ntfs_handle_relative_static_proof() {
     drop((replacement, old, nested, hard, root));
     drop(junction);
 }
+
+#[cfg(feature = "private-windows-project-rehearsal")]
+#[path = "support/windows_project_rehearsal.rs"]
+mod chain_rehearsal;

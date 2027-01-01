@@ -3,7 +3,18 @@
 //! held HostProfile lease and reconstructed historical model bindings.
 use super::*;
 use pixh_provider::{registry::ModelId, transport::Endpoint};
+use std::sync::Arc;
 use url::Url;
+mod protocol_v2;
+pub use protocol_v2::{
+    ApprovedAnthropicMetadata, ProtocolMigrationPlan, ProtocolMigrationReceipt,
+    ProtocolProviderMetadata, ProtocolProviderSnapshot, ProtocolProviderSummary,
+    ProviderCredentialPolicy, ProviderProtocol,
+};
+use protocol_v2::{
+    MetadataSchema, SCHEMA_V2, credential_code, decode_pair, legacy_mode, legacy_policy,
+    protocol_code, validate_protocol_row, verified_backup,
+};
 
 const NAME: &str = "provider-profiles-v1.sqlite3";
 const APP: i64 = 0x50495850;
@@ -105,6 +116,22 @@ impl ApprovedProviderMetadata {
             mode,
         })
     }
+    /// Separate trusted native local-mode constructor. Existing historical
+    /// rows remain byte-compatible; the product host must explicitly review
+    /// a local choice on creation and each activation. No key is stored.
+    pub fn confirmed_local_anonymous_by_host(
+        destination: &str,
+        model: &str,
+    ) -> Result<Self, StoreError> {
+        Endpoint::local_model_http(destination).map_err(|_| StoreError::InvalidInput)?;
+        Self::confirmed_by_host(destination, model, ProfileMode::Anonymous)
+    }
+    /// Non-authorizing eligibility of exact readback for explicit local
+    /// activation. Historical fixture rows with a key, alias or noncanonical
+    /// route cannot be promoted to product local-mode authority.
+    pub fn matches_local_anonymous(&self) -> bool {
+        self.mode == ProfileMode::Anonymous && Endpoint::local_model_http(&self.destination).is_ok()
+    }
     pub fn destination(&self) -> &str {
         &self.destination
     }
@@ -145,11 +172,14 @@ fn validate_destination(destination: &str) -> Result<(), StoreError> {
     .map_err(|_| StoreError::InvalidInput)?;
     Ok(())
 }
+#[derive(Clone, Eq, PartialEq)]
 struct Row {
-    summary: ProviderSummary,
+    summary: ProtocolProviderSummary,
     destination: Option<String>,
 }
+#[derive(Clone, Eq, PartialEq)]
 struct State {
+    schema: MetadataSchema,
     revision: u64,
     legacy_floor: u64,
     high_water: u64,
@@ -158,7 +188,10 @@ struct State {
 impl State {
     fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"PIXH-provider-metadata-v1\0");
+        match self.schema {
+            MetadataSchema::V1 => hash.update(b"PIXH-provider-metadata-v1\0"),
+            MetadataSchema::V2 => hash.update(b"PIXH-provider-metadata-v2\0"),
+        }
         for n in [
             self.revision,
             self.legacy_floor,
@@ -169,11 +202,14 @@ impl State {
         }
         for row in &self.rows {
             let s = &row.summary;
+            if self.schema == MetadataSchema::V2 {
+                hash.update((protocol_code(s.protocol) as u64).to_le_bytes());
+            }
             for n in [
                 s.version.id,
                 s.version.revision,
                 s.state.code() as u64,
-                s.mode.code() as u64,
+                credential_code(s.credential_policy) as u64,
                 s.model.len() as u64,
             ] {
                 hash.update(n.to_le_bytes());
@@ -218,6 +254,8 @@ impl State {
                 .checked_add(s.version.revision)
                 .ok_or(StoreError::CorruptState)?;
             validate_model(&s.model).map_err(|_| StoreError::CorruptState)?;
+            validate_protocol_row(self.schema, s, row.destination.as_deref())
+                .map_err(|_| StoreError::CorruptState)?;
             match (s.state, &row.destination) {
                 (ProfileState::Removed, None) => {}
                 (ProfileState::Enabled | ProfileState::Disabled, Some(dest)) => {
@@ -247,7 +285,8 @@ impl State {
                     .get(index)
                     .ok_or(StoreError::CorruptState)?
                     .summary;
-                if s.version.id != selection.profile_id
+                if s.protocol != ProviderProtocol::OpenAiChatCompletions
+                    || s.version.id != selection.profile_id
                     || s.model != selection.model
                     || s.version.revision < selection.profile_revision
                 {
@@ -288,9 +327,14 @@ fn check_paths(root: &Path) -> Result<bool, StoreError> {
     }
     Ok(exists)
 }
-fn checked_schema(conn: &Connection) -> Result<(), StoreError> {
+fn checked_schema(conn: &Connection) -> Result<MetadataSchema, StoreError> {
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let schema = match version {
+        SCHEMA => MetadataSchema::V1,
+        SCHEMA_V2 => MetadataSchema::V2,
+        _ => return Err(StoreError::UnsupportedSchema),
+    };
     let expected = vec![
         (
             "table".to_owned(),
@@ -300,16 +344,16 @@ fn checked_schema(conn: &Connection) -> Result<(), StoreError> {
         (
             "table".to_owned(),
             "provider_profiles".to_owned(),
-            PROFILE_ROWS.to_owned(),
+            schema.rows_sql().to_owned(),
         ),
     ];
-    if app != APP || version != SCHEMA || schema_objects(conn)? != expected {
+    if app != APP || schema_objects(conn)? != expected {
         return Err(StoreError::UnsupportedSchema);
     }
-    Ok(())
+    Ok(schema)
 }
 fn read_state(conn: &Connection, history: &Catalog) -> Result<State, StoreError> {
-    checked_schema(conn)?;
+    let schema = checked_schema(conn)?;
     let (revision, floor, high, digest): (i64, i64, i64, Vec<u8>) = conn.query_row(
         "SELECT revision,legacy_floor,high_water,digest FROM provider_meta WHERE singleton=1",
         [],
@@ -320,27 +364,36 @@ fn read_state(conn: &Connection, history: &Catalog) -> Result<State, StoreError>
         return Err(StoreError::CorruptState);
     }
     let mut state = State {
+        schema,
         revision: unsigned(revision)?,
         legacy_floor: unsigned(floor)?,
         high_water: unsigned(high)?,
         rows: Vec::new(),
     };
-    let mut statement = conn.prepare(
-        "SELECT id,revision,state,mode,destination,model FROM provider_profiles ORDER BY id",
-    )?;
+    let query = match schema {
+        MetadataSchema::V1 => {
+            "SELECT id,revision,state,mode,destination,model,1 FROM provider_profiles ORDER BY id"
+        }
+        MetadataSchema::V2 => {
+            "SELECT id,revision,state,mode,destination,model,protocol FROM provider_profiles ORDER BY id"
+        }
+    };
+    let mut statement = conn.prepare(query)?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
         if state.rows.len() >= MAX_ROWS {
             return Err(StoreError::Bound);
         }
+        let (protocol, credential_policy) = decode_pair(row.get(6)?, row.get(3)?)?;
         state.rows.push(Row {
-            summary: ProviderSummary {
+            summary: ProtocolProviderSummary {
                 version: ProviderVersion {
                     id: unsigned(row.get(0)?)?,
                     revision: unsigned(row.get(1)?)?,
                 },
                 state: ProfileState::decode(row.get(2)?)?,
-                mode: ProfileMode::decode(row.get(3)?)?,
+                protocol,
+                credential_policy,
                 model: row.get(5)?,
             },
             destination: row.get(4)?,
@@ -388,6 +441,7 @@ pub struct ProviderCatalog<'a> {
     owner: &'a mut CatalogStore,
     conn: Connection,
     poisoned: bool,
+    migration_authority: Arc<()>,
 }
 impl<'a> ProviderCatalog<'a> {
     pub(super) fn open(owner: &'a mut CatalogStore) -> Result<Self, StoreError> {
@@ -426,6 +480,7 @@ impl<'a> ProviderCatalog<'a> {
         configure(&conn)?;
         if !present {
             let state = State {
+                schema: MetadataSchema::V1,
                 revision: 0,
                 legacy_floor: floor,
                 high_water: floor,
@@ -451,6 +506,7 @@ impl<'a> ProviderCatalog<'a> {
             owner,
             conn,
             poisoned: false,
+            migration_authority: Arc::new(()),
         })
     }
     fn current(&mut self) -> Result<State, StoreError> {
@@ -473,9 +529,138 @@ impl<'a> ProviderCatalog<'a> {
         let state = self.current()?;
         Ok(ProviderSnapshot {
             revision: state.revision,
+            // Legacy renderer/runtime must never see a new protocol as a
+            // usable OpenAI profile. Catalog revision still covers all rows.
+            profiles: state
+                .rows
+                .into_iter()
+                .filter_map(|r| r.summary.legacy())
+                .collect(),
+        })
+    }
+    pub fn protocol_snapshot(&mut self) -> Result<ProtocolProviderSnapshot, StoreError> {
+        let state = self.current()?;
+        Ok(ProtocolProviderSnapshot {
+            schema_version: state.schema.sql_version() as u8,
+            revision: state.revision,
             profiles: state.rows.into_iter().map(|r| r.summary).collect(),
         })
     }
+
+    /// Exact native-only metadata for configuration review. Disabled is
+    /// explicitly distinguishable and cannot activate the current worker.
+    pub fn protocol_metadata(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProtocolProviderMetadata, StoreError> {
+        let state = self.current()?;
+        if state.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        let row = state
+            .rows
+            .into_iter()
+            .find(|r| r.summary.version.id == version.id)
+            .ok_or(StoreError::InvalidInput)?;
+        if row.summary.version != version {
+            return Err(StoreError::RevisionConflict);
+        }
+        if row.summary.state == ProfileState::Removed {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(ProtocolProviderMetadata {
+            catalog_revision: expected,
+            summary: row.summary,
+            destination: row.destination.ok_or(StoreError::CorruptState)?,
+        })
+    }
+
+    /// No automatic migration. Native owner must review this exact, scoped
+    /// v1 state; this adapter keeps its exclusive CatalogStore lease.
+    pub fn protocol_migration_plan(&mut self) -> Result<ProtocolMigrationPlan, StoreError> {
+        history_floor(&self.owner.state)?;
+        let state = self.current()?;
+        if state.schema != MetadataSchema::V1 {
+            return Err(StoreError::InvalidInput);
+        }
+        Ok(ProtocolMigrationPlan {
+            authority: Arc::clone(&self.migration_authority),
+            revision: state.revision,
+            profile_count: state.rows.len(),
+            before_sha256: state.digest(),
+        })
+    }
+
+    /// Trusted native approval only, not renderer IPC. Same database and IDs;
+    /// copy exact verified v1 backup before any schema page is changed.
+    pub fn migrate_protocol_metadata_after_host_approval(
+        &mut self,
+        plan: ProtocolMigrationPlan,
+    ) -> Result<ProtocolMigrationReceipt, StoreError> {
+        if !Arc::ptr_eq(&plan.authority, &self.migration_authority) {
+            return Err(StoreError::Unauthorized);
+        }
+        history_floor(&self.owner.state)?;
+        let before = self.current()?;
+        if before.schema != MetadataSchema::V1
+            || before.revision != plan.revision
+            || before.rows.len() != plan.profile_count
+            || before.digest() != plan.before_sha256
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let mut after = before.clone();
+        after.schema = MetadataSchema::V2;
+        after.validate(&self.owner.state)?;
+        let root = self.owner.profile.root();
+        let result = (|| -> Result<[u8; 32], StoreError> {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if read_state(&tx, &self.owner.state)? != before {
+                return Err(StoreError::RevisionConflict);
+            }
+            let backup_sha256 = verified_backup(root, &before, &self.owner.state)?;
+            tx.execute("DROP TABLE provider_profiles", [])?;
+            tx.execute(MetadataSchema::V2.rows_sql(), [])?;
+            for row in &after.rows {
+                if insert_row(&tx, MetadataSchema::V2, row)? != 1 {
+                    return Err(StoreError::CorruptState);
+                }
+            }
+            let changed=tx.execute("UPDATE provider_meta SET digest=?1 WHERE singleton=1 AND revision=?2 AND digest=?3",
+                params![&after.digest()[..], before.revision as i64, &before.digest()[..]])?;
+            if changed != 1 {
+                return Err(StoreError::RevisionConflict);
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_V2)?;
+            if read_state(&tx, &self.owner.state)? != after {
+                return Err(StoreError::CorruptState);
+            }
+            tx.commit().map_err(|_| StoreError::OutcomeUnknown)?;
+            Ok(backup_sha256)
+        })();
+        if !self.conn.is_autocommit() || matches!(result, Err(StoreError::OutcomeUnknown)) {
+            self.poisoned = true;
+            return Err(StoreError::OutcomeUnknown);
+        }
+        let backup_sha256 = result?;
+        match self.current() {
+            Ok(actual) if actual == after => Ok(ProtocolMigrationReceipt {
+                revision: after.revision,
+                profile_count: after.rows.len(),
+                before_sha256: before.digest(),
+                after_sha256: after.digest(),
+                backup_sha256,
+            }),
+            _ => {
+                self.poisoned = true;
+                Err(StoreError::OutcomeUnknown)
+            }
+        }
+    }
+
     /// Native-only metadata readback; no credential or runtime capabilities.
     /// Disabled/removed entries cannot be activated through this accessor.
     pub fn enabled_metadata(
@@ -538,7 +723,8 @@ impl<'a> ProviderCatalog<'a> {
         Ok(ApprovedProviderMetadata {
             destination: row.destination.ok_or(StoreError::CorruptState)?,
             model: row.summary.model,
-            mode: row.summary.mode,
+            mode: legacy_mode(row.summary.protocol, row.summary.credential_policy)
+                .ok_or(StoreError::CapabilitiesDisabled)?,
         })
     }
     pub fn create(
@@ -546,9 +732,45 @@ impl<'a> ProviderCatalog<'a> {
         expected: u64,
         metadata: ApprovedProviderMetadata,
     ) -> Result<ProviderCommit, StoreError> {
+        self.create_typed(
+            expected,
+            ProviderProtocol::OpenAiChatCompletions,
+            legacy_policy(metadata.mode),
+            metadata.destination,
+            metadata.model,
+        )
+    }
+
+    /// Native-only metadata candidate; never enables a worker or sends.
+    pub fn create_anthropic_metadata(
+        &mut self,
+        expected: u64,
+        metadata: ApprovedAnthropicMetadata,
+    ) -> Result<ProviderCommit, StoreError> {
+        self.create_typed(
+            expected,
+            ProviderProtocol::AnthropicMessages,
+            ProviderCredentialPolicy::FreshAnthropicApiKey,
+            metadata.destination,
+            metadata.model,
+        )
+    }
+
+    fn create_typed(
+        &mut self,
+        expected: u64,
+        protocol: ProviderProtocol,
+        credential_policy: ProviderCredentialPolicy,
+        destination: String,
+        model: String,
+    ) -> Result<ProviderCommit, StoreError> {
         let mut state = self.current()?;
         if state.revision != expected {
             return Err(StoreError::RevisionConflict);
+        }
+        if protocol != ProviderProtocol::OpenAiChatCompletions && state.schema != MetadataSchema::V2
+        {
+            return Err(StoreError::MigrationRequired);
         }
         if state.rows.len() >= MAX_ROWS
             || state
@@ -570,13 +792,14 @@ impl<'a> ProviderCatalog<'a> {
         state.high_water = version.id;
         state.revision += 1;
         let row = Row {
-            summary: ProviderSummary {
+            summary: ProtocolProviderSummary {
                 version,
                 state: ProfileState::Disabled,
-                mode: metadata.mode,
-                model: metadata.model,
+                protocol,
+                credential_policy,
+                model,
             },
-            destination: Some(metadata.destination),
+            destination: Some(destination),
         };
         state.rows.push(row);
         let receipt = ProviderCommit {
@@ -606,6 +829,9 @@ impl<'a> ProviderCatalog<'a> {
             .ok_or(StoreError::InvalidInput)?;
         if row.summary.version != version {
             return Err(StoreError::RevisionConflict);
+        }
+        if row.summary.protocol != ProviderProtocol::OpenAiChatCompletions {
+            return Err(StoreError::CapabilitiesDisabled);
         }
         if row.summary.state == ProfileState::Removed || row.summary.state == next {
             return Err(StoreError::InvalidInput);
@@ -647,6 +873,9 @@ impl<'a> ProviderCatalog<'a> {
         if row.summary.version != version {
             return Err(StoreError::RevisionConflict);
         }
+        if row.summary.protocol != ProviderProtocol::OpenAiChatCompletions {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if row.summary.state != ProfileState::Enabled {
             return Err(StoreError::InvalidInput);
         }
@@ -682,21 +911,14 @@ impl<'a> ProviderCatalog<'a> {
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let before = read_state(&tx, &self.owner.state)?;
-            if before.revision + 1 != state.revision || before.digest() != before_digest {
+            if before.schema != state.schema
+                || before.revision + 1 != state.revision
+                || before.digest() != before_digest
+            {
                 return Err(StoreError::RevisionConflict);
             }
             let changed = if insert {
-                tx.execute(
-                    "INSERT INTO provider_profiles VALUES(?1,?2,?3,?4,?5,?6)",
-                    params![
-                        s.version.id as i64,
-                        s.version.revision as i64,
-                        s.state.code(),
-                        s.mode.code(),
-                        row.destination,
-                        s.model
-                    ],
-                )?
+                insert_row(&tx, state.schema, row)?
             } else {
                 tx.execute("UPDATE provider_profiles SET revision=?1,state=?2,destination=?3 WHERE id=?4 AND revision=?5",params![s.version.revision as i64,s.state.code(),row.destination,s.version.id as i64,(s.version.revision-1) as i64])?
             };
@@ -726,6 +948,39 @@ impl<'a> ProviderCatalog<'a> {
             }
         }
     }
+}
+
+fn insert_row(
+    tx: &Transaction<'_>,
+    schema: MetadataSchema,
+    row: &Row,
+) -> Result<usize, StoreError> {
+    let s = &row.summary;
+    Ok(match schema {
+        MetadataSchema::V1 => tx.execute(
+            "INSERT INTO provider_profiles VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                s.version.id as i64,
+                s.version.revision as i64,
+                s.state.code(),
+                credential_code(s.credential_policy),
+                row.destination,
+                s.model
+            ],
+        )?,
+        MetadataSchema::V2 => tx.execute(
+            "INSERT INTO provider_profiles VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                s.version.id as i64,
+                s.version.revision as i64,
+                s.state.code(),
+                credential_code(s.credential_policy),
+                row.destination,
+                s.model,
+                protocol_code(s.protocol)
+            ],
+        )?,
+    })
 }
 
 #[cfg(test)]
@@ -774,6 +1029,209 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    fn anthropic_metadata() -> ApprovedAnthropicMetadata {
+        ApprovedAnthropicMetadata::confirmed_by_host(
+            "https://example.test/gateway/v1/messages",
+            "fixture/model",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_protocol_migration_preserves_identical_legacy_rows_and_backup() {
+        let scratch = Scratch::new();
+        let expected_version;
+        {
+            let (mut service, authority) = scratch.service();
+            let mut db = service.open_provider_profiles(&authority).unwrap();
+            assert_eq!(db.protocol_snapshot().unwrap().schema_version, 1);
+            // The legacy schema already denotes OpenAI irrespective of path:
+            // never infer a new protocol from an existing destination suffix.
+            let first = db
+                .create(
+                    0,
+                    ApprovedProviderMetadata::confirmed_by_host(
+                        "https://example.org/gateway/v1/messages",
+                        "legacy-model",
+                        ProfileMode::BearerRequired,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let first = db
+                .set_state(1, first.version, ProfileState::Enabled)
+                .unwrap();
+            let second = db.create(2, draft()).unwrap();
+            let removed = db
+                .set_state(3, second.version, ProfileState::Removed)
+                .unwrap();
+            let legacy = db.snapshot().unwrap();
+            let before_bytes = private_database_bytes(&scratch.db()).unwrap();
+            let before = db.protocol_snapshot().unwrap();
+            assert_eq!(before.profiles.len(), 2);
+            assert_eq!(
+                before.profiles[0].protocol,
+                ProviderProtocol::OpenAiChatCompletions
+            );
+            assert!(matches!(
+                db.create_anthropic_metadata(4, anthropic_metadata()),
+                Err(StoreError::MigrationRequired)
+            ));
+            assert_eq!(private_database_bytes(&scratch.db()).unwrap(), before_bytes);
+            let plan = db.protocol_migration_plan().unwrap();
+            let before_digest = plan.before_sha256();
+            assert_eq!(plan.revision(), 4);
+            assert_eq!(plan.profile_count(), 2);
+            let receipt = db
+                .migrate_protocol_metadata_after_host_approval(plan)
+                .unwrap();
+            assert_eq!(receipt.revision, 4);
+            assert_eq!(receipt.before_sha256, before_digest);
+            assert_ne!(receipt.after_sha256, before_digest);
+            assert_eq!(
+                receipt.backup_sha256,
+                <[u8; 32]>::from(Sha256::digest(&before_bytes))
+            );
+            let backup = scratch
+                .db()
+                .with_file_name("provider-profiles-v1.pre-protocol-v2.sqlite3");
+            assert_eq!(private_database_bytes(&backup).unwrap(), before_bytes);
+            assert_eq!(db.snapshot().unwrap(), legacy);
+            let after = db.protocol_snapshot().unwrap();
+            assert_eq!(after.schema_version, 2);
+            assert_eq!(after.profiles, before.profiles);
+            assert_eq!(
+                db.enabled_metadata(first.version).unwrap().destination(),
+                "https://example.org/gateway/v1/messages"
+            );
+            assert!(matches!(
+                db.protocol_metadata(4, removed.version),
+                Err(StoreError::InvalidInput)
+            ));
+            let new = db
+                .create_anthropic_metadata(4, anthropic_metadata())
+                .unwrap();
+            assert_eq!(new.version.id, 3);
+            assert_eq!(new.state, ProfileState::Disabled);
+            let typed = db.protocol_metadata(5, new.version).unwrap();
+            assert_eq!(
+                typed.summary().protocol,
+                ProviderProtocol::AnthropicMessages
+            );
+            assert_eq!(
+                typed.summary().credential_policy,
+                ProviderCredentialPolicy::FreshAnthropicApiKey
+            );
+            assert_eq!(
+                typed.destination(),
+                "https://example.test/gateway/v1/messages"
+            );
+            assert_eq!(db.snapshot().unwrap().profiles, legacy.profiles);
+            assert!(matches!(
+                db.set_state(5, new.version, ProfileState::Enabled),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert!(matches!(
+                db.record_activation(5, new.version),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert!(db.enabled_metadata(new.version).is_err());
+            expected_version = db.record_activation(5, first.version).unwrap().version;
+            assert_eq!(db.create(6, draft()).unwrap().version.id, 4);
+        }
+        let (mut service, authority) = scratch.service();
+        let mut db = service.open_provider_profiles(&authority).unwrap();
+        assert_eq!(db.protocol_snapshot().unwrap().schema_version, 2);
+        assert_eq!(db.protocol_snapshot().unwrap().revision, 7);
+        assert_eq!(
+            db.enabled_metadata(expected_version).unwrap().model(),
+            "legacy-model"
+        );
+        assert_eq!(db.snapshot().unwrap().profiles.len(), 3);
+    }
+
+    #[test]
+    fn migration_refuses_stale_plan_wrong_adapter_or_mismatched_backup_before_ddl() {
+        let scratch = Scratch::new();
+        let (mut service, authority) = scratch.service();
+        let stale_adapter_plan;
+        {
+            let mut db = service.open_provider_profiles(&authority).unwrap();
+            let plan = db.protocol_migration_plan().unwrap();
+            db.create(0, draft()).unwrap();
+            assert!(matches!(
+                db.migrate_protocol_metadata_after_host_approval(plan),
+                Err(StoreError::RevisionConflict)
+            ));
+            stale_adapter_plan = db.protocol_migration_plan().unwrap();
+        }
+        let mut db = service.open_provider_profiles(&authority).unwrap();
+        assert!(matches!(
+            db.migrate_protocol_metadata_after_host_approval(stale_adapter_plan),
+            Err(StoreError::Unauthorized)
+        ));
+        let before = private_database_bytes(&scratch.db()).unwrap();
+        let backup = scratch
+            .db()
+            .with_file_name("provider-profiles-v1.pre-protocol-v2.sqlite3");
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        opts.open(&backup)
+            .unwrap()
+            .write_all(b"unrelated backup")
+            .unwrap();
+        let plan = db.protocol_migration_plan().unwrap();
+        assert!(matches!(
+            db.migrate_protocol_metadata_after_host_approval(plan),
+            Err(StoreError::UnsafeStore)
+        ));
+        assert_eq!(private_database_bytes(&scratch.db()).unwrap(), before);
+        assert_eq!(db.protocol_snapshot().unwrap().schema_version, 1);
+        assert_eq!(fs::read(backup).unwrap(), b"unrelated backup");
+    }
+
+    #[test]
+    fn v2_protocol_discriminator_is_digest_bound_and_cross_auth_is_refused() {
+        let scratch = Scratch::new();
+        let (mut service, authority) = scratch.service();
+        let mut db = service.open_provider_profiles(&authority).unwrap();
+        let plan = db.protocol_migration_plan().unwrap();
+        db.migrate_protocol_metadata_after_host_approval(plan)
+            .unwrap();
+        let new = db
+            .create_anthropic_metadata(0, anthropic_metadata())
+            .unwrap();
+        assert!(
+            db.conn
+                .execute(
+                    "UPDATE provider_profiles SET mode=2 WHERE id=?1",
+                    [new.version.id as i64]
+                )
+                .is_err()
+        );
+        assert_eq!(
+            db.protocol_snapshot().unwrap().profiles[0].protocol,
+            ProviderProtocol::AnthropicMessages
+        );
+        // Even a pair both valid in isolation cannot be silently rebound.
+        db.conn
+            .execute(
+                "UPDATE provider_profiles SET protocol=1,mode=2 WHERE id=?1",
+                [new.version.id as i64],
+            )
+            .unwrap();
+        assert!(matches!(
+            db.protocol_snapshot(),
+            Err(StoreError::CorruptState)
+        ));
+    }
+
     fn draft() -> ApprovedProviderMetadata {
         ApprovedProviderMetadata::confirmed_by_host(
             "https://example.org/v1/chat/completions",
@@ -1183,6 +1641,61 @@ mod tests {
         assert_eq!(snapshot.profiles[0].state, ProfileState::Removed);
         assert_eq!(snapshot.profiles[1].version.id, 2);
         assert_eq!(db.create(4, draft()).unwrap().version.id, 3);
+    }
+
+    #[test]
+    fn explicit_local_anonymous_metadata_survives_same_actor_reopen_without_credential() {
+        let url = "http://127.0.0.1:11434/v1/chat/completions";
+        for invalid in [
+            "http://127.0.0.2:11434/v1",
+            "http://127.1:11434/v1",
+            "http://localhost:11434/v1",
+            "https://example.org/v1",
+            "http://127.0.0.1/v1",
+        ] {
+            assert!(
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(invalid, "fixture")
+                    .is_err()
+            );
+        }
+        assert!(
+            !ApprovedProviderMetadata::confirmed_by_host(
+                url,
+                "fixture",
+                ProfileMode::BearerRequired
+            )
+            .unwrap()
+            .matches_local_anonymous()
+        );
+        assert!(!draft().matches_local_anonymous());
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor.enable_model_runtime(0).unwrap();
+        let created = actor
+            .create_provider_profile(
+                0,
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(url, "fixture")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(created.state, ProfileState::Disabled);
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let row = actor.enabled_provider_metadata(2, enabled.version).unwrap();
+        assert!(row.matches_local_anonymous());
+        assert_eq!(row.destination(), url);
+        assert_eq!(row.mode(), ProfileMode::Anonymous);
+        assert!(!format!("{:?}", actor.provider_snapshot().unwrap()).contains(url));
+        actor.shutdown().unwrap();
+        let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        reopened.enable_model_runtime(0).unwrap();
+        let row = reopened
+            .enabled_provider_metadata(2, enabled.version)
+            .unwrap();
+        assert!(row.matches_local_anonymous());
+        assert_eq!(row.destination(), url);
+        reopened.shutdown().unwrap();
     }
 
     #[test]

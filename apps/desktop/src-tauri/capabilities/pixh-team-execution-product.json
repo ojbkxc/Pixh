@@ -1,0 +1,19 @@
+{
+  "identifier": "pixh-team-execution-product",
+  "description": "Explicit native team task execution, exact local readback, cancellation, review and prior local closure.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-team-execution-setup",
+    "allow-enable-team-execution-setup",
+    "allow-read-team-member-profiles",
+    "allow-bind-team-member-profile",
+    "allow-send-team-task",
+    "allow-read-team-execution",
+    "allow-cancel-team-task",
+    "allow-review-team-result",
+    "allow-prior-team-candidates",
+    "allow-reconcile-prior-team"
+  ]
+}

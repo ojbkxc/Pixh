@@ -231,6 +231,15 @@ impl NativeHost {
                 }
             }
         }
+        #[cfg(feature = "native-team-execution-product")]
+        for key in ["teamExecutionSetup", "teamExecutionActions"] {
+            if capabilities
+                .insert(key.to_owned(), serde_json::Value::Bool(true))
+                .is_some()
+            {
+                return Err("native snapshot capability collision");
+            }
+        }
         Ok(value)
     }
 
@@ -722,6 +731,20 @@ mod tests {
         assert!(wire["capabilities"].get("teamSetup").is_none());
         assert!(wire["capabilities"].get("teamCatalog").is_none());
         assert!(wire["capabilities"].get("teamManualLifecycle").is_none());
+        #[cfg(feature = "native-team-execution-product")]
+        {
+            for key in ["teamExecutionSetup", "teamExecutionActions"] {
+                assert_eq!(wire["capabilities"][key], true);
+                restored["capabilities"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key);
+            }
+        }
+        #[cfg(not(feature = "native-team-execution-product"))]
+        for key in ["teamExecutionSetup", "teamExecutionActions"] {
+            assert!(wire["capabilities"].get(key).is_none());
+        }
         assert_eq!(restored, serde_json::to_value(initial).unwrap());
         assert!(host.create_workspace("   ", 2).is_err());
         assert!(host.create_workspace(&"😀".repeat(129), 2).is_err());

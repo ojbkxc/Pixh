@@ -1,8 +1,14 @@
 //! Native-only authenticated boundary. Renderer adapters must expose only
 //! approved local methods, not arbitrary core facts or command construction.
 use super::*;
+#[cfg(feature = "team-execution-product")]
+use pixh_core::Review;
 use serde::Serialize;
 use std::sync::Arc;
+#[cfg(feature = "tool-execution-rehearsal")]
+mod tool_fixture_actor;
+#[cfg(feature = "tool-execution-rehearsal")]
+pub use tool_fixture_actor::{SyntheticFixtureDecision, ToolFixtureReadback};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct HostCapabilities {
@@ -25,6 +31,34 @@ pub struct TeamCatalogSetupState {
     pub body_storage: bool,
     pub team_storage: bool,
     pub team_enabled: bool,
+}
+#[cfg(feature = "team-execution-product")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TeamExecutionSetupState {
+    pub revision: u64,
+    pub team_enabled: bool,
+    pub execution_storage: bool,
+    pub execution_enabled: bool,
+    pub runtime_enabled: bool,
+}
+#[cfg(feature = "team-execution-product")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TeamMemberProfileRequest {
+    pub expected_revision: u64,
+    pub scope: pixh_team::Scope,
+    pub member: pixh_team::MemberId,
+    pub member_revision: u64,
+    pub expected_binding_revision: Option<u64>,
+    pub provider_catalog_revision: u64,
+    pub profile: ProviderVersion,
+}
+#[cfg(feature = "team-execution-product")]
+#[derive(Clone, Eq, PartialEq)]
+pub struct TeamMemberProfilePreview {
+    pub request: TeamMemberProfileRequest,
+    pub member_name: String,
+    pub model: String,
+    pub destination: String,
 }
 /// Native session state. Body storage is durable; runtime permission is not.
 #[cfg(feature = "provider-profile-metadata")]
@@ -147,6 +181,14 @@ pub struct HostService {
     capabilities: HostCapabilities,
     store: CatalogStore,
     team_enabled: bool,
+    #[cfg(feature = "team-execution-product")]
+    team_execution_enabled: bool,
+    #[cfg(feature = "team-execution-product")]
+    live_team_target: Option<TeamFencedTarget>,
+    #[cfg(feature = "team-execution-product")]
+    prior_team_recovery: Option<BTreeMap<RunKey, TeamExecutionBinding>>,
+    #[cfg(feature = "tool-execution-rehearsal")]
+    prior_tool_fixtures: BTreeMap<RunKey, tool_fixture::Binding>,
     /// Only admissions reconstructed at ordinary startup with runtime off.
     /// Never capture a run created by this session or repurpose a live worker.
     #[cfg(feature = "provider-profile-metadata")]
@@ -177,7 +219,13 @@ impl HostService {
             OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
             OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
+            #[cfg(feature = "tool-execution-rehearsal")]
+            OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
         };
+        #[cfg(feature = "tool-execution-rehearsal")]
+        if schema_version(&store.conn)? == TOOL_FIXTURE_VERSION && capabilities.runtime {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(feature = "provider-profile-metadata")]
         let prior_model_recovery = if mode == OpenMode::Ordinary && !capabilities.runtime {
             let mut captured = BTreeMap::new();
@@ -207,6 +255,42 @@ impl HostService {
         } else {
             None
         };
+        #[cfg(feature = "tool-execution-rehearsal")]
+        let prior_tool_fixtures = {
+            let mut captured = BTreeMap::new();
+            if mode == OpenMode::Ordinary && !capabilities.runtime {
+                for d in store.state.desks.values() {
+                    for b in d.tool_fixtures.values() {
+                        if d.workspace.get(b.identity.key)?.phase != RunPhase::Closed
+                            && captured.insert(b.identity.key, b.clone()).is_some()
+                        {
+                            return Err(StoreError::CorruptState);
+                        }
+                    }
+                }
+            }
+            captured
+        };
+        #[cfg(feature = "team-execution-product")]
+        let prior_team_recovery = if mode == OpenMode::Ordinary && !capabilities.runtime {
+            let mut captured = BTreeMap::new();
+            let is_team_queue = schema_version(&store.conn)? == TEAM_QUEUE_VERSION;
+            for desk in store.state.desks.values().filter(|_| is_team_queue) {
+                for binding in desk.team_runs.bindings() {
+                    let run = desk.workspace.get(binding.key)?;
+                    if matches!(run.phase, RunPhase::Queued | RunPhase::DispatchUncertain)
+                        && (run.result_id.is_some()
+                            || (run.phase == RunPhase::Queued) != run.fence.is_none()
+                            || captured.insert(binding.key, binding.clone()).is_some())
+                    {
+                        return Err(StoreError::CorruptState);
+                    }
+                }
+            }
+            Some(captured)
+        } else {
+            None
+        };
         let identity = Arc::new(());
         let auth = HostAuthority {
             identity: identity.clone(),
@@ -218,6 +302,14 @@ impl HostService {
                 capabilities,
                 store,
                 team_enabled: mode == OpenMode::Team && capabilities.teams,
+                #[cfg(feature = "team-execution-product")]
+                team_execution_enabled: false,
+                #[cfg(feature = "team-execution-product")]
+                live_team_target: None,
+                #[cfg(feature = "team-execution-product")]
+                prior_team_recovery,
+                #[cfg(feature = "tool-execution-rehearsal")]
+                prior_tool_fixtures,
                 #[cfg(feature = "provider-profile-metadata")]
                 prior_model_recovery,
             },
@@ -267,6 +359,10 @@ impl HostService {
         expected: u64,
     ) -> Result<ModelRuntimeSetupState, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "tool-execution-rehearsal")]
+        if schema_version(&self.store.conn)? == TOOL_FIXTURE_VERSION {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         self.store.enable_body_runtime(expected)?;
         // Never reopen the prior-session reconciliation door after a grant.
         self.prior_model_recovery = None;
@@ -498,6 +594,508 @@ impl HostService {
         }
         Ok(())
     }
+    #[cfg(feature = "team-execution-product")]
+    fn team_execution_setup_state(
+        &self,
+        auth: &HostAuthority,
+    ) -> Result<TeamExecutionSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        let version = schema_version(&self.store.conn)?;
+        verify_schema(&self.store.conn, version)?;
+        if metadata(&self.store.conn)? != self.store.head
+            || self.store.state.revision != self.store.head.revision
+            || (self.team_execution_enabled
+                && (!self.team_enabled || version != TEAM_QUEUE_VERSION))
+        {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(TeamExecutionSetupState {
+            revision: self.store.state.revision,
+            team_enabled: self.team_enabled,
+            execution_storage: version == TEAM_QUEUE_VERSION,
+            execution_enabled: self.team_execution_enabled,
+            runtime_enabled: self.capabilities.runtime,
+        })
+    }
+    #[cfg(feature = "team-execution-product")]
+    fn enable_team_execution(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<TeamExecutionSetupState, StoreError> {
+        self.team_authority(auth)?;
+        if self.capabilities.runtime || self.team_execution_enabled {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.store
+            .enable_catalog_schema(expected, OpenMode::TeamQueue)?;
+        let after = self.team_execution_setup_state(auth)?;
+        if after.revision != expected || !after.execution_storage {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        self.team_execution_enabled = true;
+        Ok(TeamExecutionSetupState {
+            execution_enabled: true,
+            ..after
+        })
+    }
+    #[cfg(feature = "team-execution-product")]
+    fn team_member_profiles(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<Vec<TeamMemberProfileBinding>, StoreError> {
+        self.team_authority(auth)?;
+        if !self.team_execution_enabled || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        team_member_profile::read(&self.store.state, scope, expected)
+    }
+    #[cfg(feature = "team-execution-product")]
+    fn preview_team_member_profile(
+        &self,
+        auth: &HostAuthority,
+        request: TeamMemberProfileRequest,
+    ) -> Result<TeamMemberProfilePreview, StoreError> {
+        let TeamMemberProfileRequest {
+            scope,
+            expected_revision: expected,
+            member,
+            member_revision,
+            expected_binding_revision,
+            provider_catalog_revision,
+            profile,
+        } = request;
+        self.team_authority(auth)?;
+        if !self.team_execution_enabled
+            || !self.capabilities.runtime
+            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        if self
+            .store
+            .state
+            .desks
+            .values()
+            .any(|desk| desk.workspace.list().any(|r| r.phase != RunPhase::Closed))
+        {
+            return Err(StoreError::Core(CoreError::InvalidPhase));
+        }
+        let snapshot = self.team_read(auth, scope, expected)?;
+        let row = snapshot
+            .members
+            .iter()
+            .find(|m| {
+                m.id == member
+                    && m.config_revision == member_revision
+                    && m.kind == pixh_team::MemberKind::AgentSeat
+            })
+            .ok_or(StoreError::InvalidInput)?;
+        let current = self.team_member_profiles(auth, scope, expected)?;
+        if current
+            .iter()
+            .find(|b| b.member == member)
+            .map(|b| b.binding_revision)
+            != expected_binding_revision
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let metadata =
+            self.actor_enabled_provider_metadata(auth, provider_catalog_revision, profile)?;
+        Ok(TeamMemberProfilePreview {
+            request,
+            member_name: row.name.clone(),
+            model: metadata.model().to_owned(),
+            destination: metadata.destination().to_owned(),
+        })
+    }
+    #[cfg(feature = "team-execution-product")]
+    fn bind_team_member_profile(
+        &mut self,
+        auth: &HostAuthority,
+        approved: TeamMemberProfilePreview,
+    ) -> Result<(CommitReceipt, TeamMemberProfileBinding), StoreError> {
+        let current = self.preview_team_member_profile(auth, approved.request)?;
+        if current != approved {
+            return Err(StoreError::RevisionConflict);
+        }
+        let binding = TeamMemberProfileBinding {
+            scope: approved.request.scope,
+            member: approved.request.member,
+            member_revision: approved.request.member_revision,
+            binding_revision: approved
+                .request
+                .expected_revision
+                .checked_add(1)
+                .ok_or(StoreError::Bound)?,
+            provider_catalog_revision: approved.request.provider_catalog_revision,
+            profile: approved.request.profile,
+            model: approved.model,
+        };
+        let write = team_member_profile::Write {
+            expected_binding_revision: approved.request.expected_binding_revision,
+            binding: binding.clone(),
+        };
+        let receipt = self.store.execute(
+            None,
+            approved.request.expected_revision,
+            |_| Ok(Record::TeamMemberProfile(write)),
+            true,
+        )?;
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || receipt.revision != binding.binding_revision
+            || !self
+                .team_member_profiles(auth, binding.scope, receipt.revision)?
+                .contains(&binding)
+        {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok((receipt, binding))
+    }
+    /// Trusted runtime owner only, after affirmative native consent to the
+    /// exact prepared request. No renderer command or remote effect here.
+    /// Queue then arm occur in the same actor message, with two separate
+    /// durable records. A lost acknowledgement never authorizes execution.
+    #[cfg(feature = "team-execution-product")]
+    fn admit_team_execution(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        task: TeamTaskExpectation,
+        configured: TeamMemberProfileBinding,
+        selection: ModelSelection,
+        request_sha256: [u8; 32],
+    ) -> Result<(CommitReceipt, TeamExecutionReadback), StoreError> {
+        self.team_authority(auth)?;
+        self.model_runtime_authority(auth)?;
+        if !self.team_execution_enabled
+            || self.live_team_target.is_some()
+            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        if self.store.state.desks.values().any(|desk| {
+            desk.workspace
+                .list()
+                .any(|run| run.phase != RunPhase::Closed)
+        }) {
+            return Err(StoreError::Core(CoreError::InvalidPhase));
+        }
+        let scope = task.scope;
+        if configured.scope != scope
+            || configured.member != task.member
+            || configured.member_revision != task.member_revision
+            || configured.profile.id != selection.profile_id
+            || configured.profile.revision != selection.profile_revision
+            || configured.model != selection.model
+            || !self
+                .team_member_profiles(auth, scope, expected)?
+                .contains(&configured)
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        let metadata = self.actor_enabled_provider_metadata(
+            auth,
+            configured.provider_catalog_revision,
+            configured.profile,
+        )?;
+        if metadata.model() != selection.model {
+            return Err(StoreError::RequestConflict);
+        }
+        let (queued, binding) =
+            self.team_queue_owned(auth, expected, task, selection, request_sha256)?;
+        let queued_state = self
+            .team_execution_read_fixture(auth, scope, queued.revision, binding.task.task)
+            .map_err(|_| StoreError::OutcomeUnknown)?
+            .ok_or(StoreError::OutcomeUnknown)?;
+        if queued_state.binding != binding || queued_state.run.phase != RunPhase::Queued {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        let receipt = self
+            .team_arm_owned(
+                queued.revision,
+                TeamArmRecord {
+                    key: binding.key,
+                    task: binding.task.task,
+                    approval_revision: queued.revision,
+                    workspace_revision: queued_state.workspace_revision,
+                    selection_sha256: binding.selection_sha256(),
+                    request_sha256: binding.request_sha256,
+                },
+            )
+            .map_err(|_| StoreError::OutcomeUnknown)?;
+        let Some(Intent::Launch { key, fence }) = receipt.intent else {
+            return Err(StoreError::OutcomeUnknown);
+        };
+        if key != binding.key {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        let target = TeamFencedTarget::from_binding(&binding, fence);
+        self.live_team_target = Some(target);
+        let armed = self
+            .team_execution_read_fixture(auth, scope, receipt.revision, binding.task.task)
+            .map_err(|_| StoreError::OutcomeUnknown)?
+            .ok_or(StoreError::OutcomeUnknown)?;
+        if armed.binding != binding
+            || armed.run.phase != RunPhase::DispatchUncertain
+            || armed.run.fence != Some(fence)
+            || armed.run.cancel_requested
+        {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok((receipt, armed))
+    }
+    /// Exact live local worker target only. No prior-session completion.
+    #[cfg(feature = "team-execution-product")]
+    fn settle_team_execution(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        settlement: TeamSettlement,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.team_authority(auth)?;
+        self.model_runtime_authority(auth)?;
+        if !self.team_execution_enabled
+            || self.live_team_target != Some(settlement.target())
+            || matches!(&settlement, TeamSettlement::Review { .. })
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let terminal = !matches!(&settlement, TeamSettlement::Cancel { .. });
+        let receipt = self.store.execute(
+            None,
+            expected,
+            |_| Ok(Record::TeamSettlement(settlement)),
+            true,
+        )?;
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || expected.checked_add(1) != Some(receipt.revision)
+        {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        if terminal {
+            self.live_team_target = None;
+        }
+        Ok(receipt)
+    }
+
+    /// Read retained task state in the selected exact scope, even after cold
+    /// restart. No team/runtime admission or provider access is implied.
+    #[cfg(feature = "team-execution-product")]
+    fn read_team_execution(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<TeamExecutionReadback>, StoreError> {
+        self.team_execution_read_fixture(auth, scope, expected, task)
+    }
+
+    /// Trusted explicit result review after actual OS consent; the renderer
+    /// never constructs a fence or completion fact.
+    #[cfg(feature = "team-execution-product")]
+    fn review_team_execution(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        result: pixh_core::ResultId,
+        accept: bool,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.team_authority(auth)?;
+        if !self.team_execution_enabled
+            || self.live_team_target.is_some()
+            || self
+                .store
+                .state
+                .desks
+                .values()
+                .any(|desk| desk.workspace.list().any(|r| r.phase != RunPhase::Closed))
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let prior = self
+            .read_team_execution(auth, scope, expected, task)?
+            .ok_or(StoreError::InvalidInput)?;
+        if prior.run.phase != RunPhase::Closed
+            || prior.run.cancel_requested
+            || prior.run.review != Review::Unreviewed
+            || prior.run.result_id != Some(result)
+            || prior.result.as_ref().map(|r| r.id) != Some(result)
+            || prior.termination.is_some()
+        {
+            return Err(StoreError::Core(CoreError::InvalidPhase));
+        }
+        let target = TeamFencedTarget::from_binding(
+            &prior.binding,
+            prior.run.fence.ok_or(StoreError::CorruptState)?,
+        );
+        let receipt = self.store.execute(
+            None,
+            expected,
+            |_| {
+                Ok(Record::TeamSettlement(TeamSettlement::Review {
+                    target,
+                    result,
+                    accept,
+                }))
+            },
+            true,
+        )?;
+        let verified = self
+            .read_team_execution(auth, scope, receipt.revision, task)
+            .is_ok_and(|after| {
+                after.is_some_and(|after| {
+                    after.binding == prior.binding
+                        && after.result == prior.result
+                        && after.run.phase == RunPhase::Closed
+                        && after.run.fence == Some(target.fence)
+                        && after.termination.is_none()
+                        && !after.run.cancel_requested
+                        && if accept {
+                            matches!(after.run.review, Review::Accepted(_))
+                        } else {
+                            matches!(after.run.review, Review::Rejected(_))
+                        }
+                })
+            });
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || expected.checked_add(1) != Some(receipt.revision)
+            || !verified
+        {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(receipt)
+    }
+
+    #[cfg(feature = "team-execution-product")]
+    fn prior_team_candidates(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
+        self.verify_authority(auth)?;
+        if self.capabilities.runtime || self.live_team_target.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        // Validate selected scope even when no candidates exist.
+        if self.store.state.revision != expected
+            || self.store.state.selected != Some(scope.workspace)
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.workspace.epoch() != scope.epoch
+            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let captured = self
+            .prior_team_recovery
+            .as_ref()
+            .ok_or(StoreError::CapabilitiesDisabled)?;
+        let mut candidates = Vec::new();
+        for binding in captured.values().filter(|b| b.task.scope == scope) {
+            let read = self
+                .read_team_execution(auth, scope, expected, binding.task.task)?
+                .ok_or(StoreError::CorruptState)?;
+            if &read.binding != binding
+                || !matches!(
+                    read.run.phase,
+                    RunPhase::Queued | RunPhase::DispatchUncertain
+                )
+                || read.result.is_some()
+                || read.termination.is_some()
+            {
+                return Err(StoreError::CorruptState);
+            }
+            candidates.push(read);
+        }
+        Ok(candidates)
+    }
+
+    /// Prior lease local closure only. A queued task has never been armed;
+    /// an armed task closes as RemoteOutcomeUnknown, never NotAttempted.
+    #[cfg(feature = "team-execution-product")]
+    fn reconcile_prior_team(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        let prior = self
+            .prior_team_candidates(auth, scope, expected)?
+            .into_iter()
+            .find(|r| r.binding.key == key && r.binding.task.task == task)
+            .ok_or(StoreError::InvalidInput)?;
+        let queued = prior.run.phase == RunPhase::Queued;
+        let record = if queued {
+            Record::TeamQueueCancel {
+                workspace_revision: prior.workspace_revision,
+                key,
+            }
+        } else {
+            let target = TeamFencedTarget::from_binding(
+                &prior.binding,
+                prior.run.fence.ok_or(StoreError::CorruptState)?,
+            );
+            Record::TeamSettlement(TeamSettlement::End {
+                target,
+                reason: ModelEndReason::RemoteOutcomeUnknown,
+            })
+        };
+        let receipt = self.store.execute(None, expected, |_| Ok(record), true)?;
+        let verified = self
+            .read_team_execution(auth, scope, receipt.revision, task)
+            .is_ok_and(|after| {
+                after.is_some_and(|after| {
+                    after.binding == prior.binding
+                        && after.run.phase == RunPhase::Closed
+                        && after.result.is_none()
+                        && after.run.result_id.is_none()
+                        && if queued {
+                            after.run.fence.is_none()
+                                && after.termination.is_none()
+                                && after.run.closed_by
+                                    == Some(pixh_core::ClosedBy::CancelledBeforeDispatch)
+                        } else {
+                            after.run.fence == prior.run.fence
+                                && after.termination == Some(ModelEndReason::RemoteOutcomeUnknown)
+                                && after.run.closed_by == Some(pixh_core::ClosedBy::ConfirmedExit)
+                        }
+                })
+            });
+        if receipt.disposition != Disposition::Committed
+            || receipt.intent.is_some()
+            || expected.checked_add(1) != Some(receipt.revision)
+            || !verified
+            || self
+                .prior_team_recovery
+                .as_mut()
+                .and_then(|rows| rows.remove(&key))
+                .is_none()
+        {
+            self.store.poisoned = true;
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(receipt)
+    }
+
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn enable_team_queue_fixture(
         &mut self,
@@ -524,6 +1122,17 @@ impl HostService {
         if self.capabilities.runtime {
             return Err(StoreError::CapabilitiesDisabled);
         }
+        self.team_queue_owned(auth, expected, task, selection, request_sha256)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn team_queue_owned(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        task: TeamTaskExpectation,
+        selection: ModelSelection,
+        request_sha256: [u8; 32],
+    ) -> Result<(CommitReceipt, TeamExecutionBinding), StoreError> {
         if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
             return Err(StoreError::MigrationRequired);
         }
@@ -567,6 +1176,14 @@ impl HostService {
         if self.capabilities.runtime || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
             return Err(StoreError::CapabilitiesDisabled);
         }
+        self.team_arm_owned(expected, record)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn team_arm_owned(
+        &mut self,
+        expected: u64,
+        record: TeamArmRecord,
+    ) -> Result<CommitReceipt, StoreError> {
         if record.approval_revision != expected {
             return Err(StoreError::RevisionConflict);
         }
@@ -1038,6 +1655,44 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(feature = "tool-execution-rehearsal")]
+    ToolFixtureEnable(
+        u64,
+        SyntheticFixtureDecision,
+        SyncSender<Result<(), StoreError>>,
+    ),
+    #[cfg(feature = "tool-execution-rehearsal")]
+    ToolFixtureRun(
+        u64,
+        WorkspaceId,
+        WorkspaceEpoch,
+        Vec<u8>,
+        SyntheticFixtureDecision,
+        SyncSender<Result<ToolFixtureReadback, StoreError>>,
+    ),
+    #[cfg(feature = "tool-execution-rehearsal")]
+    ToolFixtureRead(
+        u64,
+        RunKey,
+        String,
+        SyncSender<Result<ToolFixtureReadback, StoreError>>,
+    ),
+    #[cfg(feature = "tool-execution-rehearsal")]
+    ToolFixtureRecover(
+        u64,
+        RunKey,
+        SyntheticFixtureDecision,
+        SyncSender<Result<u64, StoreError>>,
+    ),
+    #[cfg(all(test, feature = "tool-execution-rehearsal"))]
+    ToolFixtureFault(
+        u64,
+        WorkspaceId,
+        WorkspaceEpoch,
+        Vec<u8>,
+        bool,
+        SyncSender<Result<ToolFixtureReadback, StoreError>>,
+    ),
     Snapshot(SyncSender<Result<HostSnapshot, StoreError>>),
     TeamSetup(SyncSender<Result<TeamCatalogSetupState, StoreError>>),
     EnableTeamCatalog(u64, SyncSender<Result<TeamCatalogSetupState, StoreError>>),
@@ -1144,6 +1799,72 @@ enum Message {
     ModelEnd(
         u64,
         model::End,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    TeamExecutionSetup(SyncSender<Result<TeamExecutionSetupState, StoreError>>),
+    #[cfg(feature = "team-execution-product")]
+    EnableTeamExecution(u64, SyncSender<Result<TeamExecutionSetupState, StoreError>>),
+    #[cfg(feature = "team-execution-product")]
+    TeamMemberProfiles(
+        pixh_team::Scope,
+        u64,
+        SyncSender<Result<Vec<TeamMemberProfileBinding>, StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    PreviewTeamMemberProfile(
+        TeamMemberProfileRequest,
+        SyncSender<Result<TeamMemberProfilePreview, StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    BindTeamMemberProfile(
+        TeamMemberProfilePreview,
+        SyncSender<Result<(CommitReceipt, TeamMemberProfileBinding), StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    AdmitTeamExecution(
+        u64,
+        TeamTaskExpectation,
+        TeamMemberProfileBinding,
+        ModelSelection,
+        [u8; 32],
+        SyncSender<Result<(CommitReceipt, TeamExecutionReadback), StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    SettleTeamExecution(
+        u64,
+        TeamSettlement,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+
+    #[cfg(feature = "team-execution-product")]
+    ReadTeamExecution(
+        pixh_team::Scope,
+        u64,
+        pixh_team::TaskId,
+        SyncSender<Result<Option<TeamExecutionReadback>, StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    ReviewTeamExecution(
+        pixh_team::Scope,
+        u64,
+        pixh_team::TaskId,
+        pixh_core::ResultId,
+        bool,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    PriorTeamCandidates(
+        pixh_team::Scope,
+        u64,
+        SyncSender<Result<Vec<TeamExecutionReadback>, StoreError>>,
+    ),
+    #[cfg(feature = "team-execution-product")]
+    ReconcilePriorTeam(
+        pixh_team::Scope,
+        u64,
+        pixh_team::TaskId,
+        RunKey,
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -1258,6 +1979,115 @@ impl CatalogActor {
                             match msg {
                                 Message::Snapshot(reply) => {
                                     let _ = reply.send(service.snapshot(&auth));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::TeamExecutionSetup(reply) => {
+                                    let _ = reply.send(service.team_execution_setup_state(&auth));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::EnableTeamExecution(expected, reply) => {
+                                    let _ =
+                                        reply.send(service.enable_team_execution(&auth, expected));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::TeamMemberProfiles(scope, expected, reply) => {
+                                    let _ = reply
+                                        .send(service.team_member_profiles(&auth, scope, expected));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::PreviewTeamMemberProfile(request, reply) => {
+                                    let _ = reply
+                                        .send(service.preview_team_member_profile(&auth, request));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::BindTeamMemberProfile(preview, reply) => {
+                                    let _ = reply
+                                        .send(service.bind_team_member_profile(&auth, preview));
+                                }
+                                #[cfg(feature = "tool-execution-rehearsal")]
+                                Message::ToolFixtureEnable(expected, decision, reply) => {
+                                    let _ = reply.send(
+                                        service.enable_tool_fixture(&auth, expected, decision),
+                                    );
+                                }
+                                #[cfg(feature = "tool-execution-rehearsal")]
+                                Message::ToolFixtureRun(expected, w, e, call, decision, reply) => {
+                                    let _ =
+                                        reply.send(service.run_tool_fixture(
+                                            &auth, expected, w, e, &call, decision,
+                                        ));
+                                }
+                                #[cfg(feature = "tool-execution-rehearsal")]
+                                Message::ToolFixtureRead(expected, key, id, reply) => {
+                                    let _ = reply
+                                        .send(service.read_tool_fixture(&auth, expected, key, &id));
+                                }
+                                #[cfg(feature = "tool-execution-rehearsal")]
+                                Message::ToolFixtureRecover(expected, key, decision, reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .recover_tool_fixture(&auth, expected, key, decision),
+                                    );
+                                }
+                                #[cfg(all(test, feature = "tool-execution-rehearsal"))]
+                                Message::ToolFixtureFault(expected, w, e, call, after, reply) => {
+                                    let _ = reply
+                                        .send(service.run_fixture_fault(
+                                            &auth, expected, w, e, &call, after,
+                                        ));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::AdmitTeamExecution(
+                                    expected,
+                                    task,
+                                    configured,
+                                    selection,
+                                    hash,
+                                    reply,
+                                ) => {
+                                    let _ = reply.send(service.admit_team_execution(
+                                        &auth, expected, task, configured, selection, hash,
+                                    ));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::SettleTeamExecution(expected, settlement, reply) => {
+                                    let _ =
+                                        reply
+                                            .send(service.settle_team_execution(
+                                                &auth, expected, settlement,
+                                            ));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::ReadTeamExecution(scope, expected, task, reply) => {
+                                    let _ = reply.send(
+                                        service.read_team_execution(&auth, scope, expected, task),
+                                    );
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::ReviewTeamExecution(
+                                    scope,
+                                    expected,
+                                    task,
+                                    result,
+                                    accept,
+                                    reply,
+                                ) => {
+                                    let _ = reply.send(service.review_team_execution(
+                                        &auth, scope, expected, task, result, accept,
+                                    ));
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::PriorTeamCandidates(scope, expected, reply) => {
+                                    let _ = reply.send(
+                                        service.prior_team_candidates(&auth, scope, expected),
+                                    );
+                                }
+                                #[cfg(feature = "team-execution-product")]
+                                Message::ReconcilePriorTeam(scope, expected, task, key, reply) => {
+                                    let _ =
+                                        reply.send(service.reconcile_prior_team(
+                                            &auth, scope, expected, task, key,
+                                        ));
                                 }
                                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
                                 Message::EnableTeamQueueFixture(expected, reply) => {
@@ -1567,6 +2397,197 @@ impl CatalogActor {
             version,
             tx,
         ))?;
+        receive(rx)
+    }
+    #[cfg(feature = "team-execution-product")]
+    pub fn team_execution_setup_state(&self) -> Result<TeamExecutionSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamExecutionSetup(tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "team-execution-product")]
+    pub fn enable_team_execution(
+        &self,
+        expected: u64,
+    ) -> Result<TeamExecutionSetupState, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::EnableTeamExecution(expected, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "team-execution-product")]
+    pub fn team_member_profiles(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<Vec<TeamMemberProfileBinding>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamMemberProfiles(scope, expected, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "team-execution-product")]
+    pub fn preview_team_member_profile(
+        &self,
+        request: TeamMemberProfileRequest,
+    ) -> Result<TeamMemberProfilePreview, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::PreviewTeamMemberProfile(request, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "team-execution-product")]
+    pub fn bind_team_member_profile(
+        &self,
+        approved: TeamMemberProfilePreview,
+    ) -> Result<(CommitReceipt, TeamMemberProfileBinding), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::BindTeamMemberProfile(approved, tx))?;
+        receive(rx)
+    }
+    /// Private synthetic fixture schema admission only; no production setup.
+    #[cfg(feature = "tool-execution-rehearsal")]
+    pub fn enable_tool_fixture(
+        &self,
+        expected: u64,
+        decision: SyntheticFixtureDecision,
+    ) -> Result<(), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ToolFixtureEnable(expected, decision, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    pub fn run_tool_fixture(
+        &self,
+        expected: u64,
+        workspace: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        call: Vec<u8>,
+        decision: SyntheticFixtureDecision,
+    ) -> Result<ToolFixtureReadback, StoreError> {
+        if call.len() > pixh_tool_broker::MAX_CALL_BYTES {
+            return Err(StoreError::Bound);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ToolFixtureRun(
+            expected, workspace, epoch, call, decision, tx,
+        ))?;
+        receive(rx)
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    pub fn read_tool_fixture(
+        &self,
+        expected: u64,
+        key: RunKey,
+        id: String,
+    ) -> Result<ToolFixtureReadback, StoreError> {
+        if id.len() > 64 {
+            return Err(StoreError::Bound);
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ToolFixtureRead(expected, key, id, tx))?;
+        receive(rx)
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    pub fn recover_tool_fixture(
+        &self,
+        expected: u64,
+        key: RunKey,
+        decision: SyntheticFixtureDecision,
+    ) -> Result<u64, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ToolFixtureRecover(expected, key, decision, tx))?;
+        receive(rx)
+    }
+    #[cfg(all(test, feature = "tool-execution-rehearsal"))]
+    pub(crate) fn tool_fixture_fault(
+        &self,
+        expected: u64,
+        workspace: WorkspaceId,
+        epoch: WorkspaceEpoch,
+        call: Vec<u8>,
+        after: bool,
+    ) -> Result<ToolFixtureReadback, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ToolFixtureFault(
+            expected, workspace, epoch, call, after, tx,
+        ))?;
+        receive(rx)
+    }
+    /// Native worker only; the exact move-only provider challenge must have
+    /// been confirmed before entry. Never register this as renderer IPC.
+    #[cfg(feature = "team-execution-product")]
+    pub fn admit_team_execution(
+        &self,
+        expected: u64,
+        task: TeamTaskExpectation,
+        configured: TeamMemberProfileBinding,
+        selection: ModelSelection,
+        hash: [u8; 32],
+    ) -> Result<(CommitReceipt, TeamExecutionReadback), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::AdmitTeamExecution(
+            expected, task, configured, selection, hash, tx,
+        ))?;
+        receive(rx)
+    }
+    /// Matching active owned worker only. No prior-run or generic review.
+    #[cfg(feature = "team-execution-product")]
+    pub fn settle_team_execution(
+        &self,
+        expected: u64,
+        settlement: TeamSettlement,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::SettleTeamExecution(expected, settlement, tx))?;
+        receive(rx)
+    }
+
+    #[cfg(feature = "team-execution-product")]
+    pub fn read_team_execution(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<TeamExecutionReadback>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ReadTeamExecution(scope, expected, task, tx))?;
+        receive(rx)
+    }
+    /// Only trusted native explicitly confirmed review.
+    #[cfg(feature = "team-execution-product")]
+    pub fn review_team_execution(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        result: pixh_core::ResultId,
+        accept: bool,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ReviewTeamExecution(
+            scope, expected, task, result, accept, tx,
+        ))?;
+        receive(rx)
+    }
+    #[cfg(feature = "team-execution-product")]
+    pub fn prior_team_candidates(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::PriorTeamCandidates(scope, expected, tx))?;
+        receive(rx)
+    }
+    /// Only trusted native explicitly confirmed prior local closure.
+    #[cfg(feature = "team-execution-product")]
+    pub fn reconcile_prior_team(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ReconcilePriorTeam(scope, expected, task, key, tx))?;
         receive(rx)
     }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]

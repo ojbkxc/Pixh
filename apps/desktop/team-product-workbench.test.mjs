@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-import {createBridge,validateSnapshot,validateTeamSetup,teamCatalogScope,validateTeamCatalog,teamCatalogIndex,teamEditPayload} from "./bridge.mjs";
+import {createBridge,validateSnapshot,validateTeamSetup,teamCatalogScope,validateTeamCatalog,teamCatalogIndex,teamEditPayload,teamActionScope} from "./bridge.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
 
 const base={schema:1,revision:5,workspaces:[{id:"1",workspaceEpoch:"7",title:"Desk"}],selectedWorkspaceId:"1",runs:[],
@@ -122,7 +122,7 @@ function workbench(scenario,initial=base){
     throw Error("unexpected command");
   }});
   const context={snapshot:initial,bridge,bridgeBusy:false,bridgeUncertain:false,view:"team",providers:{sessionUncertain:false},transcriptView:null,
-    $:id=>dom.get(id),el:(tag,text)=>dom.make(tag,text??""),teamCatalogScope,teamCatalogIndex,teamEditPayload,manualTaskMutable,
+    $:id=>dom.get(id),el:(tag,text)=>dom.make(tag,text??""),teamCatalogScope,teamCatalogIndex,teamEditPayload,teamActionScope,manualTaskMutable,
     document:dom.document,notify:text=>notices.push(text),
     async readProviders(next){assert.equal(next.capabilities.teamCatalog,true);
       context.providers={runtimeEnabled:false,transcriptBody:true,sessionUncertain:false};}};

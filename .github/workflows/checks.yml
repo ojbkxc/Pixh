@@ -58,6 +58,12 @@ jobs:
         env:
           PIXH_NTFS_PROOF_INTENT: verify-owned-ntfs-fixture-v1
         run: cargo test --locked -p pixh-project --test windows_ntfs_proof -- --ignored --exact actual_local_ntfs_handle_relative_static_proof --nocapture
+      - name: Verify private Windows project chain feasibility
+        if: runner.os == 'Windows' && startsWith(github.ref, 'refs/heads/release-candidate/')
+        shell: bash
+        env:
+          PIXH_NTFS_PROOF_INTENT: verify-owned-ntfs-fixture-v1
+        run: cargo test --locked -p pixh-project --features private-windows-project-rehearsal --test windows_ntfs_proof -- --ignored chain_rehearsal:: --nocapture
   ui-state:
     name: Workbench and release identity tests
     runs-on: ubuntu-24.04

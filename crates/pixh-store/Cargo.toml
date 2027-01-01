@@ -7,11 +7,14 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+team-execution-product = ["team-execution-rehearsal", "provider-profile-metadata"]
 team-execution-rehearsal = []
+tool-execution-rehearsal = ["team-execution-rehearsal", "dep:pixh-tool-broker"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]
 pixh-core = { path = "../pixh-core" }
+pixh-tool-broker = { path = "../pixh-tool-broker", optional = true }
 pixh-team = { path = "../pixh-team" }
 pixh-host = { path = "../pixh-host" }
 pixh-provider = { path = "../pixh-provider", optional = true }

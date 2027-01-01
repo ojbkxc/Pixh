@@ -669,7 +669,10 @@ pub mod execution;
 #[cfg(feature = "persisted-activation")]
 mod setup;
 #[cfg(feature = "persisted-activation")]
-pub use setup::{ConfirmedProfileSetup, ProfileSetupDisplay, ProfileSetupDraft, SetupError};
+pub use setup::{
+    ConfirmedProfileSetup, ProfileSetupDisplay, ProfileSetupDraft, ProfileSetupTransport,
+    SetupError,
+};
 
 // Candidate-only planning; no production route or credential authority.
 pub mod protocol;

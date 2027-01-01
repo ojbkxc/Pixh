@@ -26,6 +26,8 @@ const BODY_VERSION: i64 = 3;
 const TEAM_VERSION: i64 = 4;
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 const TEAM_QUEUE_VERSION: i64 = 5;
+#[cfg(feature = "tool-execution-rehearsal")]
+const TOOL_FIXTURE_VERSION: i64 = 6;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Ordinary,
@@ -33,13 +35,27 @@ enum OpenMode {
     Team,
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueue,
+    #[cfg(feature = "tool-execution-rehearsal")]
+    ToolFixture,
 }
 fn has_team_schema(version: i64) -> bool {
+    #[cfg(feature = "tool-execution-rehearsal")]
+    if version == TOOL_FIXTURE_VERSION {
+        return true;
+    }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if version == TEAM_QUEUE_VERSION {
         return true;
     }
     version == TEAM_VERSION
+}
+#[cfg(any(test, feature = "team-execution-rehearsal"))]
+fn has_team_queue_schema(version: i64) -> bool {
+    #[cfg(feature = "tool-execution-rehearsal")]
+    if version == TOOL_FIXTURE_VERSION {
+        return true;
+    }
+    version == TEAM_QUEUE_VERSION
 }
 fn has_body_schema(version: i64) -> bool {
     version == BODY_VERSION || has_team_schema(version)
@@ -436,7 +452,28 @@ fn stage_team_queue_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     }
     Ok(())
 }
+#[cfg(feature = "tool-execution-rehearsal")]
+fn stage_tool_fixture_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let version = schema_version(tx)?;
+    if !matches!(version, TEAM_VERSION | TEAM_QUEUE_VERSION) {
+        return Err(StoreError::MigrationRequired);
+    }
+    verify_schema(tx, version)?;
+    check_health(tx)?;
+    let (before, head) = reconstruct(tx)?;
+    tx.pragma_update(None, "user_version", TOOL_FIXTURE_VERSION)?;
+    verify_schema(tx, TOOL_FIXTURE_VERSION)?;
+    let (after, after_head) = reconstruct(tx)?;
+    if before != after || head != after_head {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
 fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
+    #[cfg(feature = "tool-execution-rehearsal")]
+    if mode == OpenMode::ToolFixture {
+        return Err(StoreError::InvalidInput);
+    }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if mode == OpenMode::TeamQueue {
         return Err(StoreError::InvalidInput);
@@ -499,6 +536,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                 OpenMode::Team => TEAM_VERSION,
                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
+                #[cfg(feature = "tool-execution-rehearsal")]
+                OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
             },
         )?;
         tx.commit()?;
@@ -536,6 +575,10 @@ struct Desk {
     team: pixh_team::TeamCatalog,
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     team_runs: team_dispatch::TeamRunBindings,
+    #[cfg(feature = "team-execution-product")]
+    member_profiles: BTreeMap<pixh_team::MemberId, team_member_profile::TeamMemberProfileBinding>,
+    #[cfg(feature = "tool-execution-rehearsal")]
+    tool_fixtures: BTreeMap<RunId, tool_fixture::Binding>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -565,8 +608,12 @@ enum Record {
     TeamQueue(team_dispatch::QueueRecord),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamArm(team_dispatch::ArmRecord),
+    #[cfg(feature = "team-execution-product")]
+    TeamMemberProfile(team_member_profile::Write),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamSettlement(team_dispatch::Settlement),
+    #[cfg(feature = "tool-execution-rehearsal")]
+    ToolFixture(tool_fixture::Write),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueueCancel {
         workspace_revision: u64,
@@ -580,6 +627,8 @@ impl Record {
             Self::ModelComplete(done) => done.write.body_bytes(),
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
             Self::TeamSettlement(done) => done.body_bytes(),
+            #[cfg(feature = "tool-execution-rehearsal")]
+            Self::ToolFixture(done) => done.body_bytes(),
             _ => None,
         }
     }
@@ -644,8 +693,12 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::TeamQueue(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamArm(write) => write.encode(&mut out),
+        #[cfg(feature = "team-execution-product")]
+        Record::TeamMemberProfile(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamSettlement(write) => write.encode(&mut out),
+        #[cfg(feature = "tool-execution-rehearsal")]
+        Record::ToolFixture(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamQueueCancel {
             workspace_revision,
@@ -708,20 +761,24 @@ fn decode_record(
         }
         8 if has_body_schema(version) => Record::ModelEnd(model::End::decode(raw)?),
         9 if has_team_schema(version) => Record::Team(team::TeamWrite::decode(raw)?),
+        #[cfg(feature = "team-execution-product")]
+        17 if has_team_queue_schema(version) => {
+            Record::TeamMemberProfile(team_member_profile::Write::decode(raw)?)
+        }
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
-        10 if version == TEAM_QUEUE_VERSION => {
+        10 if has_team_queue_schema(version) => {
             Record::TeamQueue(team_dispatch::QueueRecord::decode(raw)?)
         }
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
-        13..=16 if version == TEAM_QUEUE_VERSION => {
+        13..=16 if has_team_queue_schema(version) => {
             Record::TeamSettlement(team_dispatch::Settlement::decode(raw, conn, request)?)
         }
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
-        12 if version == TEAM_QUEUE_VERSION => {
+        12 if has_team_queue_schema(version) => {
             Record::TeamArm(team_dispatch::ArmRecord::decode(raw)?)
         }
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
-        11 if version == TEAM_QUEUE_VERSION && raw.len() == 33 => Record::TeamQueueCancel {
+        11 if has_team_queue_schema(version) && raw.len() == 33 => Record::TeamQueueCancel {
             workspace_revision: u64_at(raw, 1)?,
             key: RunKey {
                 workspace: WorkspaceId::new(u64_at(raw, 9)?).ok_or(StoreError::CorruptState)?,
@@ -729,6 +786,10 @@ fn decode_record(
                 run: RunId::new(u64_at(raw, 25)?).ok_or(StoreError::CorruptState)?,
             },
         },
+        #[cfg(feature = "tool-execution-rehearsal")]
+        18..=22 if version == TOOL_FIXTURE_VERSION => {
+            Record::ToolFixture(tool_fixture::Write::decode(raw, conn, request)?)
+        }
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -773,6 +834,10 @@ impl Catalog {
                         model_ends: BTreeMap::new(),
                         #[cfg(any(test, feature = "team-execution-rehearsal"))]
                         team_runs: team_dispatch::TeamRunBindings::default(),
+                        #[cfg(feature = "team-execution-product")]
+                        member_profiles: BTreeMap::new(),
+                        #[cfg(feature = "tool-execution-rehearsal")]
+                        tool_fixtures: BTreeMap::new(),
                         team: pixh_team::TeamCatalog::new(pixh_team::Scope {
                             workspace: *workspace,
                             epoch: *epoch,
@@ -792,6 +857,26 @@ impl Catalog {
                 command,
             } => {
                 model::reject_generic_core(&next, *command)?;
+                #[cfg(feature = "tool-execution-rehearsal")]
+                if matches!(command, Command::Queue(_))
+                    && next.desks.values().any(|d| {
+                        d.tool_fixtures.values().any(|b| {
+                            d.workspace
+                                .get(b.identity.key)
+                                .is_ok_and(|r| r.phase != RunPhase::Closed)
+                        })
+                    })
+                {
+                    return Err(StoreError::Unavailable);
+                }
+                #[cfg(feature = "tool-execution-rehearsal")]
+                if next
+                    .desks
+                    .get(&command.key().workspace)
+                    .is_some_and(|d| d.tool_fixtures.contains_key(&command.key().run))
+                {
+                    return Err(StoreError::Core(CoreError::InvalidPhase));
+                }
                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 if next
                     .desks
@@ -809,13 +894,11 @@ impl Catalog {
             Record::ModelAdmit(admission) => intent = Some(model::admit(&mut next, admission)?),
             Record::ModelComplete(done) => model::complete(&mut next, request, done)?,
             Record::ModelEnd(end) => model::end(&mut next, end)?,
+            #[cfg(feature = "tool-execution-rehearsal")]
+            Record::ToolFixture(write) => intent = tool_fixture::apply(&mut next, request, write)?,
             Record::Team(write) => {
-                // Staged queue has no amendment/retry path. Conservatively
-                // freeze team mutations while any retained binding exists.
                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                if next.desks.values().any(|d| !d.team_runs.is_empty()) {
-                    return Err(StoreError::Core(CoreError::InvalidPhase));
-                }
+                team::verify_retained_team_edit(&next, write)?;
                 changed = team::apply(&mut next, write)?;
             }
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -861,6 +944,8 @@ impl Catalog {
                 desk.team_runs = bindings;
                 desk.workspace = workspace;
             }
+            #[cfg(feature = "team-execution-product")]
+            Record::TeamMemberProfile(write) => team_member_profile::apply(&mut next, write)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
             Record::TeamSettlement(record) => {
                 let key = record.target().key;
@@ -1243,6 +1328,23 @@ fn plan_tx(
     {
         return Err(StoreError::MigrationRequired);
     }
+    #[cfg(feature = "team-execution-product")]
+    if matches!(record, Record::TeamMemberProfile(_)) && version != TEAM_QUEUE_VERSION {
+        return Err(StoreError::MigrationRequired);
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    if matches!(record, Record::ToolFixture(_)) && version != TOOL_FIXTURE_VERSION {
+        return Err(StoreError::MigrationRequired);
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    if version == TOOL_FIXTURE_VERSION
+        && matches!(
+            record,
+            Record::ModelAdmit(_) | Record::ModelComplete(_) | Record::ModelEnd(_)
+        )
+    {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
     let payload = encode_record(&record);
     if payload.len() > MAX_RECORD {
         return Err(StoreError::Bound);
@@ -1370,6 +1472,10 @@ const PRE_TEAM_V2_BACKUP: &str = "catalog-v2.pre-team-backup.sqlite3";
 const PRE_TEAM_V3_BACKUP: &str = "catalog-v3.pre-team-backup.sqlite3";
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 const PRE_TEAM_QUEUE_V4_BACKUP: &str = "catalog-v4.pre-team-queue-backup.sqlite3";
+#[cfg(feature = "tool-execution-rehearsal")]
+const PRE_TOOL_FIXTURE_V4_BACKUP: &str = "catalog-v4.pre-tool-fixture-backup.sqlite3";
+#[cfg(feature = "tool-execution-rehearsal")]
+const PRE_TOOL_FIXTURE_V5_BACKUP: &str = "catalog-v5.pre-tool-fixture-backup.sqlite3";
 
 fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
     let name = path
@@ -1639,6 +1745,8 @@ impl CatalogStore {
             OpenMode::Team => TEAM_VERSION,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
             OpenMode::TeamQueue => TEAM_QUEUE_VERSION,
+            #[cfg(feature = "tool-execution-rehearsal")]
+            OpenMode::ToolFixture => TOOL_FIXTURE_VERSION,
             OpenMode::Ordinary => return Err(StoreError::InvalidInput),
         };
         self.available()?;
@@ -1682,6 +1790,10 @@ impl CatalogStore {
                     (OpenMode::Team, BODY_VERSION) => PRE_TEAM_V3_BACKUP,
                     #[cfg(any(test, feature = "team-execution-rehearsal"))]
                     (OpenMode::TeamQueue, TEAM_VERSION) => PRE_TEAM_QUEUE_V4_BACKUP,
+                    #[cfg(feature = "tool-execution-rehearsal")]
+                    (OpenMode::ToolFixture, TEAM_VERSION) => PRE_TOOL_FIXTURE_V4_BACKUP,
+                    #[cfg(feature = "tool-execution-rehearsal")]
+                    (OpenMode::ToolFixture, TEAM_QUEUE_VERSION) => PRE_TOOL_FIXTURE_V5_BACKUP,
                     _ => return Err(StoreError::UnsupportedSchema),
                 };
                 verified_schema_backup(root, &before, head, version, backup_name)?;
@@ -1694,6 +1806,10 @@ impl CatalogStore {
                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 if target == OpenMode::TeamQueue {
                     stage_team_queue_migration(&tx)?;
+                }
+                #[cfg(feature = "tool-execution-rehearsal")]
+                if target == OpenMode::ToolFixture {
+                    stage_tool_fixture_migration(&tx)?;
                 }
                 let (after, after_head) = reconstruct(&tx)?;
                 if after != before || after_head != head || schema_version(&tx)? != target_version {
@@ -1751,8 +1867,10 @@ impl CatalogStore {
 mod provider_profiles;
 #[cfg(feature = "provider-profile-metadata")]
 pub use provider_profiles::{
-    ApprovedProviderMetadata, ProfileMode, ProfileState, ProviderCatalog, ProviderCommit,
-    ProviderSnapshot, ProviderSummary, ProviderVersion,
+    ApprovedAnthropicMetadata, ApprovedProviderMetadata, ProfileMode, ProfileState,
+    ProtocolMigrationPlan, ProtocolMigrationReceipt, ProtocolProviderMetadata,
+    ProtocolProviderSnapshot, ProtocolProviderSummary, ProviderCatalog, ProviderCommit,
+    ProviderCredentialPolicy, ProviderProtocol, ProviderSnapshot, ProviderSummary, ProviderVersion,
 };
 mod model;
 pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, ModelSelection};
@@ -1773,6 +1891,8 @@ pub use service::{
 };
 #[cfg(feature = "provider-profile-metadata")]
 pub use service::{ModelRuntimeSetupState, PriorModelRecoveryCandidate};
+#[cfg(feature = "tool-execution-rehearsal")]
+pub use service::{SyntheticFixtureDecision, ToolFixtureReadback};
 pub type HostError = StoreError;
 
 #[cfg(test)]
@@ -5510,10 +5630,631 @@ mod tests {
         assert!(receipt.intent.is_none());
         assert_eq!(store.head.entries, head.entries + 1);
     }
+
+    #[cfg(feature = "team-execution-product")]
+    #[test]
+    fn product_team_admission_checks_config_and_only_live_fence_may_end() {
+        use pixh_team::{Command as T, MemberKind, Scope, TaskKind};
+        let scratch = Scratch::new();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.enable_team_catalog(2).unwrap();
+        let member = actor
+            .mutate_team(
+                scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: "Fixture seat".into(),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap()
+            .snapshot
+            .members[0]
+            .clone();
+        let created = actor
+            .mutate_team(
+                scope,
+                3,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: "Fixture task".into(),
+                    description: "No network".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let task = &created.snapshot.tasks[0].task;
+        let assigned = actor
+            .mutate_team(
+                scope,
+                4,
+                TeamAction::Change(T::Assign {
+                    task: task.id,
+                    expected_assignment_revision: task.assignment_revision,
+                    member: Some(member.id),
+                }),
+            )
+            .unwrap();
+        let task = &assigned.snapshot.tasks[0].task;
+        actor.enable_team_execution(5).unwrap();
+        actor.enable_model_runtime(5).unwrap();
+        let profile = actor
+            .create_provider_profile(
+                0,
+                ApprovedProviderMetadata::confirmed_by_host(
+                    "https://example.org/v1/chat/completions",
+                    "fixture-model",
+                    ProfileMode::Anonymous,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let profile = actor
+            .set_provider_profile_state(
+                profile.catalog_revision,
+                profile.version,
+                ProfileState::Enabled,
+            )
+            .unwrap();
+        let preview = actor
+            .preview_team_member_profile(TeamMemberProfileRequest {
+                scope,
+                expected_revision: 5,
+                member: member.id,
+                member_revision: member.config_revision,
+                expected_binding_revision: None,
+                provider_catalog_revision: profile.catalog_revision,
+                profile: profile.version,
+            })
+            .unwrap();
+        let (_, configured) = actor.bind_team_member_profile(preview).unwrap();
+        let task = TeamTaskExpectation {
+            scope,
+            task: task.id,
+            task_revision: task.modified_revision,
+            assignment_revision: task.assignment_revision,
+            dependency_revision: task.dependency_revision,
+            member: member.id,
+            member_revision: member.config_revision,
+        };
+        let selection = ModelSelection {
+            profile_id: profile.version.id,
+            profile_revision: profile.version.revision,
+            model: "fixture-model".into(),
+            context_sha256: [2; 32],
+        };
+        let mut forged = configured.clone();
+        forged.binding_revision -= 1;
+        assert!(
+            actor
+                .admit_team_execution(6, task.clone(), forged, selection.clone(), [3; 32])
+                .is_err()
+        );
+        assert!(
+            actor
+                .admit_team_execution(
+                    5,
+                    task.clone(),
+                    configured.clone(),
+                    selection.clone(),
+                    [3; 32]
+                )
+                .is_err()
+        );
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        let (receipt, armed) = actor
+            .admit_team_execution(
+                6,
+                task.clone(),
+                configured.clone(),
+                selection.clone(),
+                [3; 32],
+            )
+            .unwrap();
+        let Some(Intent::Launch { key, fence }) = receipt.intent else {
+            panic!("missing fresh launch intent")
+        };
+        assert_eq!(receipt.revision, 8);
+        assert_eq!(armed.binding.key, key);
+        assert_eq!(armed.run.fence, Some(fence));
+        assert_eq!(armed.run.phase, RunPhase::DispatchUncertain);
+        assert!(
+            actor
+                .admit_team_execution(8, task, configured, selection, [3; 32])
+                .is_err()
+        );
+        let target = TeamFencedTarget::from_binding(&armed.binding, fence);
+        let mut foreign = target;
+        foreign.request_sha256 = [4; 32];
+        assert!(
+            actor
+                .settle_team_execution(
+                    8,
+                    TeamSettlement::End {
+                        target: foreign,
+                        reason: ModelEndReason::NotAttempted
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            actor
+                .settle_team_execution(
+                    7,
+                    TeamSettlement::End {
+                        target,
+                        reason: ModelEndReason::NotAttempted
+                    }
+                )
+                .is_err()
+        );
+        // This test never polls a provider. A unique owner can prove not attempted.
+        let done = actor
+            .settle_team_execution(
+                8,
+                TeamSettlement::End {
+                    target,
+                    reason: ModelEndReason::NotAttempted,
+                },
+            )
+            .unwrap();
+        assert_eq!(done.revision, 9);
+        assert!(done.intent.is_none());
+        let state = actor
+            .team_execution_read_fixture(scope, 9, armed.binding.task.task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.run.phase, RunPhase::Closed);
+        assert_eq!(state.termination, Some(ModelEndReason::NotAttempted));
+        assert!(state.result.is_none());
+        assert!(
+            actor
+                .settle_team_execution(
+                    9,
+                    TeamSettlement::End {
+                        target,
+                        reason: ModelEndReason::NotAttempted
+                    }
+                )
+                .is_err()
+        );
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let state = actor
+            .team_execution_read_fixture(scope, 9, armed.binding.task.task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.termination, Some(ModelEndReason::NotAttempted));
+        assert!(
+            actor
+                .settle_team_execution(
+                    9,
+                    TeamSettlement::End {
+                        target,
+                        reason: ModelEndReason::NotAttempted
+                    }
+                )
+                .is_err()
+        );
+        actor.shutdown().unwrap();
+    }
+    #[cfg(feature = "team-execution-product")]
+    #[test]
+    fn product_team_prior_queued_and_armed_recovery_never_replays() {
+        for armed in [false, true] {
+            let scratch = Scratch::new();
+            let (actor, binding, arm) = staged_team_arm_queue(&scratch);
+            let scope = binding.task.scope;
+            let revision = if armed {
+                let receipt = actor.team_arm_fixture(6, arm).unwrap();
+                assert!(matches!(receipt.intent, Some(Intent::Launch { .. })));
+                receipt.revision
+            } else {
+                6
+            };
+            assert!(
+                actor
+                    .prior_team_candidates(scope, revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            actor.shutdown().unwrap();
+            let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            let prior = actor.prior_team_candidates(scope, revision).unwrap();
+            assert_eq!(prior.len(), 1);
+            assert_eq!(prior[0].binding, binding);
+            assert!(
+                actor
+                    .reconcile_prior_team(scope, revision - 1, binding.task.task, binding.key)
+                    .is_err()
+            );
+            let done = actor
+                .reconcile_prior_team(scope, revision, binding.task.task, binding.key)
+                .unwrap();
+            assert_eq!(done.revision, revision + 1);
+            assert!(done.intent.is_none());
+            let closed = actor
+                .read_team_execution(scope, done.revision, binding.task.task)
+                .unwrap()
+                .unwrap();
+            assert_eq!(closed.run.phase, RunPhase::Closed);
+            assert!(closed.result.is_none());
+            assert_eq!(
+                closed.termination,
+                if armed {
+                    Some(ModelEndReason::RemoteOutcomeUnknown)
+                } else {
+                    None
+                }
+            );
+            assert!(
+                actor
+                    .prior_team_candidates(scope, done.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_team(scope, done.revision, binding.task.task, binding.key)
+                    .is_err()
+            );
+            actor.shutdown().unwrap();
+        }
+    }
+    #[cfg(feature = "team-execution-product")]
+    #[test]
+    fn actual_team_member_profile_binding_is_local_versioned_and_reopens() {
+        use pixh_team::{MemberKind, Scope};
+        let scratch = Scratch::new();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.enable_team_catalog(2).unwrap();
+        let member = actor
+            .mutate_team(
+                scope,
+                2,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: "Fixture seat".into(),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap()
+            .snapshot
+            .members[0]
+            .clone();
+        assert!(
+            !actor
+                .team_execution_setup_state()
+                .unwrap()
+                .execution_storage
+        );
+        assert!(actor.enable_team_execution(2).is_err());
+        let setup = actor.enable_team_execution(3).unwrap();
+        assert!(setup.execution_storage && setup.execution_enabled && !setup.runtime_enabled);
+        assert_eq!(setup.revision, 3);
+        actor.enable_model_runtime(3).unwrap();
+        let metadata = ApprovedProviderMetadata::confirmed_by_host(
+            "https://example.org/v1/chat/completions",
+            "fixture-model",
+            ProfileMode::Anonymous,
+        )
+        .unwrap();
+        let created = actor.create_provider_profile(0, metadata).unwrap();
+        let expected = TeamMemberProfileRequest {
+            scope,
+            expected_revision: 3,
+            member: member.id,
+            member_revision: member.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: created.catalog_revision,
+            profile: created.version,
+        };
+        assert!(actor.preview_team_member_profile(expected).is_err()); // disabled row
+        let enabled = actor
+            .set_provider_profile_state(
+                created.catalog_revision,
+                created.version,
+                ProfileState::Enabled,
+            )
+            .unwrap();
+        let request = TeamMemberProfileRequest {
+            provider_catalog_revision: enabled.catalog_revision,
+            profile: enabled.version,
+            ..expected
+        };
+        let preview = actor.preview_team_member_profile(request).unwrap();
+        assert_eq!(preview.model, "fixture-model");
+        assert_eq!(
+            preview.destination,
+            "https://example.org/v1/chat/completions"
+        );
+        let mut forged = preview.clone();
+        forged.model = "foreign-model".into();
+        assert!(actor.bind_team_member_profile(forged).is_err());
+        let (receipt, binding) = actor.bind_team_member_profile(preview.clone()).unwrap();
+        assert_eq!(receipt.revision, 4);
+        assert!(receipt.intent.is_none());
+        assert_eq!(binding.profile, enabled.version);
+        assert_eq!(
+            actor.team_member_profiles(scope, 4).unwrap(),
+            vec![binding.clone()]
+        );
+        assert!(actor.bind_team_member_profile(preview).is_err());
+        assert!(actor.snapshot().unwrap().runs.is_empty());
+        actor.shutdown().unwrap();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let reopened = actor.team_execution_setup_state().unwrap();
+        assert!(
+            reopened.execution_storage && !reopened.execution_enabled && !reopened.runtime_enabled
+        );
+        assert!(actor.team_member_profiles(scope, 4).is_err());
+        actor.enable_team_catalog(4).unwrap();
+        actor.enable_team_execution(4).unwrap();
+        assert_eq!(actor.team_member_profiles(scope, 4).unwrap(), vec![binding]);
+        actor.shutdown().unwrap();
+        let store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), TEAM_QUEUE_VERSION);
+        assert!(
+            store
+                .profile
+                .root()
+                .join(PRE_TEAM_QUEUE_V4_BACKUP)
+                .is_file()
+        );
+    }
+
+    #[cfg(feature = "tool-execution-rehearsal")]
+    fn tool_fixture_wire() -> Vec<u8> {
+        br#"{"id":"tool-1","type":"function","function":{"name":"fixture_metadata","arguments":"{\"field\":\"summary\"}"}}"#.to_vec()
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    fn setup_tool_fixture_actor(scratch: &Scratch, from_v5: bool) -> CatalogActor {
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        assert_eq!(
+            actor
+                .create_workspace(0, wid(1), epoch(1), "Fixture", 4)
+                .unwrap(),
+            1
+        );
+        assert_eq!(actor.select_workspace(1, Some(wid(1))).unwrap(), 2);
+        actor.enable_team_catalog(2).unwrap();
+        if from_v5 {
+            actor.enable_team_queue_fixture(2).unwrap();
+        }
+        assert!(
+            actor
+                .enable_tool_fixture(2, SyntheticFixtureDecision::Deny)
+                .is_err()
+        );
+        actor
+            .enable_tool_fixture(2, SyntheticFixtureDecision::Approve)
+            .unwrap();
+        actor
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    #[test]
+    fn private_tool_fixture_real_commit_body_close_and_cold_exact_readback() {
+        use pixh_tool_broker::durable::End;
+        for from_v5 in [false, true] {
+            let scratch = Scratch::new();
+            let actor = setup_tool_fixture_actor(&scratch, from_v5);
+            assert!(
+                actor
+                    .run_tool_fixture(
+                        2,
+                        wid(1),
+                        epoch(1),
+                        tool_fixture_wire(),
+                        SyntheticFixtureDecision::Deny
+                    )
+                    .is_err()
+            );
+            assert!(
+                actor
+                    .run_tool_fixture(
+                        2,
+                        wid(1),
+                        epoch(1),
+                        b"bad".to_vec(),
+                        SyntheticFixtureDecision::Approve
+                    )
+                    .is_err()
+            );
+            assert_eq!(actor.snapshot().unwrap().revision, 2);
+            let read = actor
+                .run_tool_fixture(
+                    2,
+                    wid(1),
+                    epoch(1),
+                    tool_fixture_wire(),
+                    SyntheticFixtureDecision::Approve,
+                )
+                .unwrap();
+            assert_eq!(read.revision, 7);
+            assert_eq!(read.run.phase, RunPhase::Closed);
+            assert!(read.run.result_id.is_none());
+            assert!(matches!(read.end, Some(End::Completed(_))));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(read.body.as_ref().unwrap()).unwrap(),
+                serde_json::json!({"field":"summary","value":tool_fixture::FIXTURE_SUMMARY})
+            );
+            assert!(
+                actor
+                    .run_tool_fixture(
+                        2,
+                        wid(1),
+                        epoch(1),
+                        tool_fixture_wire(),
+                        SyntheticFixtureDecision::Approve
+                    )
+                    .is_err()
+            );
+            actor.shutdown().unwrap();
+            let store = scratch.store();
+            assert_eq!(schema_version(&store.conn).unwrap(), TOOL_FIXTURE_VERSION);
+            let backup = store.profile.root().join(if from_v5 {
+                PRE_TOOL_FIXTURE_V5_BACKUP
+            } else {
+                PRE_TOOL_FIXTURE_V4_BACKUP
+            });
+            assert!(backup.is_file());
+            let backup =
+                Connection::open_with_flags(backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(
+                schema_version(&backup).unwrap(),
+                if from_v5 {
+                    TEAM_QUEUE_VERSION
+                } else {
+                    TEAM_VERSION
+                }
+            );
+            assert_eq!(metadata(&backup).unwrap().revision, 2);
+            drop(backup);
+            let tags: Vec<u8> = store
+                .conn
+                .prepare("SELECT payload FROM request_journal ORDER BY seq")
+                .unwrap()
+                .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .map(|v| v.unwrap()[0])
+                .collect();
+            assert_eq!(tags, [1, 2, 18, 19, 20, 21, 22]);
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert!(store.state.desks[&wid(1)].models.is_empty());
+            drop(store);
+            let reopened =
+                CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            assert_eq!(
+                reopened
+                    .read_tool_fixture(7, read.run.key, "tool-1".into())
+                    .unwrap(),
+                read
+            );
+            assert!(
+                reopened
+                    .recover_tool_fixture(7, read.run.key, SyntheticFixtureDecision::Approve)
+                    .is_err()
+            );
+            reopened.shutdown().unwrap();
+        }
+    }
+    #[cfg(feature = "tool-execution-rehearsal")]
+    #[test]
+    fn private_tool_fixture_before_after_read_fault_cold_unknown_no_replay() {
+        use pixh_tool_broker::durable::End;
+        for after in [false, true] {
+            let scratch = Scratch::new();
+            let actor = setup_tool_fixture_actor(&scratch, false);
+            assert!(matches!(
+                actor.tool_fixture_fault(2, wid(1), epoch(1), tool_fixture_wire(), after),
+                Err(StoreError::OutcomeUnknown)
+            ));
+            assert_eq!(actor.snapshot().unwrap().revision, 5);
+            let key = RunKey {
+                workspace: wid(1),
+                epoch: epoch(1),
+                run: RunId::new(1).unwrap(),
+            };
+            let read = actor.read_tool_fixture(5, key, "tool-1".into()).unwrap();
+            assert_eq!(read.end, None);
+            assert!(read.body.is_none());
+            assert!(
+                actor
+                    .run_tool_fixture(
+                        5,
+                        wid(1),
+                        epoch(1),
+                        tool_fixture_wire(),
+                        SyntheticFixtureDecision::Approve
+                    )
+                    .is_err()
+            );
+            assert!(
+                actor
+                    .recover_tool_fixture(5, key, SyntheticFixtureDecision::Approve)
+                    .is_err()
+            );
+            actor.shutdown().unwrap();
+            let reopened =
+                CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            assert_eq!(
+                reopened.read_tool_fixture(5, key, "tool-1".into()).unwrap(),
+                read
+            );
+            assert!(
+                reopened
+                    .recover_tool_fixture(5, key, SyntheticFixtureDecision::Deny)
+                    .is_err()
+            );
+            assert!(
+                reopened
+                    .run_tool_fixture(
+                        5,
+                        wid(1),
+                        epoch(1),
+                        tool_fixture_wire(),
+                        SyntheticFixtureDecision::Approve
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                reopened
+                    .recover_tool_fixture(5, key, SyntheticFixtureDecision::Approve)
+                    .unwrap(),
+                7
+            );
+            let result = reopened.read_tool_fixture(7, key, "tool-1".into()).unwrap();
+            assert_eq!(result.end, Some(End::Unknown));
+            assert!(result.body.is_none());
+            assert_eq!(result.run.phase, RunPhase::Closed);
+            assert_eq!(result.admission_sha256, read.admission_sha256);
+            assert!(
+                reopened
+                    .recover_tool_fixture(7, key, SyntheticFixtureDecision::Approve)
+                    .is_err()
+            );
+            reopened.shutdown().unwrap();
+            let store = scratch.store();
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
 }
 
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 mod team_dispatch;
+#[cfg(feature = "tool-execution-rehearsal")]
+mod tool_fixture;
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 pub use team_dispatch::{
     ArmRecord as TeamArmRecord, Binding as TeamExecutionBinding,
@@ -5521,3 +6262,11 @@ pub use team_dispatch::{
     Settlement as TeamSettlement, TaskExpectation as TeamTaskExpectation, TeamResult,
     request_context_digest as team_request_context_digest,
 };
+
+#[cfg(feature = "team-execution-product")]
+mod team_member_profile;
+#[cfg(feature = "team-execution-product")]
+pub use team_member_profile::TeamMemberProfileBinding;
+
+#[cfg(feature = "team-execution-product")]
+pub use service::{TeamExecutionSetupState, TeamMemberProfilePreview, TeamMemberProfileRequest};

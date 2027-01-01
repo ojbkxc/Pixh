@@ -72,3 +72,20 @@ test("failed settings read cannot overwrite native settings with empty controls"
   await $("purge-save").onclick();
   assert.equal(writes.length, 0);
 });
+
+test("settings IPC is registered in the explicit product capability only", () => {
+  const source = path => readFileSync(new URL("./src-tauri/" + path, import.meta.url), "utf8");
+  const build = source("build.rs");
+  const modelManifest = build.match(/macro_rules! model_manifest_commands[\s\S]*?=> \{\s*&\[([\s\S]*?)\]\s*\};\s*\}/);
+  assert.ok(modelManifest, "explicit model product manifest missing");
+  const product = modelManifest[1];
+  const permissions = name => JSON.parse(source("capabilities/" + name + ".json")).permissions;
+  for (const op of ["get", "set"]) {
+    const command = op + "_purge_settings";
+    const permission = "allow-" + command.replaceAll("_", "-");
+    assert.ok(product.includes('"' + command + '"'));
+    assert.ok(permissions("pixh-model").includes(permission));
+    assert.ok(!permissions("pixh-main").includes(permission));
+    assert.ok(source("src/main.rs").includes("model_host::" + command));
+  }
+});

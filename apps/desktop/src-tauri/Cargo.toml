@@ -23,6 +23,7 @@ path = "src/bin/team-catalog-smoke.rs"
 required-features = ["native-team-webview-smoke"]
 
 [features]
+native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
 native-smoke = []
 native-transcript-smoke = ["native-smoke"]
 native-team-catalog-smoke = ["dep:pixh-team"]

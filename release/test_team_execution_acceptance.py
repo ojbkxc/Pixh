@@ -1,0 +1,183 @@
+"""Synthetic contract tests only. No native worker, external request or release."""
+from copy import deepcopy
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from unittest.mock import patch
+import private_product_build as product
+import private_candidate as candidate
+import export_unsigned_release as exporter
+import subprocess
+from pathlib import Path
+import tempfile
+import unittest
+
+import team_execution_acceptance as gate
+from product_build_policy import resolve_product_policy, RESET_V101_INTENT, NEW_V102_INTENT
+
+
+class Tests(unittest.TestCase):
+    def context(self):
+        version="1.0.2";source="a"*40;tree="b"*40
+        policy=resolve_product_policy(version,gate.INTENT)
+        raw=(Path(__file__).resolve().parents[1]/policy.overlay).read_bytes()
+        env={"GITHUB_ACTIONS":"true","CI":"true","RUNNER_ENVIRONMENT":"github-hosted",
+             "GITHUB_REPOSITORY":gate.REPO,"GITHUB_REPOSITORY_ID":str(gate.REPO_ID),
+             "GITHUB_ACTOR":gate.OWNER,"GITHUB_ACTOR_ID":str(gate.OWNER_ID),
+             "GITHUB_TRIGGERING_ACTOR":gate.OWNER,"GITHUB_EVENT_NAME":"workflow_dispatch",
+             "GITHUB_REF":"refs/heads/main","GITHUB_WORKFLOW":gate.WORKFLOW,
+             "GITHUB_WORKFLOW_REF":gate.REPO+"/"+gate.WORKFLOW_PATH+"@refs/heads/main",
+             "GITHUB_WORKFLOW_SHA":source,"GITHUB_SHA":source,"PIXH_EXPECTED_SOURCE":source,
+             "PIXH_EXPECTED_TREE":tree,"GITHUB_JOB":"build","GITHUB_RUN_ATTEMPT":"1",
+             "GITHUB_RUN_ID":"123","PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT":gate.INTENT,
+             "PIXH_TARGET_PLATFORM":"linux-x64","RUNNER_OS":"Linux","RUNNER_ARCH":"X64"}
+        event={"inputs":{"intent":gate.INTENT,"source_commit":source,"source_tree":tree,
+                         "targets":"all","version":version}}
+        checkout={"commit":source,"tree":tree,"trackedClean":True}
+        ident={"version":version,"repository":gate.REPO,"product":"Pixh","appIdentifier":"com.ojbkxc.pixh",
+               "artifactExtensions":dict(gate.ARTIFACT_EXTENSIONS),
+               "publication":{"state":"disabled","updateEndpoint":None,"updaterPublicKey":None,"signingEnabled":False}}
+        return env,event,checkout,ident,raw,raw
+
+    def test_exact_actual_overlay_and_legacy_policy_distinct(self):
+        ctx=gate.admit(*self.context())
+        self.assertEqual(ctx["features"],"native-team-execution-product,tauri/custom-protocol")
+        self.assertFalse(ctx["publicationAuthorized"])
+        self.assertEqual(resolve_product_policy("1.0.1",RESET_V101_INTENT).features,
+                         "native-team-product,tauri/custom-protocol")
+        self.assertEqual(resolve_product_policy("1.0.2",NEW_V102_INTENT).features,
+                         "native-model-runtime,tauri/custom-protocol")
+        for key,bad in (("GITHUB_WORKFLOW","Pixh fresh reset candidate verification"),
+                        ("GITHUB_RUN_ATTEMPT","2"),("GITHUB_ACTOR","other"),
+                        ("RUNNER_ARCH","ARM64"),("TAURI_SIGNING_PRIVATE_KEY","synthetic"),
+                        ("PIXH_PUBLICATION_WRITE_TOKEN","synthetic")):
+            args=self.context();args[0][key]=bad
+            with self.subTest(key=key),self.assertRaises(ValueError):gate.admit(*args)
+        args=list(self.context());args[-1]+=b"\n"
+        with self.assertRaises(ValueError):gate.admit(*args)
+
+    def test_real_git_admission_exact_overlay_and_no_release_context(self):
+        env,event,_,identity,raw,_=self.context()
+        policy=resolve_product_policy(identity["version"],gate.INTENT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();overlay=root/policy.overlay
+            overlay.parent.mkdir(parents=True);overlay.write_bytes(raw)
+            (root/"release").mkdir()
+            (root/"release/identity.json").write_text(json.dumps(identity),encoding="utf-8")
+            (root/".gitattributes").write_text(f"/{policy.overlay} -text\n")
+            def git(*args):
+                return subprocess.run(["git","-c","core.autocrlf=true",*args],cwd=root,check=True,
+                                      stdout=subprocess.PIPE,stderr=subprocess.PIPE).stdout
+            git("init");git("add","--",".gitattributes",policy.overlay,"release/identity.json")
+            git("-c","user.name=Pixh Test","-c","user.email=test@example.test",
+                "-c","commit.gpgsign=false","commit","-m","synthetic exact execution feature overlay")
+            source=git("rev-parse","HEAD").decode().strip()
+            tree=git("rev-parse","HEAD^{tree}").decode().strip()
+            env.update(GITHUB_SHA=source,GITHUB_WORKFLOW_SHA=source,PIXH_EXPECTED_SOURCE=source,
+                       PIXH_EXPECTED_TREE=tree,GITHUB_EVENT_PATH=str(root/"event.json"))
+            event["inputs"].update(source_commit=source,source_tree=tree)
+            (root/"event.json").write_text(json.dumps(event),encoding="utf-8")
+            result=product.execution_product_admission(root,source,tree,env=env)
+            self.assertEqual(result["sourceCommit"],source)
+            self.assertEqual(result["overlaySha256"],gate.sha(raw))
+            with self.assertRaises(ValueError):
+                exporter.require_product_workflow_context(env,identity["version"],source,tree)
+            overlay.write_bytes(raw.replace(b"\n",b"\r\n"))
+            with self.assertRaisesRegex(ValueError,"product-overlay-git-blob"):
+                product.execution_product_admission(root,source,tree,env=env)
+
+    def test_opt_in_compiler_invocation_and_receipt_are_distinct(self):
+        ctx=gate.admit(*self.context())
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();native=root/"pixh";native.write_bytes(b"baseline")
+            receipt=root/resolve_product_policy(ctx["version"],gate.INTENT).receipt
+            raw=self.context()[-1].decode()
+            def cargo(argv,**kwargs):
+                self.assertIn("--features",argv)
+                self.assertIn(ctx["features"],argv)
+                self.assertEqual(kwargs["env"]["TAURI_CONFIG"],raw)
+                self.assertNotIn("native-smoke",argv)
+                if argv[1]=="build":native.write_bytes(b"execution feature")
+            with patch.object(product,"ROOT",root),patch.object(product,"source_context",return_value=ctx), \
+                 patch.object(product,"native_path",return_value=native), \
+                 patch.object(product,"assert_arch"),patch.object(product,"receipt_path",return_value=receipt), \
+                 patch.object(product,"read_overlay",return_value=(raw,ctx["overlaySha256"])), \
+                 patch.object(product.subprocess,"run",side_effect=cargo) as run, \
+                 patch.dict(os.environ,{},clear=True),redirect_stdout(io.StringIO()):
+                with patch("sys.argv",["program","--platform","linux-x64"]):
+                    with self.assertRaises(ValueError):product.main()
+                self.assertFalse(receipt.exists())
+                self.assertEqual(run.call_count,0)
+                with patch("sys.argv",["program","--platform","linux-x64","--team-execution-acceptance"]):
+                    product.main()
+                self.assertEqual(run.call_count,3)
+                result=json.loads(receipt.read_text())
+                self.assertEqual(result["schema"],"pixh-native-team-execution-acceptance-build-v1")
+                self.assertEqual(product.verify_product_build("linux-x64",native,ctx["sourceCommit"],
+                                 ctx["sourceTree"],product.file_digest(native)),result)
+                self.assertFalse(product.reset_context(result))
+                self.assertTrue(product.execution_context(result))
+                self.assertFalse(result["publicationAuthorized"])
+
+    def test_execution_install_requires_explicit_context_and_system_install(self):
+        with patch("sys.argv",["program","--platform","linux-x64","--team-execution-acceptance",
+                               "--normal-launch","--system-install"]),patch.dict(os.environ,{},clear=True):
+            with self.assertRaisesRegex(ValueError,"candidate-execution-acceptance-mode"):candidate.main()
+        with patch("sys.argv",["program","--platform","linux-x64","--team-execution-acceptance",
+                               "--normal-launch"]),patch.dict(os.environ,
+                {"PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT":gate.INTENT},clear=True):
+            with self.assertRaisesRegex(ValueError,"execution-acceptance-requires-system-install"):candidate.main()
+
+    def test_manual_workflow_has_only_read_permission_and_no_artifact_upload(self):
+        src=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
+        self.assertIn("workflow_dispatch:",src)
+        self.assertIn("contents: read",src)
+        for forbidden in ("  push:","contents: write","upload-artifact","secrets.","--reset-team-product",
+                          "--model-runtime-product","gh release","git push"):
+            self.assertNotIn(forbidden,src)
+        self.assertEqual(src.count("--team-execution-acceptance"),3)
+        self.assertIn("STARTUP ONLY",src)
+
+    def test_actual_local_bytes_install_receipt_cannot_claim_execution(self):
+        ctx=gate.admit(*self.context())
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();native=root/"pixh";native.write_bytes(b"synthetic native")
+            installer=root/"Pixh-1.0.2-linux-x64.deb";installer.write_bytes(b"synthetic installer")
+            build=gate.build_record(ctx,"c"*64,native)
+            size,checksum=gate.digest(installer,gate.MAX_ASSET)
+            record={"schemaVersion":1,"version":"1.0.2","tag":"v1.0.2","sourceCommit":ctx["sourceCommit"],
+                    "target":ctx["target"],"asset":installer.name,"bytes":size,"sha256":checksum}
+            flags={flag:True for flag in gate.NORMAL_FLAGS}
+            extracted={"candidate":record,"status":"verified-unsigned-candidate-byte-inspection",
+                "actualSystemInstallation":False,"systemInstallationPerformed":False,"signatureStatus":"not-verified",
+                "scope":"private-extracted-normal-executable","sourceTree":ctx["sourceTree"],
+                "runId":ctx["runId"],"runAttempt":ctx["runAttempt"],**flags,
+                "nativeSha256":build["nativeSha256"],"nativeProductBuild":build,"publication":"disabled",
+                "noticeResources":{"inventorySha256":"d"*64}}
+            installed={"status":"disposable-runner-system-install-and-remove-verified",
+                "systemInstallationPerformed":True,"publication":"disabled","signatureStatus":"not-verified","assetSha256":checksum,
+                "sourceCommit":ctx["sourceCommit"],"target":ctx["target"],"noticeInventorySha256":"d"*64,
+                "normalLaunch":{"scope":"system-installed-normal-executable",**flags,"nativeProductBuild":build,
+                  "nativeBytes":build["nativeBytes"],"nativeSha256":build["nativeSha256"]}}
+            receipt=gate.verify_installed_startup(ctx,build,extracted,installed,installer,native)
+            self.assertTrue(receipt["installedStartupVerified"])
+            self.assertFalse(receipt["teamExecution"])
+            self.assertFalse(receipt["nativeConsentVerified"])
+            self.assertFalse(receipt["controlledExecutionVerified"])
+            with self.assertRaisesRegex(ValueError,"real-native-worker-proof-unavailable"):
+                gate.require_full_acceptance(receipt)
+            for key,bad in (("nativeSha256","f"*64),("profileReopenVerified",False),
+                            ("productStartupNoProviderMetadata",False)):
+                changed=deepcopy(installed);changed["normalLaunch"][key]=bad
+                with self.subTest(key=key),self.assertRaises(ValueError):
+                    gate.verify_installed_startup(ctx,build,extracted,changed,installer,native)
+            changed=deepcopy(build);changed["features"]="native-team-product,tauri/custom-protocol"
+            with self.assertRaises(ValueError):
+                gate.verify_installed_startup(ctx,changed,extracted,installed,installer,native)
+            installer.write_bytes(b"changed installer")
+            with self.assertRaises(ValueError):
+                gate.verify_installed_startup(ctx,build,extracted,installed,installer,native)
+
+
+if __name__=="__main__":unittest.main()

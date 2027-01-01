@@ -990,3 +990,12 @@ details[open] summary svg { transform: rotate(180deg); }
 .transcript-model-context:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; min-width: 0; }
 #transcript-model-selection { flex: 1 1 160px; min-width: 0; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
 #transcript-model-context button { flex: 0 0 auto; font-size: .85rem; }
+
+#team-member-profiles { min-width: 0; margin-block: 8px; }
+#team-member-profiles > summary { min-height: 40px; cursor: pointer; font-weight: 600; }
+#team-member-profile-list li { padding: 6px 0; overflow-wrap: anywhere; }
+#team-member-profile-list p { margin: 4px 0 0; color: var(--muted); }
+
+/* Read-only task result, bounded by the native body size. */
+.team-action-detail { margin-top: .6rem; min-width: 0; }
+.team-result-body { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 18rem; overflow: auto; font: inherit; margin: .5rem 0; }
