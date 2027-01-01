@@ -335,36 +335,36 @@ impl Transport {
         }
         let mut decoder = Decoder::new();
         let mut bytes = 0usize;
+        // The async timeout cannot interrupt synchronous decoding or a
+        // callback. Use the same cancellation priority as wait() at each
+        // handoff, including multiple events from one buffered SSE record.
+        let check_progress = || {
+            if cancellation.is_cancelled() {
+                Err(Failure::after(FailureKind::Cancelled))
+            } else if Instant::now() >= deadline {
+                Err(Failure::after(FailureKind::OverallTimeout))
+            } else {
+                Ok(())
+            }
+        };
         loop {
-            let Some(chunk) =
-                wait(response.chunk(), &mut cancel, deadline, self.timeouts.idle).await?
-            else {
-                if cancellation.is_cancelled() {
-                    return Err(Failure::after(FailureKind::Cancelled));
-                }
+            let chunk = wait(response.chunk(), &mut cancel, deadline, self.timeouts.idle).await?;
+            check_progress().inspect_err(|_| decoder.cancel())?;
+            let Some(chunk) = chunk else {
                 return decoder
                     .eof()
                     .map_err(|x| Failure::after(FailureKind::Decode(x)));
             };
-            if cancellation.is_cancelled() {
-                decoder.cancel();
-                return Err(Failure::after(FailureKind::Cancelled));
-            }
             if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(bytes) {
                 return Err(Failure::after(FailureKind::ResponseTooLarge));
             }
             bytes += chunk.len();
-            // Don't forward later events of the same chunk after observed
-            // cancellation, even if the callback itself cancels the stream.
             let result = decoder.feed(&chunk, |event| {
-                if !cancellation.is_cancelled() {
+                if check_progress().is_ok() {
                     emit(event);
                 }
             });
-            if cancellation.is_cancelled() {
-                decoder.cancel();
-                return Err(Failure::after(FailureKind::Cancelled));
-            }
+            check_progress().inspect_err(|_| decoder.cancel())?;
             result.map_err(|x| Failure::after(FailureKind::Decode(x)))?;
         }
     }
@@ -777,6 +777,56 @@ pub(crate) mod tests {
         );
         assert_eq!(count, 1);
         task.join().unwrap();
+    }
+    async fn slow_callback_result(cancel: bool) -> Failure {
+        // A single record produces both Delta and Finish regardless of how
+        // the socket partitions the response.
+        const FINAL: &str = concat!(
+            r#"data: {"choices":[{"index":0,"delta":{"content":"last"},"finish_reason":"stop"}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        );
+        let (endpoint, task) = serve(|mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "text/event-stream", FINAL.len());
+            socket.write_all(FINAL.as_bytes()).unwrap();
+        });
+        let overall = Duration::from_secs(1);
+        let transport = Transport::new(Timeouts {
+            connect: overall,
+            idle: overall,
+            overall,
+        })
+        .unwrap();
+        let cancellation = Cancellation::new();
+        let mut events = Vec::new();
+        let result = transport
+            .stream(&endpoint, None, &request(), &cancellation, |event| {
+                events.push(event);
+                if events.len() == 1 {
+                    thread::sleep(overall);
+                    if cancel {
+                        cancellation.cancel();
+                    }
+                }
+            })
+            .await;
+        task.join().unwrap();
+        assert!(matches!(events.as_slice(), [Event::Delta(_)]));
+        result.unwrap_err()
+    }
+    #[tokio::test]
+    async fn slow_callback_suppresses_finish_after_deadline() {
+        assert_eq!(
+            slow_callback_result(false).await,
+            Failure::after(FailureKind::OverallTimeout)
+        );
+    }
+    #[tokio::test]
+    async fn slow_callback_preserves_cancellation_priority() {
+        assert_eq!(
+            slow_callback_result(true).await,
+            Failure::after(FailureKind::Cancelled)
+        );
     }
     #[tokio::test]
     async fn idle_timeout_drops_stalled_body() {
