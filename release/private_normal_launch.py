@@ -292,17 +292,26 @@ def _same_no_vary_search(root, observed, owned):
         return False
 
 
-def _no_vary_search_transients(root, child):
-    # Inspect only immediate names/metadata, never file contents. Wait for
-    # already recognized transient files to vanish naturally; no recursive
-    # retry or unlink of newly appeared content is admitted here.
+def _no_vary_search_transients(root, child, observed, owned):
+    # Inspect only immediate names/metadata, never file contents. Observe
+    # ordinary entries while they vanish naturally; an unknown name grants
+    # no unlink authority. Nonregular, redirected and persistent unknown
+    # entries fail closed. There is no recursive retry here.
     entries={}
     with os.scandir(child) as scan:
         for index,entry in enumerate(scan):
             require(index<64,"profile-cleanup-cache-content")
             path=Path(entry.path)
-            require(path.parent==child and _canonical_descendant(root,path,path)==path,
-                    "profile-cleanup-cache-content")
+            # A vanished enumerated leaf may no longer have metadata, but
+            # its direct name/path still must be exact. Do not accept ADS,
+            # aliases, path traversal, or an entry under a different parent.
+            require(path.is_absolute() and path.parent==child
+                    and isinstance(entry.name,str) and path.name==entry.name
+                    and entry.name not in ("",".","..")
+                    and not entry.name.endswith((".", " "))
+                    and not any(ord(c)<32 or c in (":","/","\\") for c in entry.name),
+                    "profile-cleanup-cache-content-path")
+            known=_canonical_descendant(root,path,path)==path
             try:
                 # Windows DirEntry.stat can omit stable file identity fields;
                 # use the actual path's no-follow stat instead.
@@ -313,26 +322,42 @@ def _no_vary_search_transients(root, child):
                         or getattr(probe,"winerror",2)!=2
                         or probe.filename is None or Path(probe.filename)!=path):
                     raise
-                # A known file disappeared between enumeration and stat.
-                # A later atomic rmdir still proves the directory is empty.
+                # An exact direct entry disappeared naturally before stat.
+                # Even a previously unrecognized basename is NOT permission
+                # to unlink it. Prove current absence again, with the exact
+                # observed directory and ancestors unchanged, before omitting
+                # it from the inventory. The only removal is atomic rmdir.
+                expected_parents=(owned[1],)+owned[2]
+                require(_same_no_vary_search(root,observed,owned)
+                        and _missing_owned_leaf(root,path,observed,expected_parents) is not None
+                        and _same_no_vary_search(root,observed,owned),
+                        "profile-cleanup-cache-content-absence-unproven")
                 continue
             require(stat.S_ISREG(meta.st_mode) and not getattr(meta,"st_file_attributes",0)&0x400
                     and meta.st_dev and meta.st_ino and meta.st_nlink==1,
-                    "profile-cleanup-cache-content")
+                    ("profile-cleanup-cache-content" if known
+                     else "profile-cleanup-cache-content-unknown-nonregular"))
             name=entry.name.casefold()
             require(name not in entries,"profile-cleanup-cache-content")
-            entries[name]=(meta.st_dev,meta.st_ino,getattr(meta,"st_birthtime_ns",meta.st_ctime_ns))
+            # Unknown ordinary names are only observed, never unlinked.
+            # The immutable identity and classification must match every
+            # later scan until the entry disappears.
+            entries[name]=(meta.st_dev,meta.st_ino,getattr(meta,"st_birthtime_ns",meta.st_ctime_ns),known)
     return entries
 
 
 def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
     child,_,parents=owned
     prior=None
+    def exhausted():
+        if prior and any(not identity[3] for identity in prior.values()):
+            raise ValueError("profile-cleanup-cache-content-unknown-present") from error
+        raise error
     while True:
         if time.monotonic()>=deadline:
-            raise error
+            exhausted()
         require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
-        current=_no_vary_search_transients(root,child)
+        current=_no_vary_search_transients(root,child,observed,owned)
         require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
         # The observed transient inventory may only shrink. A new name,
         # replaced file at the same name or reappearing file is not ignored.
@@ -340,7 +365,7 @@ def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
                 "profile-cleanup-cache-content-changed")
         prior=current
         if time.monotonic()>=deadline:
-            raise error
+            exhausted()
         if not current:
             # rmdir is the atomic emptiness check. If another file appeared,
             # it cannot be accidentally deleted by a recursive retry.
@@ -358,7 +383,7 @@ def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error):
                 return
         remaining=deadline-time.monotonic()
         if remaining<=0:
-            raise error
+            exhausted()
         time.sleep(min(0.2,remaining))
 
 

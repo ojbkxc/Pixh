@@ -1,4 +1,4 @@
-from contextlib import closing
+from contextlib import closing, nullcontext
 import errno
 import os
 from pathlib import Path
@@ -443,13 +443,113 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                     onerror(os.rmdir,str(child),(type(error),error,None))
                 with self.windows_creation_identity_fixture(), \
                      patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                     patch.object(normal.time,"monotonic",side_effect=[0,0,0.1,0.2,5.1]), \
                      patch.object(normal.time,"sleep") as sleep:
                     observed=normal.cleanup_identity(root,"windows-x64")
                     with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-content"):
                         normal.remove_owned_profile(root,"windows-x64",observed)
                     self.assertEqual(remove.call_count,1)
-                    sleep.assert_not_called()
+                    if directory:
+                        sleep.assert_not_called()
+                    else:
+                        sleep.assert_called_once_with(0.2)
                 self.assertTrue(unexpected.exists())
+
+    def test_windows_cleanup_no_vary_rmdir_observes_unknown_ordinary_leaf_until_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=self.cache_snapshot(root).parent
+            leaf=child/"unexpected-transient.baf"
+            leaf.write_bytes(b"producer-owned, never unlinked by cleanup")
+            error=self.no_vary_rmdir_error(child)
+            original=normal.shutil.rmtree
+            def raced(path,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+                self.assertFalse(child.exists())
+                original(path)
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.unlink()) as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_called_once_with(0.2)
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_no_vary_rmdir_enumerated_unknown_leaf_vanished(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=self.cache_snapshot(root).parent
+            leaf=child/"unexpected-transient.baf"
+            leaf.write_bytes(b"producer removes this, not cleanup")
+            error=self.no_vary_rmdir_error(child)
+            original_scan=normal.os.scandir
+            original_remove=normal.shutil.rmtree
+            original_rmdir=normal.os.rmdir
+            def scan(path):
+                if isinstance(path,(str,Path)) and Path(path)==child:
+                    # Real DirEntry snapshot; producer exits and its file
+                    # vanishes between enumeration and the no-follow probe.
+                    with original_scan(path) as entries:
+                        snapshot=list(entries)
+                    self.assertEqual([entry.name for entry in snapshot],[leaf.name])
+                    leaf.unlink()
+                    return nullcontext(iter(snapshot))
+                return original_scan(path)
+            def raced(path,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+                self.assertFalse(child.exists())
+                original_remove(path)
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.os,"scandir",side_effect=scan), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.os,"rmdir",wraps=original_rmdir) as rmdir, \
+                 patch.object(normal.time,"sleep") as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                self.assertIn(((child,),{}),[(call.args,call.kwargs) for call in rmdir.call_args_list])
+                sleep.assert_not_called()
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_no_vary_rmdir_enumerated_unknown_leaf_reappeared_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=self.cache_snapshot(root).parent
+            leaf=child/"unexpected-transient.baf"
+            leaf.write_bytes(b"producer removes this, not cleanup")
+            error=self.no_vary_rmdir_error(child)
+            original_scan=normal.os.scandir
+            original_lstat=Path.lstat
+            probes=0
+            def scan(path):
+                self.assertEqual(Path(path),child)
+                with original_scan(path) as entries:
+                    snapshot=list(entries)
+                leaf.unlink()
+                return nullcontext(iter(snapshot))
+            def lstat(path,*args,**kwargs):
+                nonlocal probes
+                if path==leaf:
+                    probes+=1
+                    if probes==2:
+                        leaf.write_bytes(b"replacement must remain")
+                return original_lstat(path,*args,**kwargs)
+            def raced(_,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.os,"scandir",side_effect=scan), \
+                 patch.object(Path,"lstat",lstat), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(normal.os,"rmdir") as rmdir, \
+                 patch.object(normal.time,"sleep") as sleep:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                with self.assertRaisesRegex(ValueError,"profile-cleanup-cache-content-absence-unproven"):
+                    normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                rmdir.assert_not_called()
+                sleep.assert_not_called()
+            self.assertEqual(leaf.read_bytes(),b"replacement must remain")
 
     def test_windows_cleanup_no_vary_rmdir_persistent_known_leaf_deadline(self):
         with tempfile.TemporaryDirectory() as tmp:
