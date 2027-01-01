@@ -38,6 +38,29 @@ class MacTeamAxPreflightTests(unittest.TestCase):
         self.assertIsNone(result["axTrusted"])
         self.assertIs(result["webAreaAndControlsExposed"], False)
 
+
+    def test_fixed_startup_subconditions_are_blockers_not_trust_or_owner_proof(self):
+        # No native execution; observe only exact coded refusals.
+        for stage in range(31,41):
+            with self.subTest(stage=stage):
+                result=parse_probe_result(observed(stage,stderr=(
+                    f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{stage}\n").encode()))
+                self.assertEqual(result["status"],"blocked")
+                self.assertEqual(result["failureStage"],stage)
+                self.assertIsNone(result["axTrusted"])
+                self.assertIs(result["exactOwnerWindow"],False)
+                self.assertIs(result["nativeConsentVerified"],False)
+                self.assertIs(result["controlledExecutionVerified"],False)
+                self.assertIs(result["externalNetworkIsolationVerified"],False)
+        for code,marker in ((31,32),(40,41),(30,30),(41,41)):
+            with self.assertRaises(ValueError):
+                parse_probe_result(observed(code,stderr=(
+                    f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{marker}\n").encode()))
+        source=Path(__file__).with_name("macos_team_ax_preflight.swift").read_text(encoding="utf-8")
+        for stage in range(31,41):
+            self.assertIn(f"return {stage}",source)
+        self.assertIn("require(lastStage == 0, lastStage)",source)
+
     def test_malformed_receipts_and_conflicting_claims_refused(self):
         for field in ("nativeConsentVerified", "controlledExecutionVerified",
                       "externalNetworkIsolationVerified"):
@@ -102,6 +125,8 @@ class MacTeamAxPreflightTests(unittest.TestCase):
         for observation in (
             parse_probe_result(observed(stdout=json.dumps(READY).encode())),
             parse_probe_result(observed(20,stderr=b"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_20\n")),
+            *(parse_probe_result(observed(stage,stderr=(f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{stage}\n").encode()))
+              for stage in range(31,41)),
         ):
             receipt={**bound,**observation}
             self.assertEqual(validate_final_preflight(receipt,context,build,asset),receipt)

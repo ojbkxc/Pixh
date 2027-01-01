@@ -30,7 +30,12 @@ READY = {
     "controlledExecutionVerified": False,
     "externalNetworkIsolationVerified": False,
 }
-FAILURE = re.compile(r"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_(10|11|12|13|20|21|22|23|24|25|26|27|28|29)")
+FAILURE_STAGES = (10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+                  31, 32, 33, 34, 35, 36, 37, 38, 39, 40)
+# 21 remains admissible for historical generic startup refusal receipts.
+# 31..40 are the last observed startup subconditions, never raw metadata.
+FAILURE = re.compile(r"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_(" +
+                     "|".join(map(str, FAILURE_STAGES)) + ")")
 
 
 def require(condition, code):
@@ -241,7 +246,7 @@ def validate_final_preflight(value, context, build, asset):
         observed = {**READY, "status":"read-only-ax-exposure-observed"}
     else:
         stage = value.get("failureStage")
-        require(type(stage) is int and stage in (10,11,12,13,20,21,22,23,24,25,26,27,28,29),
+        require(type(stage) is int and stage in FAILURE_STAGES,
                 "mac-team-ax-preflight-final-stage")
         observed = {"schema":SCHEMA,"status":"blocked","failureStage":stage,
                     "axTrusted":False if stage==20 else None,"exactOwnerWindow":False,

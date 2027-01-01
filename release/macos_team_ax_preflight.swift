@@ -80,10 +80,13 @@ private func uniquelyExposedButton(_ nodes: [AXUIElement], _ name: String) -> Bo
     // Observe the action's existence. Never perform it.
     return names.contains(kAXPressAction)
 }
-private func visible(_ pid: pid_t) -> Bool {
+// Read-only prerequisite diagnostics. Codes 31..40 identify only the
+// last observed failing subcondition during the bounded startup wait.
+// Never emit a PID, path, title, bounds, timestamp or foreign window data.
+private func visibleStage(_ pid: pid_t) -> Int32 {
     guard let windows = CGWindowListCopyWindowInfo(
         [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-    ) as? [[String: Any]] else { return false }
+    ) as? [[String: Any]] else { return 38 }
     let matches = windows.filter {
         guard ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
               ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
@@ -92,19 +95,24 @@ private func visible(_ pid: pid_t) -> Bool {
         return ((bounds["Width"] as? NSNumber)?.doubleValue ?? 0) >= 320 &&
             ((bounds["Height"] as? NSNumber)?.doubleValue ?? 0) >= 480
     }
-    return matches.count == 1
+    if matches.isEmpty { return 39 }
+    if matches.count != 1 { return 40 }
+    return 0
 }
-private func exactApp(_ pid: pid_t, _ executable: URL, _ notBefore: TimeInterval) -> NSRunningApplication? {
-    guard let app = NSRunningApplication(processIdentifier: pid),
-          !app.isTerminated, app.bundleIdentifier == "com.ojbkxc.pixh",
-          let appURL = app.bundleURL?.standardizedFileURL,
-          let nativeURL = app.executableURL?.standardizedFileURL,
-          appURL.path == executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path,
-          nativeURL.path == executable.path,
-          let launch = app.launchDate?.timeIntervalSince1970,
+private func ownerWindowStage(_ pid: pid_t, _ executable: URL, _ notBefore: TimeInterval) -> Int32 {
+    guard let app = NSRunningApplication(processIdentifier: pid) else { return 31 }
+    guard !app.isTerminated else { return 32 }
+    guard app.bundleIdentifier == "com.ojbkxc.pixh" else { return 33 }
+    guard let appURL = app.bundleURL?.standardizedFileURL,
+          appURL.path == executable.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+    else { return 34 }
+    guard let nativeURL = app.executableURL?.standardizedFileURL, nativeURL.path == executable.path
+    else { return 35 }
+    guard let launch = app.launchDate?.timeIntervalSince1970,
           launch >= notBefore - 1, launch <= Date().timeIntervalSince1970 + 1
-    else { return nil }
-    return app
+    else { return 36 }
+    guard app.isActive else { return 37 }
+    return visibleStage(pid)
 }
 
 private func main() {
@@ -139,15 +147,13 @@ private func main() {
     // only checks current OS trust; never prompts or grants it.
     require(AXIsProcessTrusted(), 20)
     let deadline = ProcessInfo.processInfo.systemUptime + 25
-    var ready = false
+    var lastStage: Int32 = 31
     repeat {
-        if let app = exactApp(pid, executable, notBefore), app.isActive, visible(pid) {
-            ready = true
-            break
-        }
+        lastStage = ownerWindowStage(pid, executable, notBefore)
+        if lastStage == 0 { break }
         Thread.sleep(forTimeInterval: 0.2)
     } while ProcessInfo.processInfo.systemUptime < deadline
-    require(ready, 21)
+    require(lastStage == 0, lastStage)
     let app = AXUIElementCreateApplication(pid)
     require(owned(app, pid) && AXUIElementSetMessagingTimeout(app, 1.5) == .success, 22)
     guard let windows = attr(app, kAXWindowsAttribute) as? [AXUIElement],
@@ -161,7 +167,7 @@ private func main() {
     require(!nodes.contains { text($0, kAXRoleAttribute) == kAXSheetRole }, 26)
     require(uniquelyExposedButton(nodes, "团队任务"), 27)
     require(uniquelyExposedButton(nodes, "设置"), 28)
-    require(exactApp(pid, executable, notBefore)?.isActive == true && visible(pid), 29)
+    require(ownerWindowStage(pid, executable, notBefore) == 0, 29)
     // Fixed metadata only. Never claim actual consent, readback or isolation.
     print("{\"schema\":\"pixh-macos-team-ax-preflight-v1\",\"axTrusted\":true,\"exactOwnerWindow\":true,\"webAreaAndControlsExposed\":true,\"nativeConsentVerified\":false,\"controlledExecutionVerified\":false,\"externalNetworkIsolationVerified\":false}")
 }
