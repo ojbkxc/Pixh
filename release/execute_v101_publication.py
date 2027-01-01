@@ -34,6 +34,8 @@ UPLOAD="https://uploads.github.com/repos/"+REPO
 GIT_URL="https://github.com/"+REPO+".git"
 TOKEN_ENV="PIXH_PUBLICATION_WRITE_TOKEN"
 OID=re.compile(r"[0-9a-f]{40}\Z")
+UPLOAD_DIGEST_WAIT=30.0
+UPLOAD_DIGEST_POLL=0.5
 SHA=re.compile(r"[0-9a-f]{64}\Z")
 NUMBER=re.compile(r"[1-9][0-9]{0,18}\Z")
 META=256*1024
@@ -461,11 +463,34 @@ class LiveBackend:
         headers=self.headers();headers.update({"Content-Type":content_type,"Content-Length":str(record["bytes"])})
         with path.open("rb") as f,self.request("POST",url,headers=headers,data=f) as r:
             check(r.status==201,"upload-status");raw=r.read(META+1);check(len(raw)<=META,"upload-response-size")
-        result=asset_row(strict_json(raw))
+        result=self.settled_upload(strict_json(raw),record)
         exact_bytes(path,record)
         check((result.name,result.bytes,result.sha256,result.label,result.content_type)==(name,record["bytes"],record["sha256"],label,content_type),
               "upload-response")
         return result
+
+    def settled_upload(self,created,record):
+        # GitHub may acknowledge an upload (201) before the sha256 digest of
+        # the new asset is materialised in the asset object. Re-read only this
+        # exact asset id for a bounded window; never re-upload, and refuse a
+        # different id, name, size or digest while waiting.
+        check(type(created) is dict and type(created.get("id")) is int and created["id"]>0
+              and created.get("state")=="uploaded","upload-created")
+        expected="sha256:"+record["sha256"]
+        deadline=time.monotonic()+UPLOAD_DIGEST_WAIT
+        current=created
+        while True:
+            digest=current.get("digest")
+            if isinstance(digest,str) and digest==expected:
+                return asset_row(current)
+            check(digest is None or digest==expected,"upload-digest-mismatch")
+            if time.monotonic()>=deadline:
+                raise Refused("upload-digest-unavailable")
+            time.sleep(UPLOAD_DIGEST_POLL)
+            current=self.json(f"/releases/assets/{created['id']}")
+            check(type(current) is dict and current.get("id")==created["id"]
+                  and current.get("name")==created.get("name") and current.get("size")==created.get("size")
+                  and current.get("state")=="uploaded","upload-asset-changed")
 
     def rename(self,id,name):
         check(type(id) is int and id>0 and re.fullmatch(r"[A-Za-z0-9._-]{1,200}",name),"rename-identity")
