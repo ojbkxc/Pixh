@@ -121,18 +121,6 @@ function appendMessageMeta(article, label, text) {
   article.append(meta);
 }
 
-// Reuse one set of contours at both sizes so the ring stays sharp at any scale.
-const ring = $("pixh-ring");
-for (let i = 0; i < 36; i++) {
-  const angle = i * 5;
-  const wave = Math.sin((angle * Math.PI) / 90);
-  const line = document.createElementNS("http://www.w3.org/2000/svg", "ellipse");
-  line.setAttribute("rx", 43 + 4 * wave);
-  line.setAttribute("ry", 24 + 6 * wave);
-  line.setAttribute("transform", "rotate(" + (angle - 25) + ")");
-  ring.append(line);
-}
-
 const narrow = matchMedia("(max-width:720px)");
 let collapsed = false;
 function navOpen() {

@@ -4,8 +4,8 @@ import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
 const playwrightModule=process.env.PIXH_TEST_PLAYWRIGHT_MODULE||"playwright";
 const {chromium}=await import(playwrightModule);
-const asset=new Map([["/","index.html"],["/index.html","index.html"],["/styles.css","styles.css"],["/app.mjs","app.mjs"],["/state.mjs","state.mjs"],["/bridge.mjs","bridge.mjs"]]);
-const type={html:"text/html; charset=utf-8",css:"text/css; charset=utf-8",mjs:"text/javascript; charset=utf-8"};
+const asset=new Map([["/","index.html"],["/index.html","index.html"],["/styles.css","styles.css"],["/pixh.png","pixh.png"],["/app.mjs","app.mjs"],["/state.mjs","state.mjs"],["/bridge.mjs","bridge.mjs"]]);
+const type={png:"image/png",html:"text/html; charset=utf-8",css:"text/css; charset=utf-8",mjs:"text/javascript; charset=utf-8"};
 const server=createServer(async(req,res)=>{const file=asset.get(req.url);if(req.method!=="GET"||!file){res.writeHead(404).end();return}try{const body=await readFile(new URL(file,import.meta.url));res.writeHead(200,{"content-type":type[file.split(".").at(-1)],"cache-control":"no-store"}).end(body)}catch{res.writeHead(500).end()}});
 await new Promise((ok,fail)=>{server.once("error",fail);server.listen(0,"127.0.0.1",ok)});
 const origin="http://127.0.0.1:"+server.address().port;
@@ -23,7 +23,11 @@ try{
     await page.goto(origin);await page.locator("#chat").getByText("今天想从哪里开始？").waitFor();
     assert.equal(await page.locator("#connection").textContent(),"本地模式");
     assert.equal(await page.title(),"Pixh");
-    assert.equal(await page.locator(".brand-name").textContent(),"Pixh");
+    assert.equal((await page.locator(".brand-name").textContent()).trim(), "Pixh");
+    const marks = page.locator(".brand-mark, .emblem");
+    assert.equal(await marks.count(), 3);
+    assert.ok(await marks.evaluateAll(images => images.every(img =>
+      img.complete && img.naturalWidth === 192 && img.naturalHeight === 192)));
     if(!mobile)assert.equal(await page.locator(".brand-name").isVisible(),true);
     const fits=async()=>{assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,"horizontal overflow")};await fits();
     if(mobile){await page.locator("#open-nav").focus();await page.keyboard.press("Enter");assert.equal(await page.locator("#open-nav").getAttribute("aria-expanded"),"true");assert.equal(await page.locator(".brand-name").isVisible(),true);assert.equal(await page.evaluate(()=>document.getElementById("main").inert),true);await page.locator("#close-nav").focus();await page.keyboard.press("Shift+Tab");assert.equal(await page.locator("#sidebar").getByRole("button",{name:"设置",exact:true}).evaluate(e=>document.activeElement===e),true);await page.keyboard.press("Tab");assert.equal(await page.evaluate(()=>document.activeElement.id),"close-nav");await page.keyboard.press("Escape");assert.equal(await page.locator("#open-nav").getAttribute("aria-expanded"),"false");assert.equal(await page.evaluate(()=>document.activeElement.id),"open-nav");}

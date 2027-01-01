@@ -1,6 +1,6 @@
 # Pixh original workbench prototype
 
-All files in this directory are original implementation. No upstream code, bundled images, icons, dependencies, or model responses.
+The workbench is implemented locally without frontend dependencies. Its transparent icon comes from [LanXing Network](https://github.com/ojbkxc/ClashMetaForAndroid/tree/b1927358/brand). The UI uses the 192 px launcher PNG, and the website favicon uses the 128 px web PNG. The desktop PNG and multi-size Windows ICO are scaled from the official 1254 px artwork. The website wordmark embeds the same UI icon and uses the Pixh lettering from `index.html`.
 
 Serve the directory through a local HTTP origin or embed it in a host that supports ES modules. `node --test apps/desktop/*.test.mjs` tests the local state. The static UI uses localStorage, which is **not** interchangeable with the Rust native database. It labels every saved message as a local note and never sends HTTP requests, executes tasks or pretends to receive assistant replies. Local browser storage cannot be used for secrets.
 
