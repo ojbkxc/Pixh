@@ -421,7 +421,7 @@ function focusHistoryRow(id, selector) {
   (row?.querySelector(selector) ?? $("history-search")).focus();
 }
 
-function render() {
+function renderHistory() {
   const history = $("history");
   history.replaceChildren();
   const visible = filterConversations(state.conversations, searchQuery);
@@ -482,7 +482,10 @@ function render() {
       history.append(li);
     }
   }
+}
 
+function render() {
+  renderHistory();
   const conversation = state.conversations.find((c) => c.id === state.active);
   const messages = $("messages");
   messages.replaceChildren();
@@ -1356,19 +1359,41 @@ $("new-chat").onclick = () => {
   }
 };
 
-$("history-search").addEventListener("input", (e) => {
-  searchQuery = e.target.value;
-  render();
-});
+function filterHistory() {
+  searchQuery = $("history-search").value;
+  // Filtering should leave the active message nodes, scroll position and
+  // native views untouched, even with thousands of saved messages.
+  renderHistory();
+  updateNavigationLabels();
+}
+$("history-search").addEventListener("input", filterHistory);
 
 $("history-search").addEventListener("keydown", (e) => {
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
   if (e.key === "Escape" && e.target.value) {
     e.preventDefault();
     e.stopPropagation();
-    searchQuery = "";
     e.target.value = "";
-    render();
+    filterHistory();
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter") {
+    const rows = $("history").querySelectorAll(".history-select");
+    if (!rows.length) return;
+    e.preventDefault();
+    if (e.key === "Enter") {
+      if (!e.repeat) rows[0].click();
+    } else {
+      rows[e.key === "ArrowUp" ? rows.length - 1 : 0].focus();
+    }
   }
+});
+
+$("history").addEventListener("keydown", (e) => {
+  if (!e.target.matches(".history-select") || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();
+  const rows = [...$("history").querySelectorAll(".history-select")];
+  const next = rows.indexOf(e.target) + (e.key === "ArrowDown" ? 1 : -1);
+  (rows[next] ?? $("history-search")).focus();
 });
 
 $("composer").onsubmit = (e) => {

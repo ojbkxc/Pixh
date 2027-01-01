@@ -143,8 +143,21 @@ try{
     await pin.press("Enter");
     assert.deepEqual(await titles(), ["第二条", "第一条"]);
     assert.ok(await page.locator("#history").evaluate(el => el.scrollWidth <= el.clientWidth));
+    const activeMessage = await page.locator("#messages article").elementHandle();
+    const search = page.locator("#history-search");
+    await search.fill("条");
+    await search.press("ArrowDown");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), "第一条");
+    await page.keyboard.press("ArrowDown");
+    assert.equal(await page.evaluate(() => document.activeElement.id), "history-search");
+    await search.fill("第一");
+    assert.ok(await activeMessage.evaluate(el => el.isConnected));
+    await search.press("Enter");
+    assert.equal(await page.locator("#messages article").evaluate(el => el.firstChild.data), "第一条");
+    assert.ok(await page.locator("#sidebar").isHidden());
     await page.close();
-    console.log("PIXH persistent conversation pins PASS");
+    console.log("PIXH persistent conversation pins and keyboard search PASS");
   }
   // Branch a local note on a narrow screen. A rejected write must leave the
   // draft and history intact, and a committed branch must survive a reload.
