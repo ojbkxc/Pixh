@@ -8,7 +8,7 @@ const read = path => readFileSync(new URL(path, native), "utf8");
 const json = path => JSON.parse(read(path));
 const commands = block => [...block.matchAll(/"([a-z][a-z0-9_]*)"/g)].map(match => match[1]);
 const permission = command => `allow-${command.replaceAll("_", "-")}`;
-const PRODUCT_ONLY = ["get_purge_settings", "set_purge_settings", "preview_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
+const PRODUCT_ONLY = ["list_provider_models", "get_purge_settings", "set_purge_settings", "preview_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
 
 test("normal, model, team, execution and Linux project product handlers, manifests, and capabilities agree", () => {
   const build = read("build.rs"), main = read("src/main.rs");
@@ -208,6 +208,13 @@ test("actual injected product bridges admit only exact lifecycle, disconnect, pu
   // create/activation and exact enum strings. It must survive each real
   // injected bridge composition, not merely the higher-level UI adapter.
   const create={expectedCatalogRevision:3,endpoint:"https://example.invalid/v1/chat/completions",model:"fixture",mode:"anonymous",credential:null};
+  const listing={expectedCatalogRevision:3,endpoint:create.endpoint,listing:"https://example.invalid/v1/models",transport:"public-https",credential:null};
+  await assert.rejects(normal.bridge.invoke("list_provider_models",listing));
+  for(const variant of [product,team,execution,project]){
+    await assert.rejects(variant.bridge.invoke("list_provider_models",{...listing,approved:true}));
+    await variant.bridge.invoke("list_provider_models",listing);
+    assert.deepEqual(variant.calls.at(-1),["list_provider_models",listing]);
+  }
   const activate={expectedCatalogRevision:3,profileId:"1",profileRevision:3,credential:null};
   for(const [name,payload] of [["create_provider_profile",create],["activate_provider_profile",activate]]){
     await assert.rejects(normal.bridge.invoke(name,payload));

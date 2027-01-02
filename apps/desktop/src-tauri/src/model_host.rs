@@ -433,6 +433,37 @@ impl ModelHost {
         Ok(json!({"status":"activated", "catalogRevision":revision,
             "profileId":active.id().get().to_string(), "profileRevision":active.revision()}))
     }
+    fn list_models(
+        &self,
+        window: &WebviewWindow,
+        payload: ListingPayload,
+    ) -> Result<Value, &'static str> {
+        use pixh_provider::registry::model_listing::ModelListing;
+        let expected = payload.expected_catalog_revision;
+        let session = self.lock()?;
+        let owned = self.actor()?;
+        let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
+        Self::guard_change(actor, &session, expected)?;
+        let query = ModelListing::review(
+            &payload.endpoint,
+            &payload.listing,
+            payload.transport.into(),
+            payload.credential.0,
+        )
+        .ok_or(REFUSED)?;
+        let text = ConsentText::listing(&query).ok_or(REFUSED)?;
+        if !self.decision(window, text)? {
+            return Ok(json!({"status":"denied"}));
+        }
+        Self::guard_change(actor, &session, expected)?;
+        self.require_open()?;
+        let ids = tauri::async_runtime::block_on(query.fetch_after_native_approval())
+            .ok_or(UNAVAILABLE)?;
+        self.require_open()?;
+        Self::guard_change(actor, &session, expected)?;
+        let models: Vec<_> = ids.iter().map(|id| id.as_str()).collect();
+        Ok(json!({"status":"listed","models": models}))
+    }
     fn create(
         &self,
         window: &WebviewWindow,
@@ -1377,6 +1408,15 @@ impl<'de> Deserialize<'de> for CredentialInput {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListingPayload {
+    expected_catalog_revision: u64,
+    endpoint: String,
+    listing: String,
+    transport: TransportChoice,
+    credential: CredentialInput,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreatePayload {
     expected_catalog_revision: u64,
     endpoint: String,
@@ -1611,6 +1651,27 @@ pub(crate) async fn enable_model_runtime(
     tauri::async_runtime::spawn_blocking(move || owner.enable(&window, payload.expected_revision))
         .await
         .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn list_provider_models(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: ListingPayload = parse(
+        &request,
+        &[
+            "expectedCatalogRevision",
+            "endpoint",
+            "listing",
+            "transport",
+            "credential",
+        ],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.list_models(&window, payload))
+        .await
+        .map_err(|_| UNAVAILABLE)?
 }
 #[tauri::command]
 pub(crate) async fn create_provider_profile(

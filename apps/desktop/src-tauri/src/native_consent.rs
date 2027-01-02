@@ -67,6 +67,8 @@ enum ConsentKind {
     ))]
     ProjectStorageMigration,
     #[cfg(feature = "native-model-runtime")]
+    Listing,
+    #[cfg(feature = "native-model-runtime")]
     Setup,
     #[cfg(feature = "native-model-runtime")]
     Enable,
@@ -125,6 +127,8 @@ impl ConsentKind {
             ))]
             Self::ProjectStorageMigration => "Pixh - Upgrade local project storage",
             #[cfg(feature = "native-model-runtime")]
+            Self::Listing => "Pixh - List provider models",
+            #[cfg(feature = "native-model-runtime")]
             Self::Setup => "Pixh - Confirm provider configuration",
             #[cfg(feature = "native-model-runtime")]
             Self::Enable => "Pixh - Enable model runtime",
@@ -170,6 +174,8 @@ impl ConsentKind {
                 all(feature = "native-project-storage-migration", target_os = "linux")
             ))]
             Self::ProjectStorageMigration => "Upgrade local storage",
+            #[cfg(feature = "native-model-runtime")]
+            Self::Listing => "Request list once",
             #[cfg(feature = "native-model-runtime")]
             Self::Setup => "Confirm setup",
             #[cfg(feature = "native-model-runtime")]
@@ -429,6 +435,32 @@ impl ConsentText {
                 view.content_bytes,
             ),
             ConsentKind::Send,
+        ))
+    }
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn listing(
+        query: &pixh_provider::registry::model_listing::ModelListing,
+    ) -> Option<Self> {
+        let (scheme, host, port, path) = query.destination();
+        let (display_host, _) = canonical_host(host)?;
+        let policy = match scheme {
+            "https" => DestinationPolicy::HttpsOnly,
+            "http" if !query.uses_bearer() => DestinationPolicy::LocalLoopbackOnly,
+            _ => return None,
+        };
+        if !destination_policy_allows(policy, scheme, host, port, path) {
+            return None;
+        }
+        let auth = if query.uses_bearer() {
+            "Bearer API key entered for this request"
+        } else {
+            "Anonymous"
+        };
+        Some(Self(
+            format!(
+                "Request available models once?\nGET {scheme}://{display_host}:{port}{path}\nAuthentication: {auth}\nNo messages or project files will be sent. No configuration will be saved or activated."
+            ),
+            ConsentKind::Listing,
         ))
     }
     #[cfg(feature = "native-model-runtime")]
@@ -1578,6 +1610,24 @@ mod tests {
         copy.resolve(NativeDecision::Approved);
         assert_eq!(recv.recv().unwrap(), NativeDecision::Denied);
         assert!(recv.try_recv().is_err());
+    }
+    #[cfg(feature = "native-model-runtime")]
+    #[test]
+    fn listing_prompt_binds_destination_without_echoing_key() {
+        use pixh_provider::registry::{
+            ActivationCredential, ProfileSetupTransport, model_listing::ModelListing,
+        };
+        let query = ModelListing::review(
+            "https://example.com/v1/chat/completions",
+            "https://example.com/v1/models",
+            ProfileSetupTransport::PublicHttps,
+            ActivationCredential::from_native_input(Some("fixture-key".into())),
+        )
+        .unwrap();
+        let prompt = ConsentText::listing(&query).unwrap();
+        assert!(prompt.0.contains("GET https://example.com:443/v1/models"));
+        assert!(prompt.0.contains("Bearer"));
+        assert!(!prompt.0.contains("fixture-key"));
     }
     #[cfg(feature = "native-model-runtime")]
     #[test]

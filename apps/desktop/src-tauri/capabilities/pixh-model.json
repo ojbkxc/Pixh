@@ -5,6 +5,7 @@
   "permissions": [
     "allow-read-transcript-window",
     "allow-get-provider-profiles",
+    "allow-list-provider-models",
     "allow-get-purge-settings",
     "allow-set-purge-settings",
     "allow-preview-purge-settings",

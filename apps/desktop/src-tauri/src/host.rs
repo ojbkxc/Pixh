@@ -192,6 +192,13 @@ impl NativeHost {
         }
         #[cfg(feature = "native-model-runtime")]
         if capabilities
+            .insert("modelListing".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
             .insert("modelSetup".to_owned(), serde_json::Value::Bool(true))
             .is_some()
         {
@@ -745,6 +752,11 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("transcriptWindow");
+            assert_eq!(wire["capabilities"]["modelListing"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelListing");
             assert_eq!(wire["capabilities"]["modelSetup"], true);
             restored["capabilities"]
                 .as_object_mut()
@@ -773,6 +785,8 @@ mod tests {
         }
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("transcriptWindow").is_none());
+        #[cfg(not(feature = "native-model-runtime"))]
+        assert!(wire["capabilities"].get("modelListing").is_none());
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("modelLocalTransport").is_none());
         #[cfg(not(feature = "native-model-runtime"))]

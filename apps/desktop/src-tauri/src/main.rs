@@ -290,6 +290,7 @@ fn model_bridge() -> String {
     let replacement = r#"command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] :
                 command === 'read_transcript_window' ? ['workspaceId','workspaceEpoch','expectedRevision','beforeRevision','limit'] :
                 command === 'get_provider_profiles' ? [] :
+                command === 'list_provider_models' ? ['expectedCatalogRevision','endpoint','listing','transport','credential'] :
                 command === 'get_purge_settings' ? [] :
                 command === 'set_purge_settings' ? ['settings'] :
                 command === 'preview_purge_settings' ? ['settings','text'] :
@@ -409,6 +410,7 @@ fn main() {
         append_user_message,
         read_transcript_window,
         model_host::get_provider_profiles,
+        model_host::list_provider_models,
         model_host::get_purge_settings,
         model_host::set_purge_settings,
         model_host::preview_purge_settings,

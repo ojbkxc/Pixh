@@ -142,6 +142,7 @@ fn main() {
             "append_user_message",
             "read_transcript_window",
             "get_provider_profiles",
+            "list_provider_models",
             "get_purge_settings",
             "set_purge_settings",
             "preview_purge_settings",
