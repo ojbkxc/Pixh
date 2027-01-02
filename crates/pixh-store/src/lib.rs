@@ -620,7 +620,7 @@ struct Desk {
     #[cfg(feature = "tool-execution-rehearsal")]
     tool_fixtures: BTreeMap<RunId, tool_fixture::Binding>,
     #[cfg(feature = "project-tool-product")]
-    project_runs: BTreeMap<RunId, project_queue::HistoricalProjectMode>,
+    project_runs: BTreeMap<RunId, project_queue::ProjectState>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -650,6 +650,8 @@ enum Record {
     TeamQueue(team_dispatch::QueueRecord),
     #[cfg(feature = "project-tool-product")]
     ProjectTeamQueue(project_queue::QueueRecord),
+    #[cfg(feature = "project-tool-product")]
+    ProjectStep(project_steps::Write),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamArm(team_dispatch::ArmRecord),
     #[cfg(feature = "team-execution-product")]
@@ -673,6 +675,8 @@ impl Record {
             Self::TeamSettlement(done) => done.body_bytes(),
             #[cfg(feature = "tool-execution-rehearsal")]
             Self::ToolFixture(done) => done.body_bytes(),
+            #[cfg(feature = "project-tool-product")]
+            Self::ProjectStep(write) => write.body_bytes(),
             _ => None,
         }
     }
@@ -737,6 +741,8 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::TeamQueue(write) => write.encode(&mut out),
         #[cfg(feature = "project-tool-product")]
         Record::ProjectTeamQueue(write) => write.encode(&mut out),
+        #[cfg(feature = "project-tool-product")]
+        Record::ProjectStep(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamArm(write) => write.encode(&mut out),
         #[cfg(feature = "team-execution-product")]
@@ -839,6 +845,10 @@ fn decode_record(
         #[cfg(feature = "project-tool-product")]
         23 if version == PRODUCT_TOOL_VERSION => {
             Record::ProjectTeamQueue(project_queue::QueueRecord::decode(raw)?)
+        }
+        #[cfg(feature = "project-tool-product")]
+        24 | 25 | 31 if version == PRODUCT_TOOL_VERSION => {
+            Record::ProjectStep(project_steps::Write::decode(raw, conn, request)?)
         }
         _ => return Err(StoreError::CorruptState),
     };
@@ -1002,6 +1012,8 @@ impl Catalog {
             Record::TeamQueue(write) => next.apply_team_queue(write)?,
             #[cfg(feature = "project-tool-product")]
             Record::ProjectTeamQueue(write) => project_queue::apply(&mut next, write)?,
+            #[cfg(feature = "project-tool-product")]
+            Record::ProjectStep(write) => project_steps::apply(&mut next, write)?,
             #[cfg(feature = "team-execution-product")]
             Record::TeamMemberProfile(write) => team_member_profile::apply(&mut next, write)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -1394,7 +1406,7 @@ fn plan_tx(
     ))]
     let project_queue_cancel = false;
     #[cfg(feature = "project-tool-product")]
-    if matches!(record, Record::ProjectTeamQueue(_))
+    if matches!(record, Record::ProjectTeamQueue(_) | Record::ProjectStep(_))
         && (version != PRODUCT_TOOL_VERSION || !cfg!(test))
     {
         return Err(StoreError::MigrationRequired);
@@ -5663,12 +5675,16 @@ mod tests {
     }
 
     #[cfg(feature = "project-tool-product")]
-    #[test]
-    fn private_project_queue_v7_migration_codec_and_replay_are_one_record() {
+    fn private_project_queue_fixture(
+        scratch: &Scratch,
+    ) -> (
+        CatalogStore,
+        team_dispatch::Binding,
+        project_queue::QueueRecord,
+    ) {
         use pixh_team::{Command as T, Scope, TaskKind};
         use pixh_tool_broker::durable::ProjectFact;
-        let scratch = Scratch::new();
-        let (actor, old_binding, _) = staged_team_arm_queue(&scratch);
+        let (actor, old_binding, _) = staged_team_arm_queue(scratch);
         actor.team_queue_cancel_fixture(6, old_binding.key).unwrap();
         let scope = Scope {
             workspace: wid(1),
@@ -5769,7 +5785,6 @@ mod tests {
         else {
             panic!("fixture queue")
         };
-        let binding = queue.binding.clone();
         let write = project_queue::QueueRecord {
             queue,
             mode: project_queue::HistoricalProjectMode {
@@ -5781,6 +5796,15 @@ mod tests {
                 },
             },
         };
+        (store, old_binding, write)
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_queue_v7_migration_codec_and_replay_are_one_record() {
+        let scratch = Scratch::new();
+        let (mut store, old_binding, write) = private_project_queue_fixture(&scratch);
+        let binding = write.queue.binding.clone();
         let record = Record::ProjectTeamQueue(write.clone());
         let raw = encode_record(&record);
         assert_eq!(raw[0], 23);
@@ -5795,7 +5819,7 @@ mod tests {
         for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
             assert!(decode_record(&raw, &store.state, &store.conn, rid(90), version).is_err());
         }
-        for tag in 24..=30 {
+        for tag in 26..=30 {
             let mut unimplemented = raw.clone();
             unimplemented[0] = tag;
             assert!(
@@ -5883,7 +5907,10 @@ mod tests {
         assert!(receipt.intent.is_none());
         assert_eq!(store.head.entries, head.entries + 1);
         let desk = &store.state.desks[&wid(1)];
-        assert_eq!(desk.project_runs.get(&binding.key.run), Some(&write.mode));
+        assert_eq!(
+            desk.project_runs.get(&binding.key.run).map(|p| p.mode),
+            Some(write.mode)
+        );
         assert!(!desk.project_runs.contains_key(&old_binding.key.run));
         assert_eq!(desk.team_runs.get(binding.task.task), Some(&binding));
         let queued = desk.workspace.get(binding.key).unwrap();
@@ -5948,7 +5975,10 @@ mod tests {
             desk.workspace.get(binding.key).unwrap().phase,
             RunPhase::Closed
         );
-        assert_eq!(desk.project_runs.get(&binding.key.run), Some(&write.mode));
+        assert_eq!(
+            desk.project_runs.get(&binding.key.run).map(|p| p.mode),
+            Some(write.mode)
+        );
         let final_state = store.state.clone();
         let final_head = store.head;
         drop(store);
@@ -5959,6 +5989,437 @@ mod tests {
             fs::read(root.join(PRE_PROJECT_TOOL_V5_BACKUP)).unwrap(),
             bytes
         );
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_steps_replay_exact_arm_call_and_admission_without_intent() {
+        use pixh_provider::project_tool::{ParsedCall, Tool};
+        use pixh_tool_broker::project_protocol::{Admission, Header, Origin, Stage, TurnIdentity};
+        use project_steps::Write;
+        let scratch = Scratch::new();
+        let (mut store, old_binding, queue) = private_project_queue_fixture(&scratch);
+        let binding = queue.queue.binding.clone();
+        store
+            .enable_catalog_schema(11, OpenMode::ProjectToolProduct)
+            .unwrap();
+        let receipt = store
+            .execute(
+                Some(rid(90)),
+                11,
+                |_| Ok(Record::ProjectTeamQueue(queue.clone())),
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 12);
+        assert!(receipt.intent.is_none());
+        let desk = &store.state.desks[&wid(1)];
+        let arm = team_dispatch::ArmRecord {
+            key: binding.key,
+            task: binding.task.task,
+            approval_revision: 12,
+            workspace_revision: desk.workspace.revision(),
+            selection_sha256: binding.selection.digest(),
+            request_sha256: binding.request_sha256,
+        };
+        let mut wrong_mode = queue.mode;
+        wrong_mode.grant.grant_id += 1;
+        assert!(matches!(
+            store.state.propose(
+                rid(91),
+                &Record::ProjectStep(Write::Arm(project_steps::ArmRecord {
+                    arm,
+                    mode: wrong_mode
+                }))
+            ),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            store.state.propose(rid(91), &Record::TeamArm(arm)),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let arm = Record::ProjectStep(Write::Arm(project_steps::ArmRecord {
+            arm,
+            mode: queue.mode,
+        }));
+        let raw_arm = encode_record(&arm);
+        assert_eq!(&raw_arm[..2], &[31, 12]);
+        assert_eq!(
+            decode_record(
+                &raw_arm,
+                &store.state,
+                &store.conn,
+                rid(91),
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            arm
+        );
+        for end in 0..raw_arm.len() {
+            assert!(
+                decode_record(
+                    &raw_arm[..end],
+                    &store.state,
+                    &store.conn,
+                    rid(91),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(decode_record(&raw_arm, &store.state, &store.conn, rid(91), version).is_err());
+        }
+        let raw_args = r#"{ "components" : ["docs","example.txt"] }"#;
+        let parsed = ParsedCall::from_complete_fields(
+            "fixture-call".into(),
+            Tool::ReadText.name(),
+            raw_args.into(),
+        )
+        .unwrap();
+        let pending_header = Header {
+            expected_revision: 12,
+            turn: TurnIdentity {
+                key: binding.key,
+                fence: pixh_core::DispatchFence::from_persisted(1).unwrap(),
+                origin: Origin::Team {
+                    task: binding.task.task.get(),
+                    member: binding.task.member.get(),
+                    binding_revision: queue.mode.member_binding_revision,
+                },
+                profile_id: binding.selection.profile_id,
+                profile_revision: binding.selection.profile_revision,
+                selection_sha256: binding.selection.digest(),
+                initial_request_sha256: binding.request_sha256,
+            },
+        };
+        let requested_before_arm = Record::ProjectStep(Write::Requested(
+            project_steps::RequestRecord::from_call(pending_header, &parsed).unwrap(),
+        ));
+        assert!(store.state.propose(rid(92), &requested_before_arm).is_err());
+        let receipt = store
+            .execute(Some(rid(91)), 12, |_| Ok(arm.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 13);
+        assert!(receipt.intent.is_none());
+        let desk = &store.state.desks[&wid(1)];
+        let run = desk.workspace.get(binding.key).unwrap();
+        assert_eq!(run.phase, RunPhase::DispatchUncertain);
+        assert!(run.result_id.is_none() && !run.cancel_requested);
+        let prior = &desk.project_runs[&binding.key.run];
+        assert_eq!(prior.armed_revision, Some(13));
+        assert_eq!(prior.ledger.stage(), Stage::Empty);
+        let header = Header {
+            expected_revision: 13,
+            turn: TurnIdentity {
+                fence: run.fence.unwrap(),
+                ..pending_header.turn
+            },
+        };
+        let mut old_header = header;
+        old_header.turn.key = old_binding.key;
+        let foreign = Record::ProjectStep(Write::Requested(
+            project_steps::RequestRecord::from_call(old_header, &parsed).unwrap(),
+        ));
+        assert!(store.state.propose(rid(92), &foreign).is_err());
+        let mut wrong_fence = header;
+        wrong_fence.turn.fence =
+            pixh_core::DispatchFence::from_persisted(header.turn.fence.get() + 1).unwrap();
+        let foreign = Record::ProjectStep(Write::Requested(
+            project_steps::RequestRecord::from_call(wrong_fence, &parsed).unwrap(),
+        ));
+        assert!(store.state.propose(rid(92), &foreign).is_err());
+        let mut premature = Admission {
+            header,
+            call_sha256: parsed.request_sha256(),
+            grant: queue.mode.grant,
+            review_sha256: [0; 32],
+        };
+        premature.review_sha256 = premature.expected_review_sha256();
+        assert!(
+            store
+                .state
+                .propose(rid(93), &Record::ProjectStep(Write::Admit(premature)))
+                .is_err()
+        );
+        let requested = Record::ProjectStep(Write::Requested(
+            project_steps::RequestRecord::from_call(header, &parsed).unwrap(),
+        ));
+        let raw = encode_record(&requested);
+        let bytes = requested.body_bytes().unwrap().to_vec();
+        assert_eq!(raw[0], 24);
+        assert!(
+            decode_record(
+                &raw,
+                &store.state,
+                &store.conn,
+                rid(92),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        let before = store.state.clone();
+        let head = store.head;
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let staged = plan_tx(
+                &tx,
+                &store.state,
+                store.head,
+                Some(rid(92)),
+                13,
+                |_| Ok(requested.clone()),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(staged, Plan::New(_)));
+            assert_eq!(
+                decode_record(&raw, &store.state, &tx, rid(92), PRODUCT_TOOL_VERSION).unwrap(),
+                requested
+            );
+            tx.rollback().unwrap();
+        }
+        let (rolled, rolled_head) = reconstruct(&store.conn).unwrap();
+        assert_eq!(rolled, before);
+        assert_eq!(rolled_head, head);
+        assert!(transcript::read_body(&store.conn, rid(92), bytes.len() as u64).is_err());
+        let receipt = store
+            .execute(Some(rid(92)), 13, |_| Ok(requested.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 14);
+        assert!(receipt.intent.is_none());
+        assert_eq!(
+            transcript::read_body(&store.conn, rid(92), bytes.len() as u64).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            decode_record(
+                &raw,
+                &store.state,
+                &store.conn,
+                rid(92),
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            requested
+        );
+        for end in 0..raw.len() {
+            assert!(
+                decode_record(
+                    &raw[..end],
+                    &store.state,
+                    &store.conn,
+                    rid(92),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(
+            decode_record(
+                &extra,
+                &store.state,
+                &store.conn,
+                rid(92),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        let mut unknown_origin = raw.clone();
+        unknown_origin[41] = 2;
+        assert!(
+            decode_record(
+                &unknown_origin,
+                &store.state,
+                &store.conn,
+                rid(92),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(decode_record(&raw, &store.state, &store.conn, rid(92), version).is_err());
+        }
+        // Each forged body rebinds length and SHA, but cannot rebind actual
+        // raw wire grammar, duplicate members, or canonical representation.
+        let bad_bodies = [
+            br#"{"id":"a","id":"b","tool":"pixh_project_read_text","rawArguments":"{}"}"#.to_vec(),
+            br#"{"id":"fixture-call","tool":"pixh_project_read_text","rawArguments":"{}","extra":true}"#.to_vec(),
+            br#"{"id":"fixture-call","tool":"pixh_project_read_text","rawArguments":"{\"components\":[\"other.txt\"]}"}"#.to_vec(),
+            {
+                let mut changed=bytes.clone(); changed.push(b' '); changed
+            },
+        ];
+        for body in bad_bodies {
+            let mut rebound = raw.clone();
+            let offset = rebound.len() - 36;
+            rebound[offset..offset + 4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            rebound[offset + 4..].copy_from_slice(&Sha256::digest(&body));
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE transcript_body SET body=?1 WHERE request_id='92'",
+                [&body],
+            )
+            .unwrap();
+            assert!(
+                decode_record(&rebound, &store.state, &tx, rid(92), PRODUCT_TOOL_VERSION).is_err()
+            );
+            tx.rollback().unwrap();
+        }
+        let prior = &store.state.desks[&wid(1)].project_runs[&binding.key.run];
+        assert_eq!(prior.ledger.stage(), Stage::Requested);
+        assert_eq!(prior.ledger.call().unwrap().raw_arguments, raw_args);
+        assert!(prior.ledger.admission().is_none());
+        let duplicate_new = Record::ProjectStep(Write::Requested(
+            project_steps::RequestRecord::from_call(
+                Header {
+                    expected_revision: 14,
+                    ..header
+                },
+                &parsed,
+            )
+            .unwrap(),
+        ));
+        assert!(store.state.propose(rid(93), &duplicate_new).is_err());
+        let replay_request = store
+            .execute(Some(rid(92)), 13, |_| Ok(requested.clone()), true)
+            .unwrap();
+        assert_eq!(replay_request.disposition, Disposition::AlreadyCommitted);
+        assert!(replay_request.intent.is_none());
+        let mut admit = Admission {
+            header: Header {
+                expected_revision: 14,
+                ..header
+            },
+            call_sha256: parsed.request_sha256(),
+            grant: queue.mode.grant,
+            review_sha256: [0; 32],
+        };
+        admit.review_sha256 = admit.expected_review_sha256();
+        let mut wrong_grant = admit;
+        wrong_grant.grant.grant_id += 1;
+        wrong_grant.review_sha256 = wrong_grant.expected_review_sha256();
+        let mut wrong_call = admit;
+        wrong_call.call_sha256 = [8; 32];
+        wrong_call.review_sha256 = wrong_call.expected_review_sha256();
+        let mut wrong_scope = admit;
+        wrong_scope.header.turn.profile_id += 1;
+        wrong_scope.review_sha256 = wrong_scope.expected_review_sha256();
+        let mut stale = admit;
+        stale.header.expected_revision -= 1;
+        stale.review_sha256 = stale.expected_review_sha256();
+        let mut wrong_grant_scope = admit;
+        wrong_grant_scope.grant.scope_sha256 = [6; 32];
+        wrong_grant_scope.review_sha256 = wrong_grant_scope.expected_review_sha256();
+        let mut wrong_binding = admit;
+        wrong_binding.header.turn.origin = Origin::Team {
+            task: binding.task.task.get(),
+            member: binding.task.member.get(),
+            binding_revision: queue.mode.member_binding_revision - 1,
+        };
+        wrong_binding.review_sha256 = wrong_binding.expected_review_sha256();
+        for invalid in [
+            wrong_grant,
+            wrong_grant_scope,
+            wrong_call,
+            wrong_scope,
+            wrong_binding,
+            stale,
+        ] {
+            let record = Record::ProjectStep(Write::Admit(invalid));
+            assert!(store.state.propose(rid(93), &record).is_err());
+        }
+        let admission = Record::ProjectStep(Write::Admit(admit));
+        let raw_admit = encode_record(&admission);
+        assert_eq!(raw_admit[0], 25);
+        assert!(admission.body_bytes().is_none());
+        assert_eq!(
+            decode_record(
+                &raw_admit,
+                &store.state,
+                &store.conn,
+                rid(93),
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            admission
+        );
+        for end in 0..raw_admit.len() {
+            assert!(
+                decode_record(
+                    &raw_admit[..end],
+                    &store.state,
+                    &store.conn,
+                    rid(93),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(
+                decode_record(&raw_admit, &store.state, &store.conn, rid(93), version).is_err()
+            );
+        }
+        let receipt = store
+            .execute(Some(rid(93)), 14, |_| Ok(admission.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 15);
+        assert!(receipt.intent.is_none());
+        let prior = &store.state.desks[&wid(1)].project_runs[&binding.key.run];
+        assert_eq!(prior.ledger.stage(), Stage::Admitted);
+        assert!(prior.ledger.admission() == Some(admit));
+        assert!(prior.ledger.output().is_none());
+        let mut duplicate = admit;
+        duplicate.header.expected_revision = 15;
+        duplicate.review_sha256 = duplicate.expected_review_sha256();
+        assert!(
+            store
+                .state
+                .propose(rid(94), &Record::ProjectStep(Write::Admit(duplicate)))
+                .is_err()
+        );
+        let desk = &store.state.desks[&wid(1)];
+        let run = desk.workspace.get(binding.key).unwrap();
+        assert_eq!(run.phase, RunPhase::DispatchUncertain);
+        assert!(run.result_id.is_none());
+        assert_eq!(desk.transcript.len(), 1);
+        let body_count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body_count, 2); // one old transcript body + one private call body
+        let target = team_dispatch::FencedTarget::from_binding(&binding, run.fence.unwrap());
+        let settlement = Record::TeamSettlement(team_dispatch::Settlement::End {
+            target,
+            reason: ModelEndReason::RemoteOutcomeUnknown,
+        });
+        assert!(matches!(
+            store.state.propose(rid(94), &settlement),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let final_state = store.state.clone();
+        let final_head = store.head;
+        drop(store);
+        let mut store = scratch.store();
+        assert_eq!(store.state, final_state);
+        assert_eq!(store.head, final_head);
+        for (id, expected, record) in [(91, 12, arm), (92, 13, requested), (93, 14, admission)] {
+            let replay = store
+                .execute(Some(rid(id)), expected, |_| Ok(record), true)
+                .unwrap();
+            assert_eq!(replay.disposition, Disposition::AlreadyCommitted);
+            assert!(replay.intent.is_none());
+        }
+        assert_eq!(store.head, final_head);
     }
 
     #[cfg(feature = "project-tool-product")]
@@ -6826,6 +7287,8 @@ mod tests {
 
 #[cfg(feature = "project-tool-product")]
 mod project_queue;
+#[cfg(feature = "project-tool-product")]
+mod project_steps;
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 mod team_dispatch;
 #[cfg(feature = "tool-execution-rehearsal")]
