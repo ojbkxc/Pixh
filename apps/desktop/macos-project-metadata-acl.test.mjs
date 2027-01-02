@@ -18,7 +18,7 @@ test("nondefault Mac metadata overlay, handler and native ACL grant no byte-read
   assert.ok(!JSON.stringify(normal).includes("pixh-macos-project-metadata"));
   const feature=source("./src-tauri/Cargo.toml");
   assert.match(feature,/native-macos-project-metadata = \["native-team-execution-product", "native-macos-project-chooser-rehearsal"\]/);
-  const handler=main.match(/#\[cfg\(all\(feature = "native-macos-project-metadata", target_os = "macos"\)\)\]\s*let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
+  const handler=main.match(/#\[cfg\(all\(\s*feature = "native-macos-project-metadata",\s*target_os = "macos",\s*not\(feature = "native-workspace-combined"\)\s*\)\)\]\s*let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
   assert.ok(handler);
   assert.deepEqual([...handler[1].matchAll(/native_project::(\w+)/g)].map(m=>m[1]).sort(),expected);
   const manifest=build.match(/else if mac_metadata \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\}/);

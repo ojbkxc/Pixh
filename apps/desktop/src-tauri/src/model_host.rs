@@ -10,6 +10,9 @@ pub(crate) mod discovery;
 #[allow(dead_code)] // No IPC/capability wired until native migration-only lifecycle verification.
 #[path = "model_host/project_storage_migration.rs"]
 pub(crate) mod project_storage_migration;
+#[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+#[path = "model_host/project_worker_host.rs"]
+pub(crate) mod project_worker_host;
 #[cfg(feature = "native-team-execution-product")]
 #[path = "model_host/team_execution_host.rs"]
 pub(crate) mod team_execution_host;
@@ -68,6 +71,8 @@ const MAX_PURGE_FILE_BYTES: usize = 256 * 1024;
 struct Session {
     worker: Option<ActivatedProfileWorker>,
     active_ticket: Option<RunTicket>,
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    project_active: Option<project_worker_host::ActiveProjectTask>,
     // An unconfirmed admission/configuration must not be replaced/replayed
     // by a subsequent renderer operation in this session.
     uncertain: bool,
@@ -102,6 +107,10 @@ impl ModelHost {
             return Err(UNAVAILABLE);
         }
         let state = self.session.try_lock().map_err(|_| UNAVAILABLE)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        if state.project_active.is_some() {
+            return Err(UNAVAILABLE);
+        }
         if self.closing.load(Ordering::Acquire) {
             return Err(UNAVAILABLE);
         }
@@ -140,6 +149,10 @@ impl ModelHost {
         self.begin_shutdown();
         let mut session = self.session.lock().map_err(|_| UNAVAILABLE)?;
         session.active_ticket = None;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        if let Some(active) = session.project_active.take() {
+            active.cancel();
+        }
         let worker_closed = session
             .worker
             .take()

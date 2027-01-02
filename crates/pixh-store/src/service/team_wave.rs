@@ -92,6 +92,23 @@ struct Planned {
 }
 
 impl HostService {
+    // Never reuse ordinary_team_storage: that predicate deliberately admits
+    // ProjectInitial for readback. Wave dispatch is only ordinary v5 or the
+    // separately approved v7 Team compatibility custody, never ProjectInitial,
+    // Local, Model, a synthetic fixture or a future schema.
+    fn team_wave_storage_supported(&self, version: i64) -> bool {
+        if version == TEAM_QUEUE_VERSION {
+            return true;
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+        {
+            version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_team()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-team")))]
+        {
+            false
+        }
+    }
     pub(super) fn team_wave_supported(
         &self,
         auth: &HostAuthority,
@@ -105,7 +122,7 @@ impl HostService {
         {
             return Err(StoreError::RevisionConflict);
         }
-        Ok(schema_version(&self.store.conn)? == TEAM_QUEUE_VERSION)
+        Ok(self.team_wave_storage_supported(schema_version(&self.store.conn)?))
     }
 
     pub(super) fn admit_team_wave(
@@ -131,7 +148,7 @@ impl HostService {
         self.model_runtime_authority(auth)?;
         if !self.team_execution_enabled
             || self.live_team_target.is_some()
-            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+            || !self.team_wave_storage_supported(schema_version(&self.store.conn)?)
             || entries.is_empty()
             || entries.len() > MAX_WAVE
             || self.store.state.desks.values().any(|desk| {
@@ -475,7 +492,27 @@ impl HostService {
     }
 }
 
+impl HostService {
+    pub(super) fn team_wave_mutation_blocked(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<bool, StoreError> {
+        let supported = self.team_wave_supported(auth, expected)?;
+        let blocked = matches!(&self.live_team_target, LiveTeamTargets::Wave { .. });
+        if blocked && !supported {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(blocked)
+    }
+}
 impl CatalogActor {
+    pub fn team_wave_mutation_blocked(&self, expected: u64) -> Result<bool, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamWaveMutationBlocked(expected, tx))?;
+        receive(rx)
+    }
+
     /// Read-only storage support, not runtime consent or dispatch authority.
     pub fn team_wave_supported(&self, expected: u64) -> Result<bool, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);

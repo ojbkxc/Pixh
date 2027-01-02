@@ -30,6 +30,16 @@ pub mod initial_fixture;
 #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
 #[allow(dead_code)] // private until the actor-settlement and effect bridge is connected
 mod product_initial;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+pub use product_initial::NativeProjectCancellation;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+pub(crate) use product_initial::ProductOperationStart;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+pub use product_initial::{
+    NativeProjectDisclosurePrompt, NativeProjectDispatchReceipt, NativeProjectInitialDisplay,
+    NativeProjectInitialPrompt, NativeProjectLocalPrompt, NativeProjectOperation,
+    NativeProjectOutcome, NativeProjectPhase,
+};
 
 /// Owned only by the original persisted native worker after its exact
 /// activation commit/readback with explicitly selected product transport.

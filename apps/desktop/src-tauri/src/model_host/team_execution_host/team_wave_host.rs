@@ -103,6 +103,13 @@ fn exact_arm_receipts(
         })
 }
 impl ModelHost {
+    pub(crate) fn wave_mutation_blocked_at(&self, expected: u64) -> Result<bool, &'static str> {
+        self.with_catalog(|actor| {
+            actor
+                .team_wave_mutation_blocked(expected)
+                .map_err(|_| UNAVAILABLE)
+        })
+    }
     pub(crate) fn wave_supported_at(&self, expected: u64) -> Result<bool, &'static str> {
         self.with_catalog(|actor| actor.team_wave_supported(expected).map_err(|_| UNAVAILABLE))
     }
@@ -268,7 +275,7 @@ mod tests {
                 key: run_key(scope, "7").unwrap(),
                 task: requests[0].task,
                 arm_revision: 11,
-                fence: pixh_core::DispatchFence::new(1).unwrap(),
+                fence: pixh_core::DispatchFence::from_persisted(1).unwrap(),
                 selection_sha256: [1; 32],
                 request_sha256: [3; 32],
             },
@@ -276,7 +283,7 @@ mod tests {
                 key: run_key(scope, "8").unwrap(),
                 task: requests[1].task,
                 arm_revision: 13,
-                fence: pixh_core::DispatchFence::new(2).unwrap(),
+                fence: pixh_core::DispatchFence::from_persisted(2).unwrap(),
                 selection_sha256: [2; 32],
                 request_sha256: [4; 32],
             },

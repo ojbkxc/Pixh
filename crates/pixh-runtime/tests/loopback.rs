@@ -3420,17 +3420,22 @@ fn native_models_probe_refuses_credentialed_profiles_before_prompt() {
 }
 
 #[cfg(feature = "native-team-wave-rehearsal")]
-fn native_wave_fixture(
-    scratch: &Scratch,
-    listen: &TcpListener,
-    count: usize,
-) -> (
+type NativeWaveFixture = (
     std::sync::Arc<CatalogActor>,
     pixh_runtime::profile_activation::ActivatedProfileWorker,
     pixh_store::team_domain::Scope,
     Vec<pixh_runtime::team_product::TeamConsentRequest>,
     pixh_store::team_domain::TaskId,
-) {
+    Option<Vec<u8>>,
+);
+
+#[cfg(feature = "native-team-wave-rehearsal")]
+fn native_wave_fixture(
+    scratch: &Scratch,
+    listen: &TcpListener,
+    count: usize,
+    v7: bool,
+) -> NativeWaveFixture {
     use pixh_provider::registry::ActivationCredential;
     use pixh_runtime::{
         profile_activation::activate_current_profile_worker, team_product::TeamConsentRequest,
@@ -3444,9 +3449,7 @@ fn native_wave_fixture(
         workspace: scope().workspace,
         epoch: scope().epoch,
     };
-    let actor = std::sync::Arc::new(
-        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap(),
-    );
+    let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
     actor
         .create_workspace(0, scope.workspace, scope.epoch, "Native wave", 6)
         .unwrap();
@@ -3507,6 +3510,23 @@ fn native_wave_fixture(
         ids.push(task.id);
     }
     let dependent = ids.pop().unwrap();
+    let (actor, predecessor): (CatalogActor, Option<Vec<u8>>) = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+        {
+            let before = migrate_fixture_storage_v7(&scratch.0, actor, revision);
+            let actor = open_team_v7(&scratch.0, revision);
+            assert!(actor.team_wave_supported(revision).unwrap());
+            assert!(!actor.team_execution_setup_state().unwrap().team_enabled);
+            assert!(actor.enable_team_execution(revision).is_err());
+            actor.enable_team_catalog(revision).unwrap();
+            (actor, Some(before))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-team")))]
+        unreachable!("test-only v7 team feature")
+    } else {
+        (actor, None)
+    };
+    let actor = std::sync::Arc::new(actor);
     actor.enable_team_execution(revision).unwrap();
     actor.enable_model_runtime(revision).unwrap();
     let profile = actor
@@ -3563,15 +3583,29 @@ fn native_wave_fixture(
             binding_revision: configured.binding_revision,
         })
         .collect();
-    (actor, worker, scope, requests, dependent)
+    (actor, worker, scope, requests, dependent, predecessor)
 }
 
 #[cfg(feature = "native-team-wave-rehearsal")]
 #[test]
 fn actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review() {
+    native_worker_wave_lifecycle(false);
+}
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-team-wave-rehearsal",
+    feature = "native-project-storage-ordinary-team"
+))]
+#[test]
+fn actual_compatible_v7_native_wave_six_posts_cancel_review_reopen() {
+    native_worker_wave_lifecycle(true);
+}
+#[cfg(feature = "native-team-wave-rehearsal")]
+fn native_worker_wave_lifecycle(v7: bool) {
     let scratch = Scratch::new();
     let listen = listener();
-    let (actor, worker, scope, requests, dependent) = native_wave_fixture(&scratch, &listen, 6);
+    let (actor, worker, scope, requests, dependent, predecessor) =
+        native_wave_fixture(&scratch, &listen, 6, v7);
     let handle = worker.handle();
     assert!(
         handle
@@ -3643,6 +3677,28 @@ fn actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review
     });
     let ticket = pending.acknowledge().unwrap();
     seen_rx.recv_timeout(Duration::from_secs(12)).unwrap();
+    // While all six real requests are still active, no ordinary single task
+    // or new batch may acquire another worker slot.
+    assert!(matches!(
+        handle.preview_team_consent(requests[0]),
+        Err(pixh_runtime::worker::WorkerError::Busy)
+    ));
+    assert!(matches!(
+        handle.preview_team_wave(requests.clone()),
+        Err(pixh_runtime::worker::WorkerError::Busy)
+    ));
+    assert!(matches!(
+        handle.preview_consent(
+            TranscriptScope {
+                workspace: scope.workspace,
+                epoch: scope.epoch
+            },
+            RequestId::new(1).unwrap(),
+            ticket.revision,
+            worker.profile_version()
+        ),
+        Err(pixh_runtime::worker::WorkerError::Busy)
+    ));
     let canceled = handle.cancel(canceled_key, ticket.revision).unwrap();
     release_tx.send(()).unwrap();
     let results = ticket.wait(Duration::from_secs(20)).unwrap();
@@ -3705,7 +3761,16 @@ fn actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review
         .unwrap()
         .shutdown()
         .unwrap();
-    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    let reopened = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+        {
+            open_team_v7(&scratch.0, reviewed.revision)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-team")))]
+        unreachable!("test-only v7 team feature")
+    } else {
+        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap()
+    };
     assert_eq!(reopened.snapshot().unwrap().revision, reviewed.revision);
     let result = reopened
         .read_team_execution(scope, reviewed.revision, requests[1].task)
@@ -3714,18 +3779,77 @@ fn actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review
     assert!(matches!(result.run.review, pixh_core::Review::Accepted(_)));
     assert_eq!(result.result.unwrap().body, "actual result Wave fixture 1");
     reopened.shutdown().unwrap();
+    if let Some(before) = predecessor {
+        assert_eq!(
+            fs::read(
+                scratch
+                    .0
+                    .join("profile-v1")
+                    .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+            )
+            .unwrap(),
+            before
+        );
+    }
 }
 
 #[cfg(feature = "native-team-wave-rehearsal")]
 #[test]
 fn actual_native_wave_lost_receipt_ack_never_polls_provider() {
+    native_wave_lost_ack(false);
+}
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-team-wave-rehearsal",
+    feature = "native-project-storage-ordinary-team"
+))]
+#[test]
+fn actual_compatible_v7_wave_lost_ack_zero_provider_requests() {
+    native_wave_lost_ack(true);
+}
+#[cfg(feature = "native-team-wave-rehearsal")]
+fn native_wave_lost_ack(v7: bool) {
     let scratch = Scratch::new();
     let listen = listener();
-    let (actor, worker, scope, requests, _) = native_wave_fixture(&scratch, &listen, 2);
+    let (actor, worker, scope, requests, _, _) = native_wave_fixture(&scratch, &listen, 2, v7);
     let handle = worker.handle();
     let prompt = handle.preview_team_wave(requests.clone()).unwrap();
     let pending = handle.approve_team_wave_by_host(prompt).unwrap();
     let armed = pending.revision();
+    no_request(&listen);
+    // Real live wave owns two arms in a capacity-six workspace. Generic
+    // requests would otherwise have room to change selection or add a run.
+    assert!(matches!(
+        actor.select_workspace(armed, None),
+        Err(pixh_store::StoreError::CapabilitiesDisabled)
+    ));
+    assert!(matches!(
+        actor.queue_local(scope.workspace, scope.epoch, armed),
+        Err(pixh_store::StoreError::CapabilitiesDisabled)
+    ));
+    let version = worker.profile_version();
+    assert!(matches!(
+        actor.admit_model_run(
+            armed,
+            TranscriptScope {
+                workspace: scope.workspace,
+                epoch: scope.epoch
+            },
+            RequestId::new(1).unwrap(),
+            pixh_store::ModelSelection {
+                profile_id: version.id().get(),
+                profile_revision: version.revision(),
+                model: "fixture-model".into(),
+                context_sha256: [1; 32]
+            }
+        ),
+        Err(pixh_store::StoreError::CapabilitiesDisabled)
+    ));
+    assert!(matches!(
+        actor.provider_snapshot(),
+        Err(pixh_store::StoreError::CapabilitiesDisabled)
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, armed);
     no_request(&listen);
     drop(pending);
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -3756,4 +3880,284 @@ fn actual_native_wave_lost_receipt_ack_never_polls_provider() {
         .unwrap()
         .shutdown()
         .unwrap();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-team-wave-rehearsal",
+    feature = "native-project-storage-ordinary-team"
+))]
+#[test]
+fn actual_compatible_v7_six_prior_wave_arms_recover_unknown_without_replay() {
+    use pixh_provider::registry::ActivationCredential;
+    use pixh_store::{ProviderVersion, TeamWaveEntry};
+    let scratch = Scratch::new();
+    let listen = listener();
+    let (actor, worker, scope, requests, _, before) =
+        native_wave_fixture(&scratch, &listen, 6, true);
+    let version = worker.profile_version();
+    let catalog_revision = worker.catalog_revision();
+    worker.shutdown().unwrap();
+    let revision = requests[0].expected_revision;
+    let metadata = actor
+        .enabled_provider_metadata(
+            catalog_revision,
+            ProviderVersion {
+                id: version.id().get(),
+                revision: version.revision(),
+            },
+        )
+        .unwrap();
+    let endpoint = metadata.destination();
+    assert_eq!(
+        endpoint,
+        format!(
+            "http://{}/v1/chat/completions",
+            listen.local_addr().unwrap()
+        )
+    );
+    let registry = ProviderRegistry::from_persisted_activation(
+        version,
+        ApprovedProfile::confirmed_by_host(
+            Endpoint::loopback_http(endpoint).unwrap(),
+            ModelId::new(metadata.model()).unwrap(),
+            AuthenticationMode::Anonymous,
+        ),
+        ActivationCredential::from_native_input(None),
+    )
+    .unwrap();
+    let snapshot = actor.read_team(scope, revision).unwrap();
+    let bindings = actor.team_member_profiles(scope, revision).unwrap();
+    let entries=requests.iter().map(|request|{
+        let context=pixh_store::team_request_context(&snapshot,scope,request.task,revision,|id|actor.read_team_execution(scope,revision,id)).unwrap();
+        let configured=bindings.iter().find(|binding|binding.member==context.task.member&&binding.binding_revision==request.binding_revision).unwrap().clone();
+        let wire=json!({"model":metadata.model(),"stream":true,"n":1,"messages":[{"role":"user","content":context.text}]});
+        let challenge=registry.dispatch_consent_challenge(version,context.digest,ModelId::new(metadata.model()).unwrap(),wire).unwrap();
+        let prepared=registry.confirm_dispatch_by_host(challenge).unwrap();
+        TeamWaveEntry{task:request.task,configured,prepared}
+    }).collect();
+    let wave = actor.admit_team_wave(scope, revision, entries).unwrap();
+    let armed_revision = wave.revision();
+    assert_eq!(armed_revision, revision + 12);
+    let arms = wave.into_arms();
+    let targets = arms.iter().map(|arm| arm.target()).collect::<Vec<_>>();
+    assert_eq!(targets.len(), 6);
+    // Deliberate prior-owner loss before any dispatch, but no retained live
+    // token can prove no-effect after restart. Cold actor must close unknown.
+    drop(arms);
+    drop(registry);
+    std::sync::Arc::try_unwrap(actor)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    no_request(&listen);
+    assert!(
+        CatalogActor::preview_compatible_v7_model_open(scratch.profile(), scope, armed_revision)
+            .is_err()
+    );
+    // Exercise the actual native startup classifier/approval seam, not just
+    // the lower-level compatible Team opener, with six unresolved prior arms.
+    let database = scratch.0.join("profile-v1").join("catalog-v2.sqlite3");
+    let persisted = fs::read(&database).unwrap();
+    let preview = match CatalogActor::prepare_native_v7_startup(scratch.profile()).unwrap() {
+        pixh_store::NativeV7Startup::Compatible(preview) => preview,
+        pixh_store::NativeV7Startup::Ordinary(_) => {
+            panic!("prior Team arms require compatible startup")
+        }
+    };
+    let view = preview.view();
+    assert_eq!(view.scope.workspace, scope.workspace);
+    assert_eq!(view.scope.epoch, scope.epoch);
+    assert_eq!(view.revision, armed_revision);
+    assert!(view.team_available);
+    #[cfg(feature = "native-project-initial-product")]
+    assert!(!view.project_initial_available);
+    assert!(HostProfile::open(&scratch.0).is_err());
+    assert_eq!((*preview).deny(), view);
+    assert_eq!(fs::read(&database).unwrap(), persisted);
+    no_request(&listen);
+    let preview = match CatalogActor::prepare_native_v7_startup(scratch.profile()).unwrap() {
+        pixh_store::NativeV7Startup::Compatible(preview) => preview,
+        pixh_store::NativeV7Startup::Ordinary(_) => {
+            panic!("prior Team arms require compatible startup")
+        }
+    };
+    assert_eq!(preview.view(), view);
+    assert!(HostProfile::open(&scratch.0).is_err());
+    let reopened =
+        CatalogActor::open_compatible_v7((*preview).approve_team_by_host().unwrap()).unwrap();
+    assert_eq!(
+        reopened.native_v7_startup_mode(armed_revision).unwrap(),
+        Some(pixh_store::CompatibleV7OpenKind::Team)
+    );
+    assert!(HostProfile::open(&scratch.0).is_err());
+    let setup = reopened.team_execution_setup_state().unwrap();
+    assert!(!setup.team_enabled && !setup.execution_enabled && !setup.runtime_enabled);
+    assert!(reopened.team_wave_supported(armed_revision).unwrap());
+    assert!(reopened.enable_team_catalog(armed_revision).is_err());
+    assert!(reopened.enable_model_runtime(armed_revision).is_err());
+    let prior = reopened
+        .prior_team_candidates(scope, armed_revision)
+        .unwrap();
+    assert_eq!(prior.len(), 6);
+    let first = &prior[0];
+    assert!(
+        reopened
+            .reconcile_prior_team(
+                scope,
+                armed_revision - 1,
+                first.binding.task.task,
+                first.binding.key
+            )
+            .is_err()
+    );
+    let mut foreign = first.binding.key;
+    foreign.run = pixh_core::RunId::new(foreign.run.get() + 100).unwrap();
+    assert!(
+        reopened
+            .reconcile_prior_team(scope, armed_revision, first.binding.task.task, foreign)
+            .is_err()
+    );
+    let mut rev = armed_revision;
+    for row in prior {
+        let target = targets
+            .iter()
+            .find(|target| target.key == row.binding.key)
+            .unwrap();
+        assert_eq!(row.run.phase, RunPhase::DispatchUncertain);
+        assert_eq!(row.run.fence, Some(target.fence));
+        assert!(row.result.is_none());
+        let receipt = reopened
+            .reconcile_prior_team(scope, rev, row.binding.task.task, row.binding.key)
+            .unwrap();
+        assert!(receipt.intent.is_none());
+        rev = receipt.revision;
+        let closed = reopened
+            .read_team_execution(scope, rev, row.binding.task.task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.binding, row.binding);
+        assert_eq!(closed.run.fence, Some(target.fence));
+        assert_eq!(
+            closed.termination,
+            Some(ModelEndReason::RemoteOutcomeUnknown)
+        );
+        assert!(closed.result.is_none());
+    }
+    assert_eq!(rev, armed_revision + 6);
+    assert!(
+        reopened
+            .prior_team_candidates(scope, rev)
+            .unwrap()
+            .is_empty()
+    );
+    reopened.shutdown().unwrap();
+    assert_eq!(
+        fs::read(
+            scratch
+                .0
+                .join("profile-v1")
+                .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+        )
+        .unwrap(),
+        before.unwrap()
+    );
+    no_request(&listen);
+}
+
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+#[test]
+fn native_v7_bootstrap_retains_same_lease_denies_without_write_and_team_starts_dormant() {
+    use pixh_store::{CompatibleV7OpenKind, NativeV7Startup};
+    let scratch = Scratch::new();
+    let profile = scratch.profile();
+    let root = profile.root().to_owned();
+    match CatalogActor::prepare_native_v7_startup(profile).unwrap() {
+        NativeV7Startup::Ordinary(held) => {
+            assert_eq!(held.root(), root);
+            assert!(HostProfile::open(&scratch.0).is_err());
+            let actor = CatalogActor::open(held, HostCapabilities::default()).unwrap();
+            assert_eq!(actor.native_v7_startup_mode(0).unwrap(), None);
+            actor.shutdown().unwrap();
+        }
+        NativeV7Startup::Compatible(_) => panic!("fresh ordinary profile must not activate v7"),
+    }
+    let (actor, scope, _, _, revision) = team_fixture_setup(&scratch);
+    let predecessor = migrate_fixture_storage_v7(&scratch.0, actor, revision);
+    let database = root.join("catalog-v2.sqlite3");
+    let before = fs::read(&database).unwrap();
+    let preview = match CatalogActor::prepare_native_v7_startup(scratch.profile()).unwrap() {
+        NativeV7Startup::Compatible(value) => value,
+        NativeV7Startup::Ordinary(_) => panic!("verified v7 must not fall back to ordinary"),
+    };
+    let view = preview.view();
+    assert_eq!(view.scope, scope);
+    assert_eq!(view.revision, revision);
+    assert_eq!(view.schema_version, 7);
+    assert!(view.team_available);
+    #[cfg(feature = "native-project-initial-product")]
+    assert!(view.project_initial_available);
+    assert!(HostProfile::open(&scratch.0).is_err());
+    assert_eq!((*preview).deny(), view);
+    assert_eq!(fs::read(&database).unwrap(), before);
+    assert_eq!(
+        fs::read(root.join("catalog-v5.pre-project-tool-product-backup.sqlite3")).unwrap(),
+        predecessor
+    );
+
+    let preview = match CatalogActor::prepare_native_v7_startup(scratch.profile()).unwrap() {
+        NativeV7Startup::Compatible(value) => value,
+        NativeV7Startup::Ordinary(_) => panic!("verified v7 must not fall back"),
+    };
+    let actor =
+        CatalogActor::open_compatible_v7((*preview).approve_team_by_host().unwrap()).unwrap();
+    assert_eq!(
+        actor.native_v7_startup_mode(revision).unwrap(),
+        Some(CompatibleV7OpenKind::Team)
+    );
+    assert!(actor.native_v7_startup_mode(revision - 1).is_err());
+    let setup = actor.team_execution_setup_state().unwrap();
+    assert!(
+        setup.execution_storage
+            && !setup.team_enabled
+            && !setup.execution_enabled
+            && !setup.runtime_enabled
+    );
+    assert!(actor.enable_team_execution(revision).is_err());
+    assert!(actor.provider_snapshot().is_err());
+    assert!(HostProfile::open(&scratch.0).is_err());
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(&database).unwrap(), before);
+    assert_eq!(
+        fs::read(root.join("catalog-v5.pre-project-tool-product-backup.sqlite3")).unwrap(),
+        predecessor
+    );
+
+    #[cfg(feature = "native-project-initial-product")]
+    {
+        let preview = match CatalogActor::prepare_native_v7_startup(scratch.profile()).unwrap() {
+            NativeV7Startup::Compatible(value) => value,
+            NativeV7Startup::Ordinary(_) => panic!("verified v7 must not fall back"),
+        };
+        assert!(preview.view().project_initial_available);
+        let actor = CatalogActor::open_project_initial_v7(
+            (*preview).approve_project_initial_by_host().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            actor.native_v7_startup_mode(revision).unwrap(),
+            Some(CompatibleV7OpenKind::ProjectInitial)
+        );
+        let setup = actor.team_execution_setup_state().unwrap();
+        assert!(!setup.team_enabled && !setup.execution_enabled && !setup.runtime_enabled);
+        #[cfg(feature = "native-team-wave-rehearsal")]
+        assert!(!actor.team_wave_supported(revision).unwrap());
+        actor.shutdown().unwrap();
+        assert_eq!(fs::read(&database).unwrap(), before);
+        assert_eq!(
+            fs::read(root.join("catalog-v5.pre-project-tool-product-backup.sqlite3")).unwrap(),
+            predecessor
+        );
+    }
 }

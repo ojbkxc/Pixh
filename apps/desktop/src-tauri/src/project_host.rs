@@ -7,6 +7,8 @@ use pixh_project::{
     AccessRequest, CurrentWorkspace, DirectoryListing, EntryKind, Error as ProjectError,
     MAX_PATH_BYTES, MAX_PATH_COMPONENTS, TextFile,
 };
+#[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+use pixh_project::{ProjectGrantCustody, ProjectGrantUse};
 #[cfg(all(target_os = "windows", feature = "native-windows-project-product"))]
 use pixh_project::{WindowsOwnedGrant as ProjectGrant, WindowsPendingGrant, WindowsProjectsArea};
 use pixh_store::HostSnapshot;
@@ -20,13 +22,24 @@ use std::{
     },
 };
 
-#[cfg(all(target_os = "linux", feature = "native-project-local-product"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-local-product",
+    not(feature = "native-project-worker-product")
+))]
 #[path = "project_local_product.rs"]
 #[allow(dead_code)] // Dormant native owner until explicit C5 startup/worker integration.
 pub(crate) mod local_product;
-#[cfg(all(target_os = "linux", feature = "native-project-local-tool-boundary"))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-local-tool-boundary",
+    not(feature = "native-project-worker-product")
+))]
 #[path = "project_local_tool.rs"]
 pub(crate) mod local_tool;
+#[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+#[path = "project_worker_product.rs"]
+pub(crate) mod worker_product;
 
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 
@@ -357,10 +370,17 @@ struct ActiveGrant {
     workspace_id: u64,
     workspace_epoch: u64,
     display_name: String,
+    #[cfg(not(all(target_os = "linux", feature = "native-project-worker-product")))]
     handle: ProjectGrant,
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    custody: ProjectGrantCustody,
     // The actual affirmative native approval/activation revision, never
     // inferred from today's catalog state or a historical tool record.
-    #[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-project-live-grant-observation",
+        target_os = "linux",
+        not(feature = "native-project-worker-product")
+    ))]
     acquired_revision: Option<u64>,
 }
 
@@ -385,6 +405,7 @@ impl ActiveGrant {
         }
     }
 
+    #[cfg(not(all(target_os = "linux", feature = "native-project-worker-product")))]
     fn access(&self, current: CurrentWorkspace) -> AccessRequest {
         AccessRequest {
             grant_id: self.id,
@@ -416,7 +437,11 @@ pub(crate) struct ProjectHost {
 /// or replacement of the single actual session grant while comparison is
 /// in progress. It is deliberately move-only, !Send (MutexGuard), carries
 /// no path/handle, and cannot perform an operation or mint a tool permit.
-#[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-project-live-grant-observation",
+    target_os = "linux",
+    not(feature = "native-project-worker-product")
+))]
 #[allow(dead_code)] // Future native tool admission; no command/worker wiring.
 pub(crate) struct VerifiedLiveProjectGrant<'a> {
     host: &'a ProjectHost,
@@ -427,7 +452,11 @@ pub(crate) struct VerifiedLiveProjectGrant<'a> {
     scope_sha256: [u8; 32],
 }
 
-#[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+#[cfg(all(
+    feature = "native-project-live-grant-observation",
+    target_os = "linux",
+    not(feature = "native-project-worker-product")
+))]
 #[allow(dead_code)] // Inactive evidence boundary, never an IPC DTO.
 impl VerifiedLiveProjectGrant<'_> {
     pub(crate) fn current_scope(&self) -> CurrentWorkspace {
@@ -637,8 +666,24 @@ impl ProjectHost {
             workspace_id: current.workspace_id,
             workspace_epoch: current.workspace_epoch,
             display_name,
+            #[cfg(not(feature = "native-project-worker-product"))]
             handle,
-            #[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+            #[cfg(feature = "native-project-worker-product")]
+            custody: ProjectGrantCustody::from_approved_native_grant(
+                handle,
+                current,
+                AccessRequest {
+                    grant_id: id,
+                    workspace_id: current.workspace_id,
+                    workspace_epoch: current.workspace_epoch,
+                    expected_revision: current.revision,
+                },
+            )?,
+            #[cfg(all(
+                feature = "native-project-live-grant-observation",
+                target_os = "linux",
+                not(feature = "native-project-worker-product")
+            ))]
             acquired_revision: Some(current.revision),
         };
         let grant = active.descriptor(current);
@@ -709,7 +754,11 @@ impl ProjectHost {
     /// native owner. No historical grant id/digest or renderer snapshot is
     /// accepted here. No path access, list/read, tool approval, provider
     /// request, actor mutation or future v7 activation.
-    #[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-project-live-grant-observation",
+        target_os = "linux",
+        not(feature = "native-project-worker-product")
+    ))]
     #[allow(dead_code)] // Future native admission will consume the observation.
     pub(crate) fn verify_current_live_grant(
         &self,
@@ -758,6 +807,36 @@ impl ProjectHost {
         })
     }
 
+    /// Transfer one exclusive operation lease from the currently approved
+    /// active grant. No mutex or UI guard travels with the worker.
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    pub(crate) fn begin_product_operation(
+        &self,
+        expected: CurrentWorkspace,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<ProjectGrantUse, HostError> {
+        let key = ScopeKey {
+            workspace_id: expected.workspace_id,
+            workspace_epoch: expected.workspace_epoch,
+            expected_revision: expected.revision,
+        };
+        let session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        let active = session
+            .active
+            .as_ref()
+            .filter(|active| active.matches_scope(selected))
+            .ok_or(HostError::Refused)?;
+        let lease = active
+            .custody
+            .begin_operation()
+            .map_err(|_| HostError::Busy)?;
+        lease.grant_and_access(selected)?;
+        self.current_scope(key, &mut snapshot)?;
+        self.ensure_open()?;
+        Ok(lease)
+    }
+
     pub(crate) fn current(
         &self,
         request: ScopeRequest,
@@ -803,10 +882,22 @@ impl ProjectHost {
         let session = self.lock()?;
         let selected = self.current_scope(key, &mut snapshot)?;
         let active = Self::active(&session, id, selected)?;
+        #[cfg(not(all(target_os = "linux", feature = "native-project-worker-product")))]
         let DirectoryListing { entries, excluded } =
             active
                 .handle
                 .list(selected, active.access(selected), &request.components)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        let DirectoryListing { entries, excluded } = {
+            let lease = active
+                .custody
+                .begin_operation()
+                .map_err(|_| HostError::Busy)?;
+            let (grant, access) = lease.grant_and_access(selected)?;
+            let result = grant.list(selected, access, &request.components)?;
+            lease.require_live()?;
+            result
+        };
         let current = self.current_scope(key, &mut snapshot)?;
         if entries
             .iter()
@@ -842,10 +933,22 @@ impl ProjectHost {
         let session = self.lock()?;
         let selected = self.current_scope(key, &mut snapshot)?;
         let active = Self::active(&session, id, selected)?;
+        #[cfg(not(all(target_os = "linux", feature = "native-project-worker-product")))]
         let TextFile { bytes, text } =
             active
                 .handle
                 .read_text(selected, active.access(selected), &request.components)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        let TextFile { bytes, text } = {
+            let lease = active
+                .custody
+                .begin_operation()
+                .map_err(|_| HostError::Busy)?;
+            let (grant, access) = lease.grant_and_access(selected)?;
+            let result = grant.read_text(selected, access, &request.components)?;
+            lease.require_live()?;
+            result
+        };
         // Discard actual bytes if the selected scope/revision changed during
         // filesystem IO. No stale or cross-workspace text response.
         let current = self.current_scope(key, &mut snapshot)?;
@@ -875,8 +978,10 @@ impl ProjectHost {
     }
 
     /// Called only by native owner on shutdown, off the UI thread, before
-    /// dropping the catalog owner/lease. Actual active IO is joined by the
-    /// session lock; inability to finish is not reported as clean shutdown.
+    /// dropping the catalog owner/lease. Direct IO is joined by the session
+    /// lock. The worker custody variant revokes independently; the existing
+    /// outer native owner must then join the actual model worker before
+    /// releasing its sole catalog lease. Revocation alone is not a join.
     pub(crate) fn shutdown(&self) -> Result<(), HostError> {
         self.closing.store(true, Ordering::Release);
         let mut session = self.session.lock().map_err(|_| HostError::Unavailable)?;
@@ -889,7 +994,8 @@ impl ProjectHost {
 #[cfg(all(
     test,
     target_os = "linux",
-    feature = "native-project-live-grant-observation"
+    feature = "native-project-live-grant-observation",
+    not(feature = "native-project-worker-product")
 ))]
 mod live_grant_tests {
     use super::*;

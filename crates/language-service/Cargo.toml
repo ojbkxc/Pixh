@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+sha2 = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -16,6 +17,7 @@ libc = "=0.2.192"
 
 [features]
 synthetic-stdio = []
+native-reviewed-host = ["dep:sha2"]
 
 [[bin]]
 name = "language-service-stdio-fixture"

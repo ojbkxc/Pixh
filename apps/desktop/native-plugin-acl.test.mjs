@@ -11,8 +11,8 @@ const permission=name=>"allow-"+name.replaceAll("_","-");
 
 test("plugin management candidate exact handler-manifest-overlay only, no runtime execution",()=>{
   const build=read("build.rs"),main=read("src/main.rs");
-  const arm=build.match(/if plugin_management \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\} else if project_product/);
-  const handler=main.match(/#\[cfg\(all\(feature = "native-plugin-management", target_os = "linux"\)\)\]\s*let builder = builder\.invoke_handler\(model_native_handlers!\(([\s\S]*?)\)\);/);
+  const arm=build.match(/if plugin_management \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\} else if project_worker/);
+  const handler=main.match(/#\[cfg\(all\(\s*feature = "native-plugin-management",\s*target_os = "linux",\s*not\(feature = "native-workspace-combined"\)\s*\)\)\]\s*let builder = builder\.invoke_handler\(model_native_handlers!\(([\s\S]*?)\)\);/);
   assert.ok(arm&&handler);
   assert.deepEqual([...arm[1].matchAll(/"([a-z_]+)"/g)].map(x=>x[1]),expected);
   assert.deepEqual([...handler[1].matchAll(/native_plugins::([a-z_]+)/g)].map(x=>x[1]),expected);
@@ -25,7 +25,7 @@ test("plugin management candidate exact handler-manifest-overlay only, no runtim
   assert.deepEqual(cap.permissions,expected.map(permission));
   for(const file of readdirSync(new URL("capabilities/",native)))if(file.endsWith(".json")&&file!=="pixh-plugin-management.json")
     assert.ok(expected.every(cmd=>!json("capabilities/"+file).permissions.includes(permission(cmd))),file);
-  assert.match(build,/!plugin_management\s*\|\|\s*\(model_runtime\s*&& !team_product\s*&& !team_execution_product\s*&& !project_product\s*&& !quit_rehearsal\s*&& !project_rehearsal\s*&& !mac_metadata\s*&& !model_discovery\s*&& !team_wave_product\s*&& std::env::var\("CARGO_CFG_TARGET_OS"\)\.ok\(\)\.as_deref\(\) == Some\("linux"\)/);
+  assert.match(build,/!plugin_management\s*\|\|\s*workspace_combined\s*\|\|\s*\(model_runtime\s*&& !team_product\s*&& !team_execution_product\s*&& !project_product\s*&& !quit_rehearsal\s*&& !project_rehearsal\s*&& !mac_metadata\s*&& !model_discovery\s*&& !team_wave_product\s*&& std::env::var\("CARGO_CFG_TARGET_OS"\)\.ok\(\)\.as_deref\(\) == Some\("linux"\)/);
   assert.match(build,/if plugin_management \{\s*include_str!\("tauri.plugin-management-overlay.json"\)/);
   assert.match(build,/!overlay.contains\("pixh-plugin-management"\)/);
   assert.match(main,/not\(feature = "native-plugin-management"\)/);

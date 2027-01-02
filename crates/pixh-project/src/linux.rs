@@ -1226,6 +1226,107 @@ mod tests {
     }
     #[cfg(feature = "live-grant-observation")]
     #[test]
+    fn one_real_protected_grant_custody_revokes_independently_of_worker_borrow() {
+        use crate::{AccessRequest, CurrentWorkspace, ProjectGrant, ProjectGrantCustody};
+        let path = std::env::temp_dir().join(format!(
+            "pixh-project-custody-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let home = scratch.0.join("home/user");
+        let app = home.join(".local/share/com.ojbkxc.pixh");
+        let project = home.join("projects/work");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("fixture.txt"), b"owned fixture").unwrap();
+        let policy = std::sync::Arc::new(
+            ProtectedRootPolicy::from_paths(
+                File::open(&scratch.0).unwrap(),
+                scratch.0.clone(),
+                home,
+                app,
+                unsafe { libc::geteuid() },
+            )
+            .unwrap(),
+        );
+        let selected = CurrentWorkspace {
+            workspace_id: 4,
+            workspace_epoch: 7,
+            revision: 12,
+        };
+        let access = AccessRequest {
+            grant_id: 9,
+            workspace_id: 4,
+            workspace_epoch: 7,
+            expected_revision: 12,
+        };
+        let unprotected = ProjectGrant::from_native_selection(9, selected, &project).unwrap();
+        assert!(
+            ProjectGrantCustody::from_approved_native_grant(unprotected, selected, access).is_err()
+        );
+        let grant =
+            ProjectGrant::from_protected_native_candidate(9, selected, &project, policy).unwrap();
+        let owner =
+            ProjectGrantCustody::from_approved_native_grant(grant, selected, access).unwrap();
+        let first = owner.begin_operation().unwrap();
+        assert!(owner.operation_active());
+        assert!(owner.begin_operation().is_err());
+        assert!(
+            first
+                .observe(CurrentWorkspace {
+                    workspace_epoch: 8,
+                    ..selected
+                })
+                .is_err()
+        );
+        let current = CurrentWorkspace {
+            revision: 13,
+            ..selected
+        };
+        assert_eq!(first.observe(current).unwrap().acquired_revision(), 12);
+        drop(first);
+        assert!(!owner.operation_active());
+        let operation = owner.begin_operation().unwrap();
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = cancelled.clone();
+        operation
+            .register_revocation_cancel(move || signal.store(true, Ordering::Release))
+            .unwrap();
+        assert!(
+            operation
+                .register_revocation_cancel(|| panic!("duplicate registered"))
+                .is_err()
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            let observed = operation.observe(current).unwrap();
+            assert_eq!(observed.grant_id(), 9);
+            // Hold a real immutable observation across independent revoke.
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            assert!(operation.is_revoked());
+            assert_eq!(observed.current_scope(), current);
+            assert!(operation.require_live().is_err());
+            assert!(operation.grant_and_access(current).is_err());
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        owner.revoke();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(owner.is_revoked());
+        assert!(owner.begin_operation().is_err());
+        release_tx.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(!owner.operation_active());
+        assert!(owner.begin_operation().is_err());
+    }
+
+    #[cfg(feature = "live-grant-observation")]
+    #[test]
     fn held_protected_root_observation_is_not_path_or_operation_permission() {
         use crate::{AccessRequest, CurrentWorkspace, ProjectGrant};
         use std::os::unix::fs::PermissionsExt;

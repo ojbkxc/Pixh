@@ -95,6 +95,20 @@ jobs:
             feature: native-windows-project-product
             overlay: tauri.project-product-overlay.json
             proof: windows-area
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-team-wave-product,native-compatible-v7-startup
+            overlay: tauri.team-wave-product-overlay.json
+            proof: v7-wave
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-compatible-v7-project-startup
+            overlay: tauri.project-worker-product-overlay.json
+            proof: c5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -122,7 +136,7 @@ jobs:
           git rev-parse HEAD^{tree}
           test -z "${TAURI_CONFIG+x}"
           case "$PIXH_FEATURE:$PIXH_OVERLAY:$RUNNER_OS" in
-            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows) ;;
+            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows|native-team-wave-product,native-compatible-v7-startup:tauri.team-wave-product-overlay.json:Linux|native-compatible-v7-project-startup:tauri.project-worker-product-overlay.json:Linux) ;;
             *) exit 1 ;;
           esac
           export TAURI_CONFIG="$(cat "apps/desktop/src-tauri/$PIXH_OVERLAY")"
@@ -142,6 +156,14 @@ jobs:
             native-windows-project-product)
               tr -d '\r' < "$log" | grep -F 'existing_owned_area_is_not_implicitly_provisioned ... ok'
               tr -d '\r' < "$log" | grep -F 'windows_project_prompt_and_native_owner_are_distinct ... ok'
+              ;;
+            native-team-wave-product,native-compatible-v7-startup)
+              tr -d '\r' < "$log" | grep -F 'native_startup_policy_is_exact_separate_modes_and_cancel_default ... ok'
+              tr -d '\r' < "$log" | grep -F 'exact_wave_policy_binds_six_unique_tasks_and_shared_native_destination ... ok'
+              ;;
+            native-compatible-v7-project-startup)
+              tr -d '\r' < "$log" | grep -F 'native_startup_policy_is_exact_separate_modes_and_cancel_default ... ok'
+              tr -d '\r' < "$log" | grep -F 'project_ipc_requires_exact_scope_and_never_decodes_approval_or_grant_authority ... ok'
               ;;
             native-plugin-management) ;;
             *) exit 1 ;;
@@ -169,6 +191,21 @@ jobs:
             wave)
               verify_loopback native-team-wave-rehearsal actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review
               verify_loopback native-team-wave-rehearsal actual_native_wave_lost_receipt_ack_never_polls_provider
+              ;;
+            v7-wave)
+              test "$RUNNER_OS" = Linux
+              verify_loopback native-team-wave-rehearsal,native-project-storage-ordinary-team actual_compatible_v7_native_wave_six_posts_cancel_review_reopen
+              verify_loopback native-team-wave-rehearsal,native-project-storage-ordinary-team actual_compatible_v7_wave_lost_ack_zero_provider_requests
+              verify_loopback native-team-wave-rehearsal,native-project-storage-ordinary-team actual_compatible_v7_six_prior_wave_arms_recover_unknown_without_replay
+              verify_loopback native-project-storage-ordinary-team native_v7_bootstrap_retains_same_lease_denies_without_write_and_team_starts_dormant
+              ;;
+            c5)
+              test "$RUNNER_OS" = Linux
+              result="$(cargo test --locked -p pixh-runtime --features native-project-initial-product --lib --color never -- --exact project_evidence::product_initial::actual_product_owner::actual_worker_native_phases_serialize_and_never_replay)"
+              printf '%s\n' "$result"
+              printf '%s\n' "$result" | grep -Fx 'test project_evidence::product_initial::actual_product_owner::actual_worker_native_phases_serialize_and_never_replay ... ok'
+              printf '%s\n' "$result" | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+              verify_loopback native-project-initial-product native_v7_bootstrap_retains_same_lease_denies_without_write_and_team_starts_dormant
               ;;
             plugin)
               test "$RUNNER_OS" = Linux

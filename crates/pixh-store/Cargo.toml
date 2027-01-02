@@ -30,6 +30,8 @@ project-storage-project-initial = ["project-storage-ordinary-team", "dep:pixh-pr
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 # Explicit metadata-only typed Anthropic generation activation; no model journal/dispatch.
 provider-protocol-activation = ["provider-profile-metadata", "pixh-provider/persisted-activation"]
+# Explicit test-stage v8 journal; ordinary startup and transport remain absent.
+provider-protocol-journal = ["provider-protocol-activation"]
 
 [dependencies]
 pixh-core = { path = "../pixh-core" }

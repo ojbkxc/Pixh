@@ -1,0 +1,144 @@
+name: Pixh private combined workspace verification
+on:
+  push:
+    branches: [release-candidate/core-parity-20270102-0051]
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/native-workspace-checks.yml'
+permissions:
+  contents: read
+jobs:
+  workspace:
+    name: Verify private combined workspace (${{ matrix.platform }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: pixh-private-workspace-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-workspace-linux
+            overlay: tauri.workspace-linux-overlay.json
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+            host: x86_64-pc-windows-msvc
+            feature: native-workspace-windows
+            overlay: tauri.workspace-windows-overlay.json
+          - platform: macos-x64
+            runner: macos-26-intel
+            arch: X64
+            host: x86_64-apple-darwin
+            feature: native-workspace-macos
+            overlay: tauri.workspace-macos-overlay.json
+          - platform: macos-arm64
+            runner: macos-26
+            arch: ARM64
+            host: aarch64-apple-darwin
+            feature: native-workspace-macos
+            overlay: tauri.workspace-macos-overlay.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Verify exact combined native feature composition
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+          PIXH_FEATURE: ${{ matrix.feature }}
+          PIXH_OVERLAY: ${{ matrix.overlay }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true || exit 1
+          test "$GITHUB_EVENT_NAME" = push || exit 1
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051' || exit 1
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH" || exit 1
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST" || exit 1
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA" || exit 1
+          git diff --quiet HEAD -- || exit 1
+          git rev-parse HEAD^{tree}
+          test -z "${TAURI_CONFIG+x}" || exit 1
+          case "$PIXH_FEATURE:$PIXH_OVERLAY:$RUNNER_OS" in
+            native-workspace-linux:tauri.workspace-linux-overlay.json:Linux|native-workspace-windows:tauri.workspace-windows-overlay.json:Windows|native-workspace-macos:tauri.workspace-macos-overlay.json:macOS) ;;
+            *) exit 1 ;;
+          esac
+          overlay="$(cat "apps/desktop/src-tauri/$PIXH_OVERLAY")" || exit 1
+          export TAURI_CONFIG="$overlay"
+          cargo clippy --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --all-targets -- -D warnings || exit 1
+          log="$(mktemp)" || exit 1
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --all-targets --color never | tee "$log" || exit 1
+          for name in exact_workspace_selectors_and_all_single_field_mutations_fail_closed model_list_prompt_is_exact_anonymous_get_and_never_truncated host_discovery_denial_and_stale_payload_make_no_request exact_wave_policy_binds_six_unique_tasks_and_shared_native_destination exact_wave_receipts_and_payloads_reject_forged_identity; do
+            tr -d '\r' < "$log" | grep -F "$name ... ok" || exit 1
+          done
+          case "$PIXH_FEATURE" in
+            native-workspace-windows)
+              tr -d '\r' < "$log" | grep -F 'existing_owned_area_is_not_implicitly_provisioned ... ok' || exit 1
+              tr -d '\r' < "$log" | grep -F 'windows_project_prompt_and_native_owner_are_distinct ... ok' || exit 1
+              ;;
+            native-workspace-macos)
+              tr -d '\r' < "$log" | grep -F 'exact_metadata_wire_refuses_renderer_root_and_ambiguous_fields ... ok' || exit 1
+              tr -d '\r' < "$log" | grep -F 'exact_native_scope_and_consent_refuse_stale_or_invisible_destination ... ok' || exit 1
+              ;;
+            native-workspace-linux) ;;
+            *) exit 1 ;;
+          esac
+          cargo build --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --bin pixh || exit 1
+          unset TAURI_CONFIG
+      - name: Verify bounded combined worker and platform synthetic fixtures
+        shell: bash
+        env:
+          PIXH_FEATURE: ${{ matrix.feature }}
+          PIXH_NTFS_PROOF_INTENT: verify-owned-ntfs-fixture-v1
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true || exit 1
+          test "$GITHUB_EVENT_NAME" = push || exit 1
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051' || exit 1
+          test -z "${TAURI_CONFIG+x}" || exit 1
+          verify_exact() {
+            local name="$1"; shift
+            local output
+            output="$("$@" --color never -- --exact "$name")" || return 1
+            printf '%s\n' "$output"
+            printf '%s\n' "$output" | tr -d '\r' | grep -Fx "test $name ... ok" || return 1
+            printf '%s\n' "$output" | tr -d '\r' | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' || return 1
+          }
+          for name in native_models_probe_uses_persisted_worker_and_one_exact_reviewed_get native_models_probe_refuses_credentialed_profiles_before_prompt actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review actual_native_wave_lost_receipt_ack_never_polls_provider; do
+            verify_exact "$name" cargo test --locked -p pixh-runtime --features native-model-discovery,native-team-wave-rehearsal --test loopback || exit 1
+          done
+          case "$PIXH_FEATURE:$RUNNER_OS" in
+            native-workspace-linux:Linux)
+              verify_exact actual_linux_list_read_and_scope_cas cargo test --locked -p pixh-project --test linux_grant || exit 1
+              cargo test --locked -p plugin-manager --features native-reviewed-management --all-targets || exit 1
+              ;;
+            native-workspace-windows:Windows)
+              test "$PIXH_NTFS_PROOF_INTENT" = verify-owned-ntfs-fixture-v1 || exit 1
+              result="$(cargo test --locked -p pixh-project --features private-windows-project-rehearsal --test windows_ntfs_proof --color never -- --ignored --exact chain_rehearsal::private_existing_app_local_area_retains_chain_and_never_provisions --nocapture)" || exit 1
+              printf '%s\n' "$result"
+              printf '%s\n' "$result" | tr -d '\r' | grep -Fx 'test chain_rehearsal::private_existing_app_local_area_retains_chain_and_never_provisions ... ok' || exit 1
+              printf '%s\n' "$result" | tr -d '\r' | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' || exit 1
+              ;;
+            native-workspace-macos:macOS)
+              verify_exact darwin_rehearsal::tests::metadata_session_actual_grant_denial_stale_replacement_revoke_close cargo test --locked -p pixh-project --features native-macos-project-core --lib || exit 1
+              ;;
+            *) exit 1 ;;
+          esac

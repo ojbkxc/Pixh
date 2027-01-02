@@ -14,7 +14,7 @@ test("team wave is exact isolated native handler, manifest and main-window ACL",
   const build=read("build.rs"),main=read("src/main.rs");
   const names=["send_team_wave","read_team_wave"];
   const manifest=build.match(/else if team_wave_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\}/);
-  const handler=main.match(/#\[cfg\(feature = "native-team-wave-product"\)\]\s*let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
+  const handler=main.match(/#\[cfg\(all\(\s*feature = "native-team-wave-product",\s*not\(feature = "native-workspace-combined"\)\s*\)\)\]\s*let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
   assert.ok(manifest&&handler);
   assert.deepEqual(commands(manifest[1]),names);
   assert.deepEqual(handler[1].split(",").map(x=>x.trim()).filter(Boolean).map(x=>x.replace("model_host::team_execution_host::team_wave_host::","")),names);
@@ -43,7 +43,7 @@ test("normal, model, team, execution and explicit Linux/Windows project product 
   const handler=main.match(/macro_rules! model_native_handlers[\s\S]*?=> \{\s*tauri::generate_handler!\[([\s\S]*?)\]\s*\};\s*\}/);
   const teamHandlers=main.match(/macro_rules! team_native_handlers[\s\S]*?=> \{\s*model_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
   const executionHandlers=main.match(/macro_rules! execution_native_handlers[\s\S]*?=> \{\s*team_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
-  const projectHandlers=main.match(/#\[cfg\(any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-windows-project-product", target_os = "windows"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
+  const projectHandlers=main.match(/#\[cfg\(all\(\s*not\(feature = "native-project-worker-product"\),\s*not\(feature = "native-workspace-combined"\),\s*any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-windows-project-product", target_os = "windows"\)\s*\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
   const normalHandlers=main.match(/#\[cfg\(not\(feature = "native-model-runtime"\)\)\]\s+let builder = builder\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\);/);
   assert.ok(handler && teamHandlers && executionHandlers && projectHandlers && normalHandlers,"exact shared and project handler registry missing");
   assert.match(main,/#\[cfg\(all\(\s*feature = "native-team-execution-product",\s*not\(feature = "native-project-product"\),\s*not\(feature = "native-windows-project-product"\),\s*not\(feature = "native-macos-project-metadata"\),\s*not\(feature = "native-team-wave-product"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(\)\);/);
@@ -292,7 +292,7 @@ test("isolated discovery command uses only exact feature overlay and four render
   assert.match(build,/if model_discovery \{\s*include_str!\("tauri.model-discovery-overlay.json"\)/);
   assert.match(build,/!model_discovery[\s\S]*?native model discovery requires its isolated model-only configuration/);
   assert.match(build,/else if model_discovery \{\s*model_manifest_commands!\("discover_provider_models"\)/);
-  assert.match(main,/#\[cfg\(feature = "native-model-discovery"\)\]\s*let builder = builder.invoke_handler\(model_native_handlers!\(\s*model_host::discovery::discover_provider_models\s*\)\);/);
+  assert.match(main,/#\[cfg\(all\(\s*feature = "native-model-discovery",\s*not\(feature = "native-workspace-combined"\)\s*\)\)\]\s*let builder = builder.invoke_handler\(model_native_handlers!\(\s*model_host::discovery::discover_provider_models\s*\)\);/);
   assert.match(read("Cargo.toml"),/^native-model-discovery = \["native-model-runtime", "pixh-runtime\/native-model-discovery"\]$/m);
   assert.deepEqual(json("tauri.model-discovery-overlay.json").app.security.capabilities,
     [...json("tauri.model-runtime-overlay.json").app.security.capabilities,"pixh-model-discovery"]);

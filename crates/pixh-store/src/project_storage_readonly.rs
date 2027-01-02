@@ -30,6 +30,33 @@ impl Stamp {
         }
     }
 }
+// Read only the fixed SQLite header while the exclusive HostProfile is
+// held. This is a routing hint, never a schema/backup authorization. Short
+// or non-v7 files go through the existing ordinary open path and its full
+// guards. A positive v7 hint must still pass full verified read-only custody.
+#[cfg(feature = "project-storage-ordinary-team")]
+pub(super) fn native_startup_v7_header(profile: &HostProfile) -> Result<bool, StoreError> {
+    use std::io::Read as _;
+    let path = profile.root().join(DB);
+    if !check_file(&path, true)? {
+        return Ok(false);
+    }
+    let node = HeldNode::open(path, false)?;
+    let mut header = [0u8; 64];
+    let result = (&node.handle).read_exact(&mut header);
+    node.verify()?;
+    match result {
+        Ok(()) => Ok(&header[..16] == b"SQLite format 3\0"
+            && i32::from_be_bytes(
+                header[60..64]
+                    .try_into()
+                    .map_err(|_| StoreError::CorruptState)?,
+            ) as i64
+                == PRODUCT_TOOL_VERSION),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
 struct HeldNode {
     path: PathBuf,
     handle: fs::File,

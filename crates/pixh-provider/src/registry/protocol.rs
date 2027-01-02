@@ -353,6 +353,8 @@ impl ProfileBinding {
         Ok(DispatchChallenge {
             prepared: PreparedProtocolRequest {
                 incarnation: Arc::clone(&self.incarnation),
+                #[cfg(any(test, feature = "persisted-activation"))]
+                preparation: Arc::new(()),
                 scope: self.scope,
                 model: requested_model.clone(),
                 protocol: self.profile.protocol,
@@ -364,6 +366,8 @@ impl ProfileBinding {
                 bytes,
             },
             created_at: Instant::now(),
+            #[cfg(any(test, feature = "persisted-activation"))]
+            expectation_issued: false,
             message_count: turns.len(),
             content_bytes,
             max_tokens,
@@ -450,6 +454,8 @@ impl ProfileBinding {
 pub struct DispatchChallenge {
     prepared: PreparedProtocolRequest,
     created_at: Instant,
+    #[cfg(any(test, feature = "persisted-activation"))]
+    expectation_issued: bool,
     message_count: usize,
     content_bytes: usize,
     max_tokens: u32,
@@ -492,6 +498,8 @@ impl DispatchReview<'_> {
 /// the still-private, freshly reviewed challenge at its dispatch boundary.
 pub struct PreparedProtocolRequest {
     incarnation: Arc<()>,
+    #[cfg(any(test, feature = "persisted-activation"))]
+    preparation: Arc<()>,
     scope: ProfileVersion,
     model: ModelId,
     protocol: Protocol,
@@ -535,7 +543,8 @@ impl PreparedProtocolRequest {
 mod owner;
 #[cfg(any(test, feature = "persisted-activation"))]
 pub use owner::{
-    AnthropicBoundOwner, AnthropicCompletionEvidence, AnthropicExecutionError,
+    AnthropicBoundOwner, AnthropicCompletionEvidence, AnthropicCompletionExpectation,
+    AnthropicExecutionError, AnthropicExecutionOutcome, AnthropicTerminalEvidence,
     FreshAnthropicCredential,
 };
 

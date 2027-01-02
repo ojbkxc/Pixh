@@ -306,6 +306,16 @@ impl State {
         for desk in history.desks.values() {
             for binding in desk.models.values() {
                 let selection = &binding.selection;
+                #[cfg(feature = "provider-protocol-journal")]
+                let protocol = desk.protocol_models.get(&binding.key.run);
+                #[cfg(feature = "provider-protocol-journal")]
+                if let Some(protocol) = protocol
+                    && (self.schema != MetadataSchema::V2
+                        || selection.profile_id <= self.legacy_floor
+                        || self.revision < protocol.provider_catalog_revision)
+                {
+                    return Err(StoreError::CorruptState);
+                }
                 if selection.profile_id <= self.legacy_floor {
                     continue;
                 }
@@ -314,17 +324,51 @@ impl State {
                     .checked_sub(self.legacy_floor + 1)
                     .and_then(|i| usize::try_from(i).ok())
                     .ok_or(StoreError::CorruptState)?;
-                let s = &self
-                    .rows
-                    .get(index)
-                    .ok_or(StoreError::CorruptState)?
-                    .summary;
-                if s.protocol != ProviderProtocol::OpenAiChatCompletions
+                let row = self.rows.get(index).ok_or(StoreError::CorruptState)?;
+                let s = &row.summary;
+                #[cfg(feature = "provider-protocol-journal")]
+                let expected_protocol =
+                    protocol.map_or(ProviderProtocol::OpenAiChatCompletions, |p| p.protocol());
+                #[cfg(not(feature = "provider-protocol-journal"))]
+                let expected_protocol = ProviderProtocol::OpenAiChatCompletions;
+                if s.protocol != expected_protocol
                     || s.version.id != selection.profile_id
                     || s.model != selection.model
                     || s.version.revision < selection.profile_revision
                 {
                     return Err(StoreError::CorruptState);
+                }
+                #[cfg(feature = "provider-protocol-journal")]
+                if let Some(protocol) = protocol {
+                    use pixh_provider::registry::{
+                        ProfileId, ProfileVersion, protocol::ProfileDraft,
+                    };
+                    if s.credential_policy != protocol.credential_policy() {
+                        return Err(StoreError::CorruptState);
+                    }
+                    // The durable metadata row is immutable except for its
+                    // generation/status or removal. A still-retained route
+                    // must match the historically approved generation hash.
+                    if let Some(destination) = &row.destination {
+                        let version = ProfileVersion::new(
+                            ProfileId::from_raw(selection.profile_id)
+                                .map_err(|_| StoreError::CorruptState)?,
+                            selection.profile_revision,
+                        )
+                        .map_err(|_| StoreError::CorruptState)?;
+                        let profile = ProfileDraft::https(
+                            protocol.protocol(),
+                            destination,
+                            &selection.model,
+                            protocol.credential_policy(),
+                        )
+                        .map_err(|_| StoreError::CorruptState)?
+                        .bind_after_native_approval(version)
+                        .map_err(|_| StoreError::CorruptState)?;
+                        if profile.binding_sha256() != protocol.route_sha256 {
+                            return Err(StoreError::CorruptState);
+                        }
+                    }
                 }
             }
         }
@@ -484,6 +528,18 @@ impl<'a> ProviderCatalog<'a> {
         let floor = history_floor(&owner.state)?;
         let root = owner.profile.root();
         let present = check_paths(root)?;
+        #[cfg(feature = "provider-protocol-journal")]
+        if !present
+            && owner
+                .state
+                .desks
+                .values()
+                .any(|desk| !desk.protocol_models.is_empty())
+        {
+            // An existing typed admission cannot be reassigned to a freshly
+            // allocated metadata DB or hidden in a new legacy floor.
+            return Err(StoreError::CorruptState);
+        }
         if !present {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);

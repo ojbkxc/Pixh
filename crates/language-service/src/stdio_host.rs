@@ -104,6 +104,7 @@ pub enum HostError {
     BufferLimit,
     UnsupportedServerRequest,
     CleanupUnconfirmed,
+    Cancelled,
 }
 
 impl std::fmt::Display for HostError {
@@ -132,6 +133,7 @@ impl std::fmt::Display for HostError {
                 f.write_str("unsupported server initiated LSP request")
             }
             Self::CleanupUnconfirmed => f.write_str("LSP process cleanup unconfirmed"),
+            Self::Cancelled => f.write_str("LSP session cancelled"),
         }
     }
 }
@@ -240,6 +242,7 @@ pub struct LspClient {
     next_id: i32,
     closed: bool,
     terminal_error: Option<HostError>,
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 impl LspClient {
     /// Spawn a trusted native executable with direct nonblocking owned
@@ -250,12 +253,27 @@ impl LspClient {
         }
         validate_spec(&spec)?;
         let mut command = Command::new(&spec.program);
-        platform::configure(&mut command).map_err(|err| HostError::SpawnFailed(err.to_string()))?;
         command
             .args(&spec.args)
             .current_dir(&spec.cwd)
             .env_clear()
-            .envs(spec.env_allowlist.iter().map(|(k, v)| (k, v)))
+            .envs(spec.env_allowlist.iter().map(|(k, v)| (k, v)));
+        Self::spawn_command(command, spec.request_timeout, None)
+    }
+
+    pub(crate) fn spawn_command(
+        mut command: Command,
+        request_timeout: Duration,
+        cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Self, HostError> {
+        if cancellation
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(HostError::Cancelled);
+        }
+        platform::configure(&mut command).map_err(|err| HostError::SpawnFailed(err.to_string()))?;
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -290,12 +308,13 @@ impl LspClient {
             tracker: Tracker::new(),
             diagnostics: VecDeque::new(),
             diagnostics_bytes: 0,
-            request_timeout: spec.request_timeout,
+            request_timeout,
             start: Instant::now(),
             last_tick: 0,
             next_id: 1,
             closed: false,
             terminal_error: None,
+            cancellation,
         })
     }
 
@@ -537,8 +556,28 @@ impl LspClient {
         Some(event)
     }
 
+    fn check_cancel(&self) -> Result<(), HostError> {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(HostError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn poll_deadline(&self, deadline: Instant) -> Instant {
+        if self.cancellation.is_some() {
+            deadline.min(Instant::now() + Duration::from_millis(20))
+        } else {
+            deadline
+        }
+    }
+
     fn next_event(&mut self, deadline: Instant) -> Result<ReaderEvent, HostError> {
         loop {
+            self.check_cancel()?;
             if Instant::now() >= deadline {
                 return Err(HostError::Timeout);
             }
@@ -548,10 +587,11 @@ impl LspClient {
             if self.stdout.is_none() {
                 return Err(HostError::Disconnected);
             }
-            let (_, ready) = platform::wait_pipes(None, self.stdout.as_ref(), deadline)
-                .map_err(|e| HostError::Io(e.to_string()))?;
+            let (_, ready) =
+                platform::wait_pipes(None, self.stdout.as_ref(), self.poll_deadline(deadline))
+                    .map_err(|e| HostError::Io(e.to_string()))?;
             if !ready {
-                return Err(HostError::Timeout);
+                continue;
             }
             self.read_once()?;
         }
@@ -561,6 +601,7 @@ impl LspClient {
         let frame = encode(body).map_err(HostError::Frame)?;
         let mut sent = 0;
         while sent < frame.len() {
+            self.check_cancel()?;
             if Instant::now() >= deadline {
                 return Err(HostError::Timeout);
             }
@@ -580,11 +621,14 @@ impl LspClient {
             }
             // Read while blocked on write: the server may produce output
             // before consuming more input. Aggregate limits fail closed.
-            let (writable, readable) =
-                platform::wait_pipes(self.stdin.as_ref(), self.stdout.as_ref(), deadline)
-                    .map_err(|e| HostError::Io(e.to_string()))?;
+            let (writable, readable) = platform::wait_pipes(
+                self.stdin.as_ref(),
+                self.stdout.as_ref(),
+                self.poll_deadline(deadline),
+            )
+            .map_err(|e| HostError::Io(e.to_string()))?;
             if !writable && !readable {
-                return Err(HostError::Timeout);
+                continue;
             }
             if readable {
                 self.read_once()?;
@@ -682,6 +726,7 @@ impl LspClient {
         let mut frames = 0;
         let mut chunks = 0;
         while frames < MAX_READER_QUEUE && chunks < MAX_DRAIN_CHUNKS {
+            self.check_cancel()?;
             if let Some(event) = self.pop_frame() {
                 frames += 1;
                 match event {
@@ -792,6 +837,16 @@ impl LspClient {
         }
         self.force_cleanup();
         self.closed_error()
+    }
+
+    #[cfg(all(feature = "native-reviewed-host", target_os = "linux"))]
+    pub(crate) fn cancel_and_reap(&mut self) -> Result<(), HostError> {
+        self.force_cleanup();
+        if self.terminal_error == Some(HostError::CleanupUnconfirmed) {
+            Err(HostError::CleanupUnconfirmed)
+        } else {
+            Ok(())
+        }
     }
 
     fn force_cleanup(&mut self) {

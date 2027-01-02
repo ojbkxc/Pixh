@@ -449,6 +449,23 @@ fn project_bridge(script: String) -> String {
     script.replace(TAIL, replacement)
 }
 
+#[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+fn project_worker_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let replacement = r#" :
+                command === 'get_project_task_setup' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'send_project_task' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId'] :
+                command === 'cancel_project_task' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId'] :
+                command === 'read_project_task_status' ? ['workspaceId','workspaceEpoch','expectedRevision','runId'] :
+                command === 'read_project_task_result' ? ['workspaceId','workspaceEpoch','expectedRevision','runId'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "project worker bridge anchor changed"
+    );
+    script.replace(TAIL, replacement)
+}
+
 #[cfg(feature = "native-smoke")]
 fn main() {
     smoke::run();
@@ -513,11 +530,18 @@ fn main() {
         not(feature = "native-plugin-management")
     ))]
     let builder = builder.invoke_handler(model_native_handlers!());
-    #[cfg(feature = "native-model-discovery")]
+    #[cfg(all(
+        feature = "native-model-discovery",
+        not(feature = "native-workspace-combined")
+    ))]
     let builder = builder.invoke_handler(model_native_handlers!(
         model_host::discovery::discover_provider_models
     ));
-    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    #[cfg(all(
+        feature = "native-plugin-management",
+        target_os = "linux",
+        not(feature = "native-workspace-combined")
+    ))]
     let builder = builder.invoke_handler(model_native_handlers!(
         native_plugins::get_plugin_inventory,
         native_plugins::open_plugin_management,
@@ -567,14 +591,34 @@ fn main() {
         not(feature = "native-team-wave-product")
     ))]
     let builder = builder.invoke_handler(execution_native_handlers!());
-    #[cfg(feature = "native-team-wave-product")]
+    #[cfg(all(
+        feature = "native-team-wave-product",
+        not(feature = "native-workspace-combined")
+    ))]
     let builder = builder.invoke_handler(execution_native_handlers!(
         model_host::team_execution_host::team_wave_host::send_team_wave,
         model_host::team_execution_host::team_wave_host::read_team_wave
     ));
-    #[cfg(any(
-        all(feature = "native-project-product", target_os = "linux"),
-        all(feature = "native-windows-project-product", target_os = "windows")
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    let builder = builder.invoke_handler(execution_native_handlers!(
+        native_project::choose_project_root,
+        native_project::get_project_grant,
+        native_project::list_project_directory,
+        native_project::read_project_text,
+        native_project::revoke_project_grant,
+        model_host::project_worker_host::get_project_task_setup,
+        model_host::project_worker_host::send_project_task,
+        model_host::project_worker_host::cancel_project_task,
+        model_host::project_worker_host::read_project_task_status,
+        model_host::project_worker_host::read_project_task_result
+    ));
+    #[cfg(all(
+        not(feature = "native-project-worker-product"),
+        not(feature = "native-workspace-combined"),
+        any(
+            all(feature = "native-project-product", target_os = "linux"),
+            all(feature = "native-windows-project-product", target_os = "windows")
+        )
     ))]
     let builder = builder.invoke_handler(execution_native_handlers!(
         native_project::choose_project_root,
@@ -583,8 +627,52 @@ fn main() {
         native_project::read_project_text,
         native_project::revoke_project_grant
     ));
-    #[cfg(all(feature = "native-macos-project-metadata", target_os = "macos"))]
+    #[cfg(all(
+        feature = "native-macos-project-metadata",
+        target_os = "macos",
+        not(feature = "native-workspace-combined")
+    ))]
     let builder = builder.invoke_handler(execution_native_handlers!(
+        native_project::choose_project_root,
+        native_project::get_project_grant,
+        native_project::list_project_directory,
+        native_project::revoke_project_grant
+    ));
+    // One exact handler for a reviewed combined platform. Never install a
+    // second handler after an isolated model, plugin, wave or project arm.
+    #[cfg(feature = "native-workspace-combined")]
+    macro_rules! workspace_native_handlers {
+        ($($extra:path),*) => {
+            execution_native_handlers!(
+                model_host::discovery::discover_provider_models,
+                model_host::team_execution_host::team_wave_host::send_team_wave,
+                model_host::team_execution_host::team_wave_host::read_team_wave $(,$extra)*
+            )
+        };
+    }
+    #[cfg(all(feature = "native-workspace-linux", target_os = "linux"))]
+    let builder = builder.invoke_handler(workspace_native_handlers!(
+        native_plugins::get_plugin_inventory,
+        native_plugins::open_plugin_management,
+        native_plugins::import_plugin_offer,
+        native_plugins::review_plugin_change,
+        native_plugins::close_plugin_management,
+        native_project::choose_project_root,
+        native_project::get_project_grant,
+        native_project::list_project_directory,
+        native_project::read_project_text,
+        native_project::revoke_project_grant
+    ));
+    #[cfg(all(feature = "native-workspace-windows", target_os = "windows"))]
+    let builder = builder.invoke_handler(workspace_native_handlers!(
+        native_project::choose_project_root,
+        native_project::get_project_grant,
+        native_project::list_project_directory,
+        native_project::read_project_text,
+        native_project::revoke_project_grant
+    ));
+    #[cfg(all(feature = "native-workspace-macos", target_os = "macos"))]
+    let builder = builder.invoke_handler(workspace_native_handlers!(
         native_project::choose_project_root,
         native_project::get_project_grant,
         native_project::list_project_directory,
@@ -631,6 +719,8 @@ fn main() {
             all(feature = "native-macos-project-metadata", target_os = "macos")
         ))]
         let script = project_bridge(script);
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        let script = project_worker_bridge(script);
         #[cfg(not(feature = "native-model-runtime"))]
         let script = BRIDGE;
         WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

@@ -1,9 +1,15 @@
+mod workspace_feature_policy;
+
 fn main() {
     let smoke = std::env::var_os("CARGO_FEATURE_NATIVE_SMOKE").is_some();
     let transcript_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TRANSCRIPT_SMOKE").is_some();
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
     let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
     let model_runtime = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_RUNTIME").is_some();
+    let workspace_combined = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_COMBINED").is_some();
+    let workspace_linux = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_LINUX").is_some();
+    let workspace_windows = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_WINDOWS").is_some();
+    let workspace_macos = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_MACOS").is_some();
     let model_discovery = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_DISCOVERY").is_some();
     let plugin_management = std::env::var_os("CARGO_FEATURE_NATIVE_PLUGIN_MANAGEMENT").is_some();
     let team_wave_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WAVE_PRODUCT").is_some();
@@ -15,6 +21,11 @@ fn main() {
     let windows_project =
         std::env::var_os("CARGO_FEATURE_NATIVE_WINDOWS_PROJECT_PRODUCT").is_some();
     let project_product = linux_project || windows_project;
+    let project_worker = std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_WORKER_PRODUCT").is_some();
+    assert!(
+        !project_worker || linux_project,
+        "C5 native worker requires the explicit Linux project product"
+    );
     let mac_metadata = std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_PROJECT_METADATA").is_some();
     assert!(
         !mac_metadata
@@ -31,6 +42,44 @@ fn main() {
         "native project fixture and product are exclusive"
     );
     let target = std::env::var("CARGO_CFG_TARGET_OS").ok();
+    // The combined marker is only meaningful with one exact platform feature.
+    // No storage schema or project-tool mode is selected by this compile gate.
+    workspace_feature_policy::WorkspaceFeatures {
+        marker: workspace_combined,
+        linux: workspace_linux,
+        windows: workspace_windows,
+        macos: workspace_macos,
+        model_runtime,
+        discovery: model_discovery,
+        team: team_product,
+        execution: team_execution_product,
+        wave: team_wave_product,
+        linux_project,
+        windows_project,
+        mac_metadata,
+        plugin: plugin_management,
+        windows_chooser: std::env::var_os("CARGO_FEATURE_NATIVE_WINDOWS_PROJECT_CHOOSER_REHEARSAL")
+            .is_some(),
+        mac_chooser: std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_PROJECT_CHOOSER_REHEARSAL")
+            .is_some(),
+        incompatible: project_rehearsal
+            || quit_rehearsal
+            || smoke
+            || transcript_smoke
+            || runtime_smoke
+            || team_webview_smoke
+            || std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_STORAGE_MIGRATION").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_LOCAL_PRODUCT").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_WORKER_PRODUCT").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_LSP_REVIEWED_HOST").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_LOCAL_TOOL_BOUNDARY").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_LIVE_GRANT_OBSERVATION").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_COMPATIBLE_V7_STARTUP").is_some()
+            || std::env::var_os("CARGO_FEATURE_NATIVE_COMPATIBLE_V7_PROJECT_STARTUP").is_some(),
+    }
+    .validate(target.as_deref().unwrap_or(""))
+    .expect("invalid combined workspace feature composition");
     assert!(
         !linux_project || !windows_project,
         "native project platform features are exclusive"
@@ -64,6 +113,7 @@ fn main() {
     );
     assert!(
         !model_discovery
+            || workspace_combined
             || (model_runtime
                 && !team_product
                 && !team_execution_product
@@ -77,6 +127,7 @@ fn main() {
     );
     assert!(
         !plugin_management
+            || workspace_combined
             || (model_runtime
                 && !team_product
                 && !team_execution_product
@@ -91,6 +142,7 @@ fn main() {
     );
     assert!(
         !team_wave_product
+            || workspace_combined
             || (team_execution_product
                 && !project_product
                 && !mac_metadata
@@ -100,6 +152,12 @@ fn main() {
                 && !plugin_management
                 && std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_STORAGE_MIGRATION").is_none()),
         "native team wave requires its exclusive team execution overlay"
+    );
+    assert!(
+        std::env::var_os("CARGO_FEATURE_NATIVE_COMPATIBLE_V7_STARTUP").is_none()
+            || (team_execution_product
+                && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux")),
+        "explicit v7 native startup is Linux-only and requires the team execution owner"
     );
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
     if model_runtime {
@@ -111,12 +169,20 @@ fn main() {
                 && std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_none(),
             "native-model-runtime must not be combined with private smoke features"
         );
-        let expected_overlay = if model_discovery {
+        let expected_overlay = if workspace_linux {
+            include_str!("tauri.workspace-linux-overlay.json")
+        } else if workspace_windows {
+            include_str!("tauri.workspace-windows-overlay.json")
+        } else if workspace_macos {
+            include_str!("tauri.workspace-macos-overlay.json")
+        } else if model_discovery {
             include_str!("tauri.model-discovery-overlay.json")
         } else if plugin_management {
             include_str!("tauri.plugin-management-overlay.json")
         } else if quit_rehearsal {
             include_str!("tauri.macos-quit-rehearsal-overlay.json")
+        } else if project_worker {
+            include_str!("tauri.project-worker-product-overlay.json")
         } else if project_product {
             include_str!("tauri.project-product-overlay.json")
         } else if mac_metadata {
@@ -142,6 +208,7 @@ fn main() {
                 && !overlay.contains("pixh-team-execution-product")
                 && !overlay.contains("pixh-team-wave-product")
                 && !overlay.contains("pixh-project-product")
+                && !overlay.contains("pixh-project-worker-product")
                 && !overlay.contains("pixh-macos-project-metadata")
                 && !overlay.contains("pixh-plugin-management")
                 && !overlay.contains("pixh-model-discovery")
@@ -197,12 +264,17 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=tauri.macos-quit-rehearsal-overlay.json");
     println!("cargo:rerun-if-changed=tauri.model-runtime-overlay.json");
+    println!("cargo:rerun-if-changed=workspace_feature_policy.rs");
+    println!("cargo:rerun-if-changed=tauri.workspace-linux-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.workspace-windows-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.workspace-macos-overlay.json");
     println!("cargo:rerun-if-changed=tauri.model-discovery-overlay.json");
     println!("cargo:rerun-if-changed=tauri.plugin-management-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-execution-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-wave-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.project-product-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.project-worker-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.macos-project-metadata-overlay.json");
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.transcript-smoke-overlay.json");
@@ -262,14 +334,64 @@ fn main() {
             )
         };
     }
+    macro_rules! workspace_manifest_commands {
+        ($($extra:literal),*) => {
+            execution_manifest_commands!(
+                "discover_provider_models",
+                "send_team_wave",
+                "read_team_wave" $(,$extra)*
+            )
+        };
+    }
     let commands: &'static [&'static str] = if model_runtime {
-        if plugin_management {
+        if workspace_linux {
+            workspace_manifest_commands!(
+                "get_plugin_inventory",
+                "open_plugin_management",
+                "import_plugin_offer",
+                "review_plugin_change",
+                "close_plugin_management",
+                "choose_project_root",
+                "get_project_grant",
+                "list_project_directory",
+                "read_project_text",
+                "revoke_project_grant"
+            )
+        } else if workspace_windows {
+            workspace_manifest_commands!(
+                "choose_project_root",
+                "get_project_grant",
+                "list_project_directory",
+                "read_project_text",
+                "revoke_project_grant"
+            )
+        } else if workspace_macos {
+            workspace_manifest_commands!(
+                "choose_project_root",
+                "get_project_grant",
+                "list_project_directory",
+                "revoke_project_grant"
+            )
+        } else if plugin_management {
             model_manifest_commands!(
                 "get_plugin_inventory",
                 "open_plugin_management",
                 "import_plugin_offer",
                 "review_plugin_change",
                 "close_plugin_management"
+            )
+        } else if project_worker {
+            execution_manifest_commands!(
+                "choose_project_root",
+                "get_project_grant",
+                "list_project_directory",
+                "read_project_text",
+                "revoke_project_grant",
+                "get_project_task_setup",
+                "send_project_task",
+                "cancel_project_task",
+                "read_project_task_status",
+                "read_project_task_result"
             )
         } else if project_product {
             execution_manifest_commands!(

@@ -40,6 +40,8 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--qa-inherited-stdout") => return inherited_stdout_fixture(),
+            Some("--qa-reviewed-owner") => return reviewed_owner_fixture(false),
+            Some("--qa-reviewed-owner-block") => return reviewed_owner_fixture(true),
             _ => return ExitCode::FAILURE,
         }
     }
@@ -73,4 +75,99 @@ fn inherited_stdout_fixture() -> ExitCode {
     std::fs::write("qa-descendant-pid", child.id().to_string()).unwrap();
     drop(child);
     ExitCode::SUCCESS
+}
+
+// Separate trusted-owner fixture validates actual cwd/argv/env and receives
+// exactly one reviewed document/query. Never built into the desktop.
+#[cfg(target_os = "linux")]
+fn reviewed_owner_fixture(block: bool) -> ExitCode {
+    use serde_json::{json, Value};
+    use std::io::Read;
+    if std::env::vars_os().next().is_some() {
+        return ExitCode::FAILURE;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return ExitCode::FAILURE;
+    };
+    if cwd.file_name().and_then(|n| n.to_str()) != Some("fixture project") {
+        return ExitCode::FAILURE;
+    }
+    if std::fs::write("fixture-started", b"started").is_err() {
+        return ExitCode::FAILURE;
+    }
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let mut decoder = language_service::Decoder::new();
+    let mut step = 0;
+    let mut buf = [0u8; 8192];
+    let mut expected_uri = String::new();
+    loop {
+        let Ok(n) = input.read(&mut buf) else {
+            return ExitCode::FAILURE;
+        };
+        if n == 0 {
+            return ExitCode::FAILURE;
+        }
+        let mut frames = Vec::new();
+        if decoder
+            .push(&buf[..n], |s| frames.push(s.to_owned()))
+            .is_err()
+        {
+            return ExitCode::FAILURE;
+        }
+        for frame in frames {
+            let Ok(msg) = serde_json::from_str::<Value>(&frame) else {
+                return ExitCode::FAILURE;
+            };
+            let result = match step {
+                0 if msg["method"] == "initialize"
+                    && msg["id"] == 1
+                    && msg["params"]["rootUri"]
+                        .as_str()
+                        .is_some_and(|s| s.ends_with("/fixture%20project")) =>
+                {
+                    expected_uri =
+                        format!("{}/note.rs", msg["params"]["rootUri"].as_str().unwrap());
+                    Some(
+                        json!({"capabilities":{"positionEncoding":"utf-16","textDocumentSync":1,"hoverProvider":true}}),
+                    )
+                }
+                1 if msg["method"] == "initialized" => None,
+                2 if msg["method"] == "textDocument/didOpen"
+                    && msg["params"]["textDocument"]["uri"] == expected_uri
+                    && msg["params"]["textDocument"]["text"] == "let x = 1;" =>
+                {
+                    None
+                }
+                3 if msg["method"] == "textDocument/hover"
+                    && msg["id"] == 2
+                    && msg["params"]["textDocument"]["uri"] == expected_uri
+                    && msg["params"]["position"] == json!({"line":0,"character":4}) =>
+                {
+                    if block {
+                        if std::fs::write("fixture-hover-received", b"hover-received").is_err() {
+                            return ExitCode::FAILURE;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(30));
+                    }
+                    Some(json!({"contents":{"kind":"plaintext","value":"fixture trusted hover"}}))
+                }
+                4 if msg["method"] == "shutdown" && msg["id"] == 3 => Some(Value::Null),
+                5 if msg["method"] == "exit" => return ExitCode::SUCCESS,
+                _ => return ExitCode::FAILURE,
+            };
+            step += 1;
+            if let Some(result) = result {
+                let wire = json!({"jsonrpc":"2.0","id":msg["id"],"result":result}).to_string();
+                let frame = language_service::encode(&wire).unwrap();
+                if output
+                    .write_all(&frame)
+                    .and_then(|_| output.flush())
+                    .is_err()
+                {
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
 }

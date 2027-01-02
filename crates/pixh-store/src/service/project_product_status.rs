@@ -19,10 +19,20 @@ pub enum ProjectProductStage {
 pub struct ProjectProductStatus {
     pub key: RunKey,
     pub revision: u64,
+    pub fence: Option<pixh_core::DispatchFence>,
     pub stage: ProjectProductStage,
     pub cancel_observed: bool,
     pub revocation_observed: bool,
     pub result_id: Option<pixh_core::ResultId>,
+}
+
+/// Actual final provider text of one terminal product run. No arbitrary
+/// local result body, historical grant, tool arguments or raw request.
+pub struct ProjectProductFinalText {
+    pub key: RunKey,
+    pub revision: u64,
+    pub result_id: pixh_core::ResultId,
+    pub text: String,
 }
 
 fn stage(
@@ -112,6 +122,7 @@ impl HostService {
         Ok(ProjectProductStatus {
             key,
             revision: expected,
+            fence: run.fence,
             stage,
             cancel_observed: retained.cancel_revision.is_some(),
             revocation_observed: retained.revocation_revision.is_some(),
@@ -119,7 +130,61 @@ impl HostService {
         })
     }
 }
+impl HostService {
+    pub(super) fn read_project_product_final_text(
+        &self,
+        auth: &HostAuthority,
+        key: RunKey,
+        expected: u64,
+    ) -> Result<ProjectProductFinalText, StoreError> {
+        let status = self.read_project_product_status(auth, key, expected)?;
+        if status.stage != ProjectProductStage::Completed {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let result_id = status.result_id.ok_or(StoreError::CorruptState)?;
+        let retained = self
+            .store
+            .state
+            .desks
+            .get(&key.workspace)
+            .ok_or(StoreError::CorruptState)?
+            .project_runs
+            .get(&key.run)
+            .ok_or(StoreError::CorruptState)?;
+        let Some(Terminal::Completed(body)) = retained.ledger.terminal() else {
+            return Err(StoreError::CorruptState);
+        };
+        let request = RequestId::new(result_id.get()).ok_or(StoreError::CorruptState)?;
+        let bytes = transcript::read_body(&self.store.conn, request, u64::from(body.bytes))?;
+        if pixh_tool_broker::project_protocol::BodyRef::from_bytes(&bytes)
+            .map_err(|_| StoreError::CorruptState)?
+            != body
+        {
+            return Err(StoreError::CorruptState);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| StoreError::CorruptState)?;
+        Ok(ProjectProductFinalText {
+            key,
+            revision: expected,
+            result_id,
+            text,
+        })
+    }
+}
+
 impl CatalogActor {
+    /// Exact selected scope and current global revision. Returns only a
+    /// verified terminal provider result, never the raw local-result row.
+    pub fn project_product_final_text(
+        &self,
+        key: RunKey,
+        expected: u64,
+    ) -> Result<ProjectProductFinalText, StoreError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProjectProductFinalText(key, expected, reply))?;
+        receive(rx)
+    }
+
     /// Atomic scope/CAS read of the current exclusively leased actor's
     /// verified journal projection. Not a fresh disk audit or a permit.
     pub fn project_product_status(

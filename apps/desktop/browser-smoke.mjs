@@ -745,13 +745,15 @@ try{
     await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
     if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"设置",exact:true}).click();
     const toggle=page.locator("#provider-state-enabled-11");await toggle.waitFor();assert.equal(await toggle.isEnabled(),true);
-    await toggle.click();await page.getByText("未批准更改配置状态。",{exact:true}).waitFor();assert.equal(await page.locator("#provider-disconnect").isVisible(),true);
+    await toggle.focus();await page.keyboard.press("Enter");await page.getByText("未批准更改配置状态。",{exact:true}).waitFor();assert.equal(await page.locator("#provider-disconnect").isVisible(),true);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"provider-state-enabled-11","keyboard focus after denied provider change");
     await page.evaluate(()=>window.__lifecycle.deny=false);await toggle.focus();await page.keyboard.press("Enter");
     await page.getByText("配置已恢复可用；模型连接未启用，请明确启用配置。",{exact:true}).waitFor();
     assert.equal(await page.locator("#provider-disconnect").isVisible(),false);
     await page.locator("#provider-state-disabled-11").click();await page.getByText("配置已停用。模型连接已断开。",{exact:true}).waitFor();
-    await page.locator("#provider-state-removed-11").click();await page.getByText("配置已移除，不可恢复。模型连接已断开。",{exact:true}).waitFor();
+    await page.locator("#provider-state-removed-11").focus();await page.keyboard.press("Enter");await page.getByText("配置已移除，不可恢复。模型连接已断开。",{exact:true}).waitFor();
     assert.equal(await page.locator("#provider-state-removed-11").count(),0);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"provider-refresh","removed row falls back to non-destructive readback");
     const writes=await page.evaluate(()=>window.__lifecycle.calls.filter(({c})=>c==="set_provider_profile_state"));
     assert.deepEqual(writes.map(({p})=>[p.expectedCatalogRevision,p.profileRevision,p.state]),[[3,2,"enabled"],[3,2,"enabled"],[4,3,"disabled"],[5,4,"removed"]]);
     assert.ok(await page.evaluate(()=>!window.__lifecycle.calls.some(({c})=>c==="activate_provider_profile"||c==="send_model_message")));
@@ -1093,14 +1095,74 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic native Team action PASS (not real dispatch)",width,lost);
   }
+  // Combined capability navigation: real renderer routes only, no action,
+  // permission, trust, provider request or hidden-platform inference.
+  for(const [width,mode] of [[1280,"text"],[390,"owned"],[320,"metadata"],[390,"offline"]]){
+    const context=await browser.newContext({viewport:{width,height:850}});
+    if(mode!=="offline")await context.addInitScript(mode=>{
+      const calls=[];
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Fixture"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:false,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true,
+          modelDiscovery:true,pluginManagement:true,teamSetup:true,teamCatalog:false,teamExecutionSetup:true,teamExecutionActions:true,
+          teamExecutionWave:true,teamWaveMutationBlocked:false,
+          ...(mode==="metadata"?{projectMetadata:true}:{projectReadOnly:true,...(mode==="owned"?{projectOwnedArea:true}:{})})}};
+      window.__nativeNav={calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:true,sessionUncertain:false,catalogRevision:0,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:8,entries:[],nextAfterRevision:null};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        throw Error("unexpected capability navigation call "+c);
+      }};
+    },mode);
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);
+    if(mode!=="offline")await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    const security=async()=>{await page.locator("#mode-tab-settings").click();await page.locator('[data-settings-filter="security"]').click()};
+    await security();
+    const nav=page.locator("#native-feature-nav-card");
+    if(mode==="offline")assert.equal(await nav.isVisible(),false);
+    else{
+      assert.equal(await nav.isVisible(),true);
+      assert.equal(await nav.locator("button").count(),7);
+      const status=label=>page.locator("#capability-status-list .status-kv-row").filter({has:page.locator("dt",{hasText:label})}).locator("dd");
+      assert.equal(await status("模型运行时").textContent(),"未启用");
+      assert.equal(await status("原生签名插件管理").textContent(),"支持 · 需信任");
+      assert.equal(await status("显式并发任务批次").textContent(),"支持 · 需确认");
+      const project=nav.locator("#native-feature-open-project");
+      assert.equal(await project.getAttribute("aria-label"),mode==="metadata"?"打开项目目录信息":mode==="owned"?"打开已有私有项目文件夹":"打开受控只读项目");
+      await nav.locator("#native-feature-open-models").click();
+      assert.equal(await page.locator('[data-settings-filter="providers"]').getAttribute("aria-pressed"),"true");
+      assert.equal(await page.locator("#provider-refresh").isVisible(),true);
+      await security();
+      await nav.locator("#native-feature-open-discovery").click();
+      assert.equal(await page.locator("#model-discovery").isVisible(),false); // runtime not enabled; feature support is not active
+      await security();
+      await project.click();
+      assert.equal(await page.locator("#project-files").evaluate(n=>n.open),true);
+      await security();await nav.locator("#native-feature-open-wave").click();
+      assert.equal(await page.locator("#team-setup-refresh").isVisible(),true);
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"team-setup-refresh");
+      assert.equal(await page.locator("#team-wave-send").isVisible(),false); // no team catalog/runtime
+      await security();await nav.locator("#native-feature-open-plugins").click();
+      assert.equal(await page.locator('[data-settings-filter="plugins"]').getAttribute("aria-pressed"),"true");
+      assert.equal(await page.locator("#plugin-management-card").isVisible(),true);
+      const calls=await page.evaluate(()=>window.__nativeNav.calls.map(({c})=>c));
+      assert.ok(calls.every(c=>["get_snapshot","get_provider_profiles","read_transcript","get_purge_settings"].includes(c)));
+    }
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH combined capability navigator PASS (synthetic IPC)",width,mode);
+  }
   // Explicit wave selection -> native batch receipt -> actual ordered
   // readback; individual cancel/review retain the original scoped API.
   // Synthetic fixture only, no actual provider or native OS confirmation.
-  for(const [width,scenario] of [[1280,"six"],[390,"denied"],[320,"unknown"],[390,"absent"]]){
+  for(const [width,scenario] of [[1280,"six"],[390,"denied"],[320,"unknown"],[390,"absent"],[390,"cold"]]){
     const context=await browser.newContext({viewport:{width,height:850}});
     await context.addInitScript(scenario=>{
-      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"}],selectedWorkspaceId:"1",runs:[],
-        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true,teamCatalog:true,teamManualLifecycle:true,...(scenario==="absent"?{}:{teamExecutionWave:true})}};
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"},{id:"2",workspaceEpoch:"8",title:"Other"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true,teamCatalog:true,teamManualLifecycle:true,...(scenario==="absent"?{}:{teamExecutionWave:true,teamWaveMutationBlocked:false})}};
       const member={id:"4",kind:"agent-seat",name:"Shared seat",roleLabel:"Plan",configRevision:3},
         binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
       const tasks=Array.from({length:7},(_,i)=>({id:String(i+5),kind:"planned-execution",title:"Wave task "+(i+5),description:"Fixture only",assignee:"4",assignmentRevision:6,
@@ -1115,11 +1177,17 @@ try{
         row.result=cancelled?null:{id:String(Number(row.runId)+100),body:"Fixture result "+id,review:"unreviewed"};
         run.resultState=cancelled?"none":"unreviewed";s.revision++;
       };
-      window.__wave={calls,complete(){for(const [id,row] of rows)if(row.phase!=="closed")close(id,row.cancelRequested)}};
+      if(scenario==="cold"){
+        s.capabilities.teamWaveMutationBlocked=true;
+        s.runs.push({id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"});
+        rows.set("5",{taskId:"5",runId:"20",phase:"dispatch-uncertain",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:null});
+      }
+      window.__wave={calls,complete(){for(const [id,row] of rows)if(row.phase!=="closed")close(id,row.cancelRequested);s.capabilities.teamWaveMutationBlocked=false}};
       window.pixhHost={invoke:async(c,p)=>{
         calls.push({c,p});
         if(c==="get_snapshot")return structuredClone(s);
         if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles"&&s.capabilities.teamWaveMutationBlocked===true)throw Error("actor refuses catalog while wave owned");
         if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
         if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
         if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:true,bodyStorage:true,teamStorage:true,runtimeEnabled:true};
@@ -1137,7 +1205,7 @@ try{
           s.revision+=2*runs.length;
           for(const item of runs){s.runs.push({id:item.runId,workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"});
             rows.set(item.taskId,{taskId:item.taskId,runId:item.runId,phase:"dispatch-uncertain",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:null})}
-          const revision=s.revision;close("5"); // actual result can settle before renderer reads admission.
+          s.capabilities.teamWaveMutationBlocked=true;const revision=s.revision;close("5"); // actual result can settle before renderer reads admission.
           if(scenario==="unknown")throw Error("lost ACK");
           return {status:"admitted",workspaceId:"1",workspaceEpoch:"7",revision,runs};
         }
@@ -1158,12 +1226,25 @@ try{
     page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
     await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
     await page.locator("#mode-tab-team").click();await page.locator("#catalog-refresh").click();
-    await page.getByText("原生目录已核验 · 版本 8",{exact:true}).waitFor();
+    await page.getByText(scenario==="cold"?"仍有未结束的原生任务，团队目录暂为只读。":"原生目录已核验 · 版本 8",{exact:true}).waitFor();
     const send=page.locator("#team-wave-send"),verify=page.locator("#team-wave-verify");
     if(scenario==="absent")assert.equal(await page.locator("#team-wave").isVisible(),false);
-    else{
+    else if(scenario==="cold"){
       assert.equal(await send.isEnabled(),false);
-      await page.locator("#team-wave-select-5").check();
+      assert.equal(await page.locator("#native-workspace-title").isEnabled(),false);
+      assert.equal(await page.locator("#native-history-open-2").isEnabled(),false);
+      assert.equal(await page.locator("#native-history-open-1").isEnabled(),true);
+      await page.locator("#mode-tab-project").click();
+      await page.getByText("团队批次尚未确认结束；暂不能保存或发送原生对话。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-input").isEnabled(),false);
+      await page.locator("#mode-tab-settings").click();
+      assert.equal(await page.locator("#provider-refresh").isEnabled(),false);
+      assert.equal(await page.evaluate(()=>window.__wave.calls.filter(({c})=>c==="get_provider_profiles").length),0);
+    }else{
+      assert.equal(await send.isEnabled(),false);
+      await page.locator("#team-wave-select-5").focus();await page.keyboard.press("Space");
+      assert.equal(await page.locator("#team-wave-select-5").isChecked(),true);
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"team-wave-select-5");
       if(scenario==="denied"){
         await page.locator("#team-wave-select-11").check();await verify.click();
         await page.getByText("计划依赖尚未审核接受",{exact:true}).waitFor();
@@ -1188,9 +1269,26 @@ try{
         assert.equal(await send.isEnabled(),false);
         await page.locator("#team-wave-open-6").click();await page.locator("#team-action-cancel-6").waitFor();
         assert.equal(await page.locator("#team-action-cancel-6").isEnabled(),false);
+        await page.evaluate(()=>window.__wave.complete());await verify.click();
+        assert.equal(await page.locator("#native-workspace-title").isEnabled(),false);
+        assert.equal(await send.isEnabled(),false);
       }else{
         await page.getByText("本批 6 项任务的运行记录已核验。以实际状态为准，未自动安排依赖。",{exact:true}).waitFor();
         assert.equal(await page.locator("#team-wave-results li").count(),6);
+        const profileReads=await page.evaluate(()=>window.__wave.calls.filter(({c})=>c==="get_provider_profiles").length);
+        assert.equal(await page.locator("#native-workspace-title").isEnabled(),false);
+        assert.equal(await page.locator("#native-workspace-choice").isEnabled(),false);
+        assert.equal(await page.locator("[data-native-action=queue]").isEnabled(),false);
+        assert.equal(await page.locator("#native-history-open-2").isEnabled(),false);
+        assert.equal(await page.locator("#native-history-open-1").isEnabled(),true);
+        await page.locator("#native-history-open-1").click();
+        await page.getByText("团队批次尚未确认结束；暂不能保存或发送原生对话。",{exact:true}).waitFor();
+        assert.equal(await page.locator("#transcript-input").isEnabled(),false);
+        await page.locator("#mode-tab-settings").click();
+        assert.equal(await page.locator("#provider-refresh").isEnabled(),false);
+        assert.equal(await page.locator("#provider-create-submit").isEnabled(),false);
+        assert.equal(await page.evaluate(()=>window.__wave.calls.filter(({c})=>c==="get_provider_profiles").length),profileReads);
+        await page.locator("#mode-tab-team").click();
         await page.locator("#team-wave-open-6").click();await page.locator("#team-action-cancel-6").click();
         await page.getByText("取消请求已记录，不代表远端已停止。",{exact:true}).waitFor();
         await page.evaluate(()=>window.__wave.complete());await verify.click();
@@ -1200,12 +1298,16 @@ try{
         await verify.click();await page.waitForFunction(()=>!document.getElementById("team-wave-clear").disabled);
         await page.locator("#team-wave-clear").click();
         assert.equal(await send.isEnabled(),false);
+        assert.equal(await page.locator("#native-workspace-title").isEnabled(),true);
+        assert.equal(await page.locator("#native-history-open-2").isEnabled(),true);
+        await page.locator("#mode-tab-settings").click();
+        assert.equal(await page.locator("#provider-refresh").isEnabled(),true);
       }
     }
     const calls=await page.evaluate(()=>window.__wave.calls);
-    const writes=calls.filter(({c})=>["send_team_wave","cancel_team_task","review_team_result","send_team_task","send_model_message","queue_run"].includes(c));
-    assert.deepEqual(writes.map(({c})=>c),scenario==="absent"?[]:scenario==="six"?["send_team_wave","cancel_team_task","review_team_result"]:["send_team_wave"]);
-    if(scenario!=="absent")assert.deepEqual(writes[0].p,{workspaceId:"1",workspaceEpoch:"7",expectedRevision:8,tasks:Array.from({length:scenario==="six"?6:2},(_,i)=>({taskId:String(i+5),bindingRevision:7}))});
+    const writes=calls.filter(({c})=>["send_team_wave","cancel_team_task","review_team_result","send_team_task","send_model_message","queue_run","create_workspace","select_workspace","append_user_message","create_provider_profile","activate_provider_profile","forget_provider_credential"].includes(c));
+    assert.deepEqual(writes.map(({c})=>c),["absent","cold"].includes(scenario)?[]:scenario==="six"?["send_team_wave","cancel_team_task","review_team_result"]:["send_team_wave"]);
+    if(!["absent","cold"].includes(scenario))assert.deepEqual(writes[0].p,{workspaceId:"1",workspaceEpoch:"7",expectedRevision:8,tasks:Array.from({length:scenario==="six"?6:2},(_,i)=>({taskId:String(i+5),bindingRevision:7}))});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH team wave PASS (synthetic IPC)",width,scenario);
   }
@@ -1584,8 +1686,14 @@ try{
         await page.locator("#project-root").click();await page.waitForFunction(()=>document.getElementById("project-location").textContent==="fixture-project");
         await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
         await page.locator("#project-up").click();await page.waitForFunction(()=>document.getElementById("project-location").textContent==="fixture-project");
-        await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();await page.getByRole("button",{name:"预览：main.rs",exact:true}).click();
+        await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
+        await page.evaluate(()=>window.__project.defer=true);
+        await page.getByRole("button",{name:"预览：main.rs",exact:true}).focus();await page.keyboard.press("Enter");
+        await page.waitForFunction(()=>window.__project.waiting);
+        await page.locator("#mode-tab-settings").focus(); // move focus but do not navigate
+        await page.evaluate(()=>window.__project.release());
         await page.locator("#project-preview").waitFor();
+        assert.equal(await page.evaluate(()=>document.activeElement.id),"mode-tab-settings","late project result must not steal deliberate keyboard focus");
         // Closing the disclosure drops preview bytes (not simply hides them).
         await page.locator("#project-files-summary").click();
         await page.waitForFunction(()=>document.getElementById("project-preview-body").textContent==="",null,{timeout:3000});
@@ -1658,7 +1766,7 @@ try{
     await page.goto(origin);await page.locator("#project-files-summary").waitFor();
     assert.equal(await page.locator('[data-mode-badge="native-chat"]').textContent(),downgrade?"受控只读项目":"仅目录信息");
     const metadataStatus=page.locator("#capability-status-list .status-kv-row").filter({hasText:"项目目录信息（不读取内容）"}).locator("dd");
-    assert.equal(await metadataStatus.textContent(),downgrade?"未启用":"已启用");
+    assert.equal(await metadataStatus.textContent(),downgrade?"未提供":"支持 · 需授权");
     assert.equal(await page.evaluate(()=>window.__metadata.calls.some(({c})=>c.includes("project"))),false);
     await page.locator("#mode-tab-project").click();
     assert.equal(await page.locator("#project-files").evaluate(e=>e.open),true);
@@ -1674,7 +1782,7 @@ try{
       await page.locator("#transcript-refresh").click();
       await page.getByText("项目文件（仅目录信息）",{exact:true}).waitFor();
       assert.equal(await page.locator('[data-mode-badge="native-chat"]').textContent(),"仅目录信息");
-      assert.equal(await metadataStatus.textContent(),"已启用");
+      assert.equal(await metadataStatus.textContent(),"支持 · 需授权");
       assert.equal(await page.locator("#project-preview-body").textContent(),"");
       assert.equal(await page.locator("#project-files").evaluate(e=>e.open),false);
       await page.locator("#project-files-summary").click();await page.locator("#project-refresh").click();
@@ -2454,7 +2562,7 @@ try{
         await page.getByText("签名安装包未通过校验；候选和安装记录未变更。",{exact:true}).waitFor();
         assert.equal(await action("install").count(),0);await importButton.click();
       }
-      await action("install").waitFor();await action("install").click();
+      await action("install").waitFor();await action("install").focus();await page.keyboard.press("Enter");
       if(scenario==="stale"){
         await page.getByText("原生插件目录或审核已变更。请重新读取并人工核对，不自动重试。",{exact:true}).waitFor();
         await refresh.click();await page.locator("#plugin-management-reconcile").waitFor();
@@ -2466,8 +2574,10 @@ try{
       }else if(scenario==="denied-tamper"){
         await page.getByText("未批准本次插件变更，实际目录保持不变。",{exact:true}).waitFor();
         assert.equal(await page.locator("#plugin-installed-list li").textContent(),"暂无已核验安装记录。");
+        assert.equal(await page.evaluate(()=>document.activeElement.id),"plugin-install-pixh.plugin.redact","denied plugin change restores exact same action");
       }else{
         await page.getByText("安装 · pixh.plugin.redact 已由实际目录核验；不执行插件。",{exact:true}).waitFor();
+        assert.equal(await page.evaluate(()=>document.activeElement.id),"plugin-management-refresh","removed install action falls back to non-destructive readback");
         if(scenario==="recovery"){
           await page.evaluate(()=>window.__plugin.tamper());await refresh.click();
           await page.getByText("原生目录需要恢复或信任/签名校验未通过。无法安全管理；本界面不提供未经验证的恢复操作。请关闭会话并核对本机目录。",{exact:true}).waitFor();

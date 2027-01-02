@@ -14,10 +14,14 @@ pub use search::{
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::ProtectedRootPolicy;
-#[cfg(all(target_os = "linux", feature = "private-linux-project-product-fixture"))]
-pub use linux::owned_read_fixture::OwnedProductGrantFixture;
+#[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+mod grant_custody;
+#[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+pub use grant_custody::{ProjectGrantCustody, ProjectGrantUse};
 #[cfg(all(target_os = "linux", feature = "private-linux-project-read-fixture"))]
 pub use linux::owned_read_fixture::{FIXTURE_PROJECT_TEXT, OwnedProjectReadFixture};
+#[cfg(all(target_os = "linux", feature = "private-linux-project-product-fixture"))]
+pub use linux::owned_read_fixture::{OwnedProductCustodyFixture, OwnedProductGrantFixture};
 #[cfg(all(target_os = "macos", feature = "native-macos-project-core"))]
 mod darwin_rehearsal;
 #[cfg(all(target_os = "macos", feature = "native-macos-project-core"))]

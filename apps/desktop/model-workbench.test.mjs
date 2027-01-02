@@ -101,7 +101,7 @@ const app=readFileSync(new URL("./app.mjs",import.meta.url),"utf8");
 function section(start,end){
   const a=app.indexOf(start),b=app.indexOf(end,a);
   assert.ok(a>=0&&b>a,"real workbench source");
-  return app.slice(a,b);
+  return (start==="async function nativeOperation("?app.slice(app.indexOf("function waveConflict("),app.indexOf("async function readProviders("))+app.slice(app.indexOf("function nativeActionFocus("),app.indexOf("async function nativeOperation(")):"")+app.slice(a,b);
 }
 function fakeNodes(){
   const nodes=new Map();
@@ -170,7 +170,7 @@ function modelWorkbench(scenario,windowed=false){
     notify:message=>notices.push(message),
     async readProviders(s){scope.providers=await bridge.providerProfiles(s);return scope.providers}
   };
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createTranscriptView(){","/** Separate durable catalog UI.")+
     "\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
@@ -224,7 +224,7 @@ test("invalid provider inputs stay editable without IPC; a lost native acknowled
   const scope={snapshot,providers:ready,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,
     providerInputIssue,providerCredentialIssue,transcriptView:{hasActiveModel:()=>false},$:id=>nodes.get(id),el:nodes.make,
     notify:message=>notices.push(message)};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createProviderView(){","/** Authoritative native records;")+
     "\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
@@ -278,7 +278,7 @@ test("actual provider form clears transient credential before native call and va
     providerInputIssue,providerCredentialIssue,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(s=scope.snapshot){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createProviderView(){","/** Authoritative native records;")+
     "\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
@@ -299,7 +299,7 @@ test("model-capable startup opens genuine workspace chat only when untouched; le
       bridge:{snapshot:async()=>current},async nativeOperation(work){scope.snapshot=await work()},
       show(next,focus){opens.push([next,focus]);scope.view=next},
       transcriptView:{async refresh(){opens.push("read-only-refresh")}}};
-    vm.createContext(scope);
+    scope.document??={activeElement:null};vm.createContext(scope);
     vm.runInContext(section("async function refreshNative(","/** Actual native provider configuration."),scope);
     await vm.runInContext("refreshNative(true)",scope);
     if(expected)assert.deepEqual(opens,[["native-chat",false],"read-only-refresh"]);
@@ -337,7 +337,7 @@ test("actual runtime enable denial preserves pre-state, remains an explicit choi
     const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
       $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
       async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
-    vm.createContext(scope);
+    scope.document??={activeElement:null};vm.createContext(scope);
     vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
     await nodes.get("provider-enable").onclick();
     assert.equal(attempts,1);assert.equal(scope.bridgeUncertain,false);assert.equal(scope.providers.runtimeEnabled,false);
@@ -396,7 +396,7 @@ function recoveryWorkbench(scenario,other=false){
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},renderMarkdown,copyMessageText(){},activeModelProfile,transcriptScope,transcriptText,transcriptTextBytes,
     document:{activeElement:null,body:{}},setTimeout:()=>1,clearTimeout(){},notify(){},
     async readProviders(s){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createTranscriptView(){","/** Separate durable catalog UI.")+"\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
   const flatten=n=>[n,...n.children.flatMap(flatten)];
   const contents=()=>flatten(nodes.get("model-recovery"));
@@ -439,7 +439,7 @@ test("global nonclosed task prevents runtime enable despite selected recovery li
   const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   assert.equal(nodes.get("provider-enable").disabled,true);
   assert.match(nodes.get("provider-status").textContent,/仍有未结束/);
@@ -477,7 +477,7 @@ function providerWorkbench(initialSnapshot,initialMetadata,scenario){
   const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   const render=()=>vm.runInContext("renderNative()",scope);
   const create=async()=>{
@@ -620,7 +620,7 @@ function disconnectWorkbench(scenario,metadata=readySession,s=disconnectSnap){
   const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   return {nodes,scope,calls,count:()=>count,render:()=>vm.runInContext("renderNative()",scope)};
 }
@@ -777,7 +777,7 @@ function nativeHistoryFixture(scenario){
   const scope={snapshot:structuredClone(current),bridge,bridgeBusy:false,bridgeUncertain:false,view:"chat",document:{activeElement:null},
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},workspaceTitle,workspaceManagementAllowed,
     show(next){scope.view=next;views.push(next)},transcriptView:{hasActiveModel:()=>false,async refresh(){refreshes++}}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","/** Native sidebar:")+section("function createNativeHistoryView(){","function mutateNative(")+"\nconst fixtureHistory=createNativeHistoryView();function renderNative(){fixtureHistory.update()}renderNative();",scope);
   const row=id=>nodes.get("native-history-list").children.flatMap(r=>r.children).find(b=>b.id==="native-history-open-"+id);
   return {scope,nodes,calls,views,row,counts:()=>[creates,selects,refreshes],async create(){nodes.get("native-history-title").value="Same name";nodes.get("native-history-title").oninput();await nodes.get("native-history-create").onsubmit({preventDefault(){}})},refresh:()=>nodes.get("native-history-refresh").onclick()};
@@ -845,7 +845,7 @@ function lifecycleFixture(scenario,s=lifecycleSnap){
   const scope={snapshot:s,providers:lifecycleKnown,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   const button=id=>nodes.get("provider-list").children.flatMap(r=>r.children.flatMap(c=>c.children??[])).find(b=>b.id===id);
   const count=()=>calls.filter(([c])=>c==="set_provider_profile_state").length;

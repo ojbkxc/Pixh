@@ -10,6 +10,11 @@ use std::{
     },
 };
 use tauri::WebviewWindow;
+#[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+#[path = "native_consent/startup_v7.rs"]
+mod startup_v7;
+#[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+pub(crate) use startup_v7::open_startup_catalog;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeDecision {
@@ -111,6 +116,8 @@ enum ConsentKind {
     ProjectReadOnly,
     #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
     ProjectToolLocal,
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    ProjectToolInitial,
     #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
     ProjectToolDisclosure,
     #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
@@ -197,6 +204,8 @@ impl ConsentKind {
             Self::ProjectReadOnly => "Pixh - Allow local project reading",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolLocal => "Pixh - Confirm one local project operation",
+            #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+            Self::ProjectToolInitial => "Pixh - Confirm project task initial request",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolDisclosure => "Pixh - Confirm project data disclosure",
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
@@ -253,6 +262,8 @@ impl ConsentKind {
             Self::ProjectReadOnly => "Allow read-only access",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolLocal => "Read locally once",
+            #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+            Self::ProjectToolInitial => "Send initial task once",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolDisclosure => "Send shown project result once",
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
@@ -1029,22 +1040,28 @@ pub(crate) enum PluginFileKind {
     SignedOffer,
 }
 #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+impl PluginFileKind {
+    fn presentation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::TrustDescriptor => (
+                "Pixh - Select a public plugin trust descriptor",
+                "Review trust descriptor",
+            ),
+            Self::SignedOffer => (
+                "Pixh - Select a local signed plugin bundle",
+                "Review signed bundle",
+            ),
+        }
+    }
+}
+#[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
 pub(crate) fn request_plugin_file(
     window: &WebviewWindow,
     kind: PluginFileKind,
     validate_parent: ParentValidator,
     callback: Completion<Result<Option<std::path::PathBuf>, &'static str>>,
 ) {
-    let (title, accept) = match kind {
-        PluginFileKind::TrustDescriptor => (
-            "Pixh - Select a public plugin trust descriptor",
-            "Review trust descriptor",
-        ),
-        PluginFileKind::SignedOffer => (
-            "Pixh - Select a local signed plugin bundle",
-            "Review signed bundle",
-        ),
-    };
+    let (title, accept) = kind.presentation();
     request_local_selection(
         window,
         validate_parent,
@@ -2100,6 +2117,175 @@ mod tests {
         let duplicate = sink.clone();
         sink.resolve(Ok(None));
         duplicate.resolve(Ok(Some(std::path::PathBuf::from("/home/fixture/project"))));
+        assert_eq!(
+            rx.recv().unwrap(),
+            Ok::<Option<std::path::PathBuf>, &'static str>(None)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    #[test]
+    fn plugin_consent_presents_exact_trust_and_catalog_change_without_authority() {
+        use plugin_manager::{
+            CapabilityDiff, ManagerAction, MetadataSummary, ReviewDetail, ReviewView, Scope,
+            native_management::NativeTrustReview,
+        };
+        use serde_json::{from_value, json};
+        // RFC 8032 public test vector only, not a secret or installed trust.
+        let descriptor = json!({"schemaVersion":1,"sources":[{
+            "sourceId":"fixture_source","signerId":"fixture_signer",
+            "publicKeyHex":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "pluginIds":["pixh.plugin.fixture"]
+        }]});
+        let trust =
+            NativeTrustReview::from_selected_descriptor(&serde_json::to_vec(&descriptor).unwrap())
+                .unwrap();
+        let row = &trust.sources()[0];
+        let prompt = ConsentText::plugin_trust(&trust).unwrap();
+        assert_eq!(prompt.1.title(), "Pixh - Review plugin signing sources");
+        assert_eq!(prompt.1.affirmative(), "Trust shown keys for this session");
+        for exact in [
+            format!("Source: {}", row.source_id.as_str()),
+            format!("Signer: {}", row.signer_id.as_str()),
+            format!("Public key SHA-256: {}", row.signer_key_sha256.as_str()),
+            format!("  Allowed plugin: {}", row.plugin_ids[0].as_str()),
+            format!(
+                "Reviewed descriptor SHA-256: {}",
+                trust.descriptor_sha256().as_str()
+            ),
+        ] {
+            assert!(prompt.0.contains(&exact));
+        }
+        assert!(
+            prompt
+                .0
+                .contains("Nothing is installed, downloaded or executed.")
+        );
+        assert!(prompt.0.contains("Trust is not silently restored"));
+        // Oversize review must refuse, never truncate allowed identifiers.
+        let oversized_sources=(0..8).map(|i|json!({
+            "sourceId":format!("s{i}_{}", "x".repeat(60)),
+            "signerId":format!("signer{i}_{}", "y".repeat(55)),
+            "publicKeyHex":descriptor["sources"][0]["publicKeyHex"],
+            "pluginIds":(0..4).map(|j|format!("pixh.plugin.p{i:02}{j:02}.{}", "z".repeat(46))).collect::<Vec<_>>()
+        })).collect::<Vec<_>>();
+        let oversized = json!({"schemaVersion":1,"sources":oversized_sources});
+        let large =
+            NativeTrustReview::from_selected_descriptor(&serde_json::to_vec(&oversized).unwrap())
+                .unwrap();
+        assert!(ConsentText::plugin_trust(&large).is_none());
+
+        // A synthetic display DTO exercises presentation only. No manager
+        // approval/commit is created here; the actual lifecycle is separately
+        // tested by plugin-manager against signed packages.
+        let meta = MetadataSummary {
+            plugin_id: row.plugin_ids[0].clone(),
+            kind: from_value(json!("core_wasm")).unwrap(),
+            abi: from_value(json!("core1_v1")).unwrap(),
+            version: from_value(json!("1.0.0")).unwrap(),
+            source_id: row.source_id.clone(),
+            signer_id: row.signer_id.clone(),
+            signer_key_sha256: row.signer_key_sha256.clone(),
+            state: from_value(json!("installed_inactive")).unwrap(),
+            pack_sha256: from_value(json!("a".repeat(64))).unwrap(),
+            manifest_sha256: from_value(json!("b".repeat(64))).unwrap(),
+            payload_sha256: from_value(json!("c".repeat(64))).unwrap(),
+            pack_bytes: 123,
+            required_capabilities: from_value(json!(["redact_context"])).unwrap(),
+            optional_capabilities: Vec::new(),
+        };
+        let mut review = ReviewView {
+            detail: ReviewDetail {
+                management_only: true,
+                ttl_ms: plugin_manager::REVIEW_LIFETIME.as_millis() as u64,
+                scope: Scope {
+                    owner: "fixture".into(),
+                    session: "fixture".into(),
+                },
+                request_id: "1".repeat(32),
+                challenge: "2".repeat(32),
+                action: ManagerAction::Install,
+                plugin_id: meta.plugin_id.clone(),
+                before_stamp: from_value(json!({"revision":0,"state_sha256":"d".repeat(64)}))
+                    .unwrap(),
+                expected_after_stamp: from_value(
+                    json!({"revision":1,"state_sha256":"e".repeat(64)}),
+                )
+                .unwrap(),
+                before: None,
+                after: Some(meta),
+                capability_diff: CapabilityDiff {
+                    added_required: from_value(json!(["redact_context"])).unwrap(),
+                    removed_required: Vec::new(),
+                    added_optional: Vec::new(),
+                    removed_optional: Vec::new(),
+                },
+            },
+            review_sha256: from_value(json!("f".repeat(64))).unwrap(),
+        };
+        let change = ConsentText::plugin_change(&review).unwrap();
+        assert_eq!(change.1.title(), "Pixh - Confirm plugin catalog change");
+        assert_eq!(change.1.affirmative(), "Apply reviewed change");
+        for exact in [
+            "Action: Install",
+            "Plugin: pixh.plugin.fixture",
+            "Before: none",
+            "After: 1.0.0 (Some(InstalledInactive))",
+            "Source: fixture_source",
+            "Signer: fixture_signer",
+            "Added required: [RedactContext]",
+            "no plugin code runs and nothing is downloaded",
+            "Cancel makes no change",
+        ] {
+            assert!(change.0.contains(exact), "{exact}");
+        }
+        assert!(
+            change
+                .0
+                .contains(&format!("Package SHA-256: {}", "a".repeat(64)))
+        );
+        assert!(
+            change
+                .0
+                .contains(&format!("Review SHA-256: {}", "f".repeat(64)))
+        );
+        review.detail.management_only = false;
+        assert!(ConsentText::plugin_change(&review).is_none());
+        review.detail.management_only = true;
+        review.detail.ttl_ms += 1;
+        assert!(ConsentText::plugin_change(&review).is_none());
+    }
+
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    #[test]
+    fn plugin_picker_modes_are_exact_and_receipt_is_one_shot() {
+        // Like the project picker test, compile the production adapter type
+        // without invoking an OS GUI on the unit-test process.
+        type PluginCompletion = Completion<Result<Option<std::path::PathBuf>, &'static str>>;
+        let _request: fn(&WebviewWindow, PluginFileKind, ParentValidator, PluginCompletion) =
+            request_plugin_file;
+        assert_eq!(
+            PluginFileKind::TrustDescriptor.presentation(),
+            (
+                "Pixh - Select a public plugin trust descriptor",
+                "Review trust descriptor"
+            )
+        );
+        assert_eq!(
+            PluginFileKind::SignedOffer.presentation(),
+            (
+                "Pixh - Select a local signed plugin bundle",
+                "Review signed bundle"
+            )
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = DecisionSink::new(Box::new(move |value| tx.send(value).unwrap()));
+        let duplicate = sink.clone();
+        sink.resolve(Ok(None));
+        duplicate.resolve(Ok(Some(std::path::PathBuf::from(
+            "/home/fixture/plugin.piwp",
+        ))));
         assert_eq!(
             rx.recv().unwrap(),
             Ok::<Option<std::path::PathBuf>, &'static str>(None)

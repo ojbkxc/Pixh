@@ -30,9 +30,13 @@ const TEAM_QUEUE_VERSION: i64 = 5;
 const TOOL_FIXTURE_VERSION: i64 = 6;
 #[cfg(feature = "project-tool-product")]
 const PRODUCT_TOOL_VERSION: i64 = 7;
+#[cfg(feature = "provider-protocol-journal")]
+const PROTOCOL_MODEL_VERSION: i64 = 8;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Ordinary,
+    #[cfg(feature = "provider-protocol-journal")]
+    ProtocolModel,
     Body,
     Team,
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -82,6 +86,10 @@ fn has_team_queue_schema(version: i64) -> bool {
     version == TEAM_QUEUE_VERSION
 }
 fn has_body_schema(version: i64) -> bool {
+    #[cfg(feature = "provider-protocol-journal")]
+    if version == PROTOCOL_MODEL_VERSION {
+        return true;
+    }
     version == BODY_VERSION || has_team_schema(version)
 }
 fn known_schema(version: i64) -> bool {
@@ -542,6 +550,10 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
     if version == PRODUCT_TOOL_VERSION {
         return Err(StoreError::UnsupportedSchema);
     }
+    #[cfg(feature = "provider-protocol-journal")]
+    if (version == PROTOCOL_MODEL_VERSION) != (mode == OpenMode::ProtocolModel) {
+        return Err(StoreError::UnsupportedSchema);
+    }
     let initialize = app == 0 && version == 0 && schema_objects(conn)?.is_empty();
     if !initialize {
         if app != APP_ID || !known_schema(version) {
@@ -594,6 +606,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
             "user_version",
             match mode {
                 OpenMode::Ordinary => VERSION,
+                #[cfg(feature = "provider-protocol-journal")]
+                OpenMode::ProtocolModel => return Err(StoreError::InvalidInput),
                 OpenMode::Body => BODY_VERSION,
                 OpenMode::Team => TEAM_VERSION,
                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -642,6 +656,8 @@ struct Desk {
     transcript: transcript::Transcript,
     models: BTreeMap<RunId, ModelBinding>,
     model_ends: BTreeMap<RunId, ModelEndReason>,
+    #[cfg(feature = "provider-protocol-journal")]
+    protocol_models: BTreeMap<RunId, protocol_model::Binding>,
     team: pixh_team::TeamCatalog,
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     team_runs: team_dispatch::TeamRunBindings,
@@ -675,6 +691,8 @@ enum Record {
     ModelAdmit(model::Admission),
     ModelComplete(model::Completion),
     ModelEnd(model::End),
+    #[cfg(feature = "provider-protocol-journal")]
+    ProtocolModel(protocol_model::Write),
     Team(team::TeamWrite),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueue(team_dispatch::QueueRecord),
@@ -703,6 +721,8 @@ impl Record {
         match self {
             Self::Transcript(write) => write.body_bytes(),
             Self::ModelComplete(done) => done.write.body_bytes(),
+            #[cfg(feature = "provider-protocol-journal")]
+            Self::ProtocolModel(write) => write.body_bytes(),
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
             Self::TeamSettlement(done) => done.body_bytes(),
             #[cfg(feature = "tool-execution-rehearsal")]
@@ -713,6 +733,10 @@ impl Record {
         }
     }
     fn requires_body_schema(&self) -> bool {
+        #[cfg(feature = "provider-protocol-journal")]
+        if matches!(self, Self::ProtocolModel(_)) {
+            return true;
+        }
         self.body_bytes().is_some()
             || matches!(
                 self,
@@ -768,6 +792,8 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::ModelAdmit(admission) => admission.encode(&mut out),
         Record::ModelComplete(completion) => completion.encode(&mut out),
         Record::ModelEnd(end) => end.encode(&mut out),
+        #[cfg(feature = "provider-protocol-journal")]
+        Record::ProtocolModel(write) => write.encode(&mut out),
         Record::Team(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamQueue(write) => write.encode(&mut out),
@@ -846,6 +872,10 @@ fn decode_record(
             Record::ModelComplete(model::Completion::decode(raw, conn, request)?)
         }
         8 if has_body_schema(version) => Record::ModelEnd(model::End::decode(raw)?),
+        #[cfg(feature = "provider-protocol-journal")]
+        37..=40 if version == PROTOCOL_MODEL_VERSION => {
+            Record::ProtocolModel(protocol_model::Write::decode(raw, conn, request)?)
+        }
         9 if has_team_schema(version) => Record::Team(team::TeamWrite::decode(raw)?),
         #[cfg(feature = "team-execution-product")]
         17 if has_team_queue_schema(version) => {
@@ -984,6 +1014,8 @@ impl Catalog {
                         workspace: ws,
                         transcript: Vec::new(),
                         models: BTreeMap::new(),
+                        #[cfg(feature = "provider-protocol-journal")]
+                        protocol_models: BTreeMap::new(),
                         model_ends: BTreeMap::new(),
                         #[cfg(any(test, feature = "team-execution-rehearsal"))]
                         team_runs: team_dispatch::TeamRunBindings::default(),
@@ -1049,6 +1081,10 @@ impl Catalog {
             Record::ModelAdmit(admission) => intent = Some(model::admit(&mut next, admission)?),
             Record::ModelComplete(done) => model::complete(&mut next, request, done)?,
             Record::ModelEnd(end) => model::end(&mut next, end)?,
+            #[cfg(feature = "provider-protocol-journal")]
+            Record::ProtocolModel(write) => {
+                intent = protocol_model::apply(&mut next, request, write)?
+            }
             #[cfg(feature = "tool-execution-rehearsal")]
             Record::ToolFixture(write) => intent = tool_fixture::apply(&mut next, request, write)?,
             Record::Team(write) => {
@@ -1876,6 +1912,21 @@ fn plan_tx_with_policy(
     {
         return Err(StoreError::CapabilitiesDisabled);
     }
+    #[cfg(feature = "provider-protocol-journal")]
+    if version == PROTOCOL_MODEL_VERSION && matches!(record, Record::ModelAdmit(_)) {
+        // Existing v3 tag6 records are replayable; no new legacy admission
+        // in the isolated v8 rehearsal session.
+        return Err(StoreError::CapabilitiesDisabled);
+    }
+    #[cfg(feature = "provider-protocol-journal")]
+    if let Record::ProtocolModel(write) = &record
+        && (version != PROTOCOL_MODEL_VERSION
+            || requested.is_some()
+            || !matches!(policy.mode, CatalogWriteMode::Ordinary)
+            || write.is_admit() == policy.local_only)
+    {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
     let payload = encode_record(&record);
     if payload.len() > MAX_RECORD {
         return Err(StoreError::Bound);
@@ -2001,6 +2052,8 @@ fn transact(
 // The original private catalog bytes stay local to the existing leased
 // application profile. This name is never used as an active SQLite store.
 const PRE_RUNTIME_BACKUP: &str = "catalog-v2.pre-runtime-backup.sqlite3";
+#[cfg(feature = "provider-protocol-journal")]
+const PRE_PROTOCOL_MODEL_BACKUP: &str = "catalog-v3.pre-protocol-model-v8-backup.sqlite3";
 const PRE_TEAM_V2_BACKUP: &str = "catalog-v2.pre-team-backup.sqlite3";
 const PRE_TEAM_V3_BACKUP: &str = "catalog-v3.pre-team-backup.sqlite3";
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -2213,8 +2266,10 @@ pub use service::{
 };
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView};
+#[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+pub use service::{NativeV7Startup, NativeV7StartupPreview, NativeV7StartupView};
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
-pub use service::{ProjectProductStage, ProjectProductStatus};
+pub use service::{ProjectProductFinalText, ProjectProductStage, ProjectProductStatus};
 
 struct CatalogStore {
     conn: Connection,
@@ -2246,6 +2301,10 @@ impl CatalogStore {
         )
     }
     fn open_version(profile: HostProfile, mode: OpenMode) -> Result<Self, StoreError> {
+        #[cfg(feature = "provider-protocol-journal")]
+        if mode == OpenMode::ProtocolModel {
+            check_file(&profile.root().join(DB), false)?;
+        }
         ensure_db(profile.root())?;
         let mut conn = Connection::open_with_flags(
             profile.root().join(DB),
@@ -2572,6 +2631,8 @@ impl CatalogStore {
         let target_version = match target {
             OpenMode::Body => BODY_VERSION,
             OpenMode::Team => TEAM_VERSION,
+            #[cfg(feature = "provider-protocol-journal")]
+            OpenMode::ProtocolModel => PROTOCOL_MODEL_VERSION,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
             OpenMode::TeamQueue => TEAM_QUEUE_VERSION,
             #[cfg(feature = "tool-execution-rehearsal")]
@@ -2627,6 +2688,8 @@ impl CatalogStore {
                 }
                 let backup_name = match (target, version) {
                     (OpenMode::Body, VERSION) => PRE_RUNTIME_BACKUP,
+                    #[cfg(feature = "provider-protocol-journal")]
+                    (OpenMode::ProtocolModel, BODY_VERSION) => PRE_PROTOCOL_MODEL_BACKUP,
                     (OpenMode::Team, VERSION) => PRE_TEAM_V2_BACKUP,
                     (OpenMode::Team, BODY_VERSION) => PRE_TEAM_V3_BACKUP,
                     #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -2651,6 +2714,11 @@ impl CatalogStore {
                 }
                 if target == OpenMode::Team {
                     stage_team_migration(&tx)?;
+                }
+                #[cfg(feature = "provider-protocol-journal")]
+                if target == OpenMode::ProtocolModel {
+                    tx.pragma_update(None, "user_version", PROTOCOL_MODEL_VERSION)?;
+                    verify_schema(&tx, PROTOCOL_MODEL_VERSION)?;
                 }
                 #[cfg(any(test, feature = "team-execution-rehearsal"))]
                 if target == OpenMode::TeamQueue {
@@ -2731,7 +2799,16 @@ pub use provider_profiles::{
     ProviderTransport, ProviderVersion,
 };
 mod model;
+#[cfg(feature = "provider-protocol-journal")]
+mod protocol_model;
 pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, ModelSelection};
+#[cfg(feature = "provider-protocol-journal")]
+pub use protocol_model::{Binding as ProtocolModelBinding, ProtocolModelReadback};
+#[cfg(feature = "provider-protocol-journal")]
+pub use service::{
+    ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest, ProtocolModelMigrationPreview,
+    ProtocolModelRecoveryPreview,
+};
 pub mod purge;
 mod transcript;
 pub use transcript::{

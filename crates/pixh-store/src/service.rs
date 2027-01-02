@@ -28,9 +28,13 @@ use std::sync::Arc;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 mod project_initial_product_mode;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_product_context;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 mod project_product_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
-pub use project_product_status::{ProjectProductStage, ProjectProductStatus};
+pub use project_product_status::{
+    ProjectProductFinalText, ProjectProductStage, ProjectProductStatus,
+};
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 mod project_storage_compatible_actor;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
@@ -41,11 +45,22 @@ mod project_storage_readonly_actor;
 pub use project_storage_compatible_actor::{
     CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView,
 };
+#[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+pub use project_storage_compatible_actor::{
+    NativeV7Startup, NativeV7StartupPreview, NativeV7StartupView,
+};
+#[cfg(feature = "provider-protocol-journal")]
+mod protocol_model_actor;
 #[cfg(feature = "provider-protocol-activation")]
 mod provider_protocol_actor;
 mod selected_model_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 pub use project_storage_readonly_actor::ProjectStorageReadback;
+#[cfg(feature = "provider-protocol-journal")]
+pub use protocol_model_actor::{
+    ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest, ProtocolModelMigrationPreview,
+    ProtocolModelRecoveryPreview,
+};
 #[cfg(feature = "provider-protocol-activation")]
 pub use provider_protocol_actor::{
     ProtocolActorChangePreview, ProtocolActorChangeReceipt, ProtocolActorMigrationPreview,
@@ -306,6 +321,12 @@ pub struct HostService {
     /// Never capture a run created by this session or repurpose a live worker.
     #[cfg(feature = "provider-profile-metadata")]
     prior_model_recovery: Option<BTreeMap<RunKey, PriorModelBinding>>,
+    #[cfg(feature = "provider-protocol-journal")]
+    live_protocol_activation: Option<(u64, ProviderVersion)>,
+    #[cfg(feature = "provider-protocol-journal")]
+    live_protocol_runs: BTreeMap<RunKey, protocol_model_actor::LiveProtocolRun>,
+    #[cfg(feature = "provider-protocol-journal")]
+    prior_protocol_recovery: BTreeMap<RunKey, ProtocolModelReadback>,
 }
 impl fmt::Debug for HostService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -333,6 +354,13 @@ impl HostService {
         }
         let store = match mode {
             OpenMode::Ordinary => CatalogStore::open(profile)?,
+            #[cfg(feature = "provider-protocol-journal")]
+            OpenMode::ProtocolModel => {
+                if capabilities.runtime {
+                    return Err(StoreError::CapabilitiesDisabled);
+                }
+                CatalogStore::open_version(profile, mode)?
+            }
             OpenMode::Body => CatalogStore::open_mode(profile, true)?,
             OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -458,6 +486,12 @@ impl HostService {
         } else {
             None
         };
+        #[cfg(feature = "provider-protocol-journal")]
+        let prior_protocol_recovery = if mode == OpenMode::ProtocolModel {
+            protocol_model_actor::capture_prior_protocol_runs(&store.state)?
+        } else {
+            BTreeMap::new()
+        };
         let identity = Arc::new(());
         let auth = HostAuthority {
             identity: identity.clone(),
@@ -496,9 +530,22 @@ impl HostService {
                 prior_tool_fixtures,
                 #[cfg(feature = "provider-profile-metadata")]
                 prior_model_recovery,
+                #[cfg(feature = "provider-protocol-journal")]
+                live_protocol_activation: None,
+                #[cfg(feature = "provider-protocol-journal")]
+                live_protocol_runs: BTreeMap::new(),
+                #[cfg(feature = "provider-protocol-journal")]
+                prior_protocol_recovery,
             },
             auth,
         ))
+    }
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    fn reject_live_team_wave_mutation(&self) -> Result<(), StoreError> {
+        if matches!(&self.live_team_target, LiveTeamTargets::Wave { .. }) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
     }
     fn verify_authority(&self, auth: &HostAuthority) -> Result<(), StoreError> {
         if auth.revoked || !Arc::ptr_eq(&self.identity, &auth.identity) {
@@ -515,6 +562,8 @@ impl HostService {
         auth: &HostAuthority,
     ) -> Result<crate::ProviderCatalog<'_>, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
         if self.store.project_storage_readonly.is_some() {
             return Err(StoreError::CapabilitiesDisabled);
@@ -612,6 +661,8 @@ impl HostService {
         }
         // Never reopen the prior-session reconciliation door after a grant.
         self.prior_model_recovery = None;
+        #[cfg(feature = "provider-protocol-journal")]
+        self.prior_protocol_recovery.clear();
         self.capabilities.runtime = true;
         Ok(ModelRuntimeSetupState {
             revision: self.store.state.revision,
@@ -1989,6 +2040,8 @@ impl HostService {
         capacity: usize,
     ) -> Result<u64, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         let title = title_input(title)?;
         let r = self.store.execute(
             None,
@@ -2012,6 +2065,8 @@ impl HostService {
         id: Option<WorkspaceId>,
     ) -> Result<u64, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         Ok(self
             .store
             .execute(None, expected, |_| Ok(Record::Select(id)), false)?
@@ -2026,6 +2081,8 @@ impl HostService {
         command: Command,
     ) -> Result<CommittedTransition, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         Ok(self
             .store
             .execute(
@@ -2047,6 +2104,8 @@ impl HostService {
         command: Command,
     ) -> Result<CommitReceipt, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.store.execute(
             Some(id),
             expected_global,
@@ -2092,6 +2151,8 @@ impl HostService {
         expected: u64,
     ) -> Result<HostSnapshot, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.teams()?;
         self.store.execute(
             None,
@@ -2108,6 +2169,8 @@ impl HostService {
         expected: u64,
     ) -> Result<HostSnapshot, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.teams()?;
         self.store
             .execute(None, expected, |catalog| catalog.local_cancel(key), true)?;
@@ -2121,6 +2184,8 @@ impl HostService {
         write: transcript::TranscriptWrite,
     ) -> Result<CommitReceipt, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.store
             .execute(id, expected, |_| Ok(Record::Transcript(write)), true)
     }
@@ -2160,6 +2225,8 @@ impl HostService {
         selection: ModelSelection,
     ) -> Result<CommitReceipt, StoreError> {
         self.model_runtime_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         #[cfg(feature = "provider-protocol-activation")]
         ProviderCatalog::reject_nonlegacy_model_selection(&self.store, &selection)?;
         #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
@@ -2233,12 +2300,18 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(feature = "provider-protocol-journal")]
+    ProtocolJournal(Box<protocol_model_actor::JournalCommand>),
     #[cfg(feature = "provider-protocol-activation")]
     ProtocolProvider(Box<provider_protocol_actor::ProtocolActorCommand>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectProductStatus(RunKey, u64, SyncSender<Result<ProjectProductStatus, StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductFinalText(RunKey, u64, SyncSender<Result<ProjectProductFinalText, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectInitialModeReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectInitialProductModeView,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductContext(pixh_team::Scope, pixh_team::TaskId, u64, SyncSender<Result<TeamRequestContext, StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectInitialProduct(Box<project_initial_actor::ProductInitialMessage>),
     #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
@@ -2424,7 +2497,11 @@ enum Message {
         SyncSender<Result<(CommitReceipt, TeamMemberProfileBinding), StoreError>>,
     ),
     #[cfg(feature = "team-execution-wave-rehearsal")]
+    TeamWaveMutationBlocked(u64, SyncSender<Result<bool, StoreError>>),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
     TeamWaveSupported(u64, SyncSender<Result<bool, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+    NativeV7StartupMode(u64, SyncSender<Result<Option<CompatibleV7OpenKind>, StoreError>>),
     #[cfg(feature = "team-execution-wave-rehearsal")]
     AdmitTeamWave(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
     #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
@@ -2717,10 +2794,29 @@ impl CatalogActor {
                                 target_os = "linux",
                                 feature = "project-storage-project-initial"
                             ))]
+                            Message::ProjectProductFinalText(key, expected, reply) => {
+                                let _ = reply.send(
+                                    service.read_project_product_final_text(&auth, key, expected),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
                             Message::ProjectProductStatus(key, expected, reply) => {
                                 let _ = reply.send(
                                     service.read_project_product_status(&auth, key, expected),
                                 );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductContext(scope, task, expected, reply) => {
+                                let _ = reply
+                                    .send(service.read_project_product_context(
+                                        &auth, scope, task, expected,
+                                    ));
                             }
                             #[cfg(all(
                                 target_os = "linux",
@@ -2811,8 +2907,20 @@ impl CatalogActor {
                                         ));
                             }
                             #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::TeamWaveMutationBlocked(expected, reply) => {
+                                let _ =
+                                    reply.send(service.team_wave_mutation_blocked(&auth, expected));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
                             Message::TeamWaveSupported(expected, reply) => {
                                 let _ = reply.send(service.team_wave_supported(&auth, expected));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-ordinary-team"
+                            ))]
+                            Message::NativeV7StartupMode(expected, reply) => {
+                                let _ = reply.send(service.native_v7_startup_mode(&auth, expected));
                             }
                             #[cfg(feature = "team-execution-wave-rehearsal")]
                             Message::AdmitTeamWave(scope, expected, entries, reply) => {
@@ -3183,6 +3291,10 @@ impl CatalogActor {
                             }
                             #[cfg(feature = "provider-protocol-activation")]
                             Message::ProtocolProvider(command) => {
+                                (*command).handle(&mut service, &auth)
+                            }
+                            #[cfg(feature = "provider-protocol-journal")]
+                            Message::ProtocolJournal(command) => {
                                 (*command).handle(&mut service, &auth)
                             }
                             Message::ModelAdmit(rev, scope, user, selection, reply) => {

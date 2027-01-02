@@ -452,6 +452,69 @@ impl OwnedProductGrantFixture {
     }
 }
 
+/// Fixed disposable C5 worker fixture owning the actual protected grant
+/// and its scratch. No arbitrary caller path, no production policy bypass.
+/// Outstanding operation prevents fixture cleanup: do not remove live or
+/// unknown roots just to report success.
+#[cfg(feature = "private-linux-project-product-fixture")]
+pub struct OwnedProductCustodyFixture {
+    owner: Option<crate::ProjectGrantCustody>,
+    fixture: Option<OwnedProjectReadFixture>,
+}
+#[cfg(feature = "private-linux-project-product-fixture")]
+impl OwnedProductCustodyFixture {
+    pub fn new(acquired: CurrentWorkspace) -> Result<Self, Error> {
+        let mut fixture = OwnedProjectReadFixture::new(acquired)?;
+        let grant = fixture.grant.take().ok_or(Error::Unavailable)?;
+        let owner = crate::ProjectGrantCustody::from_approved_native_grant(
+            grant,
+            acquired,
+            fixture.access(acquired),
+        )?;
+        Ok(Self {
+            owner: Some(owner),
+            fixture: Some(fixture),
+        })
+    }
+    pub fn begin_operation(&self) -> Result<crate::ProjectGrantUse, Error> {
+        self.owner
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .begin_operation()
+    }
+    pub fn revoke(&self) {
+        if let Some(owner) = &self.owner {
+            owner.revoke();
+        }
+    }
+    pub fn finish(mut self) -> Result<(), Error> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.operation_active())
+        {
+            return Err(Error::Unavailable);
+        }
+        drop(self.owner.take());
+        self.fixture.take().ok_or(Error::Unavailable)?.finish()
+    }
+}
+#[cfg(feature = "private-linux-project-product-fixture")]
+impl Drop for OwnedProductCustodyFixture {
+    fn drop(&mut self) {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.operation_active())
+        {
+            self.revoke();
+            if let Some(fixture) = &mut self.fixture {
+                fixture.scratch.cleanup_attempted = true;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

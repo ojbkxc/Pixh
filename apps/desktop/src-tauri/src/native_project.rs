@@ -39,6 +39,12 @@ struct Session {
 #[derive(Clone)]
 pub(crate) struct NativeProject(Option<Arc<Session>>);
 
+#[cfg(feature = "native-project-worker-product")]
+pub(crate) struct NativeProjectDriveResult {
+    pub(crate) drained: bool,
+    pub(crate) outcome: Result<pixh_runtime::project_evidence::NativeProjectOutcome, &'static str>,
+}
+
 impl NativeProject {
     pub(crate) fn open(app_root: &Path) -> Self {
         #[cfg(target_os = "linux")]
@@ -92,6 +98,74 @@ impl NativeProject {
             .filter(|session| session.project.is_open())
             .cloned()
             .ok_or(UNAVAILABLE)
+    }
+
+    #[cfg(feature = "native-project-worker-product")]
+    pub(crate) fn start_product_operation(
+        &self,
+        actor: &pixh_store::CatalogActor,
+        window: &WebviewWindow,
+        worker: &pixh_runtime::worker::NativeRuntimeHandle,
+        scope: pixh_store::team_domain::Scope,
+        task: pixh_store::team_domain::TaskId,
+        expected: u64,
+    ) -> Result<pixh_runtime::project_evidence::NativeProjectOperation, &'static str> {
+        let owner = self.owner()?;
+        crate::project_host::worker_product::start(
+            &owner.project,
+            actor,
+            window,
+            worker,
+            scope,
+            task,
+            expected,
+        )
+        .map_err(public_error)
+    }
+
+    #[cfg(feature = "native-project-worker-product")]
+    pub(crate) fn drive_product_operation(
+        &self,
+        actor: &pixh_store::CatalogActor,
+        window: &WebviewWindow,
+        scope: pixh_store::team_domain::Scope,
+        task: pixh_store::team_domain::TaskId,
+        expected: u64,
+        operation: pixh_runtime::project_evidence::NativeProjectOperation,
+    ) -> Result<NativeProjectDriveResult, &'static str> {
+        let owner = self.owner()?;
+        let result = crate::project_host::worker_product::drive(
+            &owner.project,
+            actor,
+            window,
+            scope,
+            task,
+            expected,
+            operation,
+        );
+        Ok(NativeProjectDriveResult {
+            drained: result.drained,
+            outcome: result.outcome.map_err(public_error),
+        })
+    }
+
+    #[cfg(feature = "native-project-worker-product")]
+    pub(crate) fn has_product_grant(
+        &self,
+        actor: &pixh_store::CatalogActor,
+        window: &WebviewWindow,
+        scope: pixh_store::team_domain::Scope,
+        expected: u64,
+    ) -> bool {
+        self.owner().is_ok_and(|owner| {
+            crate::project_host::worker_product::has_grant(
+                &owner.project,
+                actor,
+                window,
+                scope,
+                expected,
+            )
+        })
     }
 
     pub(crate) fn shutdown(&self) -> Result<(), &'static str> {

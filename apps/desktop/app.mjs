@@ -36,6 +36,7 @@ const bridge = createBridge(window.pixhHost ?? window.__TAURI__?.core);
 let snapshot = null;
 let bridgeBusy = false;
 let bridgeUncertain = false;
+let waveAdmissionUncertain = false;
 let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
@@ -44,7 +45,15 @@ let syncChatScrollBottom, syncTranscriptScrollBottom, syncProviderPresets, syncP
 let modelDiscoveryView, pluginManagementView;
 const viewComposerDrafts = new Map();
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
+// The host projects actual live actor ownership. A lost batch submission
+// remains unresolved in this renderer even after general snapshot reads.
+// No generic run phase is treated as proof of batch ownership.
+function waveConflict(s=snapshot){
+  return s?.capabilities?.teamWaveMutationBlocked===true||
+    (typeof waveAdmissionUncertain!=="undefined"&&waveAdmissionUncertain);
+}
 async function readProviders(s=snapshot){
+  if(s?.capabilities?.teamWaveMutationBlocked===true)return null; // keep previous display, never open catalog
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
   try{providers=await bridge.providerProfiles(s)}
   catch{providers=null}
@@ -419,7 +428,7 @@ function show(next, focus = true) {
   syncSettingsStatus?.();
   if(next==="settings"&&bridge&&!bridgeBusy){
     purgeView?.refresh();
-    if(providers===undefined)providerView?.refresh();
+    if(providers===undefined&&!waveConflict())providerView?.refresh();
   }
   if (focus) $("main").focus();
 }
@@ -780,7 +789,7 @@ function renderNative(){
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
-  panel.append(el("p",!bridge?"请在 Pixh 桌面端管理工作区和团队运行。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):snapshot.capabilities.workspaces===true?"原生工作区可用；当前服务未提供团队执行能力。":"服务未提供团队执行能力。"));
+  panel.append(el("p",waveConflict()?"团队批次尚未确认结束；原生工作区切换、创建及普通任务变更暂不可用。":!bridge?"请在 Pixh 桌面端管理工作区和团队运行。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):snapshot.capabilities.workspaces===true?"原生工作区可用；当前服务未提供团队执行能力。":"服务未提供团队执行能力。"));
   if(!bridge)return;
   function action(label,key,enabled,handler){const b=el("button",label);b.dataset.nativeAction=key;b.type="button";b.disabled=!enabled||bridgeBusy;b.onclick=handler;return b}
   const controls=el("div",undefined,"native-controls");
@@ -788,13 +797,13 @@ function renderNative(){
   if(snapshot){
     const target=snapshot.workspaces.find(w=>w.id===snapshot.selectedWorkspaceId);
     if(target)controls.append(el("p","当前工作区："+target.title+" · #"+target.id));
-    controls.append(action("加入原生任务队列","queue",!bridgeUncertain&&queueAllowed(snapshot),()=>mutateNative("queue")));
+    controls.append(action("加入原生任务队列","queue",!waveConflict()&&!bridgeUncertain&&queueAllowed(snapshot),()=>mutateNative("queue")));
   }
   panel.append(controls);
   if(snapshot)renderWorkspaceControls(panel,snapshot);
   if(snapshot)for(const r of snapshot.runs){
     const card=el("article",undefined,"task"),info=el("div");info.append(el("strong",snapshot.workspaces.find(w=>w.id===r.workspaceId)?.title??""),el("p","运行 #"+r.id+" · "+({queued:"排队中","dispatch-uncertain":"调度结果不确定",running:"运行中",stopping:"正在停止",closed:"已关闭"}[r.phase])+" · "+({none:"无结果",unreviewed:"待审核",accepted:"已接受",rejected:"已拒绝"}[r.resultState])));
-    const button=action(r.cancelRequested?"已请求取消":"请求取消","cancel:"+r.id,!bridgeUncertain&&cancellationAllowed(snapshot,r),()=>mutateNative("cancel",r.id));button.setAttribute("aria-label",(r.cancelRequested?"已请求取消":"请求取消")+" · 运行 #"+r.id);
+    const button=action(r.cancelRequested?"已请求取消":"请求取消","cancel:"+r.id,!waveConflict()&&!bridgeUncertain&&cancellationAllowed(snapshot,r),()=>mutateNative("cancel",r.id));button.setAttribute("aria-label",(r.cancelRequested?"已请求取消":"请求取消")+" · 运行 #"+r.id);
     card.append(info,button);panel.append(card);
   }
   // A rerender must not move keyboard focus out of the native panel when it
@@ -810,7 +819,7 @@ function renderWorkspaceControls(panel,s){
   if(!workspaceManagementAllowed(s)){
     area.append(el("p","服务未提供原生工作区管理能力。"));panel.append(area);return;
   }
-  const locked=bridgeBusy||bridgeUncertain;
+  const locked=bridgeBusy||bridgeUncertain||waveConflict();
   const choose=el("select");choose.id="native-workspace-choice";choose.dataset.nativeAction="workspace-choice";choose.disabled=locked;
   const placeholder=el("option","请选择工作区");placeholder.value="";choose.append(placeholder);
   for(const w of s.workspaces){const option=el("option",w.title+" · #"+w.id);option.value=w.id;choose.append(option)}
@@ -819,7 +828,7 @@ function renderWorkspaceControls(panel,s){
   const pickLabel=el("label","选择目标工作区");pickLabel.htmlFor=choose.id;area.append(pickLabel,choose);
   const pick=el("button","切换原生工作区");pick.type="button";pick.dataset.nativeAction="workspace-select";pick.disabled=locked||!selectAllowed(s,workspaceChoice);
   choose.onchange=()=>{workspaceChoice=choose.value||null;pick.disabled=locked||!selectAllowed(s,workspaceChoice)};
-  pick.onclick=()=>{if(!snapshot||!selectAllowed(snapshot,workspaceChoice))return;const target=workspaceChoice;return nativeOperation(()=>bridge.selectWorkspace(snapshot,target),{mutation:true,label:"切换工作区",afterSuccess:()=>{workspaceChoice=snapshot.selectedWorkspaceId}})};
+  pick.onclick=()=>{if(!snapshot||waveConflict()||!selectAllowed(snapshot,workspaceChoice))return;const target=workspaceChoice;return nativeOperation(()=>bridge.selectWorkspace(snapshot,target),{mutation:true,label:"切换工作区",afterSuccess:()=>{workspaceChoice=snapshot.selectedWorkspaceId}})};
   area.append(pick);
   const form=el("form",undefined,"native-workspace-create");
   const field=el("input");field.id="native-workspace-title";field.dataset.nativeAction="workspace-title";field.maxLength=256;field.required=true;field.value=workspaceTitleDraft;field.disabled=locked;
@@ -827,8 +836,34 @@ function renderWorkspaceControls(panel,s){
   const submit=el("button","创建原生工作区");submit.type="submit";submit.dataset.nativeAction="workspace-create";
   const update=()=>{workspaceTitleDraft=field.value;try{workspaceTitle(workspaceTitleDraft);submit.disabled=locked}catch{submit.disabled=true}};
   field.oninput=update;update();form.append(label,field,submit);
-  form.onsubmit=e=>{e.preventDefault();if(!snapshot||locked||!workspaceManagementAllowed(snapshot)||bridgeBusy||bridgeUncertain)return;let title;try{title=workspaceTitle(workspaceTitleDraft)}catch{notify("请输入有效的工作区名称。");return}return nativeOperation(()=>bridge.createWorkspace(snapshot,title),{mutation:true,label:"创建工作区",afterSuccess:()=>{workspaceTitleDraft="";workspaceChoice=snapshot.selectedWorkspaceId}})};
+  form.onsubmit=e=>{e.preventDefault();if(!snapshot||locked||waveConflict()||!workspaceManagementAllowed(snapshot)||bridgeBusy||bridgeUncertain)return;let title;try{title=workspaceTitle(workspaceTitleDraft)}catch{notify("请输入有效的工作区名称。");return}return nativeOperation(()=>bridge.createWorkspace(snapshot,title),{mutation:true,label:"创建工作区",afterSuccess:()=>{workspaceTitleDraft="";workspaceChoice=snapshot.selectedWorkspaceId}})};
   area.append(form);panel.append(area);
+}
+/** Retain keyboard continuity across an actual native operation that
+ * disables/recreates its initiating controls. Never reclaim focus after
+ * the user has deliberately moved to another element or view. */
+function nativeActionFocus(panel){
+  const origin=document.activeElement;
+  if(!origin?.id||!panel?.contains(origin))return {current:()=>false,finish(){}};
+  const originView=view;
+  let moved=false;
+  const onFocus=event=>{if(event.target!==origin&&event.target!==document.body)moved=true;};
+  document.addEventListener("focusin",onFocus);
+  const visible=node=>!!node&&node.isConnected&&!node.disabled&&node.getClientRects().length>0;
+  const current=()=>!moved&&view===originView&&visible(panel)&&
+    (document.activeElement===origin||document.activeElement===document.body);
+  return {
+    current,
+    finish(fallback){
+      document.removeEventListener("focusin",onFocus);
+      if(!current())return;
+      // The same ID can be recreated after a readback. Never choose a
+      // different destructive action merely because the old row vanished.
+      const replacement=$(origin.id);
+      if(visible(replacement)&&panel.contains(replacement))replacement.focus();
+      else if(visible(fallback)&&panel.contains(fallback))fallback.focus();
+    }
+  };
 }
 async function nativeOperation(work,{mutation=false,label="原生状态",afterSuccess}={}){
   if(!bridge||bridgeBusy||(mutation&&bridgeUncertain))return;
@@ -844,7 +879,7 @@ function createNativeHistoryView(){
   let pending=null,message="",lastRender=null;
   const available=s=>s?.capabilities?.modelSetup===true&&s.capabilities.transcript===true&&workspaceManagementAllowed(s);
   const navigationLocked=()=>bridgeBusy||bridgeUncertain;
-  const locked=()=>navigationLocked()||!!transcriptView?.hasActiveModel()||!!snapshot?.runs.some(r=>r.phase!=="closed");
+  const locked=()=>navigationLocked()||waveConflict()||!!transcriptView?.hasActiveModel()||!!snapshot?.runs.some(r=>r.phase!=="closed");
   const matching=s=>s.workspaces.filter(w=>w.title.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())).slice().reverse();
   function update(){
     const s=snapshot;area.hidden=!available(s);
@@ -854,7 +889,7 @@ function createNativeHistoryView(){
     title.disabled=lockedNow||!!pending;search.disabled=false;
     try{workspaceTitle(title.value);submit.disabled=lockedNow||!!pending||s.workspaces.length>=1000}catch{submit.disabled=true}
     status.textContent=pending?"新建工作区结果尚未核验。只读取历史，不会重复创建。":message||"每个工作区有独立的原生对话和团队记录。";
-    const signature=[s,search.value,navigationLocked(),view];
+    const signature=[s,search.value,navigationLocked(),waveConflict(),view];
     if(lastRender?.every((v,i)=>v===signature[i]))return;
     lastRender=signature;
     const focused=list.contains(document.activeElement)?document.activeElement.id:null;
@@ -866,13 +901,13 @@ function createNativeHistoryView(){
       button.type="button";button.id="native-history-open-"+w.id;
       button.setAttribute("aria-label","打开工作区对话 "+w.title+" · #"+w.id);
       if(w.id===s.selectedWorkspaceId&&view==="native-chat"){row.dataset.active="true";button.setAttribute("aria-current","true")}
-      button.disabled=navigationLocked();button.onclick=()=>open(w.id,w.workspaceEpoch);row.append(button);list.append(row);
+      button.disabled=navigationLocked()||(waveConflict()&&w.id!==s.selectedWorkspaceId);button.onclick=()=>open(w.id,w.workspaceEpoch);row.append(button);list.append(row);
     }
     if(focused){const next=$(focused);if(next&&!next.disabled)next.focus();else search.focus()}
   }
   async function open(id,epoch){
     const s=snapshot;
-    if(!available(s)||navigationLocked()||!s.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
+    if(!available(s)||navigationLocked()||(waveConflict()&&s.selectedWorkspaceId!==id)||!s.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
     if(s.selectedWorkspaceId!==id){
       await nativeOperation(()=>bridge.selectWorkspace(s,id),{mutation:true,label:"打开工作区对话"});
       if(bridgeUncertain||snapshot?.selectedWorkspaceId!==id||!snapshot.workspaces.some(w=>w.id===id&&w.workspaceEpoch===epoch))return;
@@ -937,6 +972,7 @@ function createCommandPalette(){
     if(native)add("view:models","模型配置","页面",()=>{show("settings");if(typeof syncSettingsStatus==="function")syncSettingsStatus("providers");$("provider-refresh").focus()},"model provider");
     if(snapshot?.capabilities?.teamSetup===true)add("view:team-setup","原生团队设置","页面",()=>{show("team");$("team-setup-refresh").focus()},"team setup");
     if(nativeAvailable())for(const w of snapshot.workspaces){
+      if(waveConflict()&&w.id!==snapshot.selectedWorkspaceId)continue;
       // Identity is pinned to a current row, not selected using the title.
       add("native:"+w.id+":"+w.workspaceEpoch,w.title,"工作区 #"+w.id,()=>nativeHistoryView.open(w.id,w.workspaceEpoch),"workspace");
     }
@@ -1023,7 +1059,7 @@ function createCommandPalette(){
 }
 
 function mutateNative(kind,id){
-  if(!snapshot||bridgeBusy||bridgeUncertain)return;
+  if(!snapshot||bridgeBusy||bridgeUncertain||waveConflict())return;
   if(kind==="queue"&&queueAllowed(snapshot))return nativeOperation(()=>bridge.queue(snapshot),{mutation:true,label:"创建队列任务"});
   const r=snapshot.runs.find(x=>x.id===id);
   if(kind==="cancel"&&r&&cancellationAllowed(snapshot,r))return nativeOperation(()=>bridge.cancel(snapshot,id),{mutation:true,label:"取消"});
@@ -1146,20 +1182,22 @@ function createProjectView(){
   }
   async function safeRead(work){
     if(!current()||bridgeBusy||!panel.open)return;
-    const prior=snapshot,expectedEpoch=visibilityEpoch;
+    const prior=snapshot,expectedEpoch=visibilityEpoch,focus=nativeActionFocus(panel);
     return nativeOperation(async()=>{
       try{
         const before=await sameSnapshot(prior,expectedEpoch);
         const result=await work(before);
         const next=await sameSnapshot(before,expectedEpoch);
-        stateKey=key(next);result();return next;
+        stateKey=key(next);result();
+        if(!focus.current())focusTarget=null;
+        return next;
       }catch{
         const next=await bridge.snapshot();
         failRead(prior,next);
         if(visibilityEpoch!==expectedEpoch)message="项目面板已关闭或切换。上次读取未显示，请重新读取项目授权。";
         return next;
       }
-    });
+    }).finally(()=>focus.finish(refresh));
   }
   refresh.onclick=()=>safeRead(async before=>{
     const actual=await bridge.projectGrant(before);
@@ -1167,7 +1205,7 @@ function createProjectView(){
   });
   function changeGrant(kind){
     if(mutationBlocked()||!grant&&kind==="revoke"||!current())return;
-    const prior=snapshot,known=grant,expectedEpoch=visibilityEpoch;
+    const prior=snapshot,known=grant,expectedEpoch=visibilityEpoch,focus=nativeActionFocus(panel);
     return nativeOperation(async()=>{
       try{
         const before=await sameSnapshot(prior,expectedEpoch);
@@ -1191,7 +1229,7 @@ function createProjectView(){
         clearFiles();grant=undefined;unknown=true;
         throw Error("project grant outcome unconfirmed");
       }
-    },{mutation:true,label:kind==="choose"?(ownedOnly(prior)?"选择已有私有项目文件夹":"选择项目文件夹"):"撤销项目授权"});
+    },{mutation:true,label:kind==="choose"?(ownedOnly(prior)?"选择已有私有项目文件夹":"选择项目文件夹"):"撤销项目授权"}).finally(()=>focus.finish(refresh));
   }
   choose.onclick=()=>changeGrant("choose");revoke.onclick=()=>changeGrant("revoke");
   function readDirectory(path){
@@ -1243,6 +1281,10 @@ function createProviderView(){
     endpoint=$("provider-endpoint"),model=$("provider-model"),mode=$("provider-mode"),transport=$("provider-transport"),
     keyInput=$("provider-key"),activateKey=$("provider-activate-key"),disconnect=$("provider-disconnect"),openChat=$("provider-open-chat");
   let message="",rendered,renderedLifecycle=false,lifecyclePending=null,lifecycleButtons=[];
+  function providerOperation(work,options){
+    const focus=nativeActionFocus($("provider-card"));
+    return nativeOperation(work,options).finally(()=>focus.finish(refresh));
+  }
   const priorBlockers=()=>snapshot?.capabilities?.modelRecovery===true&&!snapshot.capabilities.runtime&&snapshot.runs.some(r=>r.phase!=="closed");
   const localAvailable=()=>snapshot?.capabilities?.modelLocalTransport===true;
   const chosenTransport=()=>localAvailable()?transport.value:"public-https";
@@ -1258,7 +1300,7 @@ function createProviderView(){
     providers.runtimeEnabled===snapshot.capabilities.runtime&&
     ((snapshot.capabilities.modelDisconnect===true)===(typeof providers.sessionUncertain==="boolean"));
   const lifecycleAvailable=()=>confirmed()&&snapshot.capabilities.modelProfileLifecycle===true;
-  const locked=()=>bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||!providers.runtimeEnabled||sessionUncertain()||durableBusy()||!!transcriptView?.hasActiveModel();
+  const locked=()=>waveConflict()||bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||!providers.runtimeEnabled||sessionUncertain()||durableBusy()||!!transcriptView?.hasActiveModel();
   function keys(){
     const disabled=locked(),profile=selected();
     const local=localChoice();
@@ -1276,7 +1318,7 @@ function createProviderView(){
     if(!profile||profile.mode==="anonymous"||!confirmed()||!providers.runtimeEnabled||sessionUncertain())activateKey.value="";
   }
   function update(){
-    refresh.disabled=!bridge||bridgeBusy||!!transcriptView?.hasActiveModel();
+    refresh.disabled=!bridge||bridgeBusy||waveConflict()||!!transcriptView?.hasActiveModel();
     const selectedWorkspace=snapshot?.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId);
     const workspaceNavigation=snapshot?.capabilities?.workspaces===true;
     openChat.hidden=snapshot?.capabilities?.transcript!==true||(!selectedWorkspace&&!workspaceNavigation);
@@ -1284,7 +1326,7 @@ function createProviderView(){
     openChat.textContent=selectedWorkspace?"返回当前工作区对话":
       snapshot?.workspaces.length?"选择原生工作区":"创建原生工作区";
     enable.hidden=!confirmed()||providers.runtimeEnabled;
-    enable.disabled=bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||sessionUncertain()||priorBlockers()||!!transcriptView?.hasActiveModel();
+    enable.disabled=waveConflict()||bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||sessionUncertain()||priorBlockers()||!!transcriptView?.hasActiveModel();
     controls.hidden=!confirmed()||!providers.runtimeEnabled;
     $("provider-transport-field").hidden=!localAvailable();
     transport.disabled=locked()||!localAvailable();
@@ -1292,7 +1334,7 @@ function createProviderView(){
     $("provider-endpoint-label").textContent=localChoice()?"完整本机 HTTP Chat Completions 地址（固定回环地址、端口和路径）":"完整 HTTPS Chat Completions 地址（不含 API Key，不自动追加路径）";
     endpoint.placeholder=localChoice()?"http://127.0.0.1:11434/v1/chat/completions":"https://api.example.com/v1/chat/completions";
     $("provider-local-hint").hidden=!localChoice();
-    $("provider-status").textContent=bridgeBusy?"等待原生服务…":sessionUncertain()?"原生模型会话状态不确定。请重启应用并核对记录，不会自动重连或重试。":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生模型配置不可用，请读取核对。":!confirmed()?"模型配置与当前原生状态尚未核验，请读取配置。":durableBusy()?"仍有运行中或结果未确认的原生任务，结束后才能更改模型连接。":message|| (providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。"));
+    $("provider-status").textContent=waveConflict()?"团队批次尚未确认结束；仅显示上次已核验的模型配置，暂不读取或更改。":bridgeBusy?"等待原生服务…":sessionUncertain()?"原生模型会话状态不确定。请重启应用并核对记录，不会自动重连或重试。":bridgeUncertain?"上一操作结果未确认。请读取配置核对，不要重复创建。":(!bridge?"请在 Pixh 桌面端配置模型与请求规则。":providers===undefined?"尚未读取模型配置。":providers===null?"当前原生模型配置不可用，请读取核对。":!confirmed()?"模型配置与当前原生状态尚未核验，请读取配置。":durableBusy()?"仍有运行中或结果未确认的原生任务，结束后才能更改模型连接。":message|| (providers.runtimeEnabled?(activeModelProfile(providers)?"原生模型配置已启用。发送前仍需原生确认。":"模型服务已启用，请创建或启用配置。"):priorBlockers()?"仍有未结束的原生任务，请在所属工作区核对后再启用模型服务。":"启用需要原生确认；不会自动发送模型请求。"));
     if(confirmed()&&!providers.runtimeEnabled&&!bridgeBusy&&!bridgeUncertain&&!sessionUncertain()&&
       snapshot.capabilities.teamSetup===true&&(snapshot.capabilities.teamCatalog!==true||snapshot.capabilities.teamExecutionSetup===true))
       $("provider-status").textContent+=snapshot.capabilities.teamExecutionSetup===true?" 如需配置智能体，请依次启用团队目录、执行配置，再启用模型服务。":" 如需同时使用团队，请先在团队任务中启用原生团队目录。";
@@ -1333,9 +1375,9 @@ function createProviderView(){
     keys();
   }
   async function refreshStatus(){
-    if(!bridge||bridgeBusy||transcriptView?.hasActiveModel())return;
+    if(!bridge||bridgeBusy||waveConflict()||transcriptView?.hasActiveModel())return;
     message="";
-    return nativeOperation(async()=>{
+    return providerOperation(async()=>{
       const next=await bridge.snapshot(),actual=await readProviders(next);
       if(lifecyclePending&&next.capabilities.modelProfileLifecycle===true&&actual&&matchesLifecycleReadback(actual,lifecyclePending.known,lifecyclePending.profile,lifecyclePending.state)){
         lifecyclePending=null;message="已核验配置状态变更。模型连接未启用；不会自动连接。";
@@ -1363,7 +1405,7 @@ function createProviderView(){
     if(locked()||!lifecycleAvailable()||!providers.profiles.some(p=>p.id===profile.id&&p.revision===profile.revision&&p.state===profile.state))return;
     const before=snapshot,known=providers;
     lifecyclePending={known,profile,state};message="";keyInput.value="";activateKey.value="";
-    return nativeOperation(async()=>{
+    return providerOperation(async()=>{
       providers=null;
       const receipt=await bridge.setProviderProfileState(before,known,profile.id,profile.revision,state);
       const next=await bridge.snapshot(),actual=await readProviders(next);
@@ -1405,9 +1447,9 @@ function createProviderView(){
     if(field&&!field.disabled)field.focus();
   };
   enable.onclick=()=>{
-    if(!confirmed()||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||lifecyclePending||sessionUncertain()||priorBlockers()||transcriptView?.hasActiveModel())return;
+    if(waveConflict()||!confirmed()||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||lifecyclePending||sessionUncertain()||priorBlockers()||transcriptView?.hasActiveModel())return;
     const before=snapshot,priorBody=providers.transcriptBody;message="";
-    return nativeOperation(async()=>{
+    return providerOperation(async()=>{
       providers=null;
       const result=await bridge.enableModelRuntime(before);
       const next=await bridge.snapshot(),actual=await readProviders(next);
@@ -1452,10 +1494,10 @@ function createProviderView(){
     keyInput.value="";message="";
     const issue=providerInputIssue(url,modelId,auth,credential,kind);
     if(issue)return reportIssue(issue,keyInput);
-    return nativeOperation(async()=>{
+    return providerOperation(async()=>{
       // Invoke once; clear the transient string reference before awaiting.
       providers=null;
-      const pending=bridge.createProviderProfile(known,url,modelId,auth,credential,...(before.capabilities.modelLocalTransport===true?[kind,before]:[]));
+      const pending=bridge.createProviderProfile(known,url,modelId,auth,credential,...(before.capabilities.modelLocalTransport===true?[kind,before]:[undefined,before]));
       credential=null;
       const receipt=await pending;
       const next=await verifyActivation(receipt,known,before.capabilities.modelLocalTransport===true?{transport:kind,model:modelId,mode:auth}:null);
@@ -1469,9 +1511,9 @@ function createProviderView(){
     activateKey.value="";message="";
     const issue=providerCredentialIssue(profile.mode,credential);
     if(issue)return reportIssue(issue,activateKey);
-    return nativeOperation(async()=>{
+    return providerOperation(async()=>{
       providers=null;
-      const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential,...(before.capabilities.modelLocalTransport===true?[before]:[]));
+      const pending=bridge.activateProviderProfile(known,profile.id,profile.revision,credential,before);
       credential=null;
       return verifyActivation(await pending,known,before.capabilities.modelLocalTransport===true?profile:null);
     },{mutation:true,label:"启用模型配置"});
@@ -1480,7 +1522,7 @@ function createProviderView(){
     if(locked()||disconnect.hidden||disconnect.disabled||!activeModelProfile(providers))return;
     const before=snapshot,known=providers;message="";
     keyInput.value="";activateKey.value="";
-    return nativeOperation(async()=>{
+    return providerOperation(async()=>{
       providers=null;
       const receipt=await bridge.disconnectProvider(before,known);
       const next=await bridge.snapshot(),actual=await readProviders(next);
@@ -1733,7 +1775,7 @@ function createTranscriptView(){
       ((snapshot.capabilities.modelDisconnect===true)===(typeof providers?.sessionUncertain==="boolean")),
       profile=metadataConfirmed&&snapshot.capabilities.runtime===true?activeModelProfile(providers):null;
     const durableBusy=snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))===true;
-    const canEdit=!!scope&&!!tail&&!bridgeBusy&&!bridgeUncertain&&!box.pending&&!recoveryBlocked(snapshot,box)&&!waiting(modelState)&&
+    const canEdit=!!scope&&!!tail&&!waveConflict()&&!bridgeBusy&&!bridgeUncertain&&!box.pending&&!recoveryBlocked(snapshot,box)&&!waiting(modelState)&&
       !(snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&!metadataConfirmed);
     input.disabled=!canEdit;
     if(input.value!==(box?.text??""))input.value=box?.text??"";
@@ -1749,7 +1791,7 @@ function createTranscriptView(){
     const text=modelState?({requesting:"等待原生发送确认…",admitted:!snapshot?.capabilities.runtime?"发现未结算的模型任务；当前模型服务未启用，远端结果不确定。仅可核对，不会重发。":modelState.cancelRequested?"已请求取消，正在核对。远端结果尚不确定。":"已提交模型，等待真实回复…",unknown:"模型操作结果尚未确认。请核对状态，不要重复发送。",verifying:"模型已结束，正在核验原生回复…",completed:"已核验原生模型回复。",denied:"消息已保存；未批准发送。","not-attempted":"消息已保存；模型请求未尝试。","remote-outcome-unknown":"本地模型任务已结束；远端结果不确定。未生成虚构回复。"}[modelState.state]??""):
       box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":
       providers?.sessionUncertain===true?"原生模型会话状态不确定。请重启应用并核对记录；不会重新发送。":
-      durableBusy?"仍有运行中或结果未确认的原生任务，暂不能发送模型消息。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":
+      waveConflict()?"团队批次尚未确认结束；暂不能保存或发送原生对话。":durableBusy?"仍有运行中或结果未确认的原生任务，暂不能发送模型消息。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":
       snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&!metadataConfirmed?
         "模型配置尚未核验，请读取原生记录或模型配置。不会发送请求。":"未启用模型，仅保存记录。";
     $("model-status").textContent=text;
@@ -1966,7 +2008,7 @@ function createTranscriptView(){
       const box=scope?draft(keyOf(scope)):null;
       // Provider metadata is unavailable during unresolved model admission.
       // Do not erase a confirmed active selection or block transcript/status reads.
-      if(!waiting(box?.model)||recoveryEnabled(fresh))await readProviders(fresh);
+      if(!waveConflict(fresh)&&(!waiting(box?.model)||recoveryEnabled(fresh)))await readProviders(fresh);
       if(scope){
         if(entryKey!==undefined&&view!=="native-chat")return fresh;
         await readRecovery(fresh,scope,box);
@@ -2015,7 +2057,7 @@ function createTranscriptView(){
   }
   function submit(toModel){
     const s=snapshot,scope=currentScope(),known=loaded,selected=providers,profile=activeModelProfile(selected);
-    if(!scope||!currentLoaded()||!latestLoaded(known)||bridgeBusy||bridgeUncertain||save.disabled||(toModel&&(!profile||send.disabled)))return;
+    if(waveConflict()||!scope||!currentLoaded()||!latestLoaded(known)||bridgeBusy||bridgeUncertain||save.disabled||(toModel&&(!profile||send.disabled)))return;
     const box=draft(keyOf(scope));if(box.pending||waiting(box.model))return;
     let text;try{text=transcriptText(box.text,body())}catch{return}
     return nativeOperation(async()=>{
@@ -2039,7 +2081,7 @@ function createTranscriptView(){
   send.onclick=()=>submit(true);
   sendSaved.onclick=()=>{
     const s=snapshot,scope=currentScope(),known=loaded,selected=providers,profile=activeModelProfile(selected);
-    if(sendSaved.hidden||sendSaved.disabled||!scope||!currentLoaded()||!profile||bridgeBusy||bridgeUncertain)return;
+    if(waveConflict()||sendSaved.hidden||sendSaved.disabled||!scope||!currentLoaded()||!profile||bridgeBusy||bridgeUncertain)return;
     const box=draft(keyOf(scope)),row=savedUser(box,known);
     if(!row||recoveryBlocked(s,box)||s.runs.some(r=>r.phase!=="closed"))return;
     return nativeOperation(async()=>{
@@ -2141,7 +2183,7 @@ function createTeamCatalogView(){
   let teamSetup=null,setupUnknown=false,teamMutationUnknown=false,setupMessage="";
   const ordinary=()=>snapshot?.capabilities?.teamSetup===true;
   const manualEnabled=()=>snapshot?.capabilities?.teamManualLifecycle===true;
-  const durableBusy=()=>ordinary()&&snapshot.runs.some(r=>r.phase!=="closed");
+  const durableBusy=()=>waveConflict()||ordinary()&&snapshot.runs.some(r=>r.phase!=="closed");
   const sessionUncertain=()=>ordinary()&&providers?.sessionUncertain===true;
   const setupFresh=()=>ordinary()&&teamSetup?.revision===snapshot.revision&&
     teamSetup.runtimeEnabled===snapshot.capabilities.runtime&&teamSetup.teamEnabled===
@@ -2280,7 +2322,7 @@ function createTeamCatalogView(){
       // Reuse the same team catalog view, never maintain a separate member model.
       loaded=await bridge.readTeamCatalog(next);
       bindings=await bridge.readTeamMemberProfiles(next,executionSetup);
-      if(executionSetup.runtimeEnabled&&!next.runs.some(r=>r.phase!=="closed")){
+      if(executionSetup.runtimeEnabled&&!waveConflict(next)&&!next.runs.some(r=>r.phase!=="closed")){
         bindingProviders=await readProviders(next)
       }
     }
@@ -2356,13 +2398,13 @@ function createTeamCatalogView(){
   async function readTask(next,taskId,withPrerequisites){
     const as=teamActionScope(next);if(!as)throw Error();
     const row=await bridge.readTeamExecution(next,taskId);
-    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!next.runs.some(r=>r.phase!=="closed"))await readExecution(next,true);
+    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!waveConflict(next)&&!next.runs.some(r=>r.phase!=="closed"))await readExecution(next,true);
     return taskEligibility(next,taskId,row,withPrerequisites,dep=>bridge.readTeamExecution(next,dep));
   }
   async function taskEligibility(next,taskId,row,withPrerequisites,readDependency){
     const as=teamActionScope(next);if(!as)throw Error();
     let eligible=null,blocker=null;
-    const busy=next.runs.some(r=>r.phase!=="closed");
+    const busy=waveConflict(next)||next.runs.some(r=>r.phase!=="closed");
     if(withPrerequisites&&row===null){
       const task=loaded?.tasks.find(t=>t.id===taskId&&t.kind==="planned-execution"),
         member=loaded?.members.find(m=>m.id===task?.assignee&&m.kind==="agent-seat"),
@@ -2594,7 +2636,7 @@ function createTeamCatalogView(){
   async function readWaveTasks(next,ids){
     const selected=waveScope(next);if(!selected)throw Error();
     const batch=await bridge.readTeamWave(next,ids);
-    const idle=!next.runs.some(r=>r.phase!=="closed");
+    const idle=!waveConflict(next)&&!next.runs.some(r=>r.phase!=="closed");
     if(idle)await readExecution(next,true);else loaded=await bridge.readTeamCatalog(next);
     const dependencyRows=new Map(batch.rows.map(item=>[item.taskId,item.execution]));
     const readDependency=async dep=>{
@@ -2704,7 +2746,7 @@ function createTeamCatalogView(){
           waveMessage="本批 "+ids.length+" 项任务的运行记录已核验。以实际状态为准，未自动安排依赖。";
         }
         waveRead=actual;actionRead=null;resetFollow();return next;
-      }catch{waveUnknown=true;actionUnknown=true;waveRead=null;throw Error("team wave outcome unconfirmed")}
+      }catch{waveAdmissionUncertain=true;waveUnknown=true;actionUnknown=true;waveRead=null;throw Error("team wave outcome unconfirmed")}
     },{mutation:true,label:"并发任务批次"});
   };
   // Prior-run recovery has to be outside the catalog panel: on restart the
@@ -3487,12 +3529,12 @@ function createPluginManagementView(){
   }
   function perform(work){
     if(!available()||working||bridgeBusy)return;
-    const s=snapshot;working=true;message="";update();
+    const s=snapshot,focus=nativeActionFocus(card);working=true;message="";update();
     return nativeOperation(async()=>{
       try{await work(s)}
       catch(error){readback="unknown";message=errorMessage(pluginErrorKind(error));rendered=null;}
       return bridge.snapshot();
-    },{label:"原生插件目录"}).finally(()=>{working=false;update()});
+    },{label:"原生插件目录"}).finally(()=>{working=false;update();focus.finish(refresh)});
   }
   refresh.onclick=()=>perform(async s=>{
     const result=await readSession(s);acceptRead(result);
@@ -3566,7 +3608,7 @@ function createPluginManagementView(){
   };
   reconcile.onclick=()=>{
     if(reconcile.hidden||reconcile.disabled)return;
-    pending=null;message="已人工核对当前目录并关闭待确认状态。没有重新发送操作。";update();
+    const focus=nativeActionFocus(card);pending=null;message="已人工核对当前目录并关闭待确认状态。没有重新发送操作。";update();focus.finish(refresh);
   };
   return {update};
 }
@@ -3577,7 +3619,7 @@ function createModelDiscoveryView(){
   let bound=null,result=null,message="",requesting=false,uncertain=false,rendered=null;
   const active=(s,p)=>s?.capabilities?.modelDiscovery===true&&s.capabilities.runtime===true&&activeModelProfile(p)?.mode==="anonymous"?activeModelProfile(p):null;
   const key=(s,p)=>{const profile=active(s,p);return profile?JSON.stringify([s.revision,p.catalogRevision,profile.id,profile.revision,profile.model,profile.transport]):null};
-  const busy=()=>bridgeBusy||bridgeUncertain||!!transcriptView?.hasActiveModel()||snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase));
+  const busy=()=>waveConflict()||bridgeBusy||bridgeUncertain||!!transcriptView?.hasActiveModel()||snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase));
   const current=()=>view==="settings"&&snapshot?.capabilities?.modelDiscovery===true?key(snapshot,providers):null;
   function update(){
     const cap=snapshot?.capabilities?.modelDiscovery===true;
@@ -3639,7 +3681,7 @@ function setupModeStrip() {
               : { text: "未启用", state: "disabled" },
       team: !online
         ? { text: "本地看板", state: "local" }
-        : caps.teamExecutionActions === true && caps.runtime === true
+        : caps.teamExecutionActions === true && caps.runtime === true && caps.teamCatalog === true
           ? { text: "团队执行", state: "ready" }
           : caps.teamCatalog === true
             ? { text: "团队目录", state: "ready" }
@@ -3702,28 +3744,83 @@ function setupSettingsCategories() {
   const panel = $("settings");
   const capList = $("capability-status-list");
   const emptyHint = $("settings-filter-empty");
+  const nativeNav=$("native-feature-nav-list");
+  let lastNativeNav=null;
   if (!bar || !panel) return () => {};
   const pills = [...bar.querySelectorAll("[data-settings-filter]")];
   const cards = [...panel.querySelectorAll("[data-settings-group]")];
   let activeFilter = "all";
 
+  // A build may support an operation without it being enabled, authorised,
+  // configured, or currently available to execute. Never conflate these.
   const capabilityItems = [
-    ["modelSetup", "模型配置管理"],
-    ["runtime", "模型运行时"],
-    ["modelDisconnect", "会话断开与密钥清理"],
-    ["modelLocalTransport", "本机回环 HTTP（匿名）"],
-    ["modelDiscovery", "匿名服务商模型列表（原生确认）"],
-    ["transcript", "原生对话记录"],
-    ["workspaces", "原生工作区管理"],
-    ["projectReadOnly", "受控只读项目浏览"],
-    ["projectOwnedArea", "限定已有私有项目目录"],
-    ["projectMetadata", "项目目录信息（不读取内容）"],
-    ["teams", "原生任务队列"],
-    ["teamCatalog", "原生团队目录"],
-    ["teamExecutionActions", "团队执行动作"],
-    ["teamExecutionWave", "显式并发任务批次（最多 6 项）"],
-    ["pluginManagement", "原生签名插件管理（不执行）"],
+    ["modelSetup", "模型配置管理", "支持"],
+    ["runtime", "模型运行时", "已启用"],
+    ["modelDisconnect", "会话断开与密钥清理", "支持"],
+    ["modelLocalTransport", "本机回环 HTTP（匿名）", "支持"],
+    ["modelDiscovery", "匿名服务商模型列表（原生确认）", "支持 · 需确认"],
+    ["transcript", "原生对话记录", "支持"],
+    ["workspaces", "原生工作区管理", "支持"],
+    ["projectReadOnly", "受控只读项目浏览", "支持 · 需授权"],
+    ["projectOwnedArea", "限定已有私有项目目录", "限定范围 · 需授权"],
+    ["projectMetadata", "项目目录信息（不读取内容）", "支持 · 需授权"],
+    ["teams", "原生任务队列", "支持"],
+    ["teamCatalog", "原生团队目录", "已启用"],
+    ["teamExecutionActions", "团队执行动作", "支持 · 需配置"],
+    ["teamExecutionWave", "显式并发任务批次（最多 6 项）", "支持 · 需确认"],
+    ["pluginManagement", "原生签名插件管理（不执行）", "支持 · 需信任"],
   ];
+  function nativeRoutes(){
+    const s=bridge?snapshot:null,c=s?.capabilities;if(!c)return [];
+    const routes=[],add=(id,title,hint,go)=>routes.push({id,title,hint,go});
+    const focus=id=>{const target=$(id);if(target&&!target.disabled&&target.getClientRects().length)target.focus();else $("main").focus();};
+    const provider=()=>{applyFilter("providers");focus("provider-refresh")};
+    if(c.modelSetup===true)add("models","模型配置",c.runtime===true?"运行时已启用；连接和发送仍需独立核验。":"需原生确认启用模型服务。",provider);
+    if(c.modelDiscovery===true)add("discovery","模型列表","仅已连接的匿名服务商；需要明确完整地址并原生确认。",()=>{
+      applyFilter("providers");
+      const input=$("model-discovery-destination");
+      focus(input&&!input.disabled&&input.getClientRects().length?"model-discovery-destination":"provider-refresh");
+    });
+    if(c.transcript===true)add("chat","原生工作区对话","仅当前选定工作区的真实记录。",()=>{
+      show("native-chat");focus("transcript-refresh");
+    });
+    const mode=projectAccessMode(s);
+    if(mode)add("project",mode==="owned-area"?"已有私有项目文件夹":mode==="metadata"?"项目目录信息":"受控只读项目",
+      mode==="metadata"?"仅名称、类型及大小；不读取内容。":mode==="owned-area"?"仅已有应用私有项目直接子文件夹；需原生授权。":"需原生选择文件夹并授权；不会自动读取或上传。",
+      ()=>{
+        if(projectScope(snapshot)){show("native-chat");$("project-files").open=true;focus("project-files-summary")}
+        else{show("team");focus(snapshot?.workspaces?.length?"native-workspace-choice":"native-workspace-title")}
+      });
+    if(c.teamSetup===true||c.teamCatalog===true||c.teams===true)add("team","团队任务",c.teamCatalog===true?"团队目录已启用；运行、取消和审核依据实际记录。":"需读取原生配置，能力未启用时不会自动运行。",()=>{
+      show("team");focus(snapshot?.capabilities?.teamCatalog===true?"catalog-refresh":snapshot?.capabilities?.teamSetup===true?"team-setup-refresh":"native-teams");
+    });
+    if(c.teamExecutionWave===true)add("wave","并发任务批次",waveConflict(s)?"批次尚未核验结束；只读取核对或使用可用的独立取消操作。":c.runtime!==true||c.teamCatalog!==true?"需先启用团队目录、执行配置和模型服务。":"可选择 1 至 6 项，核验条件后仍需原生确认。",()=>{
+      show("team");
+      // On a supported but unconfigured host, guide keyboard users to the
+      // actual setup reader, not a hidden or disabled batch button.
+      const heading=$("team-wave-heading");
+      focus(heading?.getClientRects().length?"team-wave-heading":snapshot?.capabilities?.teamSetup===true?"team-setup-refresh":"catalog-refresh");
+    });
+    if(c.pluginManagement===true)add("plugins","签名插件管理","需明确选择本次信任来源；仅管理，不执行插件。",()=>{
+      applyFilter("plugins");focus("plugin-management-refresh");
+    });
+    return routes;
+  }
+  function renderNativeRoutes(routes){
+    if(!nativeNav)return;
+    const signature=JSON.stringify(routes.map(({id,title,hint})=>[id,title,hint]));
+    if(signature===lastNativeNav)return;
+    const focused=nativeNav.contains(document.activeElement)?document.activeElement.id:null;
+    lastNativeNav=signature;nativeNav.replaceChildren();
+    for(const route of routes){
+      const row=el("li"),detail=el("div"),button=el("button","打开");
+      detail.append(el("strong",route.title),el("p",route.hint));
+      button.type="button";button.id="native-feature-open-"+route.id;button.setAttribute("aria-label","打开"+route.title);
+      button.onclick=()=>nativeRoutes().find(r=>r.id===route.id)?.go();
+      row.append(detail,button);nativeNav.append(row);
+    }
+    if(focused){const target=$(focused);if(target&&target.getClientRects().length)target.focus();else $("main").focus();}
+  }
 
   const renderCapabilities = () => {
     if (!capList) return;
@@ -3740,12 +3837,12 @@ function setupSettingsCategories() {
       capList.append(row);
       return;
     }
-    for (const [flag, label] of capabilityItems) {
+    for (const [flag, label, availableLabel] of capabilityItems) {
       const row = el("div", undefined, "status-kv-row");
       row.append(el("dt", label));
       const dd = el("dd");
       const enabled = caps[flag] === true;
-      const pill = el("span", enabled ? "已启用" : "未启用", "status-pill");
+      const pill = el("span", enabled ? availableLabel : flag==="runtime"||flag==="teamCatalog"?"未启用":"未提供", "status-pill");
       pill.setAttribute("data-state", enabled ? "ready" : "disabled");
       dd.append(pill);
       row.append(dd);
@@ -3756,19 +3853,21 @@ function setupSettingsCategories() {
   const applyFilter = (requested) => {
     if(typeof requested==="string"&&pills.some(pill=>pill.dataset.settingsFilter===requested))activeFilter=requested;
     let visibleCount = 0;
+    const routes=nativeRoutes();
     const offline = document.documentElement.hasAttribute("data-offline");
     for (const pill of pills) {
       pill.setAttribute("aria-pressed", String(pill.dataset.settingsFilter === activeFilter));
     }
     for (const card of cards) {
       const matches = activeFilter === "all" || card.dataset.settingsGroup === activeFilter;
-      const supported=card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
+      const supported=card.id==="native-feature-nav-card"?routes.length>0:card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
       card.hidden = !matches||!supported;
       const hiddenByOffline = offline && card.id === "purge-card";
       if (matches && supported && !hiddenByOffline) visibleCount++;
     }
     if (emptyHint) emptyHint.hidden = visibleCount > 0;
     renderCapabilities();
+    renderNativeRoutes(routes);
   };
 
   for (const pill of pills) {

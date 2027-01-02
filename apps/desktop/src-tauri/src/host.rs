@@ -89,14 +89,15 @@ impl NativeHost {
         let plugins = crate::native_plugins::NativePlugins::new(profile.root());
         #[cfg(feature = "native-model-runtime")]
         let purge_path = profile.root().join("purge.json");
-        let catalog = CatalogActor::open(
-            profile,
-            HostCapabilities {
-                runtime: false,
-                teams: true,
-            },
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        let ordinary = HostCapabilities {
+            runtime: false,
+            teams: true,
+        };
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+        let catalog = crate::native_consent::open_startup_catalog(profile, ordinary)?;
+        #[cfg(not(all(target_os = "linux", feature = "native-compatible-v7-startup")))]
+        let catalog =
+            CatalogActor::open(profile, ordinary).map_err(|e| io::Error::other(e.to_string()))?;
         let snapshot = catalog
             .snapshot()
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -172,6 +173,18 @@ impl NativeHost {
         let team_enabled = self.model.team_capability_at(snapshot.revision)?;
         #[cfg(feature = "native-team-wave-product")]
         let wave_supported = self.model.wave_supported_at(snapshot.revision)?;
+        #[cfg(feature = "native-team-wave-product")]
+        let wave_blocked = if wave_supported {
+            self.model.wave_mutation_blocked_at(snapshot.revision)?
+        } else {
+            false
+        };
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+        let startup_mode = self.with_catalog(|actor| {
+            actor
+                .native_v7_startup_mode(snapshot.revision)
+                .map_err(|_| "native snapshot unavailable")
+        })?;
         let mut value =
             serde_json::to_value(snapshot).map_err(|_| "native snapshot unavailable")?;
         let capabilities = value
@@ -283,13 +296,36 @@ impl NativeHost {
             }
         }
         #[cfg(feature = "native-team-wave-product")]
-        if wave_supported {
-            if capabilities
+        if wave_supported
+            && (capabilities
                 .insert(
-                    "teamExecutionWave".to_owned(),
-                    serde_json::Value::Bool(true),
+                    "teamWaveMutationBlocked".to_owned(),
+                    serde_json::Value::Bool(wave_blocked),
                 )
                 .is_some()
+                || capabilities
+                    .insert(
+                        "teamExecutionWave".to_owned(),
+                        serde_json::Value::Bool(true),
+                    )
+                    .is_some())
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+        {
+            let key = match startup_mode {
+                Some(pixh_store::CompatibleV7OpenKind::Team) => Some("storageCompatibleV7Team"),
+                #[cfg(feature = "native-compatible-v7-project-startup")]
+                Some(pixh_store::CompatibleV7OpenKind::ProjectInitial) => {
+                    Some("storageCompatibleV7ProjectInitial")
+                }
+                _ => None,
+            };
+            if let Some(key) = key
+                && capabilities
+                    .insert(key.to_owned(), serde_json::Value::Bool(true))
+                    .is_some()
             {
                 return Err("native snapshot capability collision");
             }

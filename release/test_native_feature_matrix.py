@@ -33,7 +33,9 @@ class NativeFeatureMatrixPolicy(unittest.TestCase):
         expected = {(p, "native-model-discovery", "tauri.model-discovery-overlay.json", "discovery") for p in platforms}
         expected |= {(p, "native-team-wave-product", "tauri.team-wave-product-overlay.json", "wave") for p in platforms}
         expected |= {("linux-x64", "native-plugin-management", "tauri.plugin-management-overlay.json", "plugin"),
-                     ("windows-x64", "native-windows-project-product", "tauri.project-product-overlay.json", "windows-area")}
+                     ("windows-x64", "native-windows-project-product", "tauri.project-product-overlay.json", "windows-area"),
+                     ("linux-x64", "native-team-wave-product,native-compatible-v7-startup", "tauri.team-wave-product-overlay.json", "v7-wave"),
+                     ("linux-x64", "native-compatible-v7-project-startup", "tauri.project-worker-product-overlay.json", "c5")}
         self.assertEqual(len(rows), len(expected))
         self.assertEqual({(p, f, o, proof) for p, _, _, _, f, o, proof in rows}, expected)
 

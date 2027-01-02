@@ -310,7 +310,7 @@
           <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；人工开始和取消只记录本地状态，模型执行与审核仅在原生能力可用时提供；不自动执行。</p>
           <p id="catalog-status" role="status" aria-live="polite"></p>
           <section id="team-wave" class="settings-card" hidden aria-labelledby="team-wave-heading">
-            <h3 id="team-wave-heading">并发任务批次（最多 6 项）</h3>
+            <h3 id="team-wave-heading" tabindex="-1">并发任务批次（最多 6 项）</h3>
             <p class="section-hint">手动选择当前计划任务，先核验席位、模型绑定、已接受的依赖与实际运行记录，再通过一次原生确认提交。不会自动启动后续依赖任务。</p>
             <p id="team-wave-status" role="status" aria-live="polite"></p>
             <fieldset id="team-wave-selection"><legend>选择计划任务（1 至 6 项）</legend><div id="team-wave-options"></div></fieldset>
@@ -376,7 +376,7 @@
             <option value="dark">深色</option>
           </select>
         </div>
-        <div class="settings-card" data-settings-group="providers">
+        <div id="provider-card" class="settings-card" data-settings-group="providers">
           <h2>模型连接</h2>
           <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>
           <p id="provider-status" role="status" aria-live="polite">尚未读取模型服务。</p>
@@ -471,6 +471,11 @@
           </details>
           <button class="primary" id="purge-save" type="button">保存破甲配置</button>
         </div>
+        <section class="settings-card" id="native-feature-nav-card" data-settings-group="security" hidden aria-labelledby="native-feature-nav-heading">
+          <h2 id="native-feature-nav-heading">本机工作台入口</h2>
+          <p class="section-hint">仅展示当前原生服务实际支持的入口。进入页面不会自动授权、连接模型、发送任务或安装插件。</p>
+          <ul class="native-feature-nav-list" id="native-feature-nav-list" aria-label="当前原生入口"></ul>
+        </section>
         <div class="settings-card status-card" id="security-status-card" data-settings-group="security">
           <h2>凭据与权限状态</h2>
           <p class="section-hint">只读状态视图，反映当前会话的真实密钥托管策略与原生能力标志，不提供伪造开关。</p>

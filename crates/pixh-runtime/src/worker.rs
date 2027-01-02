@@ -57,6 +57,9 @@ mod team_wave;
 #[cfg(feature = "native-team-wave-rehearsal")]
 pub use team_wave::{NativeTeamWavePrompt, PendingTeamWaveRun, TeamWaveRunTicket, TeamWaveRunView};
 
+#[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+use crate::project_evidence::{NativeProjectOperation, ProductOperationStart};
+
 const MAILBOX: usize = 16;
 const ACK_WAIT: Duration = Duration::from_secs(30);
 // Private synthetic fixture only; an enqueued reply is not an admission ACK.
@@ -371,6 +374,8 @@ impl RunTicket {
 
 type Reply<T> = sync::SyncSender<Result<T, WorkerError>>;
 enum Message {
+    #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+    ProjectProduct(Box<ProductOperationStart>, Reply<()>),
     Start(ConfirmedRun, Reply<RunTicket>),
     Preview(ConsentDraft, Reply<NativeConsentPrompt>),
     Approve(ConsentIdentity, Reply<RunTicket>),
@@ -414,6 +419,10 @@ impl Message {
     }
     fn reject(self, error: WorkerError) {
         match self {
+            #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+            Self::ProjectProduct(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
             Self::Start(_, reply) | Self::Approve(_, reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -542,6 +551,22 @@ impl NativeRuntimeHandle {
     ) -> Result<CommitReceipt, WorkerError> {
         self.call(|reply| Message::Cancel(key, expected_revision, reply))
     }
+    /// Explicit C5 native worker operation; no IPC/default activation. The
+    /// move-only actual grant is retained for all phases and every approval
+    /// still comes from a separately verified native OS owner.
+    #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+    pub fn start_project_product(
+        &self,
+        scope: pixh_store::team_domain::Scope,
+        task: pixh_store::team_domain::TaskId,
+        expected: u64,
+        grant: pixh_project::ProjectGrantUse,
+    ) -> Result<NativeProjectOperation, WorkerError> {
+        let (start, operation) = ProductOperationStart::new(scope, task, expected, grant);
+        self.call(|reply| Message::ProjectProduct(Box::new(start), reply))?;
+        Ok(operation)
+    }
+
     /// Native-only exact team prompt; no network or durable admission.
     #[cfg(feature = "native-team-execution-product")]
     pub fn preview_team_consent(
@@ -969,6 +994,48 @@ async fn run_worker(
                 }
                 continue;
             }
+            #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+            Message::ProjectProduct(start, reply) => {
+                if pending.is_some() || team_busy || probe_busy {
+                    let _ = reply.send(Err(WorkerError::Busy));
+                    continue;
+                }
+                let authority = match generation.persisted_team().and_then(|g| {
+                    g.project_authority
+                        .as_ref()
+                        .ok_or(WorkerError::RuntimeDisabled)
+                }) {
+                    Ok(authority) => authority,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
+                if reply.send(Ok(())).is_err() {
+                    continue;
+                }
+                let cancel = start.cancellation();
+                let mut mailbox_closed = false;
+                {
+                    let operation =
+                        (*start).execute(&actor, &registry, authority, &transport, &mut stop);
+                    tokio::pin!(operation);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _=&mut operation=>break,
+                            message=receiver.recv(), if !mailbox_closed=>match message {
+                                Some(message)=>message.reject(WorkerError::Busy),
+                                None=>{ mailbox_closed=true; cancel.cancel(); }
+                            }
+                        }
+                    }
+                }
+                if mailbox_closed || *stop.borrow() {
+                    break;
+                }
+                continue;
+            }
             #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
             Message::ProjectInitialFixture(fixture, setup, revision, reply) => {
                 if pending.is_some() || team_busy || probe_busy {
@@ -1332,6 +1399,8 @@ async fn run_worker(
                         Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         #[cfg(feature = "native-team-execution-product")]
                         Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                        #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+                        Some(Message::ProjectProduct(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
                         Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),
                         Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(&actor).map(|_| registry.list()));}
@@ -1442,6 +1511,8 @@ async fn execute_team_owned(
                     Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+                    Some(Message::ProjectProduct(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
                     Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),
                     Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(actor).map(|_|registry.list()));}
@@ -1613,6 +1684,8 @@ async fn execute_project_initial_fixture_owned(
                     Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+                    Some(Message::ProjectProduct(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),
                     Some(Message::Profiles(reply))=>{let _=reply.send(authority.verify_current(actor,registry).map(|_|registry.list()).map_err(WorkerError::Runtime));}
                     Some(Message::Cancel(_,_,reply))=>{let _=reply.send(Err(WorkerError::Inactive));}

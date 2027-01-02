@@ -53,6 +53,111 @@ impl From<ProfileError> for AnthropicExecutionError {
     }
 }
 
+// Actual owner incarnation AND a unique single-use preparation identity.
+// Internal copies are only held by the provider and move-only evidence.
+struct PreparationIdentity {
+    incarnation: Arc<()>,
+    preparation: Arc<()>,
+    profile: ProfileVersion,
+    protocol: Protocol,
+    credential_policy: CredentialPolicy,
+    model: ModelId,
+    route_sha256: [u8; 32],
+    context_sha256: [u8; 32],
+    request_sha256: [u8; 32],
+    consent_sha256: [u8; 32],
+}
+impl PreparationIdentity {
+    fn from_plan(plan: &PreparedProtocolRequest) -> Self {
+        Self {
+            incarnation: Arc::clone(&plan.incarnation),
+            preparation: Arc::clone(&plan.preparation),
+            profile: plan.scope,
+            protocol: plan.protocol,
+            credential_policy: plan.credential_policy,
+            model: plan.model.clone(),
+            route_sha256: plan.binding_sha256,
+            context_sha256: plan.context_sha256,
+            request_sha256: plan.request_sha256,
+            consent_sha256: plan.consent_sha256,
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.incarnation, &other.incarnation)
+            && Arc::ptr_eq(&self.preparation, &other.preparation)
+            && self.profile == other.profile
+            && self.protocol == other.protocol
+            && self.credential_policy == other.credential_policy
+            && self.model == other.model
+            && self.route_sha256 == other.route_sha256
+            && self.context_sha256 == other.context_sha256
+            && self.request_sha256 == other.request_sha256
+            && self.consent_sha256 == other.consent_sha256
+    }
+}
+
+/// One private expectation for the exact provider preparation. Native
+/// store may retain it only after trusted consent and positive durable
+/// admission. No Clone, constructor, credential, body or renderer token.
+pub struct AnthropicCompletionExpectation(PreparationIdentity);
+impl AnthropicCompletionExpectation {
+    pub fn profile_version(&self) -> ProfileVersion {
+        self.0.profile
+    }
+    pub fn protocol(&self) -> Protocol {
+        self.0.protocol
+    }
+    pub fn credential_policy(&self) -> CredentialPolicy {
+        self.0.credential_policy
+    }
+    pub fn model(&self) -> &ModelId {
+        &self.0.model
+    }
+    pub fn route_sha256(&self) -> [u8; 32] {
+        self.0.route_sha256
+    }
+    pub fn context_sha256(&self) -> [u8; 32] {
+        self.0.context_sha256
+    }
+    pub fn request_sha256(&self) -> [u8; 32] {
+        self.0.request_sha256
+    }
+    pub fn consent_sha256(&self) -> [u8; 32] {
+        self.0.consent_sha256
+    }
+    pub fn matches_completion(&self, evidence: &AnthropicCompletionEvidence) -> bool {
+        self.0.same(&evidence.identity())
+    }
+    pub fn matches_terminal(&self, evidence: &AnthropicTerminalEvidence) -> bool {
+        self.0.same(&evidence.identity)
+    }
+}
+
+/// A terminal fact from the exact consumed trusted preparation. A positive
+/// unpolled cancellation proves NotAttempted; all transport outcomes retain
+/// actual delivery. It never asserts remote stop, refund or success.
+pub struct AnthropicTerminalEvidence {
+    identity: PreparationIdentity,
+    delivery: Delivery,
+    error: Option<AnthropicExecutionError>,
+}
+impl AnthropicTerminalEvidence {
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+    pub fn error(&self) -> Option<AnthropicExecutionError> {
+        self.error
+    }
+}
+
+/// No unbound failure is promoted into terminal evidence. A refused
+/// identity cannot be used to settle another owner's durable run.
+pub enum AnthropicExecutionOutcome {
+    Completed(AnthropicCompletionEvidence),
+    Ended(AnthropicTerminalEvidence),
+    Refused(AnthropicExecutionError),
+}
+
 /// Result evidence only after actual terminal end_turn, clean HTTP EOF,
 /// bounded nonblank text and final cancellation check. Raw usage fields
 /// are provider observations, not a total bill or synthesized token counts.
@@ -66,8 +171,35 @@ pub struct AnthropicCompletionEvidence {
     pub(super) usage: Usage,
     pub(super) text: String,
     incarnation: Arc<()>,
+    preparation: Arc<()>,
+    credential_policy: CredentialPolicy,
+    route_sha256: [u8; 32],
 }
 impl AnthropicCompletionEvidence {
+    fn identity(&self) -> PreparationIdentity {
+        PreparationIdentity {
+            incarnation: Arc::clone(&self.incarnation),
+            preparation: Arc::clone(&self.preparation),
+            profile: self.profile,
+            protocol: self.protocol,
+            credential_policy: self.credential_policy,
+            model: self.model.clone(),
+            route_sha256: self.route_sha256,
+            context_sha256: self.context_sha256,
+            request_sha256: self.request_sha256,
+            consent_sha256: self.consent_sha256,
+        }
+    }
+    /// Cancellation may win after the actual provider completed. Discard
+    /// the response and preserve only conservative remote-effect evidence.
+    pub fn discard_as_remote_unknown(self) -> AnthropicTerminalEvidence {
+        AnthropicTerminalEvidence {
+            identity: self.identity(),
+            delivery: Delivery::MayHaveReachedProvider,
+            error: None,
+        }
+    }
+
     pub fn belongs_to(&self, owner: &AnthropicBoundOwner) -> bool {
         Arc::ptr_eq(&self.incarnation, &owner.binding.incarnation)
     }
@@ -177,6 +309,96 @@ impl AnthropicBoundOwner {
             .map_err(Into::into)
     }
 
+    /// Issue exactly one witness for this preparation, not another request
+    /// with identical bytes from the same owner. No transport or mutation.
+    pub fn take_completion_expectation(
+        &self,
+        challenge: &mut DispatchChallenge,
+        current: &CurrentRoute<'_>,
+        current_context_sha256: [u8; 32],
+    ) -> Result<AnthropicCompletionExpectation, AnthropicExecutionError> {
+        self.binding.verify_challenge(
+            challenge,
+            current,
+            current_context_sha256,
+            Instant::now(),
+        )?;
+        if challenge.expectation_issued {
+            return Err(Error::WrongBinding.into());
+        }
+        challenge.expectation_issued = true;
+        Ok(AnthropicCompletionExpectation(
+            PreparationIdentity::from_plan(&challenge.prepared),
+        ))
+    }
+
+    fn expected_preparation(
+        &self,
+        challenge: &DispatchChallenge,
+    ) -> Result<PreparationIdentity, AnthropicExecutionError> {
+        if !challenge.expectation_issued
+            || !Arc::ptr_eq(&self.binding.incarnation, &challenge.prepared.incarnation)
+        {
+            return Err(Error::WrongBinding.into());
+        }
+        Ok(PreparationIdentity::from_plan(&challenge.prepared))
+    }
+
+    /// Consumes the exact still-unpolled preparation and proves no provider
+    /// poll can occur for it. Actual native owner/worker decides cancellation.
+    pub fn cancel_unpolled_preparation(
+        &self,
+        challenge: DispatchChallenge,
+    ) -> Result<AnthropicTerminalEvidence, AnthropicExecutionError> {
+        let identity = self.expected_preparation(&challenge)?;
+        Ok(AnthropicTerminalEvidence {
+            identity,
+            delivery: Delivery::NotAttempted,
+            error: None,
+        })
+    }
+
+    /// Native worker only, AFTER exact positive durable admission and
+    /// affirmative consent. Refused means no matching preparation evidence
+    /// and cannot settle another run. No hidden fallback or retry.
+    pub async fn execute_bound_after_native_approval(
+        &self,
+        challenge: DispatchChallenge,
+        current: &CurrentRoute<'_>,
+        context_sha256: [u8; 32],
+        transport: &Transport,
+        cancellation: &Cancellation,
+    ) -> AnthropicExecutionOutcome {
+        let identity = match self.expected_preparation(&challenge) {
+            Ok(identity) => identity,
+            Err(error) => return AnthropicExecutionOutcome::Refused(error),
+        };
+        match self
+            .execute_after_native_approval(
+                challenge,
+                current,
+                context_sha256,
+                transport,
+                cancellation,
+            )
+            .await
+        {
+            Ok(evidence) if identity.same(&evidence.identity()) => {
+                AnthropicExecutionOutcome::Completed(evidence)
+            }
+            Ok(_) => AnthropicExecutionOutcome::Ended(AnthropicTerminalEvidence {
+                identity,
+                delivery: Delivery::MayHaveReachedProvider,
+                error: None,
+            }),
+            Err(error) => AnthropicExecutionOutcome::Ended(AnthropicTerminalEvidence {
+                identity,
+                delivery: error.delivery(),
+                error: Some(error),
+            }),
+        }
+    }
+
     /// This is the final trusted native dispatch boundary: actual affirmative
     /// review plus durable admission must already be verified by the host.
     /// Recheck exact generation/context/request and challenge age immediately
@@ -227,6 +449,9 @@ impl AnthropicBoundOwner {
             usage,
             text,
             incarnation: plan.incarnation,
+            preparation: plan.preparation,
+            credential_policy: plan.credential_policy,
+            route_sha256: plan.binding_sha256,
         })
     }
 

@@ -185,30 +185,21 @@ impl HostService {
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
-        let snapshot = self.team_read(auth, scope, expected)?;
-        let context =
+        let context = if product {
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            {
+                self.project_product_context_for_preparation(auth, scope, task, expected)?
+            }
+            #[cfg(not(all(target_os = "linux", feature = "project-storage-project-initial")))]
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+        } else {
+            let snapshot = self.team_read(auth, scope, expected)?;
             team_dispatch::team_request_context(&snapshot, scope, task, expected, |id| {
-                if product {
-                    let desk = self
-                        .store
-                        .state
-                        .desks
-                        .get(&scope.workspace)
-                        .ok_or(StoreError::WorkspaceNotFound)?;
-                    let readback = desk
-                        .team_runs
-                        .read_execution(&desk.workspace, expected, id)?;
-                    if readback
-                        .as_ref()
-                        .is_some_and(|row| desk.project_runs.contains_key(&row.binding.key.run))
-                    {
-                        return Err(StoreError::CapabilitiesDisabled);
-                    }
-                    Ok(readback)
-                } else {
-                    self.team_execution_read_owned(auth, scope, expected, id)
-                }
-            })?;
+                self.team_execution_read_owned(auth, scope, expected, id)
+            })?
+        };
         let configured = (if product {
             team_member_profile::read(&self.store.state, scope, expected)?
         } else {

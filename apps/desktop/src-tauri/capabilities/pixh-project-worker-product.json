@@ -1,0 +1,14 @@
+{
+  "identifier": "pixh-project-worker-product",
+  "description": "Explicit Linux native C5 task owner; separate real OS consent for initial request, one local read and result disclosure. No renderer approvals or raw grant.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-project-task-setup",
+    "allow-send-project-task",
+    "allow-cancel-project-task",
+    "allow-read-project-task-status",
+    "allow-read-project-task-result"
+  ]
+}

@@ -160,7 +160,7 @@ async fn actual_fixture_post_and_terminal_bind_exact_native_plan_and_bytes() {
         }
     });
     let owner = FixtureOwner::after_fixture_setup_approval(&endpoint);
-    let challenge = owner.challenge();
+    let mut challenge = owner.challenge();
     let review = owner
         .binding
         .dispatch_review(&challenge, &owner.current(), CONTEXT)
@@ -179,16 +179,37 @@ async fn actual_fixture_post_and_terminal_bind_exact_native_plan_and_bytes() {
         review.profile().credential_policy(),
         CredentialPolicy::FreshAnthropicApiKey
     );
-    let receipt = owner
-        .after_fixture_send_approval(
+    let expectation = owner
+        .take_completion_expectation(&mut challenge, &owner.current(), CONTEXT)
+        .unwrap();
+    assert!(matches!(
+        owner.take_completion_expectation(&mut challenge, &owner.current(), CONTEXT),
+        Err(AnthropicExecutionError::Plan(Error::WrongBinding))
+    ));
+    let mut same_bytes = owner.challenge();
+    let another = owner
+        .take_completion_expectation(&mut same_bytes, &owner.current(), CONTEXT)
+        .unwrap();
+    assert_eq!(expectation.request_sha256(), another.request_sha256());
+    assert_eq!(expectation.consent_sha256(), another.consent_sha256());
+    let unpolled = owner.cancel_unpolled_preparation(same_bytes).unwrap();
+    assert_eq!(unpolled.delivery(), Delivery::NotAttempted);
+    assert!(another.matches_terminal(&unpolled));
+    assert!(!expectation.matches_terminal(&unpolled));
+    let outcome = owner
+        .execute_bound_after_native_approval(
             challenge,
             &owner.current(),
             CONTEXT,
             &normal_transport(),
             &Cancellation::new(),
         )
-        .await
-        .unwrap();
+        .await;
+    let AnthropicExecutionOutcome::Completed(receipt) = outcome else {
+        panic!("actual terminal evidence missing");
+    };
+    assert!(expectation.matches_completion(&receipt));
+    assert!(!another.matches_completion(&receipt));
     assert_eq!(receipt.profile, scope());
     assert_eq!(receipt.protocol, Protocol::AnthropicMessages);
     assert_eq!(receipt.model.as_str(), MODEL);
@@ -203,6 +224,10 @@ async fn actual_fixture_post_and_terminal_bind_exact_native_plan_and_bytes() {
             output_tokens: 7
         }
     );
+    let discarded = receipt.discard_as_remote_unknown();
+    assert_eq!(discarded.delivery(), Delivery::MayHaveReachedProvider);
+    assert!(expectation.matches_terminal(&discarded));
+    assert!(!another.matches_terminal(&discarded));
     task.join().unwrap(); // existing helper also checks for an unexpected second POST
 }
 

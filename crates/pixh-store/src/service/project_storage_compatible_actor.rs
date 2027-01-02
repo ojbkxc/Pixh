@@ -4,6 +4,10 @@
 use super::*;
 use pixh_team::Scope;
 use project_storage_readonly::{CompatibleV7OpenKind, VerifiedReadOnlyProjectStorage};
+#[cfg(feature = "project-storage-ordinary-team")]
+mod native_startup;
+#[cfg(feature = "project-storage-ordinary-team")]
+pub use native_startup::{NativeV7Startup, NativeV7StartupPreview, NativeV7StartupView};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompatibleV7OpenView {

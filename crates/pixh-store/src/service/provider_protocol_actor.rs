@@ -235,6 +235,12 @@ impl HostService {
         } else {
             None
         };
+        #[cfg(feature = "provider-protocol-journal")]
+        {
+            self.live_protocol_activation = activation
+                .as_ref()
+                .map(|_| (commit.catalog_revision, commit.version));
+        }
         Ok(ProtocolActorChangeReceipt { commit, activation })
     }
     fn enabled_anthropic_metadata(

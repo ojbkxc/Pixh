@@ -27,7 +27,15 @@ enum AckFailure {
     Lost,
 }
 
+mod native_owner;
 mod product_continuation;
+pub use native_owner::NativeProjectCancellation;
+pub(crate) use native_owner::ProductOperationStart;
+pub use native_owner::{
+    NativeProjectDisclosurePrompt, NativeProjectDispatchReceipt, NativeProjectInitialDisplay,
+    NativeProjectInitialPrompt, NativeProjectLocalPrompt, NativeProjectOperation,
+    NativeProjectOutcome, NativeProjectPhase,
+};
 
 struct ProductDispatchAck {
     key: RunKey,
@@ -520,6 +528,8 @@ mod actual_product_owner {
         actor.enable_team_catalog(rev).unwrap();
         actor.enable_team_execution(rev).unwrap();
         actor.enable_model_runtime(rev).unwrap();
+        #[cfg(feature = "native-team-wave-rehearsal")]
+        assert!(!actor.team_wave_supported(rev).unwrap());
         (actor, scope, task.id, rev)
     }
 
@@ -1162,6 +1172,263 @@ mod actual_product_owner {
             assert!(snapshot.runs.iter().any(|run| run.phase == expected_phase));
             actor.shutdown().unwrap();
             grant.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn actual_worker_native_phases_serialize_and_never_replay() {
+        use crate::profile_activation::activate_current_profile_worker_for_transport_with_purge;
+        use crate::worker::WorkerError;
+        use pixh_project::OwnedProductCustodyFixture;
+        use pixh_provider::project_tool::{ContinuationPreparation, ParsedCall};
+        use pixh_store::{
+            ProjectContinuationTerminalStatus, ProjectProductStage, purge::PurgeSettings,
+        };
+        use std::sync::{Arc, RwLock};
+
+        let timeout = Duration::from_secs(10);
+        // Explicit synthetic native owner decisions only, not real OS GUI
+        // proof. All admitted effects use genuine actual worker/actor/HTTP.
+        for case in 0..6 {
+            let scratch = Scratch::new();
+            let (actor, scope, task, revision) = create_product_actor(&scratch);
+            let actor = Arc::new(actor);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let destination = format!("http://{}/custom/c5/chat", listener.local_addr().unwrap());
+            let model = "actual-c5-model";
+            let created = actor
+                .create_provider_profile(
+                    0,
+                    ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                        &destination,
+                        model,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let enabled = actor
+                .set_provider_profile_state(
+                    created.catalog_revision,
+                    created.version,
+                    ProfileState::Enabled,
+                )
+                .unwrap();
+            let worker = activate_current_profile_worker_for_transport_with_purge(
+                actor.clone(),
+                enabled.catalog_revision,
+                enabled.version,
+                ActivationCredential::from_native_input(None),
+                Timeouts {
+                    connect: Duration::from_secs(2),
+                    idle: Duration::from_secs(3),
+                    overall: Duration::from_secs(5),
+                },
+                Arc::new(RwLock::new(PurgeSettings::default())),
+                ProfileSetupTransport::LocalLoopbackAnonymous,
+            )
+            .unwrap();
+            let member = actor.read_team(scope, revision).unwrap().members[0].clone();
+            let binding = actor
+                .preview_team_member_profile(TeamMemberProfileRequest {
+                    scope,
+                    expected_revision: revision,
+                    member: member.id,
+                    member_revision: member.config_revision,
+                    expected_binding_revision: None,
+                    provider_catalog_revision: worker.catalog_revision(),
+                    profile: ProviderVersion {
+                        id: worker.profile_version().id().get(),
+                        revision: worker.profile_version().revision(),
+                    },
+                })
+                .unwrap();
+            let (bound, _) = actor.bind_team_member_profile(binding).unwrap();
+            let revision = bound.revision;
+            let context = actor
+                .project_product_context(scope, task, revision)
+                .unwrap();
+            let initial = InitialProjectRequest::prepare(
+                json!({"model":model,"stream":true,"n":1,
+                "messages":[{"role":"user","content":context.text}]}),
+                context.digest,
+            )
+            .unwrap();
+            let fixture = OwnedProductCustodyFixture::new(CurrentWorkspace {
+                workspace_id: scope.workspace.get(),
+                workspace_epoch: scope.epoch.get(),
+                revision,
+            })
+            .unwrap();
+            let handle = worker.handle();
+            let operation = handle
+                .start_project_product(scope, task, revision, fixture.begin_operation().unwrap())
+                .unwrap();
+            let Some(NativeProjectPhase::InitialConsent(prompt)) =
+                operation.next_phase(timeout).unwrap()
+            else {
+                panic!("exact initial prompt missing");
+            };
+            assert_eq!(prompt.display().request_sha256, initial.request_sha256());
+            assert_eq!(prompt.display().context_sha256, context.digest);
+            assert_eq!(prompt.display().revision, revision);
+            assert!(matches!(handle.profiles(), Err(WorkerError::Busy)));
+            assert!(fixture.begin_operation().is_err());
+            no_request(&listener);
+            if case == 0 {
+                prompt.deny_by_native().unwrap();
+                assert!(matches!(
+                    operation.wait(timeout).unwrap(),
+                    NativeProjectOutcome::DeniedBeforeAdmission
+                ));
+                assert!(actor.snapshot().unwrap().runs.is_empty());
+            } else if case == 1 {
+                fixture.revoke();
+                let _ = prompt.approve_by_native();
+                assert!(operation.wait(timeout).is_err());
+                assert!(actor.snapshot().unwrap().runs.is_empty());
+            } else {
+                prompt.approve_by_native().unwrap();
+                let Some(NativeProjectPhase::InitialAdmission(ack)) =
+                    operation.next_phase(timeout).unwrap()
+                else {
+                    panic!("exact admission missing");
+                };
+                let key = ack.key();
+                assert_eq!(
+                    actor
+                        .project_product_status(key, ack.revision())
+                        .unwrap()
+                        .stage,
+                    ProjectProductStage::InitialArmedUnsettled
+                );
+                no_request(&listener);
+                if case == 2 {
+                    drop(ack);
+                    assert!(operation.wait(timeout).is_err());
+                } else {
+                    let first = server(
+                        listener.try_clone().unwrap(),
+                        serde_json::to_vec(initial.request()).unwrap(),
+                        tool_response(true),
+                    );
+                    ack.acknowledge_by_native().unwrap();
+                    let Some(NativeProjectPhase::LocalConsent(prompt)) =
+                        operation.next_phase(timeout).unwrap()
+                    else {
+                        panic!("exact local phase missing");
+                    };
+                    first.join().unwrap();
+                    assert_eq!(prompt.challenge().key(), key);
+                    assert_eq!(
+                        actor
+                            .project_product_status(key, prompt.challenge().revision())
+                            .unwrap()
+                            .stage,
+                        ProjectProductStage::ToolRequestRecorded
+                    );
+                    no_request(&listener);
+                    if case == 3 {
+                        prompt.deny_by_native().unwrap();
+                        assert!(
+                            matches!(operation.wait(timeout).unwrap(), NativeProjectOutcome::ClosedUnknown { key: closed, .. } if closed == key)
+                        );
+                    } else {
+                        prompt.approve_by_native().unwrap();
+                        let Some(NativeProjectPhase::DisclosureConsent(prompt)) =
+                            operation.next_phase(timeout).unwrap()
+                        else {
+                            panic!("exact disclosure phase missing");
+                        };
+                        let expected_body = serde_json::to_vec(&json!({"kind":"directory","entries":[{"name":"fixture.txt","kind":"file","bytes":FIXTURE_PROJECT_TEXT.len()}],"excluded":0})).unwrap();
+                        let (call, prepared, body) = prompt.review().native_payload().unwrap();
+                        assert_eq!(body, expected_body.as_slice());
+                        let call_expected = ParsedCall::from_complete_fields(
+                            "product-call".into(),
+                            "pixh_project_list",
+                            "{\"components\":[\"docs\"]}".into(),
+                        )
+                        .unwrap();
+                        let expected = ContinuationPreparation::prepare(
+                            &initial,
+                            &call_expected,
+                            body,
+                            prompt.review().view().body.sha256,
+                        )
+                        .unwrap();
+                        assert_eq!(call.request_sha256(), call_expected.request_sha256());
+                        assert_eq!(expected.request(), prepared.request());
+                        let expected_wire = serde_json::to_vec(expected.request()).unwrap();
+                        assert_eq!(
+                            actor
+                                .project_product_status(key, prompt.review().view().revision)
+                                .unwrap()
+                                .stage,
+                            ProjectProductStage::LocalResultRecorded
+                        );
+                        no_request(&listener);
+                        if case == 4 {
+                            prompt.deny_by_native().unwrap();
+                            assert!(
+                                matches!(operation.wait(timeout).unwrap(), NativeProjectOutcome::ClosedUnknown { key: closed, .. } if closed == key)
+                            );
+                        } else {
+                            prompt.approve_by_native().unwrap();
+                            let Some(NativeProjectPhase::ContinuationAdmission(ack)) =
+                                operation.next_phase(timeout).unwrap()
+                            else {
+                                panic!("exact continuation admission missing");
+                            };
+                            assert_eq!(ack.key(), key);
+                            assert_eq!(
+                                actor
+                                    .project_product_status(key, ack.revision())
+                                    .unwrap()
+                                    .stage,
+                                ProjectProductStage::DisclosureArmed
+                            );
+                            no_request(&listener);
+                            let second = server(
+                                listener.try_clone().unwrap(),
+                                expected_wire,
+                                text_response(),
+                            );
+                            ack.acknowledge_by_native().unwrap();
+                            let NativeProjectOutcome::Terminal(terminal) =
+                                operation.wait(timeout).unwrap()
+                            else {
+                                panic!("actual terminal missing");
+                            };
+                            second.join().unwrap();
+                            assert!(matches!(
+                                terminal.status,
+                                ProjectContinuationTerminalStatus::Completed { .. }
+                            ));
+                            assert_eq!(
+                                actor
+                                    .project_product_status(key, terminal.revision)
+                                    .unwrap()
+                                    .stage,
+                                ProjectProductStage::Completed
+                            );
+                            let final_text = actor
+                                .project_product_final_text(key, terminal.revision)
+                                .unwrap();
+                            assert_eq!(final_text.text, "Observed actual owned fixture listing.");
+                            assert_eq!(final_text.key, key);
+                            assert!(
+                                actor
+                                    .project_product_final_text(key, terminal.revision - 1)
+                                    .is_err()
+                            );
+                        }
+                    }
+                }
+            }
+            no_request(&listener);
+            worker.shutdown().unwrap();
+            fixture.finish().unwrap();
+            Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
         }
     }
 
