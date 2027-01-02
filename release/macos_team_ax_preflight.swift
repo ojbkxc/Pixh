@@ -80,7 +80,7 @@ private func uniquelyExposedButton(_ nodes: [AXUIElement], _ name: String) -> Bo
     // Observe the action's existence. Never perform it.
     return names.contains(kAXPressAction)
 }
-// Read-only prerequisite diagnostics. Codes 31..40 identify only the
+// Read-only prerequisite diagnostics. Codes 31..43 identify only the
 // last observed failing subcondition during the bounded startup wait.
 // Never emit a PID, path, title, bounds, timestamp or foreign window data.
 private func visibleStage(_ pid: pid_t) -> Int32 {
@@ -99,7 +99,33 @@ private func visibleStage(_ pid: pid_t) -> Int32 {
     if matches.count != 1 { return 40 }
     return 0
 }
-private func ownerWindowStage(_ pid: pid_t, _ executable: URL, _ notBefore: TimeInterval) -> Int32 {
+// NSRunningApplication.launchDate is unavailable for processes launched
+// directly (not via LaunchServices). Bind this Popen child to the kernel
+// process birth, parent and uid using the SDK's proc_bsdinfo declaration.
+private func kernelBirth(_ pid: pid_t, _ owner: pid_t,
+                         _ lower: UInt64, _ upper: UInt64) -> (Int32, UInt64?) {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, Int32(PROC_PIDTBSDINFO), 0, &info, size) == size,
+          info.pbi_pid == UInt32(pid), info.pbi_ppid == UInt32(owner),
+          info.pbi_uid == geteuid(), info.pbi_ruid == getuid()
+    else { return (41, nil) }
+    guard info.pbi_start_tvsec > 0, info.pbi_start_tvusec < 1_000_000
+    else { return (42, nil) }
+    let (seconds, overflow) = info.pbi_start_tvsec.multipliedReportingOverflow(by: 1_000_000)
+    let (birth, overflow2) = seconds.addingReportingOverflow(info.pbi_start_tvusec)
+    guard !overflow, !overflow2, lower <= birth, birth <= upper
+    else { return (42, nil) }
+    return (0, birth)
+}
+private func ownerWindowStage(_ pid: pid_t, _ executable: URL, _ owner: pid_t,
+                              _ lower: UInt64, _ upper: UInt64,
+                              _ retained: inout UInt64?) -> Int32 {
+    let (stage, birth) = kernelBirth(pid, owner, lower, upper)
+    if stage != 0 { return stage }
+    guard let birth = birth else { return 41 }
+    if let previous = retained, previous != birth { return 43 }
+    retained = birth
     guard let app = NSRunningApplication(processIdentifier: pid) else { return 31 }
     guard !app.isTerminated else { return 32 }
     guard app.bundleIdentifier == "com.ojbkxc.pixh" else { return 33 }
@@ -108,9 +134,6 @@ private func ownerWindowStage(_ pid: pid_t, _ executable: URL, _ notBefore: Time
     else { return 34 }
     guard let nativeURL = app.executableURL?.standardizedFileURL, nativeURL.path == executable.path
     else { return 35 }
-    guard let launch = app.launchDate?.timeIntervalSince1970,
-          launch >= notBefore - 1, launch <= Date().timeIntervalSince1970 + 1
-    else { return 36 }
     guard app.isActive else { return 37 }
     return visibleStage(pid)
 }
@@ -128,12 +151,18 @@ private func main() {
     refuse(11)
     #endif
     // Trusted installer owner provides the PID of its newly launched exact
-    // app and prelaunch timestamp; no standalone application discovery.
-    guard CommandLine.arguments.count == 4,
+    // app and actual Popen interval; no standalone application discovery.
+    let nowSeconds = Date().timeIntervalSince1970
+    guard nowSeconds.isFinite, nowSeconds > 0, nowSeconds < 10_000_000_000
+    else { refuse(12) }
+    let now = UInt64(nowSeconds * 1_000_000)
+    guard CommandLine.arguments.count == 6,
           let pid = Int32(CommandLine.arguments[1]), pid > 1,
-          let notBefore = TimeInterval(CommandLine.arguments[3]), notBefore.isFinite,
-          Date().timeIntervalSince1970 - notBefore < 90,
-          notBefore <= Date().timeIntervalSince1970
+          let owner = Int32(CommandLine.arguments[3]), owner > 1, owner == getppid(),
+          getuid() != 0, getuid() == geteuid(),
+          let lower = UInt64(CommandLine.arguments[4]), lower > 0,
+          let upper = UInt64(CommandLine.arguments[5]),
+          lower <= upper, upper <= now, now - lower < 90_000_000
     else { refuse(12) }
     let executable = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL
     require(executable.path == CommandLine.arguments[2] &&
@@ -148,9 +177,11 @@ private func main() {
     require(AXIsProcessTrusted(), 20)
     let deadline = ProcessInfo.processInfo.systemUptime + 25
     var lastStage: Int32 = 31
+    var retainedBirth: UInt64?
     repeat {
-        lastStage = ownerWindowStage(pid, executable, notBefore)
+        lastStage = ownerWindowStage(pid, executable, owner, lower, upper, &retainedBirth)
         if lastStage == 0 { break }
+        if lastStage == 42 || lastStage == 43 { refuse(lastStage) }
         Thread.sleep(forTimeInterval: 0.2)
     } while ProcessInfo.processInfo.systemUptime < deadline
     require(lastStage == 0, lastStage)
@@ -167,7 +198,8 @@ private func main() {
     require(!nodes.contains { text($0, kAXRoleAttribute) == kAXSheetRole }, 26)
     require(uniquelyExposedButton(nodes, "团队任务"), 27)
     require(uniquelyExposedButton(nodes, "设置"), 28)
-    require(ownerWindowStage(pid, executable, notBefore) == 0, 29)
+    let finalStage = ownerWindowStage(pid, executable, owner, lower, upper, &retainedBirth)
+    require(finalStage == 0 && retainedBirth != nil, finalStage == 0 ? 29 : finalStage)
     // Fixed metadata only. Never claim actual consent, readback or isolation.
     print("{\"schema\":\"pixh-macos-team-ax-preflight-v1\",\"axTrusted\":true,\"exactOwnerWindow\":true,\"webAreaAndControlsExposed\":true,\"nativeConsentVerified\":false,\"controlledExecutionVerified\":false,\"externalNetworkIsolationVerified\":false}")
 }

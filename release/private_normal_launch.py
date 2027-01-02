@@ -122,12 +122,13 @@ def linux_close(pid, expected_title):
 
 def launch_once(native, platform, work, env, expected_title, *, before_close=None):
     require(before_close is None or platform.startswith("macos-"),"normal-macos-preflight-scope")
-    launch_started=time.time()
+    launch_started=time.time_ns() if before_close is not None else None
     proc=subprocess.Popen([str(native)],cwd=work,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     observation=None
     try:
         if before_close is not None:
-            observation=before_close(proc,launch_started)
+            launch_returned=time.time_ns()
+            observation=before_close(proc,(launch_started,launch_returned))
             require(proc.poll() is None,"normal-macos-preflight-process-exit")
         if platform=="windows-x64":
             script=work/"close-window.ps1"

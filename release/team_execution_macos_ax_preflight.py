@@ -21,6 +21,7 @@ import time
 INTENT_PREFLIGHT = "verify-installed-team-ax-readonly-v1"
 SCHEMA = "pixh-macos-team-ax-preflight-v1"
 SOURCE = "release/macos_team_ax_preflight.swift"
+KERNEL_HEADER = "release/macos_team_process_identity.h"
 READY = {
     "schema": SCHEMA,
     "axTrusted": True,
@@ -31,9 +32,9 @@ READY = {
     "externalNetworkIsolationVerified": False,
 }
 FAILURE_STAGES = (10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-                  31, 32, 33, 34, 35, 36, 37, 38, 39, 40)
-# 21 remains admissible for historical generic startup refusal receipts.
-# 31..40 are the last observed startup subconditions, never raw metadata.
+                  31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43)
+# 21 and 36 remain admissible historical startup refusals.
+# 41..43 distinguish kernel metadata, birth interval and changed identity.
 FAILURE = re.compile(r"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_(" +
                      "|".join(map(str, FAILURE_STAGES)) + ")")
 
@@ -92,16 +93,24 @@ def _regular(path):
     )
 
 
-def _live(process, native, launch_started):
+def launch_interval(bounds, now):
+    require(type(bounds) is tuple and len(bounds) == 2 and
+            all(type(value) is int and value > 0 for value in bounds) and
+            type(now) is int and 0 < bounds[0] <= bounds[1] <= now and
+            now - bounds[0] < 90_000_000_000,
+            "mac-team-ax-preflight-launch-interval")
+    return tuple(value // 1000 for value in bounds)
+
+
+def _live(process, native, launch_bounds):
     require(type(process) is subprocess.Popen and process.args == [str(native)] and
-            type(process.pid) is int and process.pid > 1 and process.poll() is None and
-            type(launch_started) in (int, float) and
-            0 <= time.time() - launch_started < 90,
+            type(process.pid) is int and process.pid > 1 and process.poll() is None,
             "mac-team-ax-preflight-live-owned-process")
+    return launch_interval(launch_bounds, time.time_ns())
 
 
 def probe_existing_installed_process(process, native, installer, candidate_record,
-                                     expected, profile, platform, launch_started):
+                                     expected, profile, platform, launch_bounds):
     """Call only after fresh_profile() and same-byte ordinary Popen in the
     existing installed-app owner. No user input, no process discovery/launch.
 
@@ -158,15 +167,16 @@ def probe_existing_installed_process(process, native, installer, candidate_recor
     build = json.loads(raw)
     require(build == build_record(context, build["baselineNativeSha256"], native),
             "mac-team-ax-preflight-build")
-    source = ROOT / SOURCE
-    require(_regular(source) and source.read_bytes() == command("git", "show", "HEAD:" + SOURCE),
+    source, header = ROOT / SOURCE, ROOT / KERNEL_HEADER
+    require(all(_regular(path) and path.read_bytes() == command("git", "show", "HEAD:" + relative)
+                for path, relative in ((source, SOURCE), (header, KERNEL_HEADER))),
             "mac-team-ax-preflight-source")
-    source_digest = file_digest(source)
-    _live(process, native, launch_started)
+    source_digest, header_digest = file_digest(source), file_digest(header)
+    _live(process, native, launch_bounds)
     # Actual fresh v2 product state; no setup nor provider table yet.
     deadline = time.monotonic() + 20
     while True:
-        _live(process, native, launch_started)
+        _live(process, native, launch_bounds)
         try:
             before = profile_identity(profile)
         except ValueError as pending:
@@ -198,30 +208,32 @@ def probe_existing_installed_process(process, native, installer, candidate_recor
         # Compile our reviewed local probe using system Swift. No access
         # grant, service, download, production modification or re-sign.
         compiled = subprocess.run(
-            ["/usr/bin/swiftc", "-O", str(source), "-o", str(tool)],
+            ["/usr/bin/swiftc", "-O", "-import-objc-header", str(header), str(source), "-o", str(tool)],
             cwd=scratch, env=clean_env, capture_output=True, check=False, timeout=75,
         )
         require(compiled.returncode == 0 and _regular(tool) and os.access(tool, os.X_OK),
                 "mac-team-ax-preflight-compile")
         tool_digest = file_digest(tool)
-        _live(process, native, launch_started)
+        lower, upper = _live(process, native, launch_bounds)
         result = subprocess.run(
-            [str(tool), str(process.pid), str(native), str(launch_started)],
+            [str(tool), str(process.pid), str(native), str(os.getpid()), str(lower), str(upper)],
             cwd=scratch, env=clean_env, capture_output=True, check=False, timeout=50,
         )
         observed = parse_probe_result(result)
         require(file_digest(tool) == tool_digest, "mac-team-ax-preflight-tool-changed")
-    _live(process, native, launch_started)
+    _live(process, native, launch_bounds)
     verify_product_startup_disabled(profile)
     require(profile_identity(profile) == before and file_digest(native) == expected and
             file_digest(installer) == asset and receipt.read_bytes() == raw and
-            file_digest(source) == source_digest, "mac-team-ax-preflight-readonly-custody")
+            file_digest(source) == source_digest and file_digest(header) == header_digest,
+            "mac-team-ax-preflight-readonly-custody")
     # Neither blocked nor ready can stand in for an installed native test.
     return {
         **observed, **{k: context[k] for k in (
             "sourceCommit", "sourceTree", "target", "runId", "runAttempt", "overlaySha256")},
         "nativeSha256": expected[1], "assetSha256": asset[1],
         "buildReceiptSha256": sha(canonical(build)), "probeSourceSha256": source_digest[1],
+        "probeKernelHeaderSha256": header_digest[1],
         "probeBinarySha256": tool_digest[1], "profileStateUnchanged": True,
         "publicationAuthorized": False,
     }
@@ -241,7 +253,7 @@ def validate_final_preflight(value, context, build, asset):
                  publicationAuthorized=False)
     require(type(value) is dict and all(type(value.get(k)) is type(v) and value[k] == v
             for k,v in bound.items()) and all(matches(SHA,value.get(k)) for k in
-            ("probeSourceSha256","probeBinarySha256")), "mac-team-ax-preflight-final-binding")
+            ("probeSourceSha256","probeKernelHeaderSha256","probeBinarySha256")), "mac-team-ax-preflight-final-binding")
     if value.get("status") == "read-only-ax-exposure-observed":
         observed = {**READY, "status":"read-only-ax-exposure-observed"}
     else:
@@ -252,7 +264,7 @@ def validate_final_preflight(value, context, build, asset):
                     "axTrusted":False if stage==20 else None,"exactOwnerWindow":False,
                     "webAreaAndControlsExposed":False,"nativeConsentVerified":False,
                     "controlledExecutionVerified":False,"externalNetworkIsolationVerified":False}
-    require(set(value)==set(bound)|set(observed)|{"probeSourceSha256","probeBinarySha256"} and
+    require(set(value)==set(bound)|set(observed)|{"probeSourceSha256","probeKernelHeaderSha256","probeBinarySha256"} and
             all(type(value.get(k)) is type(v) and value[k]==v for k,v in observed.items()),
             "mac-team-ax-preflight-final-receipt")
     return value
