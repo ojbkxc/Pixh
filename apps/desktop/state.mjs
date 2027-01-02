@@ -120,3 +120,60 @@ export function forkConversation(s, messageId, makeId = id) {
   };
   return {...s, active: branch.id, conversations: [branch, ...s.conversations]};
 }
+
+// Read-only projection of pi-coding-agent v3 JSONL. Keep only display fields.
+// Resolve one leaf at a time so shared histories never multiply memory use.
+export function piSessionPreview(text) {
+  if (typeof text !== "string" || text.length > 1048576) return null;
+  const lines = text.trim().split("\n", 4098);
+  if (lines.length < 2 || lines.length > 4097) return null;
+  const valid = id => typeof id === "string" && id.length > 0 && id.length <= 128;
+  const entries = new Map(), leaves = new Set();
+  try {
+    const header = JSON.parse(lines.shift());
+    if (header.type !== "session" || header.version !== 3 || !valid(header.id)) return null;
+    for (const line of lines) {
+      const {type,id,parentId,message,summary} = JSON.parse(line);
+      if (!valid(type) || !valid(id) || entries.has(id) ||
+          (parentId !== null && !entries.has(parentId))) return null;
+      const rows = [];
+      if (type === "message") {
+        const {role,content,toolName,isError} = message;
+        const label = role === "user" ? "用户" : role === "assistant" ? "助手" :
+          role === "toolResult" ? (isError ? "工具失败" : "工具结果") : null;
+        if (label) {
+          const blocks = Array.isArray(content) ? content : [{type:"text",text:content}];
+          const parts = [];
+          for (const block of blocks) {
+            if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+            if (role === "assistant" && block?.type === "toolCall" && valid(block.name))
+              parts.push("工具调用 · " + block.name);
+          }
+          const body = parts.join("\n");
+          if (body || role === "toolResult") rows.push({
+            label:role === "toolResult" && valid(toolName) ? label + " · " + toolName : label,
+            body:body || "无文本输出",
+          });
+        }
+      } else if ((type === "compaction" || type === "branch_summary") && typeof summary === "string") {
+        rows.push({label:type === "compaction" ? "压缩摘要" : "分支摘要",body:summary});
+      }
+      entries.set(id,{parentId,rows});
+      leaves.delete(parentId);
+      leaves.add(id);
+    }
+  } catch { return null; }
+  return {
+    leaves:[...leaves],
+    branch(id) {
+      if (!leaves.has(id)) return [];
+      const path = [];
+      while (id !== null) {
+        const entry = entries.get(id);
+        path.push(...entry.rows);
+        id = entry.parentId;
+      }
+      return path.reverse();
+    },
+  };
+}

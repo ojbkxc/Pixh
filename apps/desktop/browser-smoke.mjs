@@ -367,6 +367,20 @@ try{
     assert.equal(await page.locator("#messages article").count(), 0);
     assert.equal(await page.evaluate(() => JSON.stringify(localStorage)), saved);
     assert.equal(await page.locator("#preview-picker").inputValue(), "");
+    await choose("pi.jsonl", [
+      {type:"session",version:3,id:"demo",cwd:"hidden-path"},
+      {type:"message",id:"one",parentId:null,message:{role:"user",content:"shared"}},
+      {type:"message",id:"two",parentId:"one",message:{role:"assistant",content:markup}},
+      {type:"branch_summary",id:"three",parentId:"one",summary:"other branch"},
+    ].map(x=>JSON.stringify(x)).join("\n"));
+    const branch = page.getByLabel("pi 会话分支");
+    assert.ok((await content.textContent()).includes("other branch"));
+    await branch.selectOption("0");
+    assert.equal(await content.locator("pre").last().textContent(), markup);
+    assert.equal(await content.locator("img,script").count(),0);
+    assert.ok(await append.isHidden());
+    assert.equal(await prompt.inputValue(), "不要改动这段草稿");
+    await close();
     await choose("stale.txt", "绝不追加");
     await prompt.evaluate(el => {el.value = "新草稿"});
     await append.click();

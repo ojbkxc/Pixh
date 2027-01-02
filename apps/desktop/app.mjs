@@ -11,6 +11,7 @@ import {
   renameConversation,
   forkConversation,
   branchTree,
+  piSessionPreview,
   deleteConversation,
   filterConversations,
   toggleConversationPin,
@@ -3362,6 +3363,31 @@ function setupFilePreview() {
       const hex = Array.from(prefix, b => b.toString(16).padStart(2, "0")).join(" ");
       body.append(el("pre", hex));
       return;
+    }
+    if (/\.jsonl$/i.test(file.name) && !partial) {
+      const session = piSessionPreview(text);
+      if (session) {
+        const select = el("select"), messages = el("div");
+        select.setAttribute("aria-label", "pi 会话分支");
+        session.leaves.forEach((id,index) => {
+          const option = el("option", "分支 " + (index+1) + " · " + id);
+          option.value = String(index);
+          select.append(option);
+        });
+        select.selectedIndex = session.leaves.length - 1;
+        select.onchange = () => {
+          const rows = session.branch(session.leaves[select.selectedIndex]);
+          messages.replaceChildren();
+          for (const row of rows) messages.append(el("strong",row.label),el("pre",row.body));
+          if (!rows.length) messages.append(el("p","本分支没有可显示的文本消息。"));
+          info.textContent = "pi 会话 · " + session.leaves.length + " 个分支 · " + rows.length + " 条记录";
+          body.scrollTop = 0;
+        };
+        hint.textContent = "只读查看消息、摘要和工具记录。不会执行工具、加载附件或发送内容。";
+        body.replaceChildren(select,messages);
+        select.onchange();
+        return;
+      }
     }
     const format = /\.(md|markdown)$/i.test(file.name) ? "Markdown"
       : /\.(diff|patch)$/i.test(file.name) ? "Diff" : "UTF-8";
