@@ -2356,7 +2356,7 @@ fn product_team_worker_lifecycle(v7: bool) {
     use std::sync::Arc;
     let scratch = Scratch::new();
     let (actor, scope, task, dependent, revision) = team_fixture_setup(&scratch);
-    let (actor, predecessor) = if v7 {
+    let (actor, predecessor): (CatalogActor, Option<Vec<u8>>) = if v7 {
         #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
         {
             let before = migrate_fixture_storage_v7(&scratch.0, actor, revision);

@@ -1075,6 +1075,90 @@ mod tests {
         };
         assert!(ConsentText::project_storage_migration(max, max, 5).is_some());
     }
+    #[cfg(all(feature = "native-project-storage-migration", target_os = "linux"))]
+    #[test]
+    fn project_storage_migration_preview_requires_exact_scope_and_revision() {
+        use pixh_core::{WorkspaceEpoch, WorkspaceId};
+        use pixh_host::HostProfile;
+        use pixh_store::{CatalogActor, HostCapabilities};
+        use pixh_team::Scope;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let root = loop {
+            let candidate = parent.join(format!(
+                "pixh-consent-migration-preview-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("temp dir unavailable: {error}"),
+            }
+        };
+        let result = std::panic::catch_unwind(|| {
+            let profile = HostProfile::open(&root).unwrap();
+            let actor = CatalogActor::open(profile, HostCapabilities::default()).unwrap();
+            let scope = Scope {
+                workspace: WorkspaceId::new(1).unwrap(),
+                epoch: WorkspaceEpoch::new(1).unwrap(),
+            };
+            actor
+                .create_workspace(0, scope.workspace, scope.epoch, "Preview", 2)
+                .unwrap();
+            actor.select_workspace(1, Some(scope.workspace)).unwrap();
+            actor.enable_team_catalog(2).unwrap();
+            actor.enable_team_execution(2).unwrap();
+            actor.shutdown().unwrap();
+            let profile = HostProfile::open(&root).unwrap();
+            let actor = CatalogActor::open(
+                profile,
+                HostCapabilities {
+                    teams: true,
+                    runtime: false,
+                },
+            )
+            .unwrap();
+            let revision = 2;
+            let preview = actor
+                .preview_project_storage_migration(scope, revision)
+                .unwrap();
+            let expected_scope = ProjectStorageScope {
+                workspace_id: scope.workspace.get(),
+                workspace_epoch: scope.epoch.get(),
+                revision,
+            };
+            let actual =
+                ConsentText::project_storage_migration_preview(&preview, scope, revision).unwrap();
+            let expected =
+                ConsentText::project_storage_migration(expected_scope, expected_scope, 5).unwrap();
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(actual.1.title(), expected.1.title());
+            #[cfg(not(windows))]
+            assert_eq!(actual.1.affirmative(), expected.1.affirmative());
+            assert!(
+                ConsentText::project_storage_migration_preview(&preview, scope, revision + 1)
+                    .is_none()
+            );
+            let wrong_scope = Scope {
+                epoch: WorkspaceEpoch::new(2).unwrap(),
+                ..scope
+            };
+            assert!(
+                ConsentText::project_storage_migration_preview(&preview, wrong_scope, revision)
+                    .is_none()
+            );
+            preview.deny();
+            actor.shutdown().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        result.unwrap();
+    }
     fn view() -> ConsentDisplay<'static> {
         ConsentDisplay {
             workspace_id: 1,
