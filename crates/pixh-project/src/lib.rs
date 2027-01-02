@@ -4,6 +4,12 @@
 //! Other platforms are refused until equivalent native custody is implemented.
 use std::path::Path;
 
+mod search;
+pub use search::{
+    MAX_EXCERPT_BYTES, MAX_SEARCH_DEPTH, MAX_SEARCH_FILES, MAX_SEARCH_MATCHES,
+    MAX_SEARCH_QUERY_BYTES, SearchMatch, SearchQuery, SearchReport,
+};
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -349,6 +355,28 @@ impl ProjectGrant {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (selected, request, components);
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+
+    pub fn search_text(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+        root_components: &[&str],
+        query: &SearchQuery,
+    ) -> Result<SearchReport, Error> {
+        #[cfg(target_os = "linux")]
+        {
+            self.binding.check(selected, request)?;
+            query.validate()?;
+            let owned: Vec<String> = root_components.iter().map(|s| (*s).to_owned()).collect();
+            validate_relative(&owned, true)?;
+            self.root.search_text(&owned, query)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (selected, request, root_components, query);
             Err(Error::UnsupportedPlatform)
         }
     }

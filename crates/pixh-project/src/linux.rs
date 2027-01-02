@@ -2,8 +2,10 @@
 //! resolution against an owned directory descriptor, with NO_XDEV for project
 //! descendants (including bind mounts), no magiclinks and no symlinks.
 use super::{
-    DirectoryListing, Entry, EntryKind, Error, MAX_LIST_ENTRIES, MAX_SCAN_ENTRIES, MAX_TEXT_BYTES,
-    TextFile, valid_component,
+    DirectoryListing, Entry, EntryKind, Error, MAX_LIST_ENTRIES, MAX_PATH_BYTES,
+    MAX_PATH_COMPONENTS, MAX_SCAN_ENTRIES, MAX_TEXT_BYTES, TextFile,
+    search::{MAX_SEARCH_FILES, SearchMatch, SearchQuery, SearchReport, find_matches_in_text},
+    valid_component,
 };
 use std::{
     ffi::CString,
@@ -689,6 +691,214 @@ impl Root {
         let text = String::from_utf8(bytes).map_err(|_| Error::NonText)?;
         Ok(TextFile { bytes: len, text })
     }
+
+    pub(super) fn search_text(
+        &self,
+        root_components: &[String],
+        query: &SearchQuery,
+    ) -> Result<SearchReport, Error> {
+        self.check_root()?;
+        let relative = relative_name(root_components)?;
+        let target = self.path_handle(&relative)?;
+        let target_meta = metadata(&target)?;
+        if target_meta.file_type().is_symlink() {
+            return Err(Error::UnsafePath);
+        }
+        if !target_meta.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let stamp = Stamp::from(&target_meta);
+        let directory = open_relative(&self.owned, &relative, DIR_FLAGS, CHILD_RESOLVE)?;
+        if Stamp::from(&metadata(&directory)?) != stamp {
+            return Err(Error::Changed);
+        }
+        let mut state = SearchState {
+            query,
+            matches: Vec::new(),
+            files_scanned: 0,
+            truncated: false,
+            excluded: 0,
+        };
+        let mut current_components = root_components.to_vec();
+        search_dir(directory, &mut current_components, 0, &mut state)?;
+        if Stamp::from(&metadata(&target)?) != stamp {
+            return Err(Error::Changed);
+        }
+        self.verify_same_path(&relative, stamp)?;
+        Ok(SearchReport {
+            matches: state.matches,
+            files_scanned: state.files_scanned,
+            truncated: state.truncated,
+            excluded: state.excluded,
+        })
+    }
+}
+
+fn search_dir(
+    directory: File,
+    current_components: &mut Vec<String>,
+    depth: usize,
+    state: &mut SearchState<'_>,
+) -> Result<(), Error> {
+    let mut cursor = Directory::new(directory)?;
+    let mut names = Vec::new();
+    let mut scanned = 0;
+    while let Some(name) = cursor.next_name()? {
+        if name == b"." || name == b".." {
+            continue;
+        }
+        scanned += 1;
+        if scanned > MAX_SCAN_ENTRIES {
+            state.truncated = true;
+            break;
+        }
+        names.push(name);
+    }
+    names.sort_unstable();
+
+    for raw_name in names {
+        if state.truncated {
+            return Ok(());
+        }
+        let Ok(name) = std::str::from_utf8(&raw_name) else {
+            state.excluded += 1;
+            continue;
+        };
+        if !valid_component(name) {
+            state.excluded += 1;
+            continue;
+        }
+        if !within_path_bounds(current_components, name) {
+            state.excluded += 1;
+            continue;
+        }
+        let Ok(relative_entry) = CString::new(name) else {
+            state.excluded += 1;
+            continue;
+        };
+        let child = match cursor.open_child(&relative_entry) {
+            Ok(child) => child,
+            Err(Error::UnsafePath) => {
+                state.excluded += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let child_meta = metadata(&child)?;
+        // Cross-device mounts (including bind mounts) are rejected by
+        // `openat2(CHILD_RESOLVE)` via `NO_XDEV` above, matching `list()`.
+        // Do not compare child `st_dev` against root `st_dev` because on
+        // overlayfs regular files report the upper-layer device id.
+        if child_meta.file_type().is_symlink() {
+            state.excluded += 1;
+            continue;
+        }
+        let child_stamp = Stamp::from(&child_meta);
+        if child_meta.is_dir() {
+            if depth >= state.query.max_depth {
+                continue;
+            }
+            // SAFETY: dirfd borrows the live owned DIR descriptor for this
+            // open_relative_fd call; it does not transfer ownership.
+            let raw_dirfd = unsafe { libc::dirfd(cursor.dir.as_ptr()) };
+            if raw_dirfd < 0 {
+                return Err(Error::Unavailable);
+            }
+            let sub_dir =
+                match open_relative_fd(raw_dirfd, &relative_entry, DIR_FLAGS, CHILD_RESOLVE) {
+                    Ok(dir) => dir,
+                    Err(Error::UnsafePath) => {
+                        state.excluded += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            if Stamp::from(&metadata(&sub_dir)?) != child_stamp {
+                return Err(Error::Changed);
+            }
+            current_components.push(name.to_owned());
+            let res = search_dir(sub_dir, current_components, depth + 1, state);
+            current_components.pop();
+            res?;
+        } else if child_meta.is_file() {
+            if child_meta.nlink() != 1 || child_meta.len() > MAX_TEXT_BYTES as u64 {
+                state.excluded += 1;
+                continue;
+            }
+            if state.files_scanned >= MAX_SEARCH_FILES {
+                state.truncated = true;
+                return Ok(());
+            }
+            state.files_scanned += 1;
+            let file = match reopen_regular(&child) {
+                Ok(f) => f,
+                Err(Error::UnsafePath) => {
+                    state.excluded += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if Stamp::from(&metadata(&file)?) != child_stamp {
+                return Err(Error::Changed);
+            }
+            let mut bytes = Vec::with_capacity(child_stamp.len as usize);
+            (&file)
+                .take(MAX_TEXT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(classify)?;
+            if bytes.len() > MAX_TEXT_BYTES {
+                state.excluded += 1;
+                continue;
+            }
+            if bytes.len() as u64 != child_stamp.len
+                || Stamp::from(&metadata(&file)?) != child_stamp
+                || Stamp::from(&metadata(&child)?) != child_stamp
+            {
+                return Err(Error::Changed);
+            }
+            if bytes.contains(&0) {
+                state.excluded += 1;
+                continue;
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                state.excluded += 1;
+                continue;
+            };
+            current_components.push(name.to_owned());
+            find_matches_in_text(
+                current_components,
+                &text,
+                state.query,
+                &mut state.matches,
+                &mut state.truncated,
+            );
+            current_components.pop();
+        } else {
+            state.excluded += 1;
+        }
+    }
+    Ok(())
+}
+
+struct SearchState<'a> {
+    query: &'a SearchQuery,
+    matches: Vec<SearchMatch>,
+    files_scanned: usize,
+    truncated: bool,
+    excluded: usize,
+}
+
+fn within_path_bounds(parent: &[String], child: &str) -> bool {
+    let next_len = parent.len().saturating_add(1);
+    if next_len > MAX_PATH_COMPONENTS {
+        return false;
+    }
+    let bytes = parent
+        .iter()
+        .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+        .and_then(|acc| acc.checked_add(child.len()))
+        .and_then(|acc| acc.checked_add(next_len.saturating_sub(1)));
+    bytes.is_some_and(|total| total <= MAX_PATH_BYTES)
 }
 
 // The procfs directory is fixed native infrastructure, never a project
