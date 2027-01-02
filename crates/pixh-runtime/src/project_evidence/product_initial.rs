@@ -951,10 +951,22 @@ mod actual_product_owner {
                                             assert_eq!(ack.revision(), disclosure_revision);
                                             if case == 8 {
                                                 drop(ack);
-                                                assert!(matches!(
-                                                    pending.wait(&mut stop).await,
-                                                    Err((_, AckFailure::Lost))
-                                                ));
+                                                let Err((refused, AckFailure::Lost)) =
+                                                    pending.wait(&mut stop).await
+                                                else {
+                                                    panic!(
+                                                        "expected lost independent disclosure ACK"
+                                                    );
+                                                };
+                                                let terminal =
+                                                    (*refused).settle_unpolled(&actor).unwrap();
+                                                assert_eq!(
+                                                    terminal.revision,
+                                                    disclosure_revision + 1
+                                                );
+                                                assert!(matches!(terminal.status,
+                                                    pixh_store::ProjectContinuationTerminalStatus::ClosedUnknown { .. }));
+                                                no_request(&listener);
                                             } else {
                                                 ack.acknowledge().unwrap();
                                                 let accepted =
@@ -1048,7 +1060,8 @@ mod actual_product_owner {
                                                         );
                                                         second.join().unwrap();
                                                         if case == 11 {
-                                                            let receipt = result.evidence.unwrap();
+                                                            let receipt =
+                                                                result.evidence.as_ref().unwrap();
                                                             assert!(
                                                                 receipt.matches_witness(&witness)
                                                             );
@@ -1063,8 +1076,43 @@ mod actual_product_owner {
                                                                     .request_sha256,
                                                                 digests.request_sha256
                                                             );
+                                                            let terminal = result
+                                                                .settle(
+                                                                    &actor,
+                                                                    Some((held, selected, access)),
+                                                                )
+                                                                .unwrap();
+                                                            assert_eq!(
+                                                                terminal.revision,
+                                                                disclosure_revision + 1
+                                                            );
+                                                            let pixh_store::ProjectContinuationTerminalStatus::Completed{result_id,body}=terminal.status else{
+                                                                panic!("expected durable actual continuation result");
+                                                            };
+                                                            assert!(result_id.get() > 0);
+                                                            assert_eq!(body.bytes as usize,"Observed actual owned fixture listing.".len());
+                                                            let expected_sha: [u8; 32] = [
+                                                                0xd1, 0x9d, 0x66, 0xa9, 0xda, 0x74,
+                                                                0x41, 0xea, 0x77, 0xd0, 0xb5, 0x34,
+                                                                0x05, 0xc3, 0x24, 0x5c, 0x34, 0xd7,
+                                                                0xad, 0x52, 0xa2, 0x01, 0xa9, 0x49,
+                                                                0x1d, 0xf0, 0xe4, 0xfc, 0xc1, 0xa2,
+                                                                0xb9, 0x51,
+                                                            ];
+                                                            assert_eq!(body.sha256, expected_sha);
                                                         } else {
-                                                            assert!(result.evidence.is_err());
+                                                            let failure=result.evidence.as_ref().err().expect("actual second tool response must fail");
+                                                            assert!(
+                                                                failure.matches_witness(&witness)
+                                                            );
+                                                            let terminal = result
+                                                                .settle(&actor, None)
+                                                                .unwrap();
+                                                            assert_eq!(
+                                                                terminal.revision,
+                                                                disclosure_revision + 1
+                                                            );
+                                                            assert!(matches!(terminal.status,pixh_store::ProjectContinuationTerminalStatus::ClosedUnknown{..}));
                                                         }
                                                     }
                                                 }
@@ -1079,11 +1127,11 @@ mod actual_product_owner {
             }
             drop(stop_tx);
             no_request(&listener);
-            // Exact independent denials produce real durable closed states.
-            // Other effects/errors remain uncertain until actor settlement;
-            // a valid provider receipt is not a completed catalog result.
+            // Exact independent denials and actual terminal owner receipts
+            // produce durable closed states. Other deliberately dropped
+            // owner inputs remain uncertain; no reconstructed permit.
             let snapshot = actor.snapshot().unwrap();
-            let expected_phase = if case == 5 || case == 7 {
+            let expected_phase = if matches!(case, 5 | 7 | 8 | 11 | 12) {
                 "closed"
             } else {
                 "dispatch-uncertain"

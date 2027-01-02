@@ -6,7 +6,7 @@ use pixh_core::Review;
 #[cfg(feature = "team-execution-wave-rehearsal")]
 mod team_wave;
 #[cfg(feature = "team-execution-wave-rehearsal")]
-pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveEntry};
+pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};
 #[cfg(feature = "team-execution-product")]
 enum LiveTeamTargets {
     None,
@@ -14,7 +14,7 @@ enum LiveTeamTargets {
     #[cfg(feature = "team-execution-wave-rehearsal")]
     Wave {
         identity: Arc<()>,
-        targets: BTreeMap<RunKey, TeamFencedTarget>,
+        targets: BTreeMap<RunKey, team_wave::WaveLiveTarget>,
     },
 }
 #[cfg(feature = "team-execution-product")]
@@ -61,11 +61,12 @@ mod project_initial_actor;
 pub use project_initial_actor::{
     ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
     ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
-    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectDisclosureDenied,
-    ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
-    ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
-    ProjectDisclosureReviewView, ProjectInitialProductTicket, ProjectLocalProductChallenge,
-    ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectContinuationTerminalReceipt,
+    ProjectContinuationTerminalStatus, ProjectDisclosureDenied, ProjectDisclosurePreparationTicket,
+    ProjectDisclosureProductDecision, ProjectDisclosureProductReview, ProjectDisclosureProductStep,
+    ProjectDisclosureProductTicket, ProjectDisclosureReviewView, ProjectInitialProductTicket,
+    ProjectLocalProductChallenge, ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome,
+    ProjectLocalResultReady,
 };
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 mod project_initial_fixture;
@@ -2410,7 +2411,7 @@ enum Message {
     #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
     AdmitTeamWaveTestFailure(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
     #[cfg(feature = "team-execution-wave-rehearsal")]
-    SettleTeamWave(u64, team_wave::WaveToken, bool, SyncSender<Result<CommitReceipt, StoreError>>),
+    SettleTeamWave(u64, team_wave::WaveToken, team_wave::WaveSettlement, SyncSender<Result<CommitReceipt, StoreError>>),
     #[cfg(feature = "team-execution-product")]
     AdmitTeamExecution(
         u64,

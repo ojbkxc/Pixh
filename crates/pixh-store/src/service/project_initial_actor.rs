@@ -24,11 +24,12 @@ use pixh_tool_broker::{durable::ProjectFact, project_protocol::Stage};
 pub use product_arm::{
     ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
     ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
-    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectDisclosureDenied,
-    ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
-    ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
-    ProjectDisclosureReviewView, ProjectInitialProductTicket, ProjectLocalProductChallenge,
-    ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectContinuationTerminalReceipt,
+    ProjectContinuationTerminalStatus, ProjectDisclosureDenied, ProjectDisclosurePreparationTicket,
+    ProjectDisclosureProductDecision, ProjectDisclosureProductReview, ProjectDisclosureProductStep,
+    ProjectDisclosureProductTicket, ProjectDisclosureReviewView, ProjectInitialProductTicket,
+    ProjectLocalProductChallenge, ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome,
+    ProjectLocalResultReady,
 };
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 pub(super) use product_arm::{LiveProductInitial, ProductInitialMessage};

@@ -1701,12 +1701,15 @@ fn plan_tx_with_policy(
                         | project_steps::Write::Admit(_)
                         | project_steps::Write::LocalResult(_)
                         | project_steps::Write::DisclosureArm(_)
+                        | project_steps::Write::Finish(_)
                 )
                 | Record::ProjectStep(project_steps::Write::Close(
                     pixh_tool_broker::project_protocol::Close {
                         reason:
                             pixh_tool_broker::project_protocol::CloseReason::DeniedBeforeAdmission
-                                | pixh_tool_broker::project_protocol::CloseReason::DisclosureDenied,
+                                | pixh_tool_broker::project_protocol::CloseReason::DisclosureDenied
+                            | pixh_tool_broker::project_protocol::CloseReason::ContinuationOutcomeUnknown
+                            | pixh_tool_broker::project_protocol::CloseReason::ContinuationNotAttempted,
                         ..
                     }
                 ))
@@ -2201,11 +2204,12 @@ pub use service::ProjectInitialProductModeView;
 pub use service::{
     ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
     ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
-    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectDisclosureDenied,
-    ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
-    ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
-    ProjectDisclosureReviewView, ProjectInitialProductTicket, ProjectLocalProductChallenge,
-    ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectContinuationTerminalReceipt,
+    ProjectContinuationTerminalStatus, ProjectDisclosureDenied, ProjectDisclosurePreparationTicket,
+    ProjectDisclosureProductDecision, ProjectDisclosureProductReview, ProjectDisclosureProductStep,
+    ProjectDisclosureProductTicket, ProjectDisclosureReviewView, ProjectInitialProductTicket,
+    ProjectLocalProductChallenge, ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome,
+    ProjectLocalResultReady,
 };
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView};
@@ -10659,4 +10663,4 @@ pub use team_member_profile::TeamMemberProfileBinding;
 #[cfg(feature = "team-execution-product")]
 pub use service::{TeamExecutionSetupState, TeamMemberProfilePreview, TeamMemberProfileRequest};
 #[cfg(feature = "team-execution-wave-rehearsal")]
-pub use service::{TeamWaveAdmission, TeamWaveArm, TeamWaveEntry};
+pub use service::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};

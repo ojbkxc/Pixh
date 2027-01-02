@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 #[path = "project_initial_product_result.rs"]
 pub(super) mod result;
 pub use result::{
-    ConsumedProjectDisclosureProductArm, FreshProjectDisclosureProductArm, ProjectDisclosureDenied,
+    ConsumedProjectDisclosureProductArm, FreshProjectDisclosureProductArm,
+    ProjectContinuationTerminalReceipt, ProjectContinuationTerminalStatus, ProjectDisclosureDenied,
     ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
     ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
     ProjectDisclosureReviewView, ProjectLocalResultReady,

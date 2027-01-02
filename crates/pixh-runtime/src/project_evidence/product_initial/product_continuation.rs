@@ -6,9 +6,12 @@
 use super::*;
 use pixh_project::{AccessRequest, CurrentWorkspace, ProjectGrant};
 use pixh_provider::registry::project_evidence::product_wire::{
-    ProductContinuationCandidate, ProductContinuationFailure, ProductContinuationReceipt,
+    ProductContinuationCandidate, ProductContinuationFailureReceipt, ProductContinuationReceipt,
 };
-use pixh_store::{ConsumedProjectDisclosureProductArm, ProjectDisclosureProductTicket};
+use pixh_store::{
+    ConsumedProjectDisclosureProductArm, ProjectContinuationTerminalReceipt,
+    ProjectDisclosureProductTicket,
+};
 
 pub(super) struct AwaitingProductDisclosure {
     ticket: ProjectDisclosureProductTicket,
@@ -137,7 +140,35 @@ impl AcknowledgedProductDisclosure {
 
 pub(super) struct ProductContinuationTransportResult {
     pub(super) ticket: ProjectDisclosureProductTicket,
-    pub(super) evidence: Result<ProductContinuationReceipt, ProductContinuationFailure>,
+    pub(super) evidence: Result<ProductContinuationReceipt, ProductContinuationFailureReceipt>,
+}
+
+impl RefusedProductDisclosure {
+    /// This owner still holds the exact move-only candidate. Its future
+    /// was never polled, so close only the local continuation slot, never
+    /// assert the earlier provider request was not attempted.
+    pub(super) fn settle_unpolled(
+        self,
+        actor: &CatalogActor,
+    ) -> Result<ProjectContinuationTerminalReceipt, RuntimeError> {
+        Ok(actor.close_unpolled_project_continuation_product(self.ticket, self.candidate)?)
+    }
+}
+impl ProductContinuationTransportResult {
+    /// Called only once the actual second-leg future returned. Consume
+    /// the unique actor ticket and actual provider-bound outcome.
+    pub(super) fn settle(
+        self,
+        actor: &CatalogActor,
+        grant: Option<(&ProjectGrant, CurrentWorkspace, AccessRequest)>,
+    ) -> Result<ProjectContinuationTerminalReceipt, RuntimeError> {
+        match self.evidence {
+            Ok(receipt) => {
+                Ok(actor.finish_project_continuation_product(grant, self.ticket, receipt)?)
+            }
+            Err(failure) => Ok(actor.fail_project_continuation_product(self.ticket, failure)?),
+        }
+    }
 }
 
 impl ReadyProductDisclosure<'_> {

@@ -17,6 +17,8 @@ native-project-initial-e2e-rehearsal = ["native-project-tool-evidence", "pixh-st
 native-project-local-read-e2e-rehearsal = ["native-project-initial-e2e-rehearsal", "pixh-store/project-local-read-e2e-rehearsal"]
 native-project-continuation-e2e-rehearsal = ["native-project-local-read-e2e-rehearsal", "pixh-store/project-continuation-e2e-rehearsal", "pixh-provider/project-continuation-e2e-rehearsal"]
 native-team-execution-product = ["native-team-execution-rehearsal", "native-profile-activation", "pixh-store/team-execution-product"]
+# Non-default same-owner wave acceptance; no native IPC registration.
+native-team-wave-rehearsal = ["native-team-execution-product", "pixh-store/team-execution-wave-rehearsal"]
 native-team-execution-rehearsal = ["native-worker", "pixh-store/team-execution-rehearsal"]
 native-worker = ["dep:tokio"]
 native-profile-activation = ["pixh-store/provider-profile-metadata", "pixh-provider/persisted-activation"]

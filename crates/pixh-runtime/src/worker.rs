@@ -52,6 +52,11 @@ mod models_probe;
 #[cfg(feature = "native-model-discovery")]
 pub use models_probe::{ModelsProbeDisplay, ModelsProbePrompt, ModelsProbeRequest};
 
+#[cfg(feature = "native-team-wave-rehearsal")]
+mod team_wave;
+#[cfg(feature = "native-team-wave-rehearsal")]
+pub use team_wave::{NativeTeamWavePrompt, PendingTeamWaveRun, TeamWaveRunTicket, TeamWaveRunView};
+
 const MAILBOX: usize = 16;
 const ACK_WAIT: Duration = Duration::from_secs(30);
 // Private synthetic fixture only; an enqueued reply is not an admission ACK.
@@ -372,6 +377,8 @@ enum Message {
     Dismiss(ConsentIdentity, Reply<()>),
     Cancel(RunKey, u64, Reply<CommitReceipt>),
     Profiles(Reply<Vec<ProfileSummary>>),
+    #[cfg(feature = "native-team-wave-rehearsal")]
+    Wave(team_wave::WaveMessage),
     #[cfg(feature = "native-model-discovery")]
     Probe(models_probe::ProbeMessage),
     #[cfg(feature = "native-team-execution-product")]
@@ -421,6 +428,8 @@ impl Message {
             }
             #[cfg(feature = "native-model-discovery")]
             Self::Probe(message) => message.reject(error),
+            #[cfg(feature = "native-team-wave-rehearsal")]
+            Self::Wave(message) => message.reject(error),
             Self::Profiles(reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -869,6 +878,8 @@ async fn run_worker(
         purge,
     } = policy;
     let mut pending: Option<PendingConsent> = None;
+    #[cfg(feature = "native-team-wave-rehearsal")]
+    let mut wave_pending: Option<team_wave::PendingWave> = None;
     #[cfg(feature = "native-model-discovery")]
     let mut probe_pending: Option<models_probe::PendingProbe> = None;
     #[cfg(feature = "native-team-execution-product")]
@@ -878,6 +889,8 @@ async fn run_worker(
             break;
         }
         let expires = pending.as_ref().map(|p| p.deadline);
+        #[cfg(feature = "native-team-wave-rehearsal")]
+        let expires = expires.or_else(|| wave_pending.as_ref().map(|p| p.deadline));
         #[cfg(feature = "native-model-discovery")]
         let expires = expires.or_else(|| probe_pending.as_ref().map(|p| p.deadline));
         #[cfg(feature = "native-team-execution-product")]
@@ -887,6 +900,8 @@ async fn run_worker(
             _=stop.changed()=>break,
             _=async { if let Some(expires)=expires {tokio::time::sleep_until(expires).await} }, if expires.is_some()=>{
                 pending=None;
+                #[cfg(feature = "native-team-wave-rehearsal")]
+                {wave_pending=None;}
                 #[cfg(feature = "native-model-discovery")]
                 {probe_pending=None;}
                 #[cfg(feature = "native-team-execution-product")]
@@ -903,11 +918,37 @@ async fn run_worker(
         let team_busy = team_pending.is_some();
         #[cfg(not(feature = "native-team-execution-product"))]
         let team_busy = false;
+        #[cfg(feature = "native-team-wave-rehearsal")]
+        let team_busy = team_busy || wave_pending.is_some();
         #[cfg(feature = "native-model-discovery")]
         let probe_busy = probe_pending.is_some();
         #[cfg(not(feature = "native-model-discovery"))]
         let probe_busy = false;
         let (run, user, reply) = match message {
+            #[cfg(feature = "native-team-wave-rehearsal")]
+            Message::Wave(message) => {
+                let mut context = team_wave::WaveContext {
+                    actor: &actor,
+                    registry: &registry,
+                    generation: &generation,
+                    transport: &transport,
+                    identity: &identity,
+                    consent_ttl,
+                    receiver: &mut receiver,
+                    stop: &mut stop,
+                };
+                if context
+                    .handle(
+                        message,
+                        &mut wave_pending,
+                        pending.is_some() || team_pending.is_some() || probe_busy,
+                    )
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
             #[cfg(feature = "native-model-discovery")]
             Message::Probe(message) => {
                 let mut context = models_probe::ProbeContext {
@@ -1285,6 +1326,8 @@ async fn run_worker(
                         Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                         #[cfg(feature = "native-team-execution-product")]
                         Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    #[cfg(feature = "native-team-wave-rehearsal")]
+                    Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
                         #[cfg(feature = "native-team-execution-product")]
                         Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         #[cfg(feature = "native-team-execution-product")]
@@ -1395,6 +1438,8 @@ async fn execute_team_owned(
                         Some(Message::Probe(message))=>message.reject(WorkerError::Busy),
                     Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    #[cfg(feature = "native-team-wave-rehearsal")]
+                    Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
@@ -1564,6 +1609,8 @@ async fn execute_project_initial_fixture_owned(
                         Some(Message::Probe(message))=>message.reject(WorkerError::Busy),
                     Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    #[cfg(feature = "native-team-wave-rehearsal")]
+                    Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),

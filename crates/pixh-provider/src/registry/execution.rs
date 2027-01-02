@@ -78,13 +78,23 @@ impl ExecutionFailure {
 /// No Clone, Debug, Serialize or public constructor.
 pub struct PreparedExecution {
     incarnation: Arc<()>,
+    preparation_identity: Arc<()>,
     scope: ProfileVersion,
     model: ModelId,
     context_sha256: [u8; 32],
     request_sha256: [u8; 32],
     body: PreparedRequestBody,
 }
+/// Opaque current-process comparison witness. It cannot execute or be serialized.
+pub struct PreparedCompletionWitness(Arc<()>);
+
 impl PreparedExecution {
+    pub fn completion_witness(&self) -> PreparedCompletionWitness {
+        PreparedCompletionWitness(self.preparation_identity.clone())
+    }
+    pub fn belongs_to(&self, registry: &ProviderRegistry) -> bool {
+        Arc::ptr_eq(&self.incarnation, &registry.incarnation)
+    }
     pub fn profile_version(&self) -> ProfileVersion {
         self.scope
     }
@@ -221,6 +231,7 @@ pub(crate) fn consent_content_scope(request: &Value) -> Result<(usize, usize), E
 /// or atomically committing into its own durable journal.
 pub struct CompletionEvidence {
     incarnation: Arc<()>,
+    preparation_identity: Arc<()>,
     scope: ProfileVersion,
     model: ModelId,
     context_sha256: [u8; 32],
@@ -229,6 +240,9 @@ pub struct CompletionEvidence {
     usage: Option<crate::Usage>,
 }
 impl CompletionEvidence {
+    pub fn matches_preparation(&self, witness: &PreparedCompletionWitness) -> bool {
+        Arc::ptr_eq(&self.preparation_identity, &witness.0)
+    }
     /// Verify process-local registry identity only; caller must additionally
     /// match the durable run/fence/selection and request/context digests.
     pub fn belongs_to(&self, registry: &ProviderRegistry) -> bool {
@@ -420,6 +434,7 @@ impl ProviderRegistry {
         let request_sha256 = body.sha256();
         Ok(PreparedExecution {
             incarnation: Arc::clone(&self.incarnation),
+            preparation_identity: Arc::new(()),
             scope,
             model,
             context_sha256,
@@ -529,6 +544,7 @@ impl ProviderRegistry {
         self.execute(
             PreparedExecution {
                 incarnation,
+                preparation_identity: Arc::new(()),
                 scope: binding.initial.profile,
                 model: binding.initial.model,
                 context_sha256: binding.continuation.context_sha256,
@@ -558,6 +574,7 @@ impl ProviderRegistry {
         self.execute(
             PreparedExecution {
                 incarnation: Arc::clone(&self.incarnation),
+                preparation_identity: Arc::new(()),
                 scope: binding.profile,
                 model: binding.model,
                 context_sha256: binding.context_sha256,
@@ -613,6 +630,7 @@ impl ProviderRegistry {
         }
         let PreparedExecution {
             incarnation,
+            preparation_identity,
             scope,
             model,
             context_sha256,
@@ -660,6 +678,7 @@ impl ProviderRegistry {
         }
         Ok(CompletionEvidence {
             incarnation,
+            preparation_identity,
             scope,
             model,
             context_sha256,
@@ -1003,11 +1022,26 @@ mod tests {
             .unwrap();
         let digest: [u8; 32] = Sha256::digest(request_bytes(&request()).unwrap()).into();
         assert_eq!(prepared.request_sha256(), digest);
+        let witness = prepared.completion_witness();
+        let separately_prepared = registry
+            .prepare_execution(
+                approved(&registry, &profile),
+                context,
+                profile.model.clone(),
+                request(),
+            )
+            .unwrap();
+        assert_eq!(separately_prepared.request_sha256(), digest);
+        assert_eq!(separately_prepared.context_sha256(), context);
+        let foreign_witness = separately_prepared.completion_witness();
+        drop(separately_prepared);
         let evidence = registry
             .execute(prepared, &normal_transport(), &Cancellation::new())
             .await
             .unwrap();
         assert!(evidence.belongs_to(&registry));
+        assert!(evidence.matches_preparation(&witness));
+        assert!(!evidence.matches_preparation(&foreign_witness));
         let (other, other_profile) =
             self::registry(Endpoint::https("https://other.invalid/v1").unwrap());
         assert_eq!(other_profile.version, profile.version);

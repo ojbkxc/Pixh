@@ -2,12 +2,15 @@
 //! ingress, renderer command, external request, tool IO or replay here.
 //! The preceding product-local module alone mints actual protected IO proof.
 use super::*;
+#[path = "project_initial_product_terminal.rs"]
+pub(super) mod terminal;
 use pixh_provider::registry::project_evidence::product_wire::{
     ProductContinuationCandidate, ProductContinuationDigests, ProductContinuationWitness,
 };
 use pixh_tool_broker::project_protocol::{
     BodyRef, Close, CloseReason, Disclosure, Header, Stage, Terminal,
 };
+pub use terminal::{ProjectContinuationTerminalReceipt, ProjectContinuationTerminalStatus};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum DisclosureStage {
@@ -182,6 +185,7 @@ impl ConsumedProjectDisclosureProductArm {
 }
 
 pub(in crate::service) enum ProductResultMessage {
+    Terminal(Box<terminal::ProductTerminalMessage>),
     Record(
         ProductInitialGrant,
         Box<ActualProjectLocalReadResult>,
@@ -217,6 +221,9 @@ impl HostService {
         msg: ProductResultMessage,
     ) {
         match msg {
+            ProductResultMessage::Terminal(message) => {
+                self.product_terminal_message(auth, *message)
+            }
             ProductResultMessage::Record(grant, result, reply) => {
                 let _ = reply.send(self.record_product_local_result(auth, grant, *result));
             }

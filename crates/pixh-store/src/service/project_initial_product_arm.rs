@@ -8,11 +8,11 @@ use pixh_provider::registry::project_evidence::InitialPreparationWitness;
 mod local;
 pub use local::{
     ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
-    FreshProjectDisclosureProductArm, FreshProjectLocalReadArm, ProjectDisclosureDenied,
-    ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
-    ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
-    ProjectDisclosureReviewView, ProjectLocalProductChallenge, ProjectLocalProductDecision,
-    ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
+    FreshProjectDisclosureProductArm, FreshProjectLocalReadArm, ProjectContinuationTerminalReceipt,
+    ProjectContinuationTerminalStatus, ProjectDisclosureDenied, ProjectDisclosurePreparationTicket,
+    ProjectDisclosureProductDecision, ProjectDisclosureProductReview, ProjectDisclosureProductStep,
+    ProjectDisclosureProductTicket, ProjectDisclosureReviewView, ProjectLocalProductChallenge,
+    ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
 };
 
 #[derive(Clone, Copy)]

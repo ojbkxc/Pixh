@@ -2,7 +2,9 @@
 //! old queue/arm/settlement records and sole allocator. No provider poll,
 //! renderer command, automatic dependency dispatch or replay in this module.
 use super::*;
-use pixh_provider::registry::execution::PreparedExecution;
+use pixh_provider::registry::execution::{
+    CompletionEvidence, PreparedCompletionWitness, PreparedExecution,
+};
 
 const MAX_WAVE: usize = 6;
 
@@ -25,12 +27,12 @@ impl TeamWaveAdmission {
     }
 }
 
-// Move-only: the original provider-owned preparation remains sealed until
-// an actual native worker is integrated. No constructor or transport accessor.
+// Move-only: the original provider-owned preparation can be consumed only by
+// the trusted native worker after receiving the full admitted wave.
 pub struct TeamWaveArm {
     token: WaveToken,
     receipt: CommitReceipt,
-    _prepared: PreparedExecution,
+    prepared: PreparedExecution,
 }
 impl TeamWaveArm {
     pub fn target(&self) -> TeamFencedTarget {
@@ -39,6 +41,28 @@ impl TeamWaveArm {
     pub fn revision(&self) -> u64 {
         self.receipt.revision
     }
+    pub fn into_dispatch(self) -> (TeamWaveDispatchTicket, PreparedExecution) {
+        (TeamWaveDispatchTicket { token: self.token }, self.prepared)
+    }
+}
+
+pub struct TeamWaveDispatchTicket {
+    token: WaveToken,
+}
+impl TeamWaveDispatchTicket {
+    pub fn target(&self) -> TeamFencedTarget {
+        self.token.target
+    }
+}
+
+pub(super) struct WaveLiveTarget {
+    target: TeamFencedTarget,
+    witness: PreparedCompletionWitness,
+}
+pub(super) enum WaveSettlement {
+    Cancel,
+    Unknown,
+    Complete(Box<CompletionEvidence>),
 }
 
 pub(super) struct WaveToken {
@@ -226,7 +250,15 @@ impl HostService {
                         key: plan.target.key,
                         fence: plan.target.fence,
                     })
-                    || targets.insert(plan.target.key, plan.target).is_some()
+                    || targets
+                        .insert(
+                            plan.target.key,
+                            WaveLiveTarget {
+                                target: plan.target,
+                                witness: plan.prepared.completion_witness(),
+                            },
+                        )
+                        .is_some()
                 {
                     return Err(StoreError::CorruptState);
                 }
@@ -237,7 +269,7 @@ impl HostService {
                         target: plan.target,
                     },
                     receipt,
-                    _prepared: plan.prepared,
+                    prepared: plan.prepared,
                 });
                 #[cfg(test)]
                 if fail_after == Some(arms.len()) {
@@ -286,7 +318,7 @@ impl HostService {
         auth: &HostAuthority,
         expected: u64,
         token: WaveToken,
-        cancel: bool,
+        decision: WaveSettlement,
     ) -> Result<CommitReceipt, StoreError> {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
@@ -295,20 +327,62 @@ impl HostService {
         };
         if !Arc::ptr_eq(&token.actor, &self.identity)
             || !Arc::ptr_eq(&token.wave, identity)
-            || targets.get(&token.target.key) != Some(&token.target)
+            || targets.get(&token.target.key).map(|row| row.target) != Some(token.target)
         {
             return Err(StoreError::Unauthorized);
         }
-        let settlement = if cancel {
-            TeamSettlement::Cancel {
+        let scope = pixh_team::Scope {
+            workspace: token.target.key.workspace,
+            epoch: token.target.key.epoch,
+        };
+        let current = self
+            .team_execution_read_owned(auth, scope, expected, token.target.task)?
+            .ok_or(StoreError::InvalidInput)?;
+        if current.run.phase != RunPhase::DispatchUncertain
+            || current.run.fence != Some(token.target.fence)
+            || current.binding.key != token.target.key
+            || current.binding.selection_sha256() != token.target.selection_sha256
+            || current.binding.request_sha256 != token.target.request_sha256
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        let live = targets
+            .get(&token.target.key)
+            .ok_or(StoreError::Unauthorized)?;
+        let cancel = matches!(&decision, WaveSettlement::Cancel);
+        let mut completion_sha256 = None;
+        let settlement = match decision {
+            WaveSettlement::Cancel => TeamSettlement::Cancel {
                 target: token.target,
-            }
-        } else {
-            // No completion ingress in this stage. Closing an armed target is
-            // deliberately conservative and never grants review or dependency.
-            TeamSettlement::End {
+            },
+            WaveSettlement::Unknown => TeamSettlement::End {
                 target: token.target,
                 reason: ModelEndReason::RemoteOutcomeUnknown,
+            },
+            WaveSettlement::Complete(evidence) => {
+                let selection = &current.binding.selection;
+                if !evidence.matches_preparation(&live.witness)
+                    || evidence.profile_version().id().get() != selection.profile_id
+                    || evidence.profile_version().revision() != selection.profile_revision
+                    || evidence.model().as_str() != selection.model
+                    || evidence.context_sha256() != selection.context_sha256
+                    || evidence.request_sha256() != token.target.request_sha256
+                {
+                    return Err(StoreError::RequestConflict);
+                }
+                if current.run.cancel_requested {
+                    TeamSettlement::End {
+                        target: token.target,
+                        reason: ModelEndReason::RemoteOutcomeUnknown,
+                    }
+                } else {
+                    let body = evidence.into_body();
+                    completion_sha256 = Some(<[u8; 32]>::from(Sha256::digest(body.as_bytes())));
+                    TeamSettlement::Complete {
+                        target: token.target,
+                        body,
+                    }
+                }
             }
         };
         let receipt = self.store.execute(
@@ -333,15 +407,32 @@ impl HostService {
                 .ok_or(StoreError::CorruptState)?;
             if current.binding.key != token.target.key
                 || current.run.fence != Some(token.target.fence)
+            {
+                return Err(StoreError::CorruptState);
+            }
+            if cancel {
+                if current.run.phase != RunPhase::DispatchUncertain
+                    || !current.run.cancel_requested
+                    || current.result.is_some()
+                    || current.run.result_id.is_some()
+                {
+                    return Err(StoreError::CorruptState);
+                }
+            } else if let Some(hash) = completion_sha256 {
+                let result = current.result.as_ref().ok_or(StoreError::CorruptState)?;
+                if current.run.phase != RunPhase::Closed
+                    || current.run.cancel_requested
+                    || current.run.result_id != Some(result.id)
+                    || result.id.get() != receipt.request_id.get()
+                    || current.termination.is_some()
+                    || <[u8; 32]>::from(Sha256::digest(result.body.as_bytes())) != hash
+                {
+                    return Err(StoreError::CorruptState);
+                }
+            } else if current.run.phase != RunPhase::Closed
                 || current.result.is_some()
                 || current.run.result_id.is_some()
-                || if cancel {
-                    current.run.phase != RunPhase::DispatchUncertain
-                        || !current.run.cancel_requested
-                } else {
-                    current.run.phase != RunPhase::Closed
-                        || current.termination != Some(ModelEndReason::RemoteOutcomeUnknown)
-                }
+                || current.termination != Some(ModelEndReason::RemoteOutcomeUnknown)
             {
                 return Err(StoreError::CorruptState);
             }
@@ -403,7 +494,7 @@ impl CatalogActor {
         self.send(Message::SettleTeamWave(
             expected,
             arm.token.retained(),
-            true,
+            WaveSettlement::Cancel,
             tx,
         ))?;
         receive(rx)
@@ -415,10 +506,59 @@ impl CatalogActor {
     ) -> Result<CommitReceipt, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         let TeamWaveArm {
-            token, _prepared, ..
+            token, prepared, ..
         } = arm;
-        drop(_prepared);
-        self.send(Message::SettleTeamWave(expected, token, false, tx))?;
+        drop(prepared);
+        self.send(Message::SettleTeamWave(
+            expected,
+            token,
+            WaveSettlement::Unknown,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
+    pub fn cancel_team_wave_ticket(
+        &self,
+        expected: u64,
+        ticket: &TeamWaveDispatchTicket,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::SettleTeamWave(
+            expected,
+            ticket.token.retained(),
+            WaveSettlement::Cancel,
+            tx,
+        ))?;
+        receive(rx)
+    }
+    pub fn complete_team_wave_ticket(
+        &self,
+        expected: u64,
+        ticket: TeamWaveDispatchTicket,
+        evidence: CompletionEvidence,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::SettleTeamWave(
+            expected,
+            ticket.token,
+            WaveSettlement::Complete(Box::new(evidence)),
+            tx,
+        ))?;
+        receive(rx)
+    }
+    pub fn close_team_wave_ticket_unknown(
+        &self,
+        expected: u64,
+        ticket: TeamWaveDispatchTicket,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::SettleTeamWave(
+            expected,
+            ticket.token,
+            WaveSettlement::Unknown,
+            tx,
+        ))?;
         receive(rx)
     }
 }

@@ -175,7 +175,8 @@ impl FinishRecord {
     }
     #[cfg(any(
         test,
-        all(target_os = "linux", feature = "project-continuation-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-project-initial")
     ))]
     pub(super) fn from_text(
         header: Header,

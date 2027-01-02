@@ -3418,3 +3418,342 @@ fn native_models_probe_refuses_credentialed_profiles_before_prompt() {
     worker.shutdown().unwrap();
     Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
 }
+
+#[cfg(feature = "native-team-wave-rehearsal")]
+fn native_wave_fixture(
+    scratch: &Scratch,
+    listen: &TcpListener,
+    count: usize,
+) -> (
+    std::sync::Arc<CatalogActor>,
+    pixh_runtime::profile_activation::ActivatedProfileWorker,
+    pixh_store::team_domain::Scope,
+    Vec<pixh_runtime::team_product::TeamConsentRequest>,
+    pixh_store::team_domain::TaskId,
+) {
+    use pixh_provider::registry::ActivationCredential;
+    use pixh_runtime::{
+        profile_activation::activate_current_profile_worker, team_product::TeamConsentRequest,
+    };
+    use pixh_store::{
+        ApprovedProviderMetadata, ProfileMode, ProfileState, ProviderVersion, TeamAction,
+        TeamMemberProfileRequest,
+        team_domain::{Command as T, MemberKind, Scope, TaskKind},
+    };
+    let scope = Scope {
+        workspace: scope().workspace,
+        epoch: scope().epoch,
+    };
+    let actor = std::sync::Arc::new(
+        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap(),
+    );
+    actor
+        .create_workspace(0, scope.workspace, scope.epoch, "Native wave", 6)
+        .unwrap();
+    actor.select_workspace(1, Some(scope.workspace)).unwrap();
+    actor.enable_team_catalog(2).unwrap();
+    let created = actor
+        .mutate_team(
+            scope,
+            2,
+            TeamAction::CreateMember {
+                kind: MemberKind::AgentSeat,
+                name: "Wave fixture seat".into(),
+                role_label: "Reviewer".into(),
+            },
+        )
+        .unwrap();
+    let member = created.snapshot.members[0].clone();
+    let mut revision = created.receipt.revision;
+    let mut ids = Vec::new();
+    for i in 0..=count {
+        let title = if i == count {
+            "Dependent wave fixture".into()
+        } else {
+            format!("Wave fixture {i}")
+        };
+        let deps = if i == count { vec![ids[1]] } else { vec![] };
+        let created = actor
+            .mutate_team(
+                scope,
+                revision,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: title.clone(),
+                    description: "Synthetic loopback only".into(),
+                    dependencies: deps,
+                },
+            )
+            .unwrap();
+        let task = &created
+            .snapshot
+            .tasks
+            .iter()
+            .find(|row| row.task.title == title)
+            .unwrap()
+            .task;
+        let assigned = actor
+            .mutate_team(
+                scope,
+                created.receipt.revision,
+                TeamAction::Change(T::Assign {
+                    task: task.id,
+                    expected_assignment_revision: task.assignment_revision,
+                    member: Some(member.id),
+                }),
+            )
+            .unwrap();
+        revision = assigned.receipt.revision;
+        ids.push(task.id);
+    }
+    let dependent = ids.pop().unwrap();
+    actor.enable_team_execution(revision).unwrap();
+    actor.enable_model_runtime(revision).unwrap();
+    let profile = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                &format!(
+                    "http://{}/v1/chat/completions",
+                    listen.local_addr().unwrap()
+                ),
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let profile = actor
+        .set_provider_profile_state(
+            profile.catalog_revision,
+            profile.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+    let worker = activate_current_profile_worker(
+        actor.clone(),
+        profile.catalog_revision,
+        profile.version,
+        ActivationCredential::from_native_input(None),
+        worker_timeouts(),
+    )
+    .unwrap();
+    let version = worker.profile_version();
+    let preview = actor
+        .preview_team_member_profile(TeamMemberProfileRequest {
+            scope,
+            expected_revision: revision,
+            member: member.id,
+            member_revision: member.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: worker.catalog_revision(),
+            profile: ProviderVersion {
+                id: version.id().get(),
+                revision: version.revision(),
+            },
+        })
+        .unwrap();
+    let (receipt, configured) = actor.bind_team_member_profile(preview).unwrap();
+    let requests = ids
+        .into_iter()
+        .map(|task| TeamConsentRequest {
+            scope,
+            task,
+            expected_revision: receipt.revision,
+            binding_revision: configured.binding_revision,
+        })
+        .collect();
+    (actor, worker, scope, requests, dependent)
+}
+
+#[cfg(feature = "native-team-wave-rehearsal")]
+#[test]
+fn actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review() {
+    let scratch = Scratch::new();
+    let listen = listener();
+    let (actor, worker, scope, requests, dependent) = native_wave_fixture(&scratch, &listen, 6);
+    let handle = worker.handle();
+    assert!(
+        handle
+            .preview_team_wave(vec![requests[0], requests[0]])
+            .is_err()
+    );
+    let prompt = handle.preview_team_wave(requests.clone()).unwrap();
+    assert_eq!(prompt.displays().len(), 6);
+    no_request(&listen);
+    handle.dismiss_team_wave(prompt).unwrap();
+    assert!(actor.snapshot().unwrap().runs.is_empty());
+    let prompt = handle.preview_team_wave(requests.clone()).unwrap();
+    for (i, display) in prompt.displays().iter().enumerate() {
+        assert_eq!(display.task_title, format!("Wave fixture {i}"));
+        assert_eq!(display.model, "fixture-model");
+        assert_eq!(display.dependency_count, 0);
+    }
+    let pending = handle.approve_team_wave_by_host(prompt).unwrap();
+    assert_eq!(pending.revision(), requests[0].expected_revision + 12);
+    assert_eq!(pending.runs().len(), 6);
+    no_request(&listen);
+    let canceled_key = pending
+        .runs()
+        .iter()
+        .find(|r| r.task == requests[0].task)
+        .unwrap()
+        .key;
+    let (seen_tx, seen_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let server_listener = listen.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let mut held = std::collections::BTreeMap::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        // A serialized worker cannot satisfy this barrier: no response is
+        // written until all six actual complete HTTP request bodies arrive.
+        while held.len() < 6 {
+            match server_listener.accept() {
+                Ok((mut socket, _)) => {
+                    let wire = read_post(&mut socket);
+                    assert_eq!(wire["model"], "fixture-model");
+                    let context: Value =
+                        serde_json::from_str(wire["messages"][0]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(context["dependencies"], json!([]));
+                    let title = context["taskTitle"].as_str().unwrap().to_owned();
+                    assert!(held.insert(title, socket).is_none());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "all six actual requests must arrive before response"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("fixture listener: {error}"),
+            }
+        }
+        seen_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        for (title, mut socket) in held {
+            if title == "Wave fixture 0" {
+                continue;
+            }
+            respond(
+                &mut socket,
+                &full_response(&format!("actual result {title}")),
+            );
+        }
+    });
+    let ticket = pending.acknowledge().unwrap();
+    seen_rx.recv_timeout(Duration::from_secs(12)).unwrap();
+    let canceled = handle.cancel(canceled_key, ticket.revision).unwrap();
+    release_tx.send(()).unwrap();
+    let results = ticket.wait(Duration::from_secs(20)).unwrap();
+    server.join().unwrap();
+    assert_eq!(results.len(), 6);
+    let revision = actor.snapshot().unwrap().revision;
+    assert_eq!(revision, canceled.revision + 6);
+    for (i, request) in requests.iter().enumerate() {
+        let actual = actor
+            .read_team_execution(scope, revision, request.task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.run.phase, RunPhase::Closed);
+        if i == 0 {
+            assert!(actual.run.cancel_requested && actual.result.is_none());
+            assert_eq!(
+                actual.termination,
+                Some(ModelEndReason::RemoteOutcomeUnknown)
+            );
+        } else {
+            assert_eq!(
+                actual.result.as_ref().unwrap().body,
+                format!("actual result Wave fixture {i}")
+            );
+            assert!(actual.termination.is_none());
+            assert_eq!(actual.run.review, pixh_core::Review::Unreviewed);
+        }
+    }
+    let blocked = pixh_runtime::team_product::TeamConsentRequest {
+        task: dependent,
+        expected_revision: revision,
+        ..requests[1]
+    };
+    assert!(handle.preview_team_wave(vec![blocked]).is_err());
+    let first = actor
+        .read_team_execution(scope, revision, requests[1].task)
+        .unwrap()
+        .unwrap();
+    let reviewed = actor
+        .review_team_execution(
+            scope,
+            revision,
+            requests[1].task,
+            first.result.unwrap().id,
+            true,
+        )
+        .unwrap();
+    let prompt = handle
+        .preview_team_wave(vec![pixh_runtime::team_product::TeamConsentRequest {
+            expected_revision: reviewed.revision,
+            ..blocked
+        }])
+        .unwrap();
+    assert_eq!(prompt.displays()[0].dependency_count, 1);
+    handle.dismiss_team_wave(prompt).unwrap();
+    no_request(&listen);
+    worker.shutdown().unwrap();
+    std::sync::Arc::try_unwrap(actor)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .unwrap();
+    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    assert_eq!(reopened.snapshot().unwrap().revision, reviewed.revision);
+    let result = reopened
+        .read_team_execution(scope, reviewed.revision, requests[1].task)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result.run.review, pixh_core::Review::Accepted(_)));
+    assert_eq!(result.result.unwrap().body, "actual result Wave fixture 1");
+    reopened.shutdown().unwrap();
+}
+
+#[cfg(feature = "native-team-wave-rehearsal")]
+#[test]
+fn actual_native_wave_lost_receipt_ack_never_polls_provider() {
+    let scratch = Scratch::new();
+    let listen = listener();
+    let (actor, worker, scope, requests, _) = native_wave_fixture(&scratch, &listen, 2);
+    let handle = worker.handle();
+    let prompt = handle.preview_team_wave(requests.clone()).unwrap();
+    let pending = handle.approve_team_wave_by_host(prompt).unwrap();
+    let armed = pending.revision();
+    no_request(&listen);
+    drop(pending);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let snapshot = actor.snapshot().unwrap();
+        if snapshot.revision == armed + 2 {
+            for request in &requests {
+                let closed = actor
+                    .read_team_execution(scope, snapshot.revision, request.task)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    closed.termination,
+                    Some(ModelEndReason::RemoteOutcomeUnknown)
+                );
+                assert!(closed.result.is_none());
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    no_request(&listen);
+    assert!(handle.preview_team_wave(requests).is_err());
+    worker.shutdown().unwrap();
+    std::sync::Arc::try_unwrap(actor)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .unwrap();
+}

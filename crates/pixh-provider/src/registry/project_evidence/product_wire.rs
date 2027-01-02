@@ -240,6 +240,36 @@ pub enum ProductContinuationFailure {
     Comparison(Error),
     Execution(ExecutionFailure),
 }
+
+/// Opaque actual terminal failure of the consumed candidate. The public
+/// diagnostic enum alone is never actor settlement evidence. No caller
+/// constructor or Clone, and Debug omits all binding/body/route facts.
+pub struct ProductContinuationFailureReceipt {
+    failure: ProductContinuationFailure,
+    witness: ProductContinuationWitness,
+}
+impl ProductContinuationFailureReceipt {
+    pub fn binding(&self) -> &ProductContinuationBinding {
+        &self.witness.binding
+    }
+    pub fn matches_witness(&self, witness: &ProductContinuationWitness) -> bool {
+        self.witness.matches(witness)
+    }
+    pub fn failure(&self) -> &ProductContinuationFailure {
+        &self.failure
+    }
+}
+impl std::fmt::Debug for ProductContinuationFailureReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let class = match &self.failure {
+            ProductContinuationFailure::Comparison(_) => "comparison",
+            ProductContinuationFailure::Execution(_) => "execution",
+        };
+        f.debug_tuple("ProductContinuationFailureReceipt")
+            .field(&class)
+            .finish()
+    }
+}
 impl ProviderRegistry {
     /// Trusted Rust transport substrate only, never itself the durable
     /// tag27 or fresh native disclosure permission. The runtime owner
@@ -255,19 +285,33 @@ impl ProviderRegistry {
         candidate: ProductContinuationCandidate,
         transport: &Transport,
         cancellation: &Cancellation,
-    ) -> Result<ProductContinuationReceipt, ProductContinuationFailure> {
-        candidate
-            .verify_current(self, authority, required)
-            .map_err(ProductContinuationFailure::Comparison)?;
+    ) -> Result<ProductContinuationReceipt, ProductContinuationFailureReceipt> {
+        // Capture the exact candidate's private incarnation and identity
+        // before consuming it; even a comparison failure returns a bound
+        // terminal receipt, not a caller-authorable diagnostic.
         let witness = candidate.witness();
-        let evidence = self
+        if let Err(error) = candidate.verify_current(self, authority, required) {
+            return Err(ProductContinuationFailureReceipt {
+                failure: ProductContinuationFailure::Comparison(error),
+                witness,
+            });
+        }
+        let evidence = match self
             .execute_project_product_continuation(
                 ProductContinuationDispatch(candidate),
                 transport,
                 cancellation,
             )
             .await
-            .map_err(ProductContinuationFailure::Execution)?;
+        {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                return Err(ProductContinuationFailureReceipt {
+                    failure: ProductContinuationFailure::Execution(error),
+                    witness,
+                });
+            }
+        };
         let binding = &witness.binding;
         if !evidence.belongs_to(self)
             || evidence.profile_version() != binding.initial.profile
@@ -276,14 +320,17 @@ impl ProviderRegistry {
             || evidence.request_sha256() != binding.continuation.request_sha256
             || cancellation.is_cancelled()
         {
-            return Err(ProductContinuationFailure::Execution(ExecutionFailure {
-                kind: if cancellation.is_cancelled() {
-                    super::super::execution::ExecutionErrorKind::Cancelled
-                } else {
-                    super::super::execution::ExecutionErrorKind::InvalidRequest
-                },
-                delivery: Delivery::MayHaveReachedProvider,
-            }));
+            return Err(ProductContinuationFailureReceipt {
+                failure: ProductContinuationFailure::Execution(ExecutionFailure {
+                    kind: if cancellation.is_cancelled() {
+                        super::super::execution::ExecutionErrorKind::Cancelled
+                    } else {
+                        super::super::execution::ExecutionErrorKind::InvalidRequest
+                    },
+                    delivery: Delivery::MayHaveReachedProvider,
+                }),
+                witness,
+            });
         }
         Ok(ProductContinuationReceipt { evidence, witness })
     }
@@ -480,6 +527,13 @@ mod tests {
             assert!(candidate.matches_initial(&initial_witness));
             let witness = candidate.witness();
             assert!(candidate.matches_witness(&witness));
+            // An independently allocated witness with identical scalar
+            // binding cannot authorize terminal settlement.
+            let other_witness = ProductContinuationWitness {
+                registry: witness.registry.clone(),
+                slot: Arc::new(()),
+                binding: witness.binding.clone(),
+            };
             let foreign = ProviderRegistry::from_persisted_activation(
                 profile,
                 ApprovedProfile::confirmed_by_host(
@@ -527,14 +581,20 @@ mod tests {
             if action == 3 {
                 let receipt = result.unwrap();
                 assert!(receipt.matches_witness(&witness));
+                assert!(!receipt.matches_witness(&other_witness));
                 assert_eq!(receipt.body(), "Observed project listing.");
             } else {
+                let Err(failure) = result else {
+                    panic!("expected bound continuation failure")
+                };
+                assert!(failure.matches_witness(&witness));
+                assert!(!failure.matches_witness(&other_witness));
                 assert!(matches!(
-                    result,
-                    Err(ProductContinuationFailure::Execution(ExecutionFailure {
+                    failure.failure(),
+                    ProductContinuationFailure::Execution(ExecutionFailure {
                         delivery: Delivery::MayHaveReachedProvider,
                         ..
-                    }))
+                    })
                 ));
             }
         }
