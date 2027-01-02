@@ -233,6 +233,40 @@ class Tests(unittest.TestCase):
         client.click.assert_called_once()
         fixture.authorize_once.assert_not_called()
 
+    def test_exercise_only_creates_execution_observation_after_catalog_and_refresh(self):
+        for failed in ("catalog-readback","refresh-click",None):
+            client=Mock();client.session="session"
+            dialogs=Mock();fixture=Mock();fixture.counts.return_value=(0,0)
+            order=[];permits=[]
+            def click(selector,recheck,**kwargs):
+                order.append(("click",selector))
+                if selector=="#team-execution-refresh" and failed=="refresh-click":
+                    raise ValueError("team-ui-fixture-refresh-refused")
+                if selector=="#team-execution-enable":
+                    permits.append(kwargs["enabled_observation"])
+                    raise ValueError("team-ui-fixture-stop-at-enable")
+                self.assertEqual(kwargs,{})
+            client.click.side_effect=click
+            dialogs.decision.side_effect=lambda title,*args:order.append(("modal",title))
+            def readback(*args):
+                order.append(("readback",args[3]))
+                if failed=="catalog-readback":raise ValueError("team-ui-fixture-readback-refused")
+            with self.subTest(failed=failed),patch.object(driver,"revision",return_value=3), \
+                 patch.object(driver,"wait_ui_readback",side_effect=readback):
+                with self.assertRaises(ValueError):
+                    driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock(),"window")
+            if failed is None:
+                self.assertEqual(order,[("click",driver.TEAM),("click","#team-setup-refresh"),
+                    ("click","#team-setup-enable"),("modal",driver.TEAM_TITLE),
+                    ("readback","team-enabled"),("click","#team-execution-refresh"),("click","#team-execution-enable")])
+                self.assertEqual(len(permits),1)
+                self.assertIs(type(permits[0]),driver.ExecutionEnableObservation)
+                self.assertEqual((permits[0].session,permits[0].window),("session","window"))
+            else:
+                self.assertEqual(permits,[])
+                self.assertNotIn(("click","#team-execution-enable"),order)
+            fixture.authorize_once.assert_not_called()
+
     def test_idle_preflight_uses_only_status_and_exact_owned_listener_set(self):
         proc=Mock(pid=102);proc.poll.return_value=None
         app_env={"PATH":"/usr/bin"}

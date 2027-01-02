@@ -28,7 +28,7 @@ from team_execution_acceptance import build_record,MAX_ASSET,INTENT
 from team_execution_linux_launch import verify_isolated_rustc
 from team_execution_loopback_fixture import *
 from team_execution_linux_ui import (
-    TEAM,SETTINGS,PORT as DRIVER_PORT,NATIVE_PORT,WebDriver,WebDriverTransportError,NativeDialogs,
+    TEAM,SETTINGS,PORT as DRIVER_PORT,NATIVE_PORT,WebDriver,WebDriverTransportError,ExecutionEnableObservation,NativeDialogs,
     verify_namespace,exact_tools,process_isolated,private_display,owned_child,wait_for,
     listeners,exact_inspector,verify_atspi_api,
 )
@@ -158,11 +158,12 @@ def exercise(client,dialogs,fixture,root,recheck,window):
             recheck();counts(expected)
             if authorize is not None:fixture.authorize_once(authorize)
         return check
-    def click(selector):
+    def click(selector,*,enabled_observation=None):
         with environment_check("ui-focus"):
             dialogs.focus(dialogs.main)
         with environment_check("ui-click"):
-            client.click(selector,recheck)
+            if enabled_observation is None:client.click(selector,recheck)
+            else:client.click(selector,recheck,enabled_observation=enabled_observation)
     def enter(selector,value):
         with environment_check("ui-focus"):
             dialogs.focus(dialogs.main)
@@ -188,7 +189,11 @@ def exercise(client,dialogs,fixture,root,recheck,window):
              "does not enable model runtime"),0)
     wait_text("team-enabled","#team-setup-status","原生团队目录已启用",disposition=modal)
     click("#team-execution-refresh")
-    rev=revision(root);click("#team-execution-enable")
+    rev=revision(root)
+    # Exact stage from hosted bdb928: the catalog modal and its committed
+    # readback already passed, and the refresh click returned normally.
+    # No renderer token; this one test-owned permit cannot replay either.
+    click("#team-execution-enable",enabled_observation=ExecutionEnableObservation(client.session,window))
     modal=decision(EXEC_TITLE,"Enable local execution setup",(f"Catalog revision: {rev}","upgrade it to v5",
              "does not activate a provider"),0)
     wait_text("execution-enabled","#team-execution-status","执行配置已启用",disposition=modal)

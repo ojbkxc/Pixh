@@ -259,6 +259,52 @@ def wire_error_category(exc):
         if isinstance(exc,klass):return category
     raise ValueError("webdriver-http-exception-kind")
 
+class ExecutionEnableObservation:
+    """One internal exception to the no retry rule, for a read-only GET.
+
+    Created only by the controlled exercise after its first genuine catalog
+    dialog/readback and acknowledged execution-refresh click. It grants no
+    new action permission; the original exact click checks remain mandatory.
+    """
+    def __init__(self,session,window):
+        self.session=token(session);self.window=token(window)
+        self._claimed=False;self._used=False
+
+    def begin(self,client,selector):
+        require(not self._claimed and selector=="#team-execution-enable"
+                and client.session==self.session and client._readback_deadline is None,
+                "webdriver-execution-enable-observation-scope")
+        self._claimed=True
+
+    def identity(self,client,recheck):
+        recheck()
+        require(client.session==self.session and client._readback_deadline is not None
+                and time.monotonic()<client._readback_deadline,
+                "webdriver-execution-enable-observation-identity")
+        try:
+            current=client.window()
+        except WebDriverTransportError as exc:
+            raise ValueError("webdriver-execution-enable-recheck-"+exc.operation+"-"+exc.phase+"-"+exc.category) from None
+        require(current==self.window and client.session==self.session,
+                "webdriver-execution-enable-observation-identity")
+        recheck()
+        require(client.session==self.session and time.monotonic()<client._readback_deadline,
+                "webdriver-execution-enable-observation-identity")
+
+    def recover_enabled(self,client,selector,item,recheck,exc):
+        if (not self._claimed or self._used or selector!="#team-execution-enable"
+                or (exc.operation,exc.phase,exc.category)!=("enabled","headers","remote-disconnect")):
+            raise exc
+        self._used=True
+        self.identity(client,recheck)
+        # Exact same DOM element and visibility; a disappearing, replaced or
+        # hidden control is not proof. Only retry this single enabled GET.
+        require(client.element(selector)==item and client.property(item,"displayed") is True,
+                "webdriver-execution-enable-observation-element")
+        enabled=client.property(item,"enabled")
+        self.identity(client,recheck)
+        return enabled
+
 class WebDriver:
     def __init__(self, native):
         self.native = native
@@ -341,8 +387,12 @@ class WebDriver:
             require(self.request("POST","/session/"+token(self.session)+"/element/"+token(item)+"/"+endpoint,body) is None,
                     "webdriver-action-result")
         finally: self._action=None
-    def click(self,selector,recheck):
+    def click(self,selector,recheck,*,enabled_observation=None):
         control=click_control_code(selector)
+        if enabled_observation is not None:
+            require(type(enabled_observation) is ExecutionEnableObservation,
+                    "webdriver-execution-enable-observation-scope")
+            enabled_observation.begin(self,selector)
         expected=labels(selector)
         last="not-observed"
         def ready():
@@ -353,18 +403,30 @@ class WebDriver:
             displayed=self.property(item,"displayed")
             if displayed is not True:
                 last="hidden" if displayed is False else "invalid-display";return None
-            enabled=self.property(item,"enabled")
+            try:
+                enabled=self.property(item,"enabled")
+            except WebDriverTransportError as exc:
+                if enabled_observation is None:raise
+                enabled=enabled_observation.recover_enabled(self,selector,item,recheck,exc)
             if enabled is not True:
                 last="disabled" if enabled is False else "invalid-enabled";return None
             last="ready"
             return item
+        if enabled_observation is not None:
+            # Same existing readiness deadline. The observation is one-shot
+            # and the deadline applies to all identity/readback requests.
+            self._readback_deadline=time.monotonic()+25
         try:
-            # Same deadline and exact allowed observation commands as before.
             with control_phase("click",control,"wait"):
                 item=wait_for(ready,"webdriver-click-visible")
+            if enabled_observation is not None:
+                require(time.monotonic()<=self._readback_deadline,
+                        "webdriver-execution-enable-observation-deadline")
         except ValueError as exc:
             if exc.args!=("webdriver-click-visible",):raise
             raise ValueError("webdriver-click-visible-"+control+"-"+last) from None
+        finally:
+            if enabled_observation is not None:self._readback_deadline=None
         with control_phase("click",control,"label"):
             require(self.property(item,"text") in expected,"webdriver-click-label-"+control)
         recheck()

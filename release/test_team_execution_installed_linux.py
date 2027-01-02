@@ -251,6 +251,79 @@ class Tests(unittest.TestCase):
                 client.click("#team-setup-refresh",Mock())
             action.assert_not_called()
 
+    def test_execution_enable_only_recovers_one_failed_enabled_read_before_click(self):
+        client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+        permit=ui.ExecutionEnableObservation("session","window")
+        selector="#team-execution-enable";label=ui.labels(selector)[0]
+        err=ui.WebDriverTransportError("enabled","headers","remote-disconnect")
+        order=[];values=iter([True,err,True,True,label,True,True,label])
+        def prop(item,name):
+            order.append(name)
+            value=next(values)
+            if isinstance(value,Exception):raise value
+            return value
+        recheck=Mock(side_effect=lambda:order.append("owner"))
+        with patch.object(client,"element",return_value="item") as element, \
+             patch.object(client,"property",side_effect=prop), \
+             patch.object(client,"window",side_effect=lambda:order.append("window") or "window"), \
+             patch.object(client,"act",side_effect=lambda *args:order.append("act")) as action, \
+             patch.object(client,"start") as start:
+            client.click(selector,recheck,enabled_observation=permit)
+            self.assertEqual(order,["displayed","enabled","owner","window","owner","displayed","enabled",
+                "owner","window","owner","text","owner","displayed","enabled","text","act"])
+            action.assert_called_once_with("click","item");start.assert_not_called()
+            self.assertEqual(element.call_count,3)
+            self.assertIsNone(client._readback_deadline)
+            with self.assertRaisesRegex(ValueError,"webdriver-execution-enable-observation-scope"):
+                client.click(selector,recheck,enabled_observation=permit)
+            action.assert_called_once()
+
+    def test_execution_enable_recovery_refuses_changed_identity_element_and_second_disconnect(self):
+        selector="#team-execution-enable"
+        err=ui.WebDriverTransportError("enabled","headers","remote-disconnect")
+        for name,elems,props,windows,owner,expected in (
+            ("window-before",["item"],[True,err],["new"],None,"webdriver-execution-enable-observation-identity"),
+            ("owner-before",["item"],[True,err],["window"],ValueError("team-ui-ownership-changed"),"team-ui-ownership-changed"),
+            ("element-replaced",["item","other"],[True,err],["window"],None,"webdriver-execution-enable-observation-element"),
+            ("element-hidden",["item","item"],[True,err,False],["window"],None,"webdriver-execution-enable-observation-element"),
+            ("second-disconnect",["item","item"],[True,err,True,err],["window"],None,"webdriver-click-team-execution-enable-wait-enabled-headers-remote-disconnect"),
+            ("window-after",["item","item"],[True,err,True,True],["window","new"],None,"webdriver-execution-enable-observation-identity"),
+            ("unrelated-transport",["item"],[True,ui.WebDriverTransportError("enabled","body","remote-disconnect")],["window"],None,"webdriver-click-team-execution-enable-wait-enabled-body-remote-disconnect"),
+            ("bad-status-line",["item"],[True,ui.WebDriverTransportError("enabled","headers","bad-status-line")],["window"],None,"webdriver-click-team-execution-enable-wait-enabled-headers-bad-status-line"),
+        ):
+            client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+            permit=ui.ExecutionEnableObservation("session","window")
+            with self.subTest(name=name),patch.object(client,"element",side_effect=elems), \
+                 patch.object(client,"property",side_effect=props),patch.object(client,"window",side_effect=windows), \
+                 patch.object(client,"act") as action,patch.object(client,"start") as start:
+                with self.assertRaisesRegex(ValueError,"^"+expected+"$"):
+                    client.click(selector,Mock(side_effect=owner),enabled_observation=permit)
+                action.assert_not_called();start.assert_not_called()
+                self.assertIsNone(client._readback_deadline)
+        client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+        with patch.object(client,"element") as element:
+            with self.assertRaisesRegex(ValueError,"webdriver-execution-enable-observation-scope"):
+                client.click("#team-setup-enable",Mock(),
+                             enabled_observation=ui.ExecutionEnableObservation("session","window"))
+            element.assert_not_called()
+
+    def test_execution_enable_recovery_requires_same_session_and_deadline(self):
+        selector="#team-execution-enable"
+        err=ui.WebDriverTransportError("enabled","headers","remote-disconnect")
+        client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+        permit=ui.ExecutionEnableObservation("session","window")
+        with patch.object(client,"element",return_value="item"),patch.object(client,"property",side_effect=[True,err]), \
+             patch.object(client,"window") as window,patch.object(client,"act") as action:
+            with self.assertRaisesRegex(ValueError,"webdriver-execution-enable-observation-identity"):
+                client.click(selector,Mock(side_effect=lambda:setattr(client,"session","different")),enabled_observation=permit)
+            window.assert_not_called();action.assert_not_called()
+        client.session="session";permit=ui.ExecutionEnableObservation("session","window")
+        with patch.object(client,"element",return_value="item"),patch.object(client,"property",side_effect=[True,err]), \
+             patch.object(client,"window") as window,patch.object(client,"act") as action:
+            with self.assertRaisesRegex(ValueError,"webdriver-execution-enable-observation-identity"):
+                client.click(selector,Mock(side_effect=lambda:setattr(client,"_readback_deadline",0)),enabled_observation=permit)
+            window.assert_not_called();action.assert_not_called()
+
     def test_explicit_loopback_dispatch_and_linux_only_install_hook(self):
         fixture=acceptance_tests.Tests();args=fixture.context();args[1]["inputs"]["linux_loopback"]="true"
         from team_execution_acceptance import admit
