@@ -7,6 +7,47 @@ import team_execution_windows_uia_preflight as uia
 
 
 class WindowsUiaPolicyTests(unittest.TestCase):
+    def test_filetime_epoch_and_native_words(self):
+        import datetime
+        unix=uia.FILETIME_UNIX_EPOCH
+        self.assertEqual(uia.unix_time_ns(unix),0)
+        self.assertEqual(uia.unix_time_ns(unix+1),100)
+        self.assertEqual(uia.datetime_ticks(0),504911232000000000)
+        self.assertEqual(uia.datetime_ticks(unix),621355968000000000)
+        self.assertEqual(uia.filetime_ticks(unix>>32,unix&0xffffffff),unix)
+        delta=datetime.datetime(1601,1,1)-datetime.datetime(1,1,1)
+        self.assertEqual(delta.days*86400*10_000_000,uia.FILETIME_DATETIME_EPOCH)
+        for high,low in ((True,0),(-1,0),(0,1<<32)):
+            with self.assertRaises(ValueError):uia.filetime_ticks(high,low)
+        source=uia.SCRIPT.read_text(encoding="ascii")
+        self.assertIn("ProcessCreation([uint32]$ProductPid) -eq $expected",source)
+        self.assertIn("exact/10==(ulong)cim/10",source)
+        self.assertIn(".ToFileTimeUtc()",source)
+
+    def test_retained_popen_handle_queried_not_pid_reopened(self):
+        import tempfile
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as td:
+            native=Path(td).resolve()/"pixh.exe";native.write_bytes(b"synthetic")
+            process=SimpleNamespace(pid=123,_handle=456,poll=lambda:None)
+            created=uia.FILETIME_UNIX_EPOCH+1234567
+            def image(handle,flags,buf,size):
+                self.assertEqual(handle.value,456);buf.value=str(native);return 1
+            def times(handle,c,e,k,u):
+                self.assertEqual(handle.value,456)
+                c._obj.dwHighDateTime=created>>32;c._obj.dwLowDateTime=created&0xffffffff
+                return 1
+            kernel=SimpleNamespace(GetProcessId=Mock(return_value=123),
+                WaitForSingleObject=Mock(return_value=258),
+                QueryFullProcessImageNameW=Mock(side_effect=image),GetProcessTimes=Mock(side_effect=times))
+            with patch.object(uia.ctypes,"WinDLL",return_value=kernel,create=True):
+                self.assertEqual(uia.owned_popen_creation(process,native),created)
+                self.assertEqual(kernel.GetProcessId.call_args.args[0].value,456)
+                kernel.GetProcessId.return_value=124
+                with self.assertRaisesRegex(ValueError,"popen-identity"):uia.owned_popen_creation(process,native)
+            self.assertFalse(hasattr(kernel,"OpenProcess"))
+            self.assertFalse(hasattr(kernel,"CloseHandle"))
+
     def test_readonly_source_no_input(self):
         source=uia.SCRIPT.read_text(encoding="ascii")
         for required in ("AutomationElement]::FromHandle","::Compare","TryGetCurrentPattern","GetWindowThreadProcessId","OwnedIdentity","VersionInfo.ProductVersion"):

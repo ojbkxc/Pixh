@@ -1,12 +1,13 @@
 """Direct installed application read-only UIA exposure. No WebDriver or input action."""
 from __future__ import annotations
+import ctypes
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
 
-from team_execution_windows_preflight import TARGET,VERSION,Lease,probe,safe_environment,unique,require
+from team_execution_windows_preflight import TARGET,VERSION,safe_environment,unique,require
 
 INTENT="verify-installed-team-windows-uia-readonly-v1"
 SCRIPT=Path(__file__).with_name("team_execution_windows_uia_probe.ps1")
@@ -14,6 +15,56 @@ REASONS=frozenset(("process","window","uia-root","tree","control","control-owner
                    "changed","uia-unavailable","probe-timeout","probe-invalid","profile-not-ready"))
 FALSES=("nativeConsentVerified","nativeModalObserved","controlledExecutionVerified","teamExecutionVerified",
         "externalNetworkIsolationVerified","publicationAuthorized","inputActionPerformed")
+
+
+FILETIME_UNIX_EPOCH=116444736000000000
+FILETIME_DATETIME_EPOCH=504911232000000000
+
+
+def filetime_ticks(high,low):
+    require(type(high) is int and type(low) is int and 0<=high<=0xffffffff and 0<=low<=0xffffffff,
+            "windows-uia-filetime-word")
+    return (high<<32)|low
+
+
+def unix_time_ns(filetime):
+    require(type(filetime) is int and FILETIME_UNIX_EPOCH<=filetime<=0x7fffffffffffffff,
+            "windows-uia-filetime-range")
+    return (filetime-FILETIME_UNIX_EPOCH)*100
+
+
+def datetime_ticks(filetime):
+    require(type(filetime) is int and 0<=filetime<=3155378975999999999-FILETIME_DATETIME_EPOCH,
+            "windows-uia-filetime-range")
+    return FILETIME_DATETIME_EPOCH+filetime
+
+
+def owned_popen_creation(process,native):
+    """Read the actual retained Popen process object, not a new PID lookup.
+    The handle belongs to subprocess.Popen; never close or terminate it here.
+    """
+    from ctypes import wintypes as w
+    handle=getattr(process,"_handle",None)
+    require(handle is not None and process.poll() is None,"windows-uia-popen-handle")
+    h=w.HANDLE(int(handle));require(bool(h),"windows-uia-popen-handle")
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    k.GetProcessId.argtypes=[w.HANDLE];k.GetProcessId.restype=w.DWORD
+    k.WaitForSingleObject.argtypes=[w.HANDLE,w.DWORD];k.WaitForSingleObject.restype=w.DWORD
+    k.QueryFullProcessImageNameW.argtypes=[w.HANDLE,w.DWORD,w.LPWSTR,ctypes.POINTER(w.DWORD)]
+    k.QueryFullProcessImageNameW.restype=w.BOOL
+    k.GetProcessTimes.argtypes=[w.HANDLE]+[ctypes.POINTER(w.FILETIME)]*4
+    k.GetProcessTimes.restype=w.BOOL
+    require(k.GetProcessId(h)==process.pid and k.WaitForSingleObject(h,0)==258,"windows-uia-popen-identity")
+    size=w.DWORD(32768);image=ctypes.create_unicode_buffer(size.value)
+    require(bool(k.QueryFullProcessImageNameW(h,0,image,ctypes.byref(size)))
+            and Path(image.value).resolve(strict=True)==native,"windows-uia-popen-image")
+    created,exited,kernel,user=(w.FILETIME() for _ in range(4))
+    require(bool(k.GetProcessTimes(h,ctypes.byref(created),ctypes.byref(exited),ctypes.byref(kernel),ctypes.byref(user))),
+            "windows-uia-popen-filetime")
+    value=filetime_ticks(created.dwHighDateTime,created.dwLowDateTime)
+    require(value>=FILETIME_UNIX_EPOCH and k.WaitForSingleObject(h,0)==258 and process.poll() is None,
+            "windows-uia-popen-exited")
+    return value
 
 
 def parse_observation(raw,returncode):
@@ -80,24 +131,16 @@ def probe_existing_installed_process(process,native,installer,record,expected,pr
     version=next(iter(versions));require(VERSION.fullmatch(version),"windows-uia-runtime-version")
     env=safe_environment(os.environ,temp)
     require(process.poll() is None and len(launch_bounds)==2 and launch_bounds[0]<=launch_bounds[1]<=time.time_ns(),"windows-uia-preflight-process")
-    lease=Lease(process.pid,native)
-    try:
-        stamp=probe("stamp",env,RootPid=process.pid)
-        require(stamp.get("pid")==process.pid and Path(stamp.get("image","")).resolve(strict=True)==native
-                and type(stamp.get("creation")) is str and stamp["creation"].isascii() and stamp["creation"].isdecimal(),
-                "windows-uia-preflight-stamp")
-        creation=stamp["creation"]
-        # CIM UTC ticks from Windows epoch; verify same exact Popen interval,
-        # allowing 1s for platform creation-time granularity only.
-        unix_ns=(int(creation)-621355968000000000)*100
-        require(launch_bounds[0]-1_000_000_000<=unix_ns<=launch_bounds[1]+1_000_000_000,"windows-uia-preflight-launch-time")
-        result=run_probe(process,native,creation,version,env)
-        lease.verify();require(process.poll() is None,"windows-uia-preflight-process-exit")
-        again=probe("stamp",env,RootPid=process.pid)
-        require(again==stamp and file_digest(native)==expected and
-                file_digest(installer)==(record["bytes"],record["sha256"])
-                and receipt_path(ctx).read_bytes()==raw,"windows-uia-preflight-changed")
-    finally:lease.close()
+    creation=owned_popen_creation(process,native)
+    # Existing one-second sanity window retained, never used as identity:
+    # exact native FILETIME binds the retained process and script's handle.
+    unix_ns=unix_time_ns(creation)
+    require(launch_bounds[0]-1_000_000_000<=unix_ns<=launch_bounds[1]+1_000_000_000,
+            "windows-uia-preflight-launch-time")
+    result=run_probe(process,native,str(creation),version,env)
+    require(owned_popen_creation(process,native)==creation and process.poll() is None
+            and file_digest(native)==expected and file_digest(installer)==(record["bytes"],record["sha256"])
+            and receipt_path(ctx).read_bytes()==raw,"windows-uia-preflight-changed")
     return {"schema":"pixh-windows-team-uia-preflight-v1",**result,
             **{k:ctx[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint")},
             "nativeSha256":expected[1],"assetSha256":record["sha256"],"buildReceiptSha256":sha(canonical(build)),
