@@ -113,6 +113,18 @@ try{
     if (mobile) await page.locator("#open-nav").click();
     await renamed.click();
     assert.ok((await page.locator("#messages article").textContent()).includes("Same title"));
+    await nav("设置");
+    const saveKey = page.locator("#note-save-key");
+    await saveKey.selectOption("modifier");
+    await fits();
+    await page.reload();
+    assert.equal(await saveKey.inputValue(), "modifier");
+    await prompt.fill("多行草稿");
+    await prompt.press("Enter");
+    assert.equal(await prompt.inputValue(), "多行草稿\n");
+    await prompt.press("Control+Enter");
+    assert.equal(await prompt.inputValue(), "");
+    assert.ok((await page.locator("#messages").textContent()).includes("多行草稿"));
     await fits();
     assert.deepEqual(errors,[]);assert.deepEqual(foreign,[]);
     await context.close();console.log("PIXH original browser smoke PASS",width,colorScheme);

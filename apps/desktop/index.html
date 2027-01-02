@@ -407,6 +407,22 @@
             <option value="dark">深色</option>
           </select>
         </div>
+        <section class="settings-card" data-settings-group="plugins" aria-labelledby="keyboard-title">
+          <h2 id="keyboard-title">键盘快捷键</h2>
+          <label for="note-save-key">保存本地笔记</label>
+          <select id="note-save-key" aria-describedby="note-key-hint">
+            <option value="enter">Enter 保存，Shift + Enter 换行</option>
+            <option value="modifier">Ctrl / ⌘ + Enter 保存，Enter 换行</option>
+          </select>
+          <p class="section-hint" id="note-key-hint">仅影响本地笔记。原生对话仍使用 Ctrl / ⌘ + Enter。</p>
+          <dl class="status-kv">
+            <div class="status-kv-row"><dt>新建对话</dt><dd><kbd>Ctrl / ⌘ + Shift + O</kbd></dd></div>
+            <div class="status-kv-row"><dt>搜索历史</dt><dd><kbd>Ctrl / ⌘ + K</kbd></dd></div>
+            <div class="status-kv-row"><dt>查找当前对话</dt><dd><kbd>Ctrl / ⌘ + F</kbd></dd></div>
+            <div class="status-kv-row"><dt>快速导航</dt><dd><kbd>Ctrl / ⌘ + Shift + P</kbd></dd></div>
+          </dl>
+          <p class="section-hint" id="note-key-status" role="status"></p>
+        </section>
         <div id="provider-card" class="settings-card" data-settings-group="providers">
           <h2>模型连接</h2>
           <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>

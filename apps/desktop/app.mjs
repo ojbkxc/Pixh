@@ -3532,11 +3532,35 @@ function resizePrompt() {
 }
 $("prompt").addEventListener("input", resizePrompt);
 
+const noteKey = $("note-save-key");
+const noteKeyStorage = "pixh.local-note-save-key.v1";
+function syncNoteKey() {
+  const modified = noteKey.value === "modifier";
+  const button = $("composer").querySelector('button[type="submit"]');
+  $("prompt").title = noteKey.selectedOptions[0].textContent;
+  button.title = modified ? "保存消息 (Ctrl / ⌘ + Enter)" : "保存消息 (Enter)";
+  button.setAttribute("aria-keyshortcuts", (modified ? "" : "Enter ") + "Control+Enter Meta+Enter");
+}
+try {
+  if (localStorage.getItem(noteKeyStorage) === "modifier") noteKey.value = "modifier";
+} catch {
+  $("note-key-status").textContent = "无法读取快捷键偏好，本次使用默认设置。";
+}
+syncNoteKey();
+noteKey.onchange = () => {
+  syncNoteKey();
+  try {
+    localStorage.setItem(noteKeyStorage, noteKey.value);
+    $("note-key-status").textContent = "快捷键已保存到本机。";
+  } catch {
+    $("note-key-status").textContent = "无法保存快捷键，设置仅在当前页面生效。";
+  }
+};
 $("prompt").addEventListener("keydown", (e) => {
-  if (e.isComposing) return;
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey || !e.shiftKey)) {
+  if (e.defaultPrevented || e.isComposing || e.altKey) return;
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey || (noteKey.value === "enter" && !e.shiftKey))) {
     e.preventDefault();
-    $("composer").requestSubmit();
+    if (!e.repeat) $("composer").requestSubmit();
   }
 });
 
