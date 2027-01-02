@@ -18,6 +18,7 @@ project-initial-e2e-rehearsal = ["project-initial-arm-rehearsal", "pixh-provider
 project-local-read-e2e-rehearsal = ["project-initial-e2e-rehearsal", "dep:pixh-project", "pixh-project/private-linux-project-read-fixture"]
 project-continuation-e2e-rehearsal = ["project-local-read-e2e-rehearsal", "pixh-provider/project-continuation-e2e-rehearsal"]
 project-storage-readonly-support = ["project-tool-product"]
+project-storage-migration = ["project-storage-readonly-support"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

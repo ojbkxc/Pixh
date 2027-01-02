@@ -10,6 +10,13 @@ mod project_storage_readonly_actor;
 mod selected_model_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 pub use project_storage_readonly_actor::ProjectStorageReadback;
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+mod project_storage_migration;
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+pub use project_storage_migration::{
+    ProjectStorageMigrationApproval, ProjectStorageMigrationPreview,
+    ProjectStorageMigrationReceipt, ProjectStorageMigrationView,
+};
 #[cfg(feature = "tool-execution-rehearsal")]
 mod tool_fixture_actor;
 #[cfg(feature = "tool-execution-rehearsal")]
@@ -279,7 +286,8 @@ impl HostService {
             OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
             #[cfg(any(
                 all(test, feature = "project-tool-product"),
-                all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+                all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                all(target_os = "linux", feature = "project-storage-migration")
             ))]
             OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
             #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2028,6 +2036,10 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    PreviewProjectStorageMigration(pixh_team::Scope,u64,SyncSender<Result<ProjectStorageMigrationPreview,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    CommitProjectStorageMigration(Box<ProjectStorageMigrationApproval>,SyncSender<Result<ProjectStorageMigrationReceipt,StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
     ProjectStorageReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectStorageReadback,StoreError>>),
     #[cfg(feature = "tool-execution-rehearsal")]
@@ -2469,6 +2481,27 @@ impl CatalogActor {
                         }
                         while let Ok(msg) = receiver.recv() {
                             match msg {
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-storage-migration"
+                                ))]
+                                Message::PreviewProjectStorageMigration(scope, expected, reply) => {
+                                    let _ =
+                                        reply.send(service.preview_project_storage_migration(
+                                            &auth, scope, expected,
+                                        ));
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-storage-migration"
+                                ))]
+                                Message::CommitProjectStorageMigration(approval, reply) => {
+                                    let _ =
+                                        reply
+                                            .send(service.commit_project_storage_migration(
+                                                &auth, *approval,
+                                            ));
+                                }
                                 #[cfg(all(
                                     target_os = "linux",
                                     feature = "project-storage-readonly-support"

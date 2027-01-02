@@ -41,11 +41,18 @@ enum OpenMode {
     ToolFixture,
     #[cfg(any(
         all(test, feature = "project-tool-product"),
-        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-migration")
     ))]
     ProjectToolProduct,
     #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
     ProjectStorageReadonly,
+}
+#[derive(Clone, Copy)]
+enum SchemaMigrationAuthority {
+    Existing,
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    ExplicitV5Project,
 }
 fn has_team_schema(version: i64) -> bool {
     #[cfg(feature = "project-tool-product")]
@@ -488,7 +495,8 @@ fn stage_tool_fixture_migration(tx: &Transaction<'_>) -> Result<(), StoreError> 
 }
 #[cfg(any(
     all(test, feature = "project-tool-product"),
-    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+    all(target_os = "linux", feature = "project-storage-migration")
 ))]
 fn stage_project_tool_product_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     if schema_version(tx)? != TEAM_QUEUE_VERSION {
@@ -512,7 +520,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
     }
     #[cfg(any(
         all(test, feature = "project-tool-product"),
-        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-migration")
     ))]
     if mode == OpenMode::ProjectToolProduct {
         return Err(StoreError::InvalidInput);
@@ -593,7 +602,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                 OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
                 #[cfg(any(
                     all(test, feature = "project-tool-product"),
-                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                    all(target_os = "linux", feature = "project-storage-migration")
                 ))]
                 OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
                 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2055,6 +2065,11 @@ fn verified_schema_backup(
 mod project_storage_readonly;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 pub use service::ProjectStorageReadback;
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+pub use service::{
+    ProjectStorageMigrationApproval, ProjectStorageMigrationPreview,
+    ProjectStorageMigrationReceipt, ProjectStorageMigrationView,
+};
 
 struct CatalogStore {
     conn: Connection,
@@ -2066,6 +2081,8 @@ struct CatalogStore {
     initial_fixture: Option<std::sync::Arc<project_fixture_custody::FixtureCustody>>,
     #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
     project_storage_readonly: Option<project_storage_readonly::ProjectStorageReadOnlyCustody>,
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    project_migration_sealed: bool,
 }
 impl CatalogStore {
     fn open(profile: HostProfile) -> Result<Self, StoreError> {
@@ -2102,6 +2119,8 @@ impl CatalogStore {
             initial_fixture: None,
             #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
             project_storage_readonly: None,
+            #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+            project_migration_sealed: false,
         })
     }
     #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2122,9 +2141,15 @@ impl CatalogStore {
             #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
             initial_fixture: None,
             project_storage_readonly: Some(custody),
+            #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+            project_migration_sealed: false,
         })
     }
     fn write_mode(&self) -> Result<CatalogWriteMode, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if self.project_migration_sealed {
+            return Err(StoreError::MigrationRequired);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
         if self.project_storage_readonly.is_some() {
             return Err(StoreError::CapabilitiesDisabled);
@@ -2147,6 +2172,10 @@ impl CatalogStore {
     fn available(&self) -> Result<(), StoreError> {
         if self.poisoned {
             return Err(StoreError::Unavailable);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if self.project_migration_sealed {
+            return Err(StoreError::MigrationRequired);
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
         if let Some(custody) = self.project_storage_readonly.as_ref() {
@@ -2213,16 +2242,104 @@ impl CatalogStore {
         self.enable_catalog_schema(expected, OpenMode::Team)
     }
     fn enable_catalog_schema(&mut self, expected: u64, target: OpenMode) -> Result<(), StoreError> {
+        self.enable_catalog_schema_authorized(expected, target, SchemaMigrationAuthority::Existing)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    fn migrate_project_storage_authorized(
+        &mut self,
+        expected: u64,
+        expected_head: Head,
+        custody: &project_storage_readonly::ProjectStorageMigrationCustody,
+    ) -> Result<(), StoreError> {
+        self.available()?;
+        if !matches!(self.write_mode()?, CatalogWriteMode::Ordinary)
+            || schema_version(&self.conn)? != TEAM_QUEUE_VERSION
+            || self.head != expected_head
+            || self.state.revision != expected
+            || expected_head.revision != expected
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        if let Err(error) = custody.verify_precommit(&self.profile) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        let result = self.enable_catalog_schema_authorized(
+            expected,
+            OpenMode::ProjectToolProduct,
+            SchemaMigrationAuthority::ExplicitV5Project,
+        );
+        if let Err(error) = result {
+            if !matches!(schema_version(&self.conn), Ok(TEAM_QUEUE_VERSION)) {
+                self.project_migration_sealed = true;
+                self.poisoned = true;
+                return Err(StoreError::OutcomeUnknown);
+            }
+            if self.poisoned {
+                self.project_migration_sealed = true;
+            }
+            return Err(error);
+        }
+        // No further command may use the transitioned writable connection.
+        // The explicit caller must join this actor and reopen read-only.
+        self.project_migration_sealed = true;
+        let verified = (|| {
+            if schema_version(&self.conn)? != PRODUCT_TOOL_VERSION
+                || self.head != expected_head
+                || self.state.revision != expected
+            {
+                return Err(StoreError::CorruptState);
+            }
+            custody.verify_committed(&self.profile, &self.conn, self.head)
+        })();
+        if verified.is_err() {
+            self.poisoned = true;
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(())
+    }
+    fn enable_catalog_schema_authorized(
+        &mut self,
+        expected: u64,
+        target: OpenMode,
+        authority: SchemaMigrationAuthority,
+    ) -> Result<(), StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        let explicit_project = matches!(authority, SchemaMigrationAuthority::ExplicitV5Project);
+        #[cfg(not(all(target_os = "linux", feature = "project-storage-migration")))]
+        let explicit_project = false;
+        let _ = (authority, explicit_project);
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if self.project_migration_sealed {
+            return Err(StoreError::MigrationRequired);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
         if self.project_storage_readonly.is_some() || target == OpenMode::ProjectStorageReadonly {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+            all(target_os = "linux", feature = "project-storage-migration")
+        ))]
+        if target == OpenMode::ProjectToolProduct
+            && !cfg!(test)
+            && !self.write_mode()?.initial_fixture()
+            && !explicit_project
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if explicit_project
+            && (target != OpenMode::ProjectToolProduct
+                || !matches!(self.write_mode()?, CatalogWriteMode::Ordinary)
+                || schema_version(&self.conn)? != TEAM_QUEUE_VERSION)
+        {
             return Err(StoreError::CapabilitiesDisabled);
         }
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         {
             let mode = self.write_mode()?;
-            if target == OpenMode::ProjectToolProduct && !cfg!(test) && !mode.initial_fixture() {
-                return Err(StoreError::CapabilitiesDisabled);
-            }
             if mode.initial_fixture()
                 && !matches!(
                     (schema_version(&self.conn)?, target),
@@ -2244,7 +2361,8 @@ impl CatalogStore {
             OpenMode::ToolFixture => TOOL_FIXTURE_VERSION,
             #[cfg(any(
                 all(test, feature = "project-tool-product"),
-                all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+                all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                all(target_os = "linux", feature = "project-storage-migration")
             ))]
             OpenMode::ProjectToolProduct => PRODUCT_TOOL_VERSION,
             OpenMode::Ordinary => return Err(StoreError::InvalidInput),
@@ -2274,6 +2392,10 @@ impl CatalogStore {
                 .map_err(Fault::poison)?;
             let staged = (|| -> Result<bool, StoreError> {
                 let version = schema_version(&tx)?;
+                #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+                if explicit_project && version != TEAM_QUEUE_VERSION {
+                    return Err(StoreError::UnsupportedSchema);
+                }
                 verify_schema(&tx, version)?;
                 check_health(&tx)?;
                 let (before, head) = reconstruct(&tx)?;
@@ -2298,7 +2420,8 @@ impl CatalogStore {
                     (OpenMode::ToolFixture, TEAM_QUEUE_VERSION) => PRE_TOOL_FIXTURE_V5_BACKUP,
                     #[cfg(any(
                         all(test, feature = "project-tool-product"),
-                        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+                        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                        all(target_os = "linux", feature = "project-storage-migration")
                     ))]
                     (OpenMode::ProjectToolProduct, TEAM_QUEUE_VERSION) => {
                         PRE_PROJECT_TOOL_V5_BACKUP
@@ -2322,7 +2445,8 @@ impl CatalogStore {
                 }
                 #[cfg(any(
                     all(test, feature = "project-tool-product"),
-                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                    all(target_os = "linux", feature = "project-storage-migration")
                 ))]
                 if target == OpenMode::ProjectToolProduct {
                     stage_project_tool_product_migration(&tx)?;

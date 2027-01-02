@@ -514,20 +514,39 @@ mod tests {
         fs,
         io::Write,
         os::unix::fs::{DirBuilderExt, symlink},
+        sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    fn reserve_fixture_id(sequence: &AtomicU64) -> Option<u64> {
+        sequence
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .ok()
+    }
+
+    fn fixture_name(pid: u32, timestamp: u128) -> String {
+        let sequence =
+            reserve_fixture_id(&NEXT_FIXTURE).expect("private fixture sequence exhausted");
+        format!("pixh-darwin-project-{pid}-{timestamp}-{sequence}")
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-                "pixh-darwin-project-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            let path = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(fixture_name(
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos(),
+                ));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
@@ -559,6 +578,28 @@ mod tests {
 
     fn relative(value: &str) -> Vec<String> {
         value.split('/').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn fixture_names_are_unique_at_identical_timestamp_and_refuse_counter_wrap() {
+        let names = std::thread::scope(|scope| {
+            (0..8)
+                .map(|_| scope.spawn(|| fixture_name(123, 456)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|join| join.join().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        });
+        assert_eq!(names.len(), 8);
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with("pixh-darwin-project-123-456-"))
+        );
+        let saturated = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(reserve_fixture_id(&saturated), Some(u64::MAX - 1));
+        assert_eq!(reserve_fixture_id(&saturated), None);
+        assert_eq!(saturated.load(Ordering::Relaxed), u64::MAX);
     }
 
     #[test]

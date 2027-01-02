@@ -273,3 +273,218 @@ fn supported_open_never_adopts_nonidle_predecessor_or_v6_or_missing_catalog() {
     assert!(CatalogActor::open_project_storage_supported(s.profile()).is_err());
     assert_eq!(fs::read(root.join(DB)).unwrap(), current);
 }
+
+#[cfg(feature = "project-storage-migration")]
+#[test]
+fn explicit_same_actor_migration_checks_full_head_then_seals_and_reopens_readonly() {
+    let s = Scratch::new();
+    let (scope, rev) = build_v5(&s, "Actual migration desk");
+    let root = s.root();
+    let actor = CatalogActor::open(s.profile(), HostCapabilities::default()).unwrap();
+    let initial = fs::read(root.join(DB)).unwrap();
+    let preview = actor.preview_project_storage_migration(scope, rev).unwrap();
+    assert_eq!(preview.view().scope, scope);
+    assert_eq!(preview.view().revision, rev);
+    assert_eq!(preview.view().from_schema, 5);
+    assert_eq!(preview.view().to_schema, 7);
+    assert_eq!(preview.deny().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), initial);
+    assert!(!root.join(BACKUP).exists());
+
+    // Actual NoChange still appends a journal request and changes its head,
+    // without changing the user-visible global revision or selected scope.
+    let stale = actor
+        .preview_project_storage_migration(scope, rev)
+        .unwrap()
+        .approve_by_host();
+    assert_eq!(
+        actor.select_workspace(rev, Some(scope.workspace)).unwrap(),
+        rev
+    );
+    let current = fs::read(root.join(DB)).unwrap();
+    assert_ne!(current, initial);
+    assert!(matches!(
+        actor.commit_project_storage_migration(stale),
+        Err(StoreError::RevisionConflict)
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert!(!root.join(BACKUP).exists());
+
+    let approval = actor
+        .preview_project_storage_migration(scope, rev)
+        .unwrap()
+        .approve_by_host();
+    let another = actor
+        .preview_project_storage_migration(scope, rev)
+        .unwrap()
+        .approve_by_host();
+    let receipt = actor.commit_project_storage_migration(approval).unwrap();
+    assert_eq!(receipt.scope, scope);
+    assert_eq!(receipt.revision, rev);
+    assert_eq!(receipt.schema_version, 7);
+    assert!(receipt.project_storage && receipt.predecessor_verified && receipt.reopen_required);
+    assert!(
+        !receipt.runtime_enabled
+            && !receipt.team_enabled
+            && !receipt.execution_enabled
+            && !receipt.project_execution_enabled
+    );
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), current);
+    let migrated = fs::read(root.join(DB)).unwrap();
+
+    // The original writable connection cannot perform even ordinary
+    // readback or mutation in this transitioned lease. No second preview,
+    // pending approval, provider/runtime/team operation or generic write.
+    assert!(matches!(
+        actor.snapshot(),
+        Err(StoreError::MigrationRequired)
+    ));
+    assert!(matches!(
+        actor.commit_project_storage_migration(another),
+        Err(StoreError::MigrationRequired)
+    ));
+    assert!(actor.preview_project_storage_migration(scope, rev).is_err());
+    assert!(
+        actor
+            .queue_local(scope.workspace, scope.epoch, rev)
+            .is_err()
+    );
+    assert!(
+        actor
+            .append_user_message_body_local(rev, transcript(scope), "must not persist")
+            .is_err()
+    );
+    assert!(actor.enable_team_catalog(rev).is_err());
+    assert!(actor.enable_model_runtime(rev).is_err());
+    assert!(actor.provider_snapshot().is_err());
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), migrated);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), current);
+
+    // Actual sole read-only reopen of the migrated catalog, not the actor's
+    // same-connection cached state or a synthetic PRAGMA test header.
+    let reader = CatalogActor::open_project_storage_supported(s.profile()).unwrap();
+    confirm_readonly(&reader, scope, rev, 7, 1);
+    reader.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), migrated);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), current);
+    assert!(matches!(
+        CatalogActor::open(s.profile(), HostCapabilities::default()),
+        Err(StoreError::UnsupportedSchema)
+    ));
+    assert_eq!(fs::read(root.join(DB)).unwrap(), migrated);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), current);
+}
+
+#[cfg(feature = "project-storage-migration")]
+#[test]
+fn native_migration_refuses_foreign_lease_active_session_and_foreign_backup() {
+    let a = Scratch::new();
+    let b = Scratch::new();
+    let (scope, rev) = build_v5(&a, "Same durable desk");
+    build_v5(&b, "Same durable desk");
+    let root_a = a.root();
+    let root_b = b.root();
+    let actor_a = CatalogActor::open(a.profile(), HostCapabilities::default()).unwrap();
+    let actor_b = CatalogActor::open(b.profile(), HostCapabilities::default()).unwrap();
+    let bytes_a = fs::read(root_a.join(DB)).unwrap();
+    let bytes_b = fs::read(root_b.join(DB)).unwrap();
+    let foreign = actor_a
+        .preview_project_storage_migration(scope, rev)
+        .unwrap()
+        .approve_by_host();
+    assert!(matches!(
+        actor_b.commit_project_storage_migration(foreign),
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(
+        actor_b
+            .preview_project_storage_migration(scope, rev - 1)
+            .is_err()
+    );
+    assert!(
+        actor_b
+            .preview_project_storage_migration(
+                Scope {
+                    workspace: scope.workspace,
+                    epoch: WorkspaceEpoch::new(2).unwrap()
+                },
+                rev
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read(root_a.join(DB)).unwrap(), bytes_a);
+    assert_eq!(fs::read(root_b.join(DB)).unwrap(), bytes_b);
+    assert!(!root_a.join(BACKUP).exists());
+    assert!(!root_b.join(BACKUP).exists());
+    actor_b.enable_team_catalog(rev).unwrap();
+    assert!(
+        actor_b
+            .preview_project_storage_migration(scope, rev)
+            .is_err()
+    );
+    assert!(!root_b.join(BACKUP).exists());
+    actor_a.shutdown().unwrap();
+    actor_b.shutdown().unwrap();
+
+    // An existing foreign backup is not adopted, overwritten or removed.
+    let foreign_bytes = b"foreign synthetic backup";
+    save_backup(&root_b, foreign_bytes);
+    let actor = CatalogActor::open(b.profile(), HostCapabilities::default()).unwrap();
+    let before = fs::read(root_b.join(DB)).unwrap();
+    let approval = actor
+        .preview_project_storage_migration(scope, rev)
+        .unwrap()
+        .approve_by_host();
+    assert!(actor.commit_project_storage_migration(approval).is_err());
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root_b.join(DB)).unwrap(), before);
+    assert_eq!(fs::read(root_b.join(BACKUP)).unwrap(), foreign_bytes);
+    // Actual old schema still opens through ordinary legacy after rollback.
+    let actor = CatalogActor::open(b.profile(), HostCapabilities::default()).unwrap();
+    assert_eq!(actor.snapshot().unwrap().revision, rev);
+    actor.shutdown().unwrap();
+}
+
+#[cfg(feature = "project-storage-migration")]
+#[test]
+fn native_migration_refuses_nonclosed_run_in_another_workspace_and_readonly_owner() {
+    let s = Scratch::new();
+    let (scope, rev) = build_v5(&s, "Fixture desk");
+    let root = s.root();
+    let actor = CatalogActor::open(s.profile(), HostCapabilities::default()).unwrap();
+    let other = WorkspaceId::new(2).unwrap();
+    let epoch = WorkspaceEpoch::new(2).unwrap();
+    actor
+        .create_workspace(rev, other, epoch, "Other desk", 2)
+        .unwrap();
+    actor.select_workspace(rev + 1, Some(other)).unwrap();
+    actor.queue_local(other, epoch, rev + 2).unwrap();
+    actor
+        .select_workspace(rev + 3, Some(scope.workspace))
+        .unwrap();
+    let current = fs::read(root.join(DB)).unwrap();
+    assert!(matches!(
+        actor.preview_project_storage_migration(scope, rev + 4),
+        Err(StoreError::Unavailable)
+    ));
+    assert!(!root.join(BACKUP).exists());
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    actor.shutdown().unwrap();
+    let reader = CatalogActor::open_project_storage_supported(s.profile()).unwrap();
+    assert!(
+        reader
+            .preview_project_storage_migration(scope, rev + 4)
+            .is_err()
+    );
+    assert!(
+        !reader
+            .project_storage_readback(scope, rev + 4)
+            .unwrap()
+            .migration_enabled
+    );
+    reader.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert!(!root.join(BACKUP).exists());
+}

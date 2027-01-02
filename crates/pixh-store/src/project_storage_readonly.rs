@@ -63,6 +63,24 @@ impl HeldNode {
         node.verify()?;
         Ok(node)
     }
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    fn verify_identity(&self) -> Result<(), StoreError> {
+        let stable = |stamp: Stamp| {
+            (
+                stamp.device,
+                stamp.inode,
+                stamp.uid,
+                stamp.mode,
+                stamp.links,
+            )
+        };
+        if stable(Self::stamp(&self.path, self.directory)?) != stable(self.stamp)
+            || stable(Stamp::from(&self.handle.metadata()?)) != stable(self.stamp)
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        Ok(())
+    }
     fn verify(&self) -> Result<(), StoreError> {
         if Self::stamp(&self.path, self.directory)? != self.stamp
             || Stamp::from(&self.handle.metadata()?) != self.stamp
@@ -70,6 +88,81 @@ impl HeldNode {
             return Err(StoreError::UnsafeStore);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+/// Preview-time held catalog identity and exact preimage. The normal actor
+/// retains its original lease. No backup is created or opened by preview.
+pub(super) struct ProjectStorageMigrationCustody {
+    root: HeldNode,
+    database: HeldNode,
+    source_sha256: [u8; 32],
+}
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+impl ProjectStorageMigrationCustody {
+    pub(super) fn capture(profile: &HostProfile) -> Result<Self, StoreError> {
+        reject_legacy(profile.root())?;
+        let root = HeldNode::open(profile.root().to_owned(), true)?;
+        let database = HeldNode::open(profile.root().join(DB), false)?;
+        if root.stamp.uid != database.stamp.uid || root.stamp.device != database.stamp.device {
+            return Err(StoreError::UnsafeStore);
+        }
+        no_backup_sidecars(&database.path)?;
+        let source_sha256 = Sha256::digest(private_database_bytes(&database.path)?).into();
+        let custody = Self {
+            root,
+            database,
+            source_sha256,
+        };
+        custody.verify_precommit(profile)?;
+        Ok(custody)
+    }
+    pub(super) fn verify_precommit(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
+            return Err(StoreError::UnsafeStore);
+        }
+        reject_legacy(profile.root())?;
+        self.root.verify()?;
+        self.database.verify()?;
+        no_backup_sidecars(&self.database.path)?;
+        if <[u8; 32]>::from(Sha256::digest(private_database_bytes(&self.database.path)?))
+            != self.source_sha256
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        self.root.verify()?;
+        self.database.verify()
+    }
+    /// The schema pragma and exclusively created backup may legitimately
+    /// change timestamps. Require the same held root/DB identities, exact
+    /// prior byte digest in the actual backup, and verified old prefix.
+    pub(super) fn verify_committed(
+        &self,
+        profile: &HostProfile,
+        active: &Connection,
+        head: Head,
+    ) -> Result<(), StoreError> {
+        if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
+            return Err(StoreError::UnsafeStore);
+        }
+        self.root.verify_identity()?;
+        self.database.verify_identity()?;
+        no_backup_sidecars(&self.database.path)?;
+        let predecessor = HeldNode::open(self.root.path.join(PRE_PROJECT_TOOL_V5_BACKUP), false)?;
+        if predecessor.stamp.uid != self.root.stamp.uid
+            || predecessor.stamp.device != self.root.stamp.device
+            || predecessor.stamp.inode == self.database.stamp.inode
+            || <[u8; 32]>::from(Sha256::digest(private_database_bytes(&predecessor.path)?))
+                != self.source_sha256
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        verify_predecessor(active, head, &predecessor)?;
+        predecessor.verify()?;
+        self.root.verify_identity()?;
+        self.database.verify_identity()?;
+        no_backup_sidecars(&self.database.path)
     }
 }
 
