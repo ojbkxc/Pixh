@@ -4,9 +4,10 @@ import {spawn} from "node:child_process";
 import {createServer} from "node:http";
 import {createInterface} from "node:readline";
 import {mkdtemp,writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
 import {resolve} from "node:path";
 
-const home = await mkdtemp(resolve("fixture-"));
+const home = await mkdtemp(resolve(tmpdir(),"pixh-cli-fixture-"));
 let requests = 0;
 const api = createServer(async(req,res)=>{
   requests++;
@@ -28,7 +29,7 @@ await writeFile(resolve(home,"models.json"),JSON.stringify({providers:{fixture:{
   baseUrl:"http://127.0.0.1:"+api.address().port+"/v1",api:"openai-completions",
   apiKey:"synthetic",models:[{id:"demo",name:"Fixture",contextWindow:32000,maxTokens:512}]
 }}}));
-const proc=spawn("./node_modules/.bin/pi",["--mode","rpc","--no-tools","--no-session",
+const proc=spawn(process.execPath,[resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"),"--mode","rpc","--no-tools","--no-session",
   "--no-extensions","--no-mcp","--no-skills","--no-context-files","--no-approve",
   "--provider","fixture","--model","demo","-e",resolve(process.argv[2])],
   {env:{PATH:process.env.PATH,HOME:home,PI_OFFLINE:"1",PI_CODING_AGENT_DIR:home}});

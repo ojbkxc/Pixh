@@ -41,12 +41,12 @@ reference's UI or runtime layout.
 - The lockfile is generated only by npm. Updates install exact versions from
   npm, then run the pin tests and an actual import probe.
 - Upstream publishes a new line -> scheduled workflow installs and validates it
-  -> review pull request -> normal CI and release gates. No automatic release
+  -> review patch for main -> normal CI and release gates. No automatic release
   and no tag or asset overwrite.
 - The existing [pi compatibility workflow](../.github/workflows/pi-upstream.yml)
   already exercises the optional local pi entry against the baseline and npm
   `latest` daily. The lockstep pin lane adds a reproducible exact closure and a
-  reviewed update pull request; both checks complement each other.
+  tested patch for main. Both checks complement each other.
 - Pixh-specific behavior stays outside upstream internals. No `node_modules`
   patching and no private-method patches.
 
@@ -65,7 +65,7 @@ upstream line rather than copying the reference's older pin.
 - `pi-runtime/test/upstream-pi.test.mjs`: pin, drift, nesting and update-check
   tests; also run by the normal source-verification workflow.
 - `.github/workflows/pi-upstream-sync.yml`: nightly/manual verification and
-  review-PR automation.
+  read-only patch export.
 
 ## Integration stages
 

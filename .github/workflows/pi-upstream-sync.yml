@@ -8,8 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: pixh-upstream-pi-sync
@@ -17,6 +16,9 @@ concurrency:
 
 jobs:
   sync:
+    if: github.ref == 'refs/heads/main'
+    env:
+      npm_config_ignore_scripts: "true"
     name: Check, verify and propose upstream pi update
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -24,7 +26,7 @@ jobs:
       - name: Check out Pixh main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -61,36 +63,22 @@ jobs:
           node --test test/*.test.mjs
           node probe.mjs
 
-      - name: Commit the verified update and open a review pull request
+      - name: Test the selected pi CLI with Pixh before exporting the update
+        working-directory: pi-runtime
+        run: node ../scripts/pi/check-client.mjs ../apps/pi/extension.mjs
+
+      - name: Prepare the main-only lockfile update
         if: steps.upstream.outputs.update_available == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          LOCAL_VERSION: ${{ steps.upstream.outputs.local_version }}
-          UPSTREAM_VERSION: ${{ steps.upstream.outputs.upstream_version }}
-          PI_PACKAGES: ${{ steps.upstream.outputs.pi_packages }}
         run: |
-          set -euo pipefail
-          branch="automation/pi-upstream-${UPSTREAM_VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git add -- pi-runtime/package.json pi-runtime/package-lock.json
-          if git diff --cached --quiet; then
-            echo "No pinned-file change to propose."
-            exit 0
-          fi
-          git commit -m "chore(pi): track upstream pi ${UPSTREAM_VERSION}"
-          git push origin "HEAD:refs/heads/${branch}"
-          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$existing" ]; then
-            echo "Upstream pi ${UPSTREAM_VERSION} already has review PR #${existing}."
-            exit 0
-          fi
-          body="$(printf 'Automated upstream pi SDK update from `%s` to `%s`.\n\nUpdated exact direct dependencies:\n\n%s\n\nValidation performed in this run: `npm ci`, lockstep pin tests and a real import probe of all eight installed `@earendil-works/pi-*` packages. The update is held as a pull request for review and is not published automatically.' "$LOCAL_VERSION" "$UPSTREAM_VERSION" "$PI_PACKAGES")"
-          gh pr create \
-            --repo "$GITHUB_REPOSITORY" \
-            --base main \
-            --head "$branch" \
-            --title "chore(pi): track upstream pi ${UPSTREAM_VERSION}" \
-            --body "$body"
+          git diff --check -- pi-runtime/package.json pi-runtime/package-lock.json
+          git diff --binary HEAD -- pi-runtime/package.json pi-runtime/package-lock.json > "$RUNNER_TEMP/pi-update.patch"
+          test -s "$RUNNER_TEMP/pi-update.patch"
+
+      - name: Save verified dependency changes for review
+        if: steps.upstream.outputs.update_available == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pi-update-${{ github.sha }}
+          path: ${{ runner.temp }}/pi-update.patch
+          if-no-files-found: error
+          retention-days: 14

@@ -30,7 +30,7 @@ npm run upstream:check
 
 The scheduled [upstream pi sync](../.github/workflows/pi-upstream-sync.yml)
 runs the same checks nightly, installs an available update, verifies it and
-opens a review pull request. It never publishes a Pixh release by itself.
+exports a reviewed dependency patch for main without creating any branch. It never publishes a Pixh release by itself.
 
 ## Boundary
 
