@@ -44,10 +44,13 @@ pub(crate) struct ConsentDisplay<'a> {
     pub(crate) content_bytes: usize,
 }
 
-/// Native test-only comparison data. A future caller must obtain `selected`
-/// from the sole actor before showing the dialog, and recheck it after the
-/// native decision. This is not a wire DTO or an approval token.
-#[cfg(test)]
+/// Native comparison data. The migration-only caller must obtain the exact
+/// scope from the retained actor preview and recheck after the OS decision.
+/// Not a wire DTO or approval token.
+#[cfg(any(
+    test,
+    all(feature = "native-project-storage-migration", target_os = "linux")
+))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectStorageScope {
     pub(crate) workspace_id: u64,
@@ -58,7 +61,10 @@ pub(crate) struct ProjectStorageScope {
 #[derive(Clone, Copy)]
 enum ConsentKind {
     Send,
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(feature = "native-project-storage-migration", target_os = "linux")
+    ))]
     ProjectStorageMigration,
     #[cfg(feature = "native-model-runtime")]
     Setup,
@@ -95,7 +101,10 @@ impl ConsentKind {
     fn title(self) -> &'static str {
         match self {
             Self::Send => "Pixh - Confirm provider request",
-            #[cfg(test)]
+            #[cfg(any(
+                test,
+                all(feature = "native-project-storage-migration", target_os = "linux")
+            ))]
             Self::ProjectStorageMigration => "Pixh - Upgrade local project storage",
             #[cfg(feature = "native-model-runtime")]
             Self::Setup => "Pixh - Confirm provider configuration",
@@ -131,7 +140,10 @@ impl ConsentKind {
     fn affirmative(self) -> &'static str {
         match self {
             Self::Send => "Send once",
-            #[cfg(test)]
+            #[cfg(any(
+                test,
+                all(feature = "native-project-storage-migration", target_os = "linux")
+            ))]
             Self::ProjectStorageMigration => "Upgrade local storage",
             #[cfg(feature = "native-model-runtime")]
             Self::Setup => "Confirm setup",
@@ -271,9 +283,12 @@ impl ConsentText {
     /// Pure confirmation text for an eventual explicit catalog-wide v5→v7
     /// storage migration. Never show or commit it without the separately
     /// verified inactive native session and exact fresh actor readback.
-    /// The test-only constructor cannot activate storage, a grant or a worker.
-    #[cfg(test)]
-    pub(crate) fn project_storage_migration(
+    /// Pure text constructor cannot activate storage, a grant or a worker.
+    #[cfg(any(
+        test,
+        all(feature = "native-project-storage-migration", target_os = "linux")
+    ))]
+    fn project_storage_migration(
         selected: ProjectStorageScope,
         expected: ProjectStorageScope,
         schema_version: i64,
@@ -293,6 +308,33 @@ impl ConsentText {
             ),
             ConsentKind::ProjectStorageMigration,
         ))
+    }
+
+    /// Native migration bridge only. The preview itself remains held by the
+    /// same ModelHost; this view neither consumes it nor creates approval.
+    #[cfg(all(feature = "native-project-storage-migration", target_os = "linux"))]
+    pub(crate) fn project_storage_migration_preview(
+        preview: &pixh_store::ProjectStorageMigrationPreview,
+        expected: pixh_team::Scope,
+        revision: u64,
+    ) -> Option<Self> {
+        let view = preview.view();
+        if view.scope != expected || view.revision != revision || view.to_schema != 7 {
+            return None;
+        }
+        Self::project_storage_migration(
+            ProjectStorageScope {
+                workspace_id: view.scope.workspace.get(),
+                workspace_epoch: view.scope.epoch.get(),
+                revision: view.revision,
+            },
+            ProjectStorageScope {
+                workspace_id: expected.workspace.get(),
+                workspace_epoch: expected.epoch.get(),
+                revision,
+            },
+            view.from_schema,
+        )
     }
 
     #[cfg(all(feature = "native-project-product", target_os = "linux"))]

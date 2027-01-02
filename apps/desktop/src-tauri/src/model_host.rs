@@ -3,6 +3,10 @@
 //! activation, migration, retries, or renderer-supplied consent.
 // Explicit file-relative paths keep this same module usable by the
 // ordinary product and by the separately scoped private native rehearsal.
+#[cfg(all(feature = "native-project-storage-migration", target_os = "linux"))]
+#[allow(dead_code)] // No IPC/capability wired until native migration-only lifecycle verification.
+#[path = "model_host/project_storage_migration.rs"]
+pub(crate) mod project_storage_migration;
 #[cfg(feature = "native-team-execution-product")]
 #[path = "model_host/team_execution_host.rs"]
 pub(crate) mod team_execution_host;
