@@ -53,7 +53,7 @@ class MacTeamAxPreflightTests(unittest.TestCase):
                 self.assertIs(result["nativeConsentVerified"],False)
                 self.assertIs(result["controlledExecutionVerified"],False)
                 self.assertIs(result["externalNetworkIsolationVerified"],False)
-        for code,marker in ((31,32),(40,41),(30,30),(57,57)):
+        for code,marker in ((31,32),(40,41),(30,30),(61,61)):
             with self.assertRaises(ValueError):
                 parse_probe_result(observed(code,stderr=(
                     f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{marker}\n").encode()))
@@ -66,7 +66,7 @@ class MacTeamAxPreflightTests(unittest.TestCase):
         self.assertIn("require(lastStage == 0, lastStage)",source)
 
     def test_fixed_owned_tree_subconditions_never_claim_owner_or_execution(self):
-        for stage in range(44,57):
+        for stage in range(44,61):
             with self.subTest(stage=stage):
                 result = parse_probe_result(observed(stage,stderr=(
                     f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{stage}\n").encode()))
@@ -77,7 +77,7 @@ class MacTeamAxPreflightTests(unittest.TestCase):
                               "nativeConsentVerified","controlledExecutionVerified",
                               "externalNetworkIsolationVerified"):
                     self.assertIs(result[field],False)
-        for code,marker in ((44,45),(56,57),(57,57),(48,24)):
+        for code,marker in ((44,45),(56,57),(61,61),(48,24)):
             with self.assertRaises(ValueError):
                 parse_probe_result(observed(code,stderr=(
                     f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{marker}\n").encode()))
@@ -85,13 +85,36 @@ class MacTeamAxPreflightTests(unittest.TestCase):
         for check in ("systemUptime < deadline, 44", "depth <= 24, 45",
                       "result.count < 512, 46", "AXUIElementGetPid(node, &actual) == .success, 47",
                       "actual == pid, 48", "refuse(49)", "== .success, 50",
-                      "refuse(51)", "!names.contains(kAXChildrenAttribute), 52",
+                      "refuse(51)", "if !names.contains(kAXChildrenAttribute) { return [] }",
                       ".cannotComplete { refuse(53)", ".invalidUIElement { refuse(54)",
                       "refuse(55)", "next.count <= 256, 56"):
             self.assertIn(check,source)
         self.assertIn("let deadline = ProcessInfo.processInfo.systemUptime + 10",source)
         self.assertLess(source.index("require(actual == pid, 48)"),
-                        source.index("let next = children(node)"))
+                        source.index("let next = children(node, pid, deadline)"))
+
+    def test_source_positive_zero_count_leaf_requires_success_and_retained_owner(self):
+        # A source contract check only; the real Apple API is hosted-only.
+        source = Path(__file__).with_name("macos_team_ax_preflight.swift").read_text(encoding="utf-8")
+        start = source.index("require(status == .noValue, 57)")
+        stop = source.index("return []", start)
+        proof = source[start:stop]
+        ordered = ("require(status == .noValue, 57)",
+                   "require(ProcessInfo.processInfo.systemUptime < deadline, 44)",
+                   "require(owned(element, pid), 60)",
+                   "var count: CFIndex = -1",
+                   "AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString",
+                   "&count) == .success, 58)", "require(count == 0, 59)",
+                   "require(owned(element, pid), 60)",
+                   "require(ProcessInfo.processInfo.systemUptime < deadline, 44)")
+        at = 0
+        for condition in ordered:
+            at = proof.index(condition, at) + len(condition)
+        self.assertEqual(proof.count("require(owned(element, pid), 60)"),2)
+        self.assertNotIn("return []",proof)
+        self.assertNotIn("count <= 0",source)
+        self.assertNotIn("return 52",source)
+        self.assertNotIn("refuse(52)",source)
 
     def test_exact_launch_interval_refuses_old_future_reversed_or_malformed(self):
         now = 1_700_000_000_123_456_789
@@ -171,7 +194,7 @@ class MacTeamAxPreflightTests(unittest.TestCase):
             parse_probe_result(observed(stdout=json.dumps(READY).encode())),
             parse_probe_result(observed(20,stderr=b"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_20\n")),
             *(parse_probe_result(observed(stage,stderr=(f"PIXH_MAC_TEAM_AX_PREFLIGHT_REFUSED_{stage}\n").encode()))
-              for stage in range(31,57)),
+              for stage in range(31,61)),
         ):
             receipt={**bound,**observation}
             self.assertEqual(validate_final_preflight(receipt,context,build,asset),receipt)
