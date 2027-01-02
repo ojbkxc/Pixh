@@ -1,0 +1,96 @@
+name: Pixh upstream pi sync
+
+on:
+  schedule:
+    # Nightly drift check. Upstream pi publishes all @earendil-works packages
+    # as one lockstep version line.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: pixh-upstream-pi-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Check, verify and propose upstream pi update
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out Pixh main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: pi-runtime/.node-version
+          package-manager-cache: false
+
+      - name: Install exact upstream pi closure from the reviewed lockfile
+        working-directory: pi-runtime
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify lockstep pins and load every installed upstream pi package
+        working-directory: pi-runtime
+        run: |
+          set -euo pipefail
+          node --test test/*.test.mjs
+          node probe.mjs
+
+      - name: Resolve the latest upstream pi release line
+        id: upstream
+        working-directory: pi-runtime
+        run: node scripts/upstream.mjs --check
+
+      - name: Install the new exact lockstep version with npm
+        if: steps.upstream.outputs.update_available == 'true'
+        working-directory: pi-runtime
+        run: node scripts/upstream.mjs --update
+
+      - name: Re-verify the updated upstream SDK before proposing it
+        if: steps.upstream.outputs.update_available == 'true'
+        working-directory: pi-runtime
+        run: |
+          set -euo pipefail
+          node --test test/*.test.mjs
+          node probe.mjs
+
+      - name: Commit the verified update and open a review pull request
+        if: steps.upstream.outputs.update_available == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCAL_VERSION: ${{ steps.upstream.outputs.local_version }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.upstream_version }}
+          PI_PACKAGES: ${{ steps.upstream.outputs.pi_packages }}
+        run: |
+          set -euo pipefail
+          branch="automation/pi-upstream-${UPSTREAM_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add -- pi-runtime/package.json pi-runtime/package-lock.json
+          if git diff --cached --quiet; then
+            echo "No pinned-file change to propose."
+            exit 0
+          fi
+          git commit -m "chore(pi): track upstream pi ${UPSTREAM_VERSION}"
+          git push origin "HEAD:refs/heads/${branch}"
+          existing="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$existing" ]; then
+            echo "Upstream pi ${UPSTREAM_VERSION} already has review PR #${existing}."
+            exit 0
+          fi
+          body="$(printf 'Automated upstream pi SDK update from `%s` to `%s`.\n\nUpdated exact direct dependencies:\n\n%s\n\nValidation performed in this run: `npm ci`, lockstep pin tests and a real import probe of all eight installed `@earendil-works/pi-*` packages. The update is held as a pull request for review and is not published automatically.' "$LOCAL_VERSION" "$UPSTREAM_VERSION" "$PI_PACKAGES")"
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$branch" \
+            --title "chore(pi): track upstream pi ${UPSTREAM_VERSION}" \
+            --body "$body"
