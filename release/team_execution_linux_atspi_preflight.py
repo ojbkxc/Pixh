@@ -253,8 +253,13 @@ def read_controls(api,root_pid,frame,ownership,deadline):
     while stack:
         require(time.monotonic()<deadline,"team-atspi-observation-timeout")
         item,parent,depth=stack.pop()
-        visited+=1;require(item is not None and visited<=2048 and depth<=32
-                            and item.get_parent()==parent,"team-atspi-tree-bound-or-parent")
+        visited+=1
+        require(item is not None,"team-atspi-tree-null-item")
+        require(visited<=2048,"team-atspi-tree-node-count")
+        require(depth<=32,"team-atspi-tree-depth")
+        observed_parent=item.get_parent()
+        require(observed_parent is not None,"team-atspi-tree-parent-null")
+        require(observed_parent==parent,"team-atspi-tree-parent-mismatch")
         mode=ownership(item)
         # Only inspect the fixed semantic labels after proving actual owner.
         name=item.get_name()
@@ -266,10 +271,11 @@ def read_controls(api,root_pid,frame,ownership,deadline):
                 action_exposure(api,item)
                 found[key]=(mode,item)
         if depth>=32:
-            require(item.get_child_count()==0,"team-atspi-tree-bound")
+            require(item.get_child_count()==0,"team-atspi-tree-depth")
             continue
-        num=item.get_child_count();require(0<=num<=2048 and visited+len(stack)+num<=2048,
-                                          "team-atspi-tree-bound")
+        num=item.get_child_count()
+        require(0<=num<=2048,"team-atspi-tree-child-count")
+        require(visited+len(stack)+num<=2048,"team-atspi-tree-node-count")
         stack.extend((item.get_child_at_index(i),item,depth+1) for i in reversed(range(num)))
     if set(found)!=set(CONTROLS):return None
     # Re-read the exact same fixed controls; not an action or focus command.

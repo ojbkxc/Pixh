@@ -99,6 +99,28 @@ class Tests(unittest.TestCase):
         self.assertIsNone(ax.read_controls(api,100,frame.box,owner,time.monotonic()+5))
         api.Action.do_action.assert_not_called()
 
+    def test_tree_refusals_report_exact_subcondition_without_reading_foreign_nodes(self):
+        for case,expected in (
+            ("null","team-atspi-tree-null-item"),
+            ("parent-null","team-atspi-tree-parent-null"),
+            ("parent-mismatch","team-atspi-tree-parent-mismatch"),
+            ("child-count","team-atspi-tree-child-count"),
+            ("node-count","team-atspi-tree-node-count"),
+            ("depth","team-atspi-tree-depth"),
+        ):
+            api,frame,team,settings,owner=fixture()
+            if case=="null":frame.children.insert(0,None)
+            elif case=="parent-null":team.parent=None
+            elif case=="parent-mismatch":team.parent=settings
+            elif case=="child-count":frame.get_child_count=lambda:2049
+            elif case=="node-count":frame.get_child_count=lambda:2048
+            elif case=="depth":
+                cursor=frame
+                for _ in range(33):cursor=cursor.add(Node("filler","filler",100))
+            with self.subTest(case=case),self.assertRaisesRegex(ValueError,"^"+expected+"$"):
+                ax.read_controls(api,100,frame.box,owner,time.monotonic()+5)
+            api.Action.do_action.assert_not_called()
+
     def test_renderer_requires_actual_owned_kernel_ancestry(self):
         renderer=Path("/usr/lib/WebKitWebProcess")
         facts={101:(102,100,12),102:(100,100,11),100:(99,100,10)}
