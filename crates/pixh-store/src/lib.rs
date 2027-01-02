@@ -44,6 +44,8 @@ enum OpenMode {
         all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
     ))]
     ProjectToolProduct,
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    ProjectStorageReadonly,
 }
 fn has_team_schema(version: i64) -> bool {
     #[cfg(feature = "project-tool-product")]
@@ -504,6 +506,10 @@ fn stage_project_tool_product_migration(tx: &Transaction<'_>) -> Result<(), Stor
     Ok(())
 }
 fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    if mode == OpenMode::ProjectStorageReadonly {
+        return Err(StoreError::InvalidInput);
+    }
     #[cfg(any(
         all(test, feature = "project-tool-product"),
         all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
@@ -590,6 +596,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                     all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
                 ))]
                 OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
+                #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+                OpenMode::ProjectStorageReadonly => return Err(StoreError::InvalidInput),
             },
         )?;
         tx.commit()?;
@@ -1870,7 +1878,8 @@ const PRE_TOOL_FIXTURE_V4_BACKUP: &str = "catalog-v4.pre-tool-fixture-backup.sql
 const PRE_TOOL_FIXTURE_V5_BACKUP: &str = "catalog-v5.pre-tool-fixture-backup.sqlite3";
 #[cfg(any(
     all(test, feature = "project-tool-product"),
-    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+    all(target_os = "linux", feature = "project-storage-readonly-support")
 ))]
 const PRE_PROJECT_TOOL_V5_BACKUP: &str = "catalog-v5.pre-project-tool-product-backup.sqlite3";
 
@@ -2042,6 +2051,11 @@ fn verified_schema_backup(
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+mod project_storage_readonly;
+#[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+pub use service::ProjectStorageReadback;
+
 struct CatalogStore {
     conn: Connection,
     state: Catalog,
@@ -2050,6 +2064,8 @@ struct CatalogStore {
     profile: HostProfile,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     initial_fixture: Option<std::sync::Arc<project_fixture_custody::FixtureCustody>>,
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    project_storage_readonly: Option<project_storage_readonly::ProjectStorageReadOnlyCustody>,
 }
 impl CatalogStore {
     fn open(profile: HostProfile) -> Result<Self, StoreError> {
@@ -2084,9 +2100,35 @@ impl CatalogStore {
             profile,
             #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
             initial_fixture: None,
+            #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+            project_storage_readonly: None,
+        })
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    fn open_project_storage_readonly(profile: HostProfile) -> Result<Self, StoreError> {
+        let project_storage_readonly::VerifiedReadOnlyProjectStorage {
+            profile,
+            conn,
+            state,
+            head,
+            custody,
+        } = project_storage_readonly::VerifiedReadOnlyProjectStorage::open(profile)?;
+        Ok(Self {
+            profile,
+            conn,
+            state,
+            head,
+            poisoned: false,
+            #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+            initial_fixture: None,
+            project_storage_readonly: Some(custody),
         })
     }
     fn write_mode(&self) -> Result<CatalogWriteMode, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.project_storage_readonly.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         if let Some(custody) = self.initial_fixture.as_ref() {
             custody.check(self.profile.root())?;
@@ -2104,10 +2146,13 @@ impl CatalogStore {
     }
     fn available(&self) -> Result<(), StoreError> {
         if self.poisoned {
-            Err(StoreError::Unavailable)
-        } else {
-            Ok(())
+            return Err(StoreError::Unavailable);
         }
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if let Some(custody) = self.project_storage_readonly.as_ref() {
+            custody.verify_nodes(&self.profile)?;
+        }
+        Ok(())
     }
     fn execute(
         &mut self,
@@ -2117,6 +2162,10 @@ impl CatalogStore {
         local_only: bool,
     ) -> Result<CommitReceipt, StoreError> {
         self.available()?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.project_storage_readonly.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if let Err(e) = reject_legacy(self.profile.root())
             .and_then(|_| check_file(&self.profile.root().join(DB), false))
             .and_then(|_| check_sidecars(self.profile.root()))
@@ -2164,6 +2213,10 @@ impl CatalogStore {
         self.enable_catalog_schema(expected, OpenMode::Team)
     }
     fn enable_catalog_schema(&mut self, expected: u64, target: OpenMode) -> Result<(), StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.project_storage_readonly.is_some() || target == OpenMode::ProjectStorageReadonly {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         {
             let mode = self.write_mode()?;
@@ -2195,6 +2248,8 @@ impl CatalogStore {
             ))]
             OpenMode::ProjectToolProduct => PRODUCT_TOOL_VERSION,
             OpenMode::Ordinary => return Err(StoreError::InvalidInput),
+            #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+            OpenMode::ProjectStorageReadonly => return Err(StoreError::InvalidInput),
         };
         self.available()?;
         if self.head.revision != expected || self.state.revision != expected {

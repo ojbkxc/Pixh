@@ -5,7 +5,11 @@ use super::*;
 use pixh_core::Review;
 use serde::Serialize;
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+mod project_storage_readonly_actor;
 mod selected_model_status;
+#[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+pub use project_storage_readonly_actor::ProjectStorageReadback;
 #[cfg(feature = "tool-execution-rehearsal")]
 mod tool_fixture_actor;
 #[cfg(feature = "tool-execution-rehearsal")]
@@ -260,6 +264,11 @@ impl HostService {
         capabilities: HostCapabilities,
         mode: OpenMode,
     ) -> Result<(Self, HostAuthority), StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if mode == OpenMode::ProjectStorageReadonly && (capabilities.runtime || !capabilities.teams)
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         let store = match mode {
             OpenMode::Ordinary => CatalogStore::open(profile)?,
             OpenMode::Body => CatalogStore::open_mode(profile, true)?,
@@ -273,12 +282,21 @@ impl HostService {
                 all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
             ))]
             OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
+            #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+            OpenMode::ProjectStorageReadonly => {
+                CatalogStore::open_project_storage_readonly(profile)?
+            }
         };
         #[cfg(all(test, feature = "project-tool-product"))]
-        if schema_version(&store.conn)? == PRODUCT_TOOL_VERSION
-            && (mode != OpenMode::Ordinary || capabilities.runtime)
         {
-            return Err(StoreError::CapabilitiesDisabled);
+            let ordinary = mode == OpenMode::Ordinary;
+            #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+            let ordinary = ordinary || mode == OpenMode::ProjectStorageReadonly;
+            if schema_version(&store.conn)? == PRODUCT_TOOL_VERSION
+                && (!ordinary || capabilities.runtime)
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
         }
         #[cfg(feature = "tool-execution-rehearsal")]
         if schema_version(&store.conn)? == TOOL_FIXTURE_VERSION && capabilities.runtime {
@@ -422,6 +440,10 @@ impl HostService {
         auth: &HostAuthority,
     ) -> Result<crate::ProviderCatalog<'_>, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.store.project_storage_readonly.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         crate::provider_profiles::ProviderCatalog::open(&mut self.store)
     }
     #[cfg(feature = "provider-profile-metadata")]
@@ -2006,6 +2028,8 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    ProjectStorageReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectStorageReadback,StoreError>>),
     #[cfg(feature = "tool-execution-rehearsal")]
     ToolFixtureEnable(
         u64,
@@ -2445,6 +2469,15 @@ impl CatalogActor {
                         }
                         while let Ok(msg) = receiver.recv() {
                             match msg {
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-storage-readonly-support"
+                                ))]
+                                Message::ProjectStorageReadback(scope, expected, reply) => {
+                                    let _ = reply.send(
+                                        service.project_storage_readback(&auth, scope, expected),
+                                    );
+                                }
                                 Message::Snapshot(reply) => {
                                     let _ = reply.send(service.snapshot(&auth));
                                 }
