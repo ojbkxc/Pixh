@@ -7,7 +7,11 @@ publish.workspace = true
 license.workspace = true
 description = "Bounded private fixture-only tool call admission and local metadata execution"
 
+[features]
+project-tool-protocol = ["dep:pixh-provider", "pixh-provider/project-tool-response"]
+
 [dependencies]
+pixh-provider = { path = "../pixh-provider", optional = true }
 pixh-core = { path = "../pixh-core" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

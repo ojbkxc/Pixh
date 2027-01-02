@@ -28,6 +28,8 @@ pub enum Error {
     UnexpectedFinish,
     Incomplete,
     Closed,
+    InvalidRequest,
+    InvalidOutput,
 }
 impl From<DecodeError> for Error {
     fn from(value: DecodeError) -> Self {
@@ -69,6 +71,7 @@ pub struct ParsedCall {
     id: String,
     tool: Tool,
     components: Vec<String>,
+    arguments: String,
     request_sha256: [u8; 32],
 }
 impl ParsedCall {
@@ -83,6 +86,50 @@ impl ParsedCall {
     }
     pub fn request_sha256(&self) -> [u8; 32] {
         self.request_sha256
+    }
+
+    /// Exact bounded original function.arguments string for an authenticated
+    /// owner to bind and later construct an exact continuation. This is
+    /// untrusted provider content, not an approval or safe-to-disclose fact.
+    pub fn raw_arguments(&self) -> &str {
+        &self.arguments
+    }
+
+    /// Pure structural replay validator. This cannot prove provider origin,
+    /// grant ownership or native approval; no network or tool effect.
+    pub fn from_complete_fields(id: String, name: &str, arguments: String) -> Result<Self, Error> {
+        if !opaque_id(&id) {
+            return Err(Error::InvalidTool);
+        }
+        if arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
+            return Err(Error::Bound);
+        }
+        let tool = Tool::parse(name)?;
+        let components = parse_components(tool, &arguments)?;
+        Ok(Self::from_validated(id, tool, arguments, components))
+    }
+
+    fn from_validated(id: String, tool: Tool, arguments: String, components: Vec<String>) -> Self {
+        // Identical domain-separated exact assembled field digest for
+        // streaming and complete replay; arguments whitespace is retained.
+        let mut digest = Sha256::new();
+        digest.update(b"PIXH/project-tool-call-wire/v1\0");
+        for part in [
+            id.as_bytes(),
+            b"function".as_slice(),
+            tool.name().as_bytes(),
+            arguments.as_bytes(),
+        ] {
+            digest.update((part.len() as u64).to_le_bytes());
+            digest.update(part);
+        }
+        Self {
+            id,
+            tool,
+            components,
+            arguments,
+            request_sha256: digest.finalize().into(),
+        }
     }
 }
 
@@ -185,7 +232,7 @@ fn opaque_id(id: &str) -> bool {
 // Structural relative-path admission only, NOT proof of a selected grant,
 // filesystem safety or a content classification. The actual ProjectGrant
 // must separately validate all components and contained handle identities.
-fn valid_component(value: &str) -> bool {
+pub fn valid_relative_component(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 255
         && value.trim() == value
@@ -219,7 +266,7 @@ fn parse_components(tool: Tool, args: &str) -> Result<Vec<String>, Error> {
     for v in values {
         let component = v
             .as_str()
-            .filter(|v| valid_component(v))
+            .filter(|v| valid_relative_component(v))
             .ok_or(Error::InvalidArguments)?;
         total = total
             .checked_add(component.len() + usize::from(!components.is_empty()))
@@ -390,26 +437,12 @@ impl Collector {
         let components = self.validated.ok_or(Error::Incomplete)?;
         let id = self.id.ok_or(Error::Incomplete)?;
         let tool = self.tool.ok_or(Error::Incomplete)?;
-        // Bound exact assembled wire fields (including argument whitespace),
-        // domain-separated from model/request/approval digests. No raw body
-        // is exposed in logs or serialized by this parser.
-        let mut digest = Sha256::new();
-        digest.update(b"PIXH/project-tool-call-wire/v1\0");
-        for part in [
-            id.as_bytes(),
-            b"function".as_slice(),
-            tool.name().as_bytes(),
-            self.arguments.as_bytes(),
-        ] {
-            digest.update((part.len() as u64).to_le_bytes());
-            digest.update(part);
-        }
-        Ok(ParsedCall {
+        Ok(ParsedCall::from_validated(
             id,
             tool,
+            self.arguments,
             components,
-            request_sha256: digest.finalize().into(),
-        })
+        ))
     }
 }
 
@@ -515,8 +548,320 @@ impl ProjectToolDecoder {
     }
 }
 
+/// Bound of a single encoded tool result that may later be reviewed for
+/// provider disclosure. Actual origin and tool-specific body validation
+/// belong to the native broker, not this pure wire constructor.
+pub const MAX_PROJECT_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+
+// Typed immutable request bytes only; not PreparedExecution and no registry,
+// credential, endpoint, transport or native approval. Keep raw values out of
+// Debug/Serialize. A future actual registry must consume a move-only native
+// consent challenge and bind these exact bytes before dispatch.
+pub struct InitialProjectRequest {
+    request: Value,
+    request_sha256: [u8; 32],
+    context_sha256: [u8; 32],
+    message_count: usize,
+    content_bytes: usize,
+}
+impl InitialProjectRequest {
+    /// Existing approved native text context shape plus exactly two fixed
+    /// tools. No caller-supplied tool definitions, tool choice or extra keys.
+    pub fn prepare(text_request: Value, context_sha256: [u8; 32]) -> Result<Self, Error> {
+        use crate::registry::{ModelId, execution::consent_content_scope};
+        let (message_count, content_bytes) =
+            consent_content_scope(&text_request).map_err(|_| Error::InvalidRequest)?;
+        let model = text_request
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or(Error::InvalidRequest)?;
+        ModelId::new(model).map_err(|_| Error::InvalidRequest)?;
+        if text_request.get("stream").and_then(Value::as_bool) != Some(true)
+            || text_request.get("n").and_then(Value::as_u64) != Some(1)
+            || context_sha256 == [0; 32]
+            || message_count > 1022
+        {
+            return Err(Error::InvalidRequest);
+        }
+        let mut request = text_request;
+        let object = request.as_object_mut().ok_or(Error::InvalidRequest)?;
+        object.insert("tools".into(), fixed_tools());
+        object.insert("parallel_tool_calls".into(), Value::Bool(false));
+        object.insert("tool_choice".into(), Value::String("auto".into()));
+        let request_sha256 = wire_request_sha256(&request)?;
+        Ok(Self {
+            request,
+            request_sha256,
+            context_sha256,
+            message_count,
+            content_bytes,
+        })
+    }
+    pub fn request(&self) -> &Value {
+        &self.request
+    }
+    pub fn request_sha256(&self) -> [u8; 32] {
+        self.request_sha256
+    }
+    pub fn context_sha256(&self) -> [u8; 32] {
+        self.context_sha256
+    }
+    pub fn message_count(&self) -> usize {
+        self.message_count
+    }
+    pub fn content_bytes(&self) -> usize {
+        self.content_bytes
+    }
+}
+
+fn fixed_tools() -> Value {
+    Value::Array([Tool::ListDirectory,Tool::ReadText].into_iter().map(|tool|{
+        let schema=serde_json::json!({"type":"object","properties":{
+            "components":{"type":"array","items":{"type":"string","maxLength":255},
+                "minItems":usize::from(tool==Tool::ReadText),"maxItems":MAX_TOOL_PATH_COMPONENTS}
+        },"required":["components"],"additionalProperties":false});
+        serde_json::json!({"type":"function","function":{"name":tool.name(),"parameters":schema}})
+    }).collect())
+}
+fn wire_request_sha256(request: &Value) -> Result<[u8; 32], Error> {
+    let bytes = crate::transport::request_bytes(request).map_err(|_| Error::Bound)?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+pub struct ContinuationPreparation {
+    request: Value,
+    initial_request_sha256: [u8; 32],
+    call_sha256: [u8; 32],
+    output_sha256: [u8; 32],
+    request_sha256: [u8; 32],
+    context_sha256: [u8; 32],
+}
+impl ContinuationPreparation {
+    /// Pure wire construction from exact previous text/context and actual
+    /// parsed call shape. The output digest must match exact bounded canonical
+    /// JSON bytes; this does not prove output provenance or consent. No
+    /// request is executed and the caller cannot configure another tool round.
+    pub fn prepare(
+        initial: &InitialProjectRequest,
+        call: &ParsedCall,
+        output: &[u8],
+        expected_output_sha256: [u8; 32],
+    ) -> Result<Self, Error> {
+        if output.is_empty()
+            || output.len() > MAX_PROJECT_TOOL_OUTPUT_BYTES
+            || expected_output_sha256 == [0; 32]
+            || <[u8; 32]>::from(Sha256::digest(output)) != expected_output_sha256
+        {
+            return Err(Error::InvalidOutput);
+        }
+        // Do not add lossy or non-canonical content to the continuation.
+        // The broker separately validates exact tool-specific output shape.
+        let parsed = strict_json(output).map_err(|_| Error::InvalidOutput)?;
+        if !parsed.is_object()
+            || serde_json::to_vec(&parsed).map_err(|_| Error::InvalidOutput)? != output
+        {
+            return Err(Error::InvalidOutput);
+        }
+        let body = std::str::from_utf8(output).map_err(|_| Error::InvalidOutput)?;
+        let total = initial
+            .content_bytes
+            .checked_add(call.raw_arguments().len())
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or(Error::Bound)?;
+        if total > 1024 * 1024 {
+            return Err(Error::Bound);
+        }
+        let mut request = initial.request.clone();
+        let object = request.as_object_mut().ok_or(Error::InvalidRequest)?;
+        let messages = object
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .ok_or(Error::InvalidRequest)?;
+        messages.push(serde_json::json!({"role":"assistant","content":null,"tool_calls":[{
+            "id":call.id(),"type":"function","function":{"name":call.tool().name(),"arguments":call.raw_arguments()}
+        }]}));
+        messages.push(serde_json::json!({"role":"tool","tool_call_id":call.id(),"content":body}));
+        // Preserve the exact advertised definitions for protocol compatibility,
+        // but explicitly prohibit another call; a future text collector must
+        // still reject any tool response, even if the provider ignores this.
+        object.insert("tool_choice".into(), Value::String("none".into()));
+        let request_sha256 = wire_request_sha256(&request)?;
+        let mut context = Sha256::new();
+        context.update(b"PIXH/project-tool-continuation-context/v1\0");
+        context.update(initial.context_sha256);
+        context.update(initial.request_sha256);
+        context.update(call.request_sha256());
+        context.update(expected_output_sha256);
+        Ok(Self {
+            request,
+            initial_request_sha256: initial.request_sha256,
+            call_sha256: call.request_sha256(),
+            output_sha256: expected_output_sha256,
+            request_sha256,
+            context_sha256: context.finalize().into(),
+        })
+    }
+    pub fn request(&self) -> &Value {
+        &self.request
+    }
+    pub fn initial_request_sha256(&self) -> [u8; 32] {
+        self.initial_request_sha256
+    }
+    pub fn call_sha256(&self) -> [u8; 32] {
+        self.call_sha256
+    }
+    pub fn output_sha256(&self) -> [u8; 32] {
+        self.output_sha256
+    }
+    pub fn request_sha256(&self) -> [u8; 32] {
+        self.request_sha256
+    }
+    pub fn context_sha256(&self) -> [u8; 32] {
+        self.context_sha256
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pure_project_initial_and_exact_continuation_preserve_original_wire_fields() {
+        use serde_json::json;
+        let text = json!({"model":"fixture","stream":true,"n":1,"messages":[
+            {"role":"user","content":"fixed synthetic task"}
+        ]});
+        let initial = InitialProjectRequest::prepare(text.clone(), [9; 32]).unwrap();
+        assert_eq!(initial.message_count(), 1);
+        assert_eq!(initial.content_bytes(), 20);
+        assert_eq!(initial.request()["messages"], text["messages"]);
+        assert_eq!(initial.request()["tool_choice"], "auto");
+        assert_eq!(initial.request()["parallel_tool_calls"], false);
+        assert_eq!(initial.request()["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            initial.request()["tools"][0]["function"]["name"],
+            Tool::ListDirectory.name()
+        );
+        assert_eq!(
+            initial.request()["tools"][1]["function"]["name"],
+            Tool::ReadText.name()
+        );
+        assert_eq!(
+            initial.request_sha256(),
+            wire_request_sha256(initial.request()).unwrap()
+        );
+        let raw = "{ \"components\": [\"docs\", \"example.txt\"] }";
+        let call = ParsedCall::from_complete_fields(
+            "call_fixture".into(),
+            Tool::ReadText.name(),
+            raw.into(),
+        )
+        .unwrap();
+        assert_eq!(call.raw_arguments(), raw);
+        assert_eq!(call.components(), ["docs", "example.txt"]);
+        let framed = wire_for(Tool::ReadText.name(), "call_fixture", raw);
+        let response = decode(&framed).unwrap();
+        assert_eq!(response.raw_arguments(), raw);
+        assert_eq!(response.request_sha256(), call.request_sha256());
+
+        let output = serde_json::to_vec(&json!({"kind":"text","bytes":5,"text":"hello"})).unwrap();
+        let output_sha = Sha256::digest(&output).into();
+        let continuation =
+            ContinuationPreparation::prepare(&initial, &response, &output, output_sha).unwrap();
+        let messages = continuation.request()["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0], text["messages"][0]);
+        assert_eq!(
+            messages[1],
+            json!({"role":"assistant","content":null,"tool_calls":[{
+                "id":"call_fixture","type":"function","function":{"name":Tool::ReadText.name(),"arguments":raw}
+            }]})
+        );
+        assert_eq!(
+            messages[2],
+            json!({"role":"tool","tool_call_id":"call_fixture","content":std::str::from_utf8(&output).unwrap()})
+        );
+        assert_eq!(continuation.request()["tool_choice"], "none");
+        assert_eq!(continuation.request()["tools"], initial.request()["tools"]);
+        assert_eq!(
+            continuation.initial_request_sha256(),
+            initial.request_sha256()
+        );
+        assert_eq!(continuation.call_sha256(), response.request_sha256());
+        assert_eq!(continuation.output_sha256(), output_sha);
+        assert_eq!(
+            continuation.request_sha256(),
+            wire_request_sha256(continuation.request()).unwrap()
+        );
+        assert_ne!(continuation.request_sha256(), initial.request_sha256());
+        assert_ne!(continuation.context_sha256(), initial.context_sha256());
+    }
+
+    #[test]
+    fn pure_project_preparation_refuses_extra_fields_bad_scope_and_unbound_output() {
+        use serde_json::json;
+        let text = json!({"model":"fixture","stream":true,"n":1,"messages":[{"role":"user","content":"fixed"}]});
+        for (key, value) in [
+            ("tools", json!([])),
+            ("tool_choice", json!("auto")),
+            ("functions", json!(null)),
+            ("stream", json!(false)),
+            ("n", json!(2)),
+            ("model", json!("")),
+            (
+                "messages",
+                json!([{"role":"assistant","content":"wrong final role"}]),
+            ),
+        ] {
+            let mut bad = text.clone();
+            bad[key] = value;
+            assert!(InitialProjectRequest::prepare(bad, [1; 32]).is_err());
+        }
+        assert!(InitialProjectRequest::prepare(text.clone(), [0; 32]).is_err());
+        let initial = InitialProjectRequest::prepare(text, [1; 32]).unwrap();
+        assert!(
+            ParsedCall::from_complete_fields("call".into(), "shell", "{\"components\":[]}".into())
+                .is_err()
+        );
+        assert!(
+            ParsedCall::from_complete_fields("call".into(), Tool::ReadText.name(), "{}".into())
+                .is_err()
+        );
+        assert!(
+            ParsedCall::from_complete_fields(
+                "call".into(),
+                Tool::ListDirectory.name(),
+                "x".repeat(MAX_TOOL_ARGUMENT_BYTES + 1)
+            )
+            .is_err()
+        );
+        let call = ParsedCall::from_complete_fields(
+            "call".into(),
+            Tool::ListDirectory.name(),
+            "{\"components\":[]}".into(),
+        )
+        .unwrap();
+        let output =
+            serde_json::to_vec(&json!({"kind":"directory","entries":[],"excluded":0})).unwrap();
+        assert!(ContinuationPreparation::prepare(&initial, &call, &output, [2; 32]).is_err());
+        for bad in [
+            b"[]".as_slice(),
+            b"{ \"kind\": \"directory\" }",
+            b"{\"kind\":\"directory\",\"kind\":\"text\"}",
+        ] {
+            let digest = Sha256::digest(bad).into();
+            assert!(ContinuationPreparation::prepare(&initial, &call, bad, digest).is_err());
+        }
+        let large = vec![b'x'; MAX_PROJECT_TOOL_OUTPUT_BYTES + 1];
+        assert!(
+            ContinuationPreparation::prepare(
+                &initial,
+                &call,
+                &large,
+                Sha256::digest(&large).into()
+            )
+            .is_err()
+        );
+    }
+
     use super::*;
     use crate::transport::{
         Cancellation, Delivery, Endpoint, FailureKind,

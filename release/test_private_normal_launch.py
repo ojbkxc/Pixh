@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import traceback
 import unittest
 from unittest.mock import patch, Mock
 
@@ -429,8 +430,115 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                     with self.assertRaises((OSError,ValueError)):
                         normal.remove_owned_profile(root,"windows-x64",observed)
                     self.assertEqual(remove.call_count,1)
-                    if mode=="unknown":sleep.assert_not_called()
+                    if mode=="unknown":sleep.assert_called_once_with(0.2)
                 self.assertTrue(leaf.exists())
+
+    def test_windows_cleanup_default_observes_unknown_ordinary_leaf_until_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()/"owned"
+            child=root/"EBWebView"/"Default"
+            child.mkdir(parents=True)
+            leaf=child/"private-unknown.db"
+            leaf.write_bytes(b"producer-owned; cleanup must not unlink")
+            error=self.no_vary_rmdir_error(child)
+            original_remove=normal.shutil.rmtree
+            original_unlink=Path.unlink
+            def raced(path,*,onerror):
+                onerror(os.rmdir,str(child),(type(error),error,None))
+                self.assertFalse(child.exists())
+                original_remove(path)
+            with self.windows_creation_identity_fixture(), \
+                 patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                 patch.object(Path,"unlink",autospec=True,side_effect=original_unlink) as unlink, \
+                 patch.object(normal.time,"sleep",side_effect=lambda _:leaf.unlink()) as sleep, \
+                 patch("builtins.print") as diagnostic:
+                observed=normal.cleanup_identity(root,"windows-x64")
+                normal.remove_owned_profile(root,"windows-x64",observed)
+                self.assertEqual(remove.call_count,1)
+                sleep.assert_called_once_with(0.2)
+                unlink.assert_called_once_with(leaf)  # only producer fixture
+                self.assertEqual([c.args for c in diagnostic.call_args_list],[
+                    ("profile-cleanup-default-unknown-ordinary-observed",),
+                    ("profile-cleanup-default-unknown-ordinary-disappeared",)])
+            self.assertFalse(root.exists())
+
+    def test_windows_cleanup_default_unknown_replacement_and_nonregular_refused(self):
+        for mode in ("replace","directory","hardlink","reparse","reappear","unobserved","inaccessible"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp).resolve()/"owned"
+                child=root/"EBWebView"/"Default"
+                child.mkdir(parents=True)
+                leaf=child/"private-unknown.db"
+                other=child/"another-unknown.db"
+                if mode=="directory":
+                    leaf.mkdir()
+                else:
+                    leaf.write_bytes(b"keep")
+                if mode=="hardlink":
+                    os.link(leaf,other)
+                if mode=="reappear":
+                    other.write_bytes(b"other")
+                error=self.no_vary_rmdir_error(child)
+                original_scan=normal.os.scandir
+                original_lstat=Path.lstat
+                ticks=0
+                def raced(_,*,onerror):
+                    onerror(os.rmdir,str(child),(type(error),error,None))
+                def mutate(_):
+                    nonlocal ticks
+                    ticks+=1
+                    if mode=="replace":
+                        leaf.rename(root/"preserved")
+                        leaf.write_bytes(b"replacement")
+                    elif mode=="reappear":
+                        if ticks==1:
+                            leaf.rename(root/"preserved")
+                        else:
+                            (root/"preserved").rename(leaf)
+                def scan(path):
+                    if mode=="unobserved" and Path(path)==child:
+                        with original_scan(path) as entries:
+                            snapshot=list(entries)
+                        leaf.unlink()
+                        return nullcontext(iter(snapshot))
+                    return original_scan(path)
+                def lstat(path,*args,**kwargs):
+                    if path==leaf and mode=="inaccessible":
+                        raise PermissionError(errno.EACCES,"synthetic denied",str(leaf))
+                    meta=original_lstat(path,*args,**kwargs)
+                    if path==leaf and mode=="reparse":
+                        result=Mock(wraps=meta)
+                        result.st_mode=meta.st_mode
+                        result.st_file_attributes=0x400
+                        return result
+                    return meta
+                with self.windows_creation_identity_fixture(), \
+                     patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                     patch.object(normal.os,"scandir",side_effect=scan), \
+                     patch.object(Path,"lstat",lstat), \
+                     patch.object(normal.os,"rmdir") as rmdir, \
+                     patch.object(normal.time,"sleep",side_effect=mutate) as sleep, \
+                     patch("builtins.print") as diagnostic:
+                    observed=normal.cleanup_identity(root,"windows-x64")
+                    expected=("profile-cleanup-default-unknown-identity-unavailable" if mode in ("unobserved","inaccessible") else
+                              "profile-cleanup-cache-content-unknown-nonregular" if mode in ("directory","hardlink","reparse") else
+                              "profile-cleanup-cache-content-changed")
+                    try:
+                        normal.remove_owned_profile(root,"windows-x64",observed)
+                    except ValueError as failure:
+                        self.assertIn(expected,str(failure))
+                        self.assertNotIn(str(leaf),"".join(traceback.format_exception(failure)))
+                    else:
+                        self.fail("unknown content must not be removed")
+                    self.assertEqual(remove.call_count,1)
+                    rmdir.assert_not_called()
+                    self.assertNotIn(str(leaf),str(diagnostic.call_args_list))
+                    if mode in ("directory","hardlink","reparse","unobserved","inaccessible"):
+                        sleep.assert_not_called()
+                if mode!="unobserved":
+                    self.assertTrue(leaf.exists())
+                if mode=="replace":
+                    self.assertEqual((root/"preserved").read_bytes(),b"keep")
 
     def test_windows_cleanup_default_rmdir_no_late_recursive_retry(self):
         with tempfile.TemporaryDirectory() as tmp:

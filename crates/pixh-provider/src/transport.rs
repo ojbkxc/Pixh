@@ -558,14 +558,11 @@ async fn wait<T>(
 /// validate and approve exact tool definitions before production transport.
 #[cfg(all(test, feature = "project-tool-response"))]
 fn project_tool_fixture_request() -> Value {
-    let schema = serde_json::json!({"type":"object","properties":{"components":{"type":"array","items":{"type":"string"},"maxItems":16}},"required":["components"],"additionalProperties":false});
-    let tools=["pixh_project_list","pixh_project_read_text"].into_iter().map(|name|
-        serde_json::json!({"type":"function","function":{"name":name,"parameters":schema.clone()}})
-    ).collect::<Vec<_>>();
-    serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"Fixed synthetic project tool request"}],
-        "stream":true,"n":1,"tools":tools,"parallel_tool_calls":false})
+    crate::project_tool::InitialProjectRequest::prepare(
+        serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"Fixed synthetic project tool request"}],"stream":true,"n":1}),
+        [1;32],
+    ).expect("fixed pure tool fixture").request().clone()
 }
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

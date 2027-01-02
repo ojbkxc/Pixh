@@ -302,7 +302,7 @@ def _same_no_vary_search(root, observed, owned):
         return False
 
 
-def _no_vary_search_transients(root, child, observed, owned, *, strict_names=False):
+def _no_vary_search_transients(root, child, observed, owned, *, require_unknown_identity=False):
     # Inspect only immediate names/metadata, never file contents. Observe
     # ordinary entries while they vanish naturally; an unknown name grants
     # no unlink authority. Nonregular, redirected and persistent unknown
@@ -322,15 +322,19 @@ def _no_vary_search_transients(root, child, observed, owned, *, strict_names=Fal
                     and not any(ord(c)<32 or c in (":","/","\\") for c in entry.name),
                     "profile-cleanup-cache-content-path")
             known=_canonical_descendant(root,path,path)==path
-            # The Default directory itself holds durable browser-profile
-            # files, not only cache snapshots. Only the already reviewed
-            # transient naming class may be observed during this new retry.
-            require(not strict_names or known,"profile-cleanup-cache-content-unknown-present")
+            # Default may also contain durable browser-profile files. An
+            # unknown ordinary leaf can be observed, but never removed here.
+            # Require a real stable identity in Default before waiting on an
+            # unknown class; an enumerated name alone grants no authority.
             try:
                 # Windows DirEntry.stat can omit stable file identity fields;
                 # use the actual path's no-follow stat instead.
                 meta=path.lstat()
             except FileNotFoundError as probe:
+                if require_unknown_identity and not known:
+                    # Cannot infer ordinary identity from a vanished name;
+                    # suppress the path-bearing OS exception context.
+                    raise ValueError("profile-cleanup-default-unknown-identity-unavailable") from None
                 if (probe.errno!=errno.ENOENT
                         or (os.name=="nt" and getattr(probe,"winerror",None)!=2)
                         or getattr(probe,"winerror",2)!=2
@@ -347,6 +351,10 @@ def _no_vary_search_transients(root, child, observed, owned, *, strict_names=Fal
                         and _same_no_vary_search(root,observed,owned),
                         "profile-cleanup-cache-content-absence-unproven")
                 continue
+            except OSError:
+                if require_unknown_identity and not known:
+                    raise ValueError("profile-cleanup-default-unknown-identity-unavailable") from None
+                raise
             require(stat.S_ISREG(meta.st_mode) and not getattr(meta,"st_file_attributes",0)&0x400
                     and meta.st_dev and meta.st_ino and meta.st_nlink==1,
                     ("profile-cleanup-cache-content" if known
@@ -356,13 +364,17 @@ def _no_vary_search_transients(root, child, observed, owned, *, strict_names=Fal
             # Unknown ordinary names are only observed, never unlinked.
             # The immutable identity and classification must match every
             # later scan until the entry disappears.
-            entries[name]=(meta.st_dev,meta.st_ino,getattr(meta,"st_birthtime_ns",meta.st_ctime_ns),known)
+            birth=getattr(meta,"st_birthtime_ns",meta.st_ctime_ns)
+            if require_unknown_identity and not known:
+                require(birth > 0,"profile-cleanup-default-unknown-identity-unavailable")
+            entries[name]=(meta.st_dev,meta.st_ino,birth,known)
     return entries
 
 
-def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error, *, strict_names=False):
+def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error, *, require_unknown_identity=False):
     child,_,parents=owned
     prior=None
+    observed_unknown=False
     def exhausted():
         if prior and any(not identity[3] for identity in prior.values()):
             raise ValueError("profile-cleanup-cache-content-unknown-present") from error
@@ -371,13 +383,18 @@ def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error, *, stric
         if time.monotonic()>=deadline:
             exhausted()
         require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
-        current=_no_vary_search_transients(root,child,observed,owned,strict_names=strict_names)
+        current=_no_vary_search_transients(root,child,observed,owned,require_unknown_identity=require_unknown_identity)
         require(_same_no_vary_search(root,observed,owned),"profile-cleanup-cache-directory-changed")
         # The observed transient inventory may only shrink. A new name,
         # replaced file at the same name or reappearing file is not ignored.
         require(prior is None or all(prior.get(name)==identity for name,identity in current.items()),
                 "profile-cleanup-cache-content-changed")
         prior=current
+        if require_unknown_identity and not observed_unknown and any(not identity[3] for identity in current.values()):
+            # Fixed class only: never print an observed basename, path, file
+            # identity value or content from the browser profile.
+            observed_unknown=True
+            print("profile-cleanup-default-unknown-ordinary-observed",flush=True)
         if time.monotonic()>=deadline:
             exhausted()
         if not current:
@@ -394,6 +411,8 @@ def _retry_no_vary_search_rmdir(root, observed, owned, deadline, error, *, stric
                         "profile-cleanup-cache-directory-reappeared")
                 if time.monotonic()>=deadline:
                     raise error
+                if observed_unknown:
+                    print("profile-cleanup-default-unknown-ordinary-disappeared",flush=True)
                 return
         remaining=deadline-time.monotonic()
         if remaining<=0:
@@ -425,7 +444,7 @@ def _windows_cleanup_error(root, observed, func, path, exc_info, owned_cache=Non
         # A sharing violation inside this narrow directory retry must not
         # escape into the outer whole-tree sharing-violation retry.
         try:
-            _retry_no_vary_search_rmdir(root,observed,owned,deadline,error,strict_names=owned is owned_default)
+            _retry_no_vary_search_rmdir(root,observed,owned,deadline,error,require_unknown_identity=owned is owned_default)
         except PermissionError as retry:
             raise ValueError("profile-cleanup-cache-rmdir-refused") from retry
         return True

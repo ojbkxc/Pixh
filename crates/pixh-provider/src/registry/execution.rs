@@ -161,7 +161,7 @@ impl DispatchConsentView<'_> {
 /// Initially support only the native durable transcript's exact text shape.
 /// Unknown fields (even null) must not silently add outbound instructions
 /// outside the content scope reviewed by the native consent dialog.
-fn consent_content_scope(request: &Value) -> Result<(usize, usize), ExecutionFailure> {
+pub(crate) fn consent_content_scope(request: &Value) -> Result<(usize, usize), ExecutionFailure> {
     let invalid = || ExecutionFailure::before(ExecutionErrorKind::InvalidRequest);
     let object = request.as_object().ok_or_else(invalid)?;
     if object
