@@ -1407,6 +1407,8 @@ enum CatalogWriteMode {
     Ordinary,
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
     CompatibleV7Local,
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+    CompatibleV7Model,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     InitialFixture,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
@@ -1663,16 +1665,37 @@ fn plan_tx_with_policy(
     let record = build(state)?;
     let body = record.body_bytes();
     let version = schema_version(tx)?;
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+    let ordinary_model = matches!(policy.mode, CatalogWriteMode::CompatibleV7Model);
+    #[cfg(all(
+        target_os = "linux",
+        feature = "project-storage-ordinary-compat",
+        not(feature = "project-storage-ordinary-model")
+    ))]
+    let ordinary_model = false;
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
-    if matches!(policy.mode, CatalogWriteMode::CompatibleV7Local) {
+    if matches!(policy.mode, CatalogWriteMode::CompatibleV7Local) || ordinary_model {
         // Existing local commands only. No raw scheduler/assistant writes,
         // caller-assigned request IDs, project or execution records.
         let permitted = match &record {
             Record::Create { .. } | Record::Select(Some(_)) => true,
             Record::Core {
-                command: Command::Queue(_) | Command::RequestCancel(_),
+                command: Command::Queue(_),
                 ..
             } => policy.local_only,
+            Record::Core {
+                command: Command::RequestCancel(key),
+                ..
+            } => {
+                policy.local_only
+                    || (ordinary_model
+                        && state
+                            .desks
+                            .get(&key.workspace)
+                            .is_some_and(|desk| desk.models.contains_key(&key.run)))
+            }
+            Record::ModelAdmit(_) => ordinary_model && !policy.local_only,
+            Record::ModelComplete(_) | Record::ModelEnd(_) => ordinary_model && policy.local_only,
             Record::Transcript(write) => policy.local_only && write.reply_to.is_none(),
             Record::Team(_) => policy.local_only,
             _ => false,
@@ -2092,6 +2115,8 @@ pub use service::{
 };
 
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+pub use project_storage_readonly::CompatibleV7OpenKind;
+#[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView};
 
 struct CatalogStore {
@@ -2174,6 +2199,12 @@ impl CatalogStore {
             project_storage_compatible: None,
         })
     }
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+    fn compatible_v7_model(&self) -> bool {
+        self.project_storage_compatible
+            .as_ref()
+            .is_some_and(|custody| custody.model_compatible())
+    }
     fn write_mode(&self) -> Result<CatalogWriteMode, StoreError> {
         #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
         if self.project_migration_sealed {
@@ -2197,7 +2228,12 @@ impl CatalogStore {
             return Ok(CatalogWriteMode::InitialFixture);
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
-        if self.project_storage_compatible.is_some() {
+        if let Some(custody) = self.project_storage_compatible.as_ref() {
+            #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+            if custody.model_compatible() {
+                return Ok(CatalogWriteMode::CompatibleV7Model);
+            }
+            let _ = custody;
             return Ok(CatalogWriteMode::CompatibleV7Local);
         }
         Ok(CatalogWriteMode::Ordinary)
@@ -2362,10 +2398,13 @@ impl CatalogStore {
         let explicit_project = false;
         let _ = (authority, explicit_project);
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
-        if self.project_storage_compatible.is_some()
-            && (target != OpenMode::Team || schema_version(&self.conn)? != PRODUCT_TOOL_VERSION)
-        {
-            return Err(StoreError::CapabilitiesDisabled);
+        if self.project_storage_compatible.is_some() {
+            let permitted = target == OpenMode::Team;
+            #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+            let permitted = permitted || (target == OpenMode::Body && self.compatible_v7_model());
+            if !permitted || schema_version(&self.conn)? != PRODUCT_TOOL_VERSION {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
         if self.project_migration_sealed {

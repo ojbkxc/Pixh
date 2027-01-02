@@ -1,10 +1,9 @@
 """Private team-execution acceptance contract (not a release/signer entrypoint).
 
-The current feature only provides execution *setup*. There is deliberately no
-workflow dispatch, fixture launcher, network adapter or success marker here.
-A future hosted runner must execute real native OS dialogs, a reviewed local
-provider fixture, and actual same-binary persisted readback before final proof.
-Synthetic test receipts exercise only this predicate.
+Actual native team execution is separately enabled by this opt-in packaging
+policy. Installed startup is not interaction acceptance. A reviewed same-byte
+runner must prove real native OS dialogs, local provider effects and durable
+readback before final proof. Synthetic receipts test only the predicates.
 """
 from __future__ import annotations
 
@@ -29,6 +28,9 @@ WORKFLOW = "Pixh private native team execution acceptance"
 WORKFLOW_PATH = ".github/workflows/team-execution-acceptance.yml"
 CANDIDATE_BRANCH = "private-team-execution/linux-installed-acceptance-v1"
 CANDIDATE_REF = "refs/heads/" + CANDIDATE_BRANCH
+STARTUP_MATRIX_BRANCH = "private-team-execution/installed-startup-matrix-v1"
+STARTUP_MATRIX_REF = "refs/heads/" + STARTUP_MATRIX_BRANCH
+STARTUP_MATRIX_ENTRYPOINT = "installed-startup-matrix-push"
 LINUX_ATSPI_BRANCH = "private-team-execution/linux-atspi-readonly-preflight-v1"
 LINUX_ATSPI_REF = "refs/heads/" + LINUX_ATSPI_BRANCH
 LINUX_ATSPI_ENTRYPOINT = "linux-atspi-readonly-preflight-push"
@@ -57,12 +59,13 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
     source,tree=env.get("GITHUB_SHA"),env.get("PIXH_EXPECTED_TREE")
     target=env.get("PIXH_TARGET_PLATFORM")
     push=env.get("GITHUB_EVENT_NAME")=="push"
+    matrix_push=push and env.get("GITHUB_REF")==STARTUP_MATRIX_REF
     linux_atspi_push=push and env.get("GITHUB_REF")==LINUX_ATSPI_REF
     mac_push=push and env.get("GITHUB_REF")==MAC_AX_CANDIDATE_REF
     win_push=push and env.get("GITHUB_REF")==WIN_PREFLIGHT_REF
     uia_push=push and env.get("GITHUB_REF")==WIN_UIA_REF
     denial_push=push and env.get("GITHUB_REF")==WIN_UIA_DENIAL_REF
-    ref=(LINUX_ATSPI_REF if linux_atspi_push else MAC_AX_CANDIDATE_REF if mac_push else WIN_PREFLIGHT_REF if win_push else WIN_UIA_REF if uia_push else WIN_UIA_DENIAL_REF if denial_push else CANDIDATE_REF) if push else "refs/heads/main"
+    ref=(STARTUP_MATRIX_REF if matrix_push else LINUX_ATSPI_REF if linux_atspi_push else MAC_AX_CANDIDATE_REF if mac_push else WIN_PREFLIGHT_REF if win_push else WIN_UIA_REF if uia_push else WIN_UIA_DENIAL_REF if denial_push else CANDIDATE_REF) if push else "refs/heads/main"
     require(target in POLICY and all(matches(OID,x) for x in (source,tree))
             and env.get("GITHUB_ACTIONS")=="true" and env.get("CI")=="true"
             and env.get("RUNNER_ENVIRONMENT")=="github-hosted"
@@ -70,7 +73,7 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
             and env.get("GITHUB_ACTOR")==OWNER and env.get("GITHUB_ACTOR_ID")==str(OWNER_ID)
             and env.get("GITHUB_TRIGGERING_ACTOR")==OWNER
             and env.get("GITHUB_EVENT_NAME") in ("workflow_dispatch","push") and env.get("GITHUB_REF")==ref
-            and (not push or (mac_push and target in ("macos-x64","macos-arm64"))
+            and (not push or matrix_push or (mac_push and target in ("macos-x64","macos-arm64"))
                  or ((win_push or uia_push or denial_push) and target=="windows-x64")
                  or (not mac_push and not win_push and not uia_push and not denial_push and target=="linux-x64"))
             and env.get("GITHUB_WORKFLOW")==WORKFLOW
@@ -81,6 +84,11 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
             and env.get("PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT")==INTENT
             and (env.get("RUNNER_OS"),env.get("RUNNER_ARCH"))==POLICY[target][:2],
             "team-execution-acceptance-scope")
+    if matrix_push:
+        require(not any(key in env for key in (
+            "PIXH_RUN_INSTALLED_TEAM_LOOPBACK", "PIXH_LINUX_TEAM_ATSPI_PREFLIGHT_INTENT",
+            "PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT", "PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT",
+            "PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")), "team-execution-startup-only")
     version=identity.get("version")
     policy=resolve_product_policy(version,INTENT)
     if push:
@@ -96,7 +104,7 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
                 and event["sender"].get("login")==OWNER
                 and event.get("head_commit",{}).get("id")==source
                 and "inputs" not in event,"team-execution-acceptance-candidate-push")
-        loopback=not linux_atspi_push and not mac_push and not win_push and not uia_push and not denial_push
+        loopback=not matrix_push and not linux_atspi_push and not mac_push and not win_push and not uia_push and not denial_push
     else:
         inputs=event.get("inputs",{})
         require(type(inputs) is dict and set(inputs)=={"intent","source_commit","source_tree",
@@ -119,7 +127,7 @@ def admit(env,event,checkout,identity,overlay_raw,overlay_git):
     return {"schema":"pixh-team-execution-acceptance-context-v1","intent":INTENT,"version":version,
             "sourceCommit":source,"sourceTree":tree,"target":target,"runId":env["GITHUB_RUN_ID"],
             "runAttempt":"1","features":policy.features,"overlaySha256":overlay_sha,
-            "linuxLoopbackRequested":loopback,"entrypoint":(LINUX_ATSPI_ENTRYPOINT if linux_atspi_push else MAC_AX_ENTRYPOINT if mac_push else
+            "linuxLoopbackRequested":loopback,"entrypoint":(STARTUP_MATRIX_ENTRYPOINT if matrix_push else LINUX_ATSPI_ENTRYPOINT if linux_atspi_push else MAC_AX_ENTRYPOINT if mac_push else
                 (WIN_PREFLIGHT_ENTRYPOINT if win_push else WIN_UIA_ENTRYPOINT if uia_push else WIN_UIA_DENIAL_ENTRYPOINT if denial_push else "candidate-push" if push else "manual-main")),
             "publicationAuthorized":False}
 
@@ -130,9 +138,11 @@ def _check_context(context):
             and context["schema"]=="pixh-team-execution-acceptance-context-v1" and context["intent"]==INTENT
             and context["publicationAuthorized"] is False and context["target"] in POLICY
             and type(context["linuxLoopbackRequested"]) is bool
-            and context["entrypoint"] in ("manual-main","candidate-push",LINUX_ATSPI_ENTRYPOINT,MAC_AX_ENTRYPOINT,WIN_PREFLIGHT_ENTRYPOINT,WIN_UIA_ENTRYPOINT,WIN_UIA_DENIAL_ENTRYPOINT)
+            and context["entrypoint"] in ("manual-main","candidate-push",STARTUP_MATRIX_ENTRYPOINT,LINUX_ATSPI_ENTRYPOINT,MAC_AX_ENTRYPOINT,WIN_PREFLIGHT_ENTRYPOINT,WIN_UIA_ENTRYPOINT,WIN_UIA_DENIAL_ENTRYPOINT)
             and (context["entrypoint"]!="candidate-push" or (context["target"]=="linux-x64"
                          and context["linuxLoopbackRequested"] is True))
+            and (context["entrypoint"]!=STARTUP_MATRIX_ENTRYPOINT or
+                 context["linuxLoopbackRequested"] is False)
             and (context["entrypoint"]!=LINUX_ATSPI_ENTRYPOINT or
                  (context["target"]=="linux-x64" and context["linuxLoopbackRequested"] is False))
             and (context["entrypoint"]!=MAC_AX_ENTRYPOINT or

@@ -648,3 +648,62 @@ fn compatible_v7_preview_denial_stale_and_replaced_backup_never_write() {
     actor.shutdown().unwrap();
     assert_eq!(fs::read(root.join(DB)).unwrap(), current);
 }
+
+#[cfg(feature = "project-storage-ordinary-model")]
+#[test]
+fn compatible_v7_model_scope_stays_dormant_until_separate_enable_and_preserves_custody() {
+    use pixh_store::{ApprovedProviderMetadata, CompatibleV7OpenKind, ProfileMode};
+    let s = Scratch::new();
+    let (scope, rev) = actual_v7(&s);
+    let root = s.root();
+    let current = fs::read(root.join(DB)).unwrap();
+    let old = fs::read(root.join(BACKUP)).unwrap();
+    let preview = CatalogActor::preview_compatible_v7_model_open(s.profile(), scope, rev).unwrap();
+    assert_eq!(preview.view().kind, CompatibleV7OpenKind::Model);
+    assert_eq!(preview.deny().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    let preview = CatalogActor::preview_compatible_v7_model_open(s.profile(), scope, rev).unwrap();
+    assert!(HostProfile::open(&s.0).is_err());
+    let actor = CatalogActor::open_compatible_v7(preview.approve_by_host()).unwrap();
+    assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+    assert!(actor.provider_snapshot().is_err());
+    assert!(actor.enable_model_runtime(rev - 1).is_err());
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert!(actor.enable_model_runtime(rev).unwrap().runtime_enabled);
+    let provider = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                "http://127.0.0.1:32177/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.provider_snapshot().unwrap().revision,
+        provider.catalog_revision
+    );
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(actor.preview_project_storage_migration(scope, rev).is_err());
+    assert_eq!(actor.snapshot().unwrap().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    // Even in the model-compatible session, the exact predecessor remains
+    // pinned. Replacing it with the same bytes cannot authorize more writes.
+    fs::rename(root.join(BACKUP), root.join("owned-v7-model-moved-backup")).unwrap();
+    save_backup(&root, &old);
+    assert!(actor.snapshot().is_err());
+    assert!(actor.provider_snapshot().is_err());
+    assert!(
+        actor
+            .append_user_message_body_local(rev, transcript(scope), "not committed")
+            .is_err()
+    );
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+}

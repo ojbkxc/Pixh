@@ -875,6 +875,54 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH persistent verified model context PASS",width);
   }
+  // A fresh model-only desktop has no native workspace. All setup and
+  // navigation commands here are a synthetic IPC fixture, never a provider
+  // request or proof of an OS consent dialog.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:0,workspaces:[],selectedWorkspaceId:null,runs:[],capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true,modelProfileLifecycle:true}};
+      const data={runtimeEnabled:false,transcriptBody:false,sessionUncertain:false,catalogRevision:null,activeProfileId:null,activeProfileRevision:null,profiles:[]};
+      const calls=[];window.__onboarding={s,data,calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return structuredClone(data);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="enable_model_runtime"&&p.expectedRevision===0&&!s.capabilities.runtime){
+          s.capabilities.runtime=true;data.runtimeEnabled=true;data.transcriptBody=true;data.catalogRevision=0;
+          return {status:"enabled",revision:0,transcriptBody:true};
+        }
+        if(c==="create_provider_profile"&&p.expectedCatalogRevision===0&&p.endpoint==="https://example.invalid/v1/chat/completions"&&p.model==="fixture-model"&&p.mode==="anonymous"&&p.credential===null&&p.transport==="public-https"){
+          data.catalogRevision=3;data.activeProfileId="1";data.activeProfileRevision=3;
+          data.profiles=[{id:"1",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous",transport:"public-https"}];
+          return {status:"activated",catalogRevision:3,profileId:"1",profileRevision:3};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);
+    const modelSettings=page.locator("#model-open-settings");
+    await modelSettings.getByText("启用模型服务",{exact:true}).waitFor();
+    assert.equal(await page.locator("#model-send").isVisible(),false);
+    await modelSettings.click();assert.equal(await page.evaluate(()=>document.activeElement.id),"provider-enable");
+    await page.locator("#provider-enable").click();await page.getByText("原生模型服务已启用。",{exact:true}).waitFor();
+    await page.locator("#provider-endpoint").fill("https://example.invalid/v1/chat/completions");
+    await page.locator("#provider-model").fill("fixture-model");
+    await page.locator("#provider-mode").selectOption("anonymous");
+    await page.locator("#provider-create-submit").click();
+    await page.getByText("模型配置已启用，发送前仍需原生确认。",{exact:true}).waitFor();
+    const workspace=page.locator("#provider-open-chat");assert.equal(await workspace.textContent(),"创建原生工作区");
+    await workspace.click();await page.locator("#native-workspace-title").waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"native-workspace-title");
+    await page.getByText("原生工作区可用；当前服务未提供团队执行能力。",{exact:true}).waitFor();
+    assert.equal(await page.locator('[data-native-action="queue"]').isEnabled(),false);
+    const writes=await page.evaluate(()=>window.__onboarding.calls.filter(({c})=>!["get_snapshot","get_provider_profiles","get_purge_settings"].includes(c)));
+    assert.deepEqual(writes,[{c:"enable_model_runtime",p:{expectedRevision:0}},{c:"create_provider_profile",p:{expectedCatalogRevision:0,endpoint:"https://example.invalid/v1/chat/completions",model:"fixture-model",mode:"anonymous",credential:null,transport:"public-https"}}]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH model-only onboarding navigation PASS (synthetic IPC)",width);
+  }
   // Existing Team page: setup → model runtime → member configuration.
   // Synthetic IPC exactly mirrors the native DTO; no dispatch or model call.
   for(const [width,lost] of [[1280,false],[390,false],[320,false],[390,true]]){

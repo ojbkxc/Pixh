@@ -21,6 +21,7 @@ project-storage-readonly-support = ["project-tool-product"]
 project-storage-migration = ["project-storage-readonly-support"]
 # Explicit pre-actor local-only compatibility; no model/project dispatch.
 project-storage-ordinary-compat = ["project-storage-migration"]
+project-storage-ordinary-model = ["project-storage-ordinary-compat"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

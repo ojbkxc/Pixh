@@ -176,13 +176,30 @@ pub(super) struct ProjectStorageReadOnlyCustody {
 }
 impl ProjectStorageReadOnlyCustody {
     pub(super) fn verify_nodes(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        self.verify_nodes_with_root_policy(profile, false)
+    }
+    fn verify_nodes_with_root_policy(
+        &self,
+        profile: &HostProfile,
+        provider_sidecars: bool,
+    ) -> Result<(), StoreError> {
         if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
             return Err(StoreError::UnsafeStore);
         }
         reject_legacy(profile.root())?;
-        self.root.verify()?;
+        // Only the already approved model-compatible writer can maintain
+        // the fixed provider catalog sidecar. Root identity remains held;
+        // the active catalog and predecessor retain full stamps.
+        if provider_sidecars {
+            #[cfg(feature = "project-storage-ordinary-model")]
+            self.root.verify_identity()?;
+            #[cfg(not(feature = "project-storage-ordinary-model"))]
+            return Err(StoreError::CapabilitiesDisabled);
+        } else {
+            self.root.verify()?;
+        }
         self.database.verify()?;
-        // This slice is read-only. It never attempts hot rollback recovery
+        // This slice never attempts hot rollback recovery. It never attempts hot rollback recovery
         // and never removes any existing journal, WAL or shared memory.
         no_backup_sidecars(&self.database.path)?;
         if self.database.stamp.uid != self.root.stamp.uid
@@ -403,11 +420,48 @@ impl VerifiedReadOnlyProjectStorage {
 }
 
 #[cfg(feature = "project-storage-ordinary-compat")]
-pub(super) struct CompatibleV7Custody(ProjectStorageReadOnlyCustody);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompatibleV7OpenKind {
+    Local,
+    #[cfg(feature = "project-storage-ordinary-model")]
+    Model,
+}
+#[cfg(feature = "project-storage-ordinary-compat")]
+impl CompatibleV7OpenKind {
+    pub(super) fn is_model(self) -> bool {
+        #[cfg(feature = "project-storage-ordinary-model")]
+        {
+            matches!(self, Self::Model)
+        }
+        #[cfg(not(feature = "project-storage-ordinary-model"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+#[cfg(feature = "project-storage-ordinary-compat")]
+pub(super) struct CompatibleV7Custody(ProjectStorageReadOnlyCustody, CompatibleV7OpenKind, bool);
 #[cfg(feature = "project-storage-ordinary-compat")]
 impl CompatibleV7Custody {
+    #[cfg(feature = "project-storage-ordinary-model")]
+    pub(super) fn model_compatible(&self) -> bool {
+        self.1.is_model()
+    }
+    #[cfg(feature = "project-storage-ordinary-model")]
+    pub(super) fn grant_provider_sidecars(
+        &mut self,
+        profile: &HostProfile,
+    ) -> Result<(), StoreError> {
+        if !self.model_compatible() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.0.verify_nodes(profile)?;
+        self.2 = true;
+        Ok(())
+    }
     pub(super) fn verify_nodes(&self, profile: &HostProfile) -> Result<(), StoreError> {
-        self.0.verify_nodes(profile)
+        self.0.verify_nodes_with_root_policy(profile, self.2)
     }
     // Called only after the existing actor's transaction has returned. The
     // live catalog may have changed; the retained predecessor may not.
@@ -418,6 +472,7 @@ impl CompatibleV7Custody {
         state: &Catalog,
         head: Head,
     ) -> Result<(), StoreError> {
+        let provider_sidecars = self.2;
         let custody = &mut self.0;
         custody.root.verify_identity()?;
         custody.database.verify_identity()?;
@@ -428,22 +483,22 @@ impl CompatibleV7Custody {
             }
             node.stamp = next;
         }
-        custody.verify_nodes(profile)?;
+        custody.verify_nodes_with_root_policy(profile, provider_sidecars)?;
         if metadata(conn)? != head
             || state.revision != head.revision
             || schema_version(conn)? != PRODUCT_TOOL_VERSION
         {
             return Err(StoreError::CorruptState);
         }
-        custody.verify_nodes(profile)
+        custody.verify_nodes_with_root_policy(profile, provider_sidecars)
     }
 }
 
 #[cfg(feature = "project-storage-ordinary-compat")]
 impl VerifiedReadOnlyProjectStorage {
-    // First local-only compatible writer cohort: all project records and
-    // non-local unresolved histories require the separate recovery policy.
-    pub(super) fn verify_local_compatible(&self) -> Result<(), StoreError> {
+    // No project or fixture history is eligible. The separate model policy
+    // admits only ordinary captured, fenced prior model uncertainty.
+    pub(super) fn verify_compatible(&self, kind: CompatibleV7OpenKind) -> Result<(), StoreError> {
         self.custody
             .verify(&self.profile, &self.conn, &self.state, self.head)?;
         if self.custody.version() != PRODUCT_TOOL_VERSION || !self.custody.predecessor_verified() {
@@ -455,9 +510,18 @@ impl VerifiedReadOnlyProjectStorage {
                     if run.phase == RunPhase::Closed {
                         return false;
                     }
+                    if desk.team_runs.contains_run(run.key) {
+                        return true;
+                    }
+                    if let Some(binding) = desk.models.get(&run.key.run) {
+                        return !kind.is_model()
+                            || binding.key != run.key
+                            || run.phase != RunPhase::DispatchUncertain
+                            || run.fence.is_none()
+                            || run.result_id.is_some()
+                            || desk.model_ends.contains_key(&run.key.run);
+                    }
                     run.phase != RunPhase::Queued
-                        || desk.models.contains_key(&run.key.run)
-                        || desk.team_runs.contains_run(run.key)
                 })
         }) {
             return Err(StoreError::CapabilitiesDisabled);
@@ -474,8 +538,11 @@ impl VerifiedReadOnlyProjectStorage {
         Ok(())
     }
 
-    pub(super) fn into_local_compatible(self) -> Result<CatalogStore, StoreError> {
-        self.verify_local_compatible()?;
+    pub(super) fn into_compatible(
+        self,
+        kind: CompatibleV7OpenKind,
+    ) -> Result<CatalogStore, StoreError> {
+        self.verify_compatible(kind)?;
         let Self {
             profile,
             conn,
@@ -538,7 +605,7 @@ impl VerifiedReadOnlyProjectStorage {
             initial_fixture: None,
             project_storage_readonly: None,
             project_migration_sealed: false,
-            project_storage_compatible: Some(CompatibleV7Custody(custody)),
+            project_storage_compatible: Some(CompatibleV7Custody(custody, kind, false)),
         })
     }
 }

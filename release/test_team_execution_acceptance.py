@@ -114,6 +114,44 @@ class Tests(unittest.TestCase):
         self.assertFalse(manual["linuxLoopbackRequested"])
 
 
+    def test_owner_startup_matrix_candidate_exact_four_targets_no_interaction(self):
+        env,_,checkout,identity,raw,tracked=self.context()
+        source=env["GITHUB_SHA"]
+        env.update(GITHUB_EVENT_NAME="push",GITHUB_REF=gate.STARTUP_MATRIX_REF,
+                   GITHUB_WORKFLOW_REF=gate.REPO+"/"+gate.WORKFLOW_PATH+"@"+gate.STARTUP_MATRIX_REF)
+        event={"ref":gate.STARTUP_MATRIX_REF,"after":source,"deleted":False,"forced":False,"created":True,
+               "repository":{"id":gate.REPO_ID,"full_name":gate.REPO},
+               "sender":{"id":gate.OWNER_ID,"login":gate.OWNER},"head_commit":{"id":source}}
+        for target,(host,arch,_,_) in gate.POLICY.items():
+            e={**env,"PIXH_TARGET_PLATFORM":target,"RUNNER_OS":host,"RUNNER_ARCH":arch}
+            ctx=gate.admit(e,event,checkout,identity,raw,tracked)
+            self.assertEqual(ctx["entrypoint"],gate.STARTUP_MATRIX_ENTRYPOINT)
+            self.assertEqual(ctx["target"],target)
+            self.assertFalse(ctx["linuxLoopbackRequested"])
+            self.assertFalse(ctx["publicationAuthorized"])
+            gate._check_context(ctx)
+            for key,bad in (("linuxLoopbackRequested",True),("publicationAuthorized",True)):
+                with self.subTest(target=target,key=key),self.assertRaises(ValueError):gate._check_context({**ctx,key:bad})
+            for key,bad in (("GITHUB_REF",gate.STARTUP_MATRIX_REF+"-other"),("GITHUB_RUN_ATTEMPT","2"),
+                            ("GITHUB_ACTOR","other"),("RUNNER_ARCH","ARM64" if arch=="X64" else "X64"),
+                            ("PIXH_EXPECTED_TREE","f"*40),("PIXH_RUN_INSTALLED_TEAM_LOOPBACK","1"),
+                            ("PIXH_LINUX_TEAM_ATSPI_PREFLIGHT_INTENT","unexpected"),
+                            ("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT","unexpected"),
+                            ("PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT","unexpected"),
+                            ("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT","unexpected")):
+                changed={**e,key:bad}
+                with self.subTest(target=target,key=key),self.assertRaises(ValueError):gate.admit(changed,event,checkout,identity,raw,tracked)
+            for key,bad in (("forced",True),("deleted",True),("after","f"*40),("inputs",{})):
+                with self.subTest(target=target,key=key),self.assertRaises(ValueError):gate.admit(e,{**event,key:bad},checkout,identity,raw,tracked)
+            with self.assertRaises(ValueError):
+                exporter.require_product_workflow_context(e,identity["version"],source,checkout["tree"])
+        workflow=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
+        for title in ("Install matching Linux accessibility", "Verify isolated Linux UI environment"):
+            step=workflow.split("- name: "+title,1)[1].split("- name:",1)[0]
+            self.assertIn(gate.CANDIDATE_REF,step)
+            self.assertNotIn(gate.STARTUP_MATRIX_REF,step)
+            self.assertNotIn("github.event_name == 'push'",step)
+
     def test_exact_mac_ax_candidate_push_only_native_macs_no_loopback(self):
         env,_,checkout,identity,raw,tracked=self.context()
         source=env["GITHUB_SHA"]
@@ -200,7 +238,7 @@ class Tests(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
         self.assertIn("workflow_dispatch:",src)
         self.assertIn("contents: read",src)
-        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.LINUX_ATSPI_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"', '"+gate.WIN_PREFLIGHT_BRANCH+"', '"+gate.WIN_UIA_BRANCH+"', '"+gate.WIN_UIA_DENIAL_BRANCH+"']",src)
+        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.LINUX_ATSPI_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"', '"+gate.WIN_PREFLIGHT_BRANCH+"', '"+gate.WIN_UIA_BRANCH+"', '"+gate.WIN_UIA_DENIAL_BRANCH+"', '"+gate.STARTUP_MATRIX_BRANCH+"']",src)
         self.assertIn("if: github.event_name == 'push'",src)
         for forbidden in ("contents: write","upload-artifact","secrets.","--reset-team-product",
                           "--model-runtime-product","gh release","git push","branches: [main]"):
@@ -208,7 +246,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(src.count("--team-execution-acceptance"),3)
         import re
         matrix=re.search(
-            r"matrix: \$\{\{ fromJSON\(github.event_name == 'push' && \(github.ref == '"+
+            r"matrix: \$\{\{ fromJSON\(github.event_name == 'push' && github.ref != '"+
+            re.escape(gate.STARTUP_MATRIX_REF)+r"' && \(github.ref == '"+
             re.escape(gate.MAC_AX_CANDIDATE_REF)+r"' && '([^']+)' \|\| \(github.ref == '"+
             re.escape(gate.WIN_PREFLIGHT_REF)+r"' \|\| github.ref == '"+
             re.escape(gate.WIN_UIA_REF)+r"' \|\| github.ref == '"+

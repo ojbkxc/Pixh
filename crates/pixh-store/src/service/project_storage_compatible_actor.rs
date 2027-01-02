@@ -3,13 +3,14 @@
 //! This trusted native seam does not assert actual OS dialog acceptance.
 use super::*;
 use pixh_team::Scope;
-use project_storage_readonly::VerifiedReadOnlyProjectStorage;
+use project_storage_readonly::{CompatibleV7OpenKind, VerifiedReadOnlyProjectStorage};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompatibleV7OpenView {
     pub scope: Scope,
     pub revision: u64,
     pub schema_version: i64,
+    pub kind: CompatibleV7OpenKind,
 }
 pub struct CompatibleV7OpenPreview {
     storage: VerifiedReadOnlyProjectStorage,
@@ -35,8 +36,24 @@ impl CatalogActor {
         scope: Scope,
         expected: u64,
     ) -> Result<CompatibleV7OpenPreview, StoreError> {
+        Self::preview_compatible_v7_policy(profile, scope, expected, CompatibleV7OpenKind::Local)
+    }
+    #[cfg(feature = "project-storage-ordinary-model")]
+    pub fn preview_compatible_v7_model_open(
+        profile: HostProfile,
+        scope: Scope,
+        expected: u64,
+    ) -> Result<CompatibleV7OpenPreview, StoreError> {
+        Self::preview_compatible_v7_policy(profile, scope, expected, CompatibleV7OpenKind::Model)
+    }
+    fn preview_compatible_v7_policy(
+        profile: HostProfile,
+        scope: Scope,
+        expected: u64,
+        kind: CompatibleV7OpenKind,
+    ) -> Result<CompatibleV7OpenPreview, StoreError> {
         let storage = VerifiedReadOnlyProjectStorage::open(profile)?;
-        storage.verify_local_compatible()?;
+        storage.verify_compatible(kind)?;
         if storage.head.revision != expected || storage.state.selected != Some(scope.workspace) {
             return Err(StoreError::RevisionConflict);
         }
@@ -54,20 +71,22 @@ impl CatalogActor {
                 scope,
                 revision: expected,
                 schema_version: PRODUCT_TOOL_VERSION,
+                kind,
             },
         })
     }
     /// Consumes the same lease and approval; no external profile parameter,
     /// no explicit request ID, no new actor until custody revalidation.
-    /// Ordinary local catalog and user transcripts only. Team catalog still
-    /// requires its own existing explicit consent; provider/runtime/team
-    /// execution remain unavailable in this first compatibility slice.
+    /// Local or separately approved ordinary model compatibility only.
+    /// Model mode still begins runtime-disabled; team catalog and model
+    /// runtime require the existing independent native authorization.
+    /// No project or team execution permission is created.
     pub fn open_compatible_v7(approval: CompatibleV7OpenApproval) -> Result<Self, StoreError> {
         let preview = approval.0;
         Self::open_with_opener(
             true,
             move || {
-                let store = preview.storage.into_local_compatible()?;
+                let store = preview.storage.into_compatible(preview.view.kind)?;
                 HostService::from_opened_store(
                     store,
                     HostCapabilities {

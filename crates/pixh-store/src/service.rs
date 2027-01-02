@@ -467,7 +467,13 @@ impl HostService {
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if self.store.project_storage_compatible.is_some() {
-            return Err(StoreError::CapabilitiesDisabled);
+            #[cfg(not(feature = "project-storage-ordinary-model"))]
+            let permitted = false;
+            #[cfg(feature = "project-storage-ordinary-model")]
+            let permitted = self.store.compatible_v7_model() && self.capabilities.runtime;
+            if !permitted {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
         }
         crate::provider_profiles::ProviderCatalog::open(&mut self.store)
     }
@@ -497,15 +503,25 @@ impl HostService {
         expected: u64,
     ) -> Result<ModelRuntimeSetupState, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+        let compatible_model = self.store.compatible_v7_model();
+        #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-model")))]
+        let compatible_model = false;
+        let _ = compatible_model;
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
-        if self.store.project_storage_compatible.is_some() {
+        if self.store.project_storage_compatible.is_some()
+            && (!compatible_model || self.capabilities.runtime)
+        {
             return Err(StoreError::CapabilitiesDisabled);
         }
         #[cfg(any(
             all(test, feature = "project-tool-product"),
             all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
         ))]
-        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION && !self.ordinary_v7_fixture {
+        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION
+            && !self.ordinary_v7_fixture
+            && !compatible_model
+        {
             return Err(StoreError::CapabilitiesDisabled);
         }
         #[cfg(feature = "tool-execution-rehearsal")]
@@ -513,6 +529,18 @@ impl HostService {
             return Err(StoreError::CapabilitiesDisabled);
         }
         self.store.enable_body_runtime(expected)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
+        if compatible_model {
+            let custody = self
+                .store
+                .project_storage_compatible
+                .as_mut()
+                .ok_or(StoreError::CorruptState)?;
+            if let Err(error) = custody.grant_provider_sidecars(&self.store.profile) {
+                self.store.poisoned = true;
+                return Err(error);
+            }
+        }
         // Never reopen the prior-session reconciliation door after a grant.
         self.prior_model_recovery = None;
         self.capabilities.runtime = true;

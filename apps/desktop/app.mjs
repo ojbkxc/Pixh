@@ -620,7 +620,7 @@ function renderNative(){
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
   panel.replaceChildren();panel.setAttribute("aria-busy",String(bridgeBusy));
-  panel.append(el("p",!bridge?"请在 Pixh 桌面端管理工作区和团队运行。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):"服务未提供团队执行能力。"));
+  panel.append(el("p",!bridge?"请在 Pixh 桌面端管理工作区和团队运行。":bridgeBusy?"正在等待原生服务…":bridgeUncertain?"上一操作结果不确定。请刷新状态，系统不会自动重试。":!snapshot?"尚未取得有效原生状态。":snapshot.capabilities.teams?(snapshot.capabilities.runtime?"原生状态已读取。":"原生任务队列可用；尚未连接执行运行时。"):snapshot.capabilities.workspaces===true?"原生工作区可用；当前服务未提供团队执行能力。":"服务未提供团队执行能力。"));
   if(!bridge)return;
   function action(label,key,enabled,handler){const b=el("button",label);b.dataset.nativeAction=key;b.type="button";b.disabled=!enabled||bridgeBusy;b.onclick=handler;return b}
   const controls=el("div",undefined,"native-controls");
@@ -1055,8 +1055,12 @@ function createProviderView(){
   }
   function update(){
     refresh.disabled=!bridge||bridgeBusy||!!transcriptView?.hasActiveModel();
-    openChat.hidden=snapshot?.capabilities?.transcript!==true||!snapshot.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId);
+    const selectedWorkspace=snapshot?.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId);
+    const workspaceNavigation=snapshot?.capabilities?.workspaces===true;
+    openChat.hidden=snapshot?.capabilities?.transcript!==true||(!selectedWorkspace&&!workspaceNavigation);
     openChat.disabled=bridgeBusy||openChat.hidden;
+    openChat.textContent=selectedWorkspace?"返回当前工作区对话":
+      snapshot?.workspaces.length?"选择原生工作区":"创建原生工作区";
     enable.hidden=!confirmed()||providers.runtimeEnabled;
     enable.disabled=bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||sessionUncertain()||priorBlockers()||!!transcriptView?.hasActiveModel();
     controls.hidden=!confirmed()||!providers.runtimeEnabled;
@@ -1166,10 +1170,17 @@ function createProviderView(){
   }
   refresh.onclick=refreshStatus;
   openChat.onclick=()=>{
-    if(openChat.hidden||openChat.disabled||bridgeBusy||snapshot?.capabilities?.transcript!==true||
-      !snapshot.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId))return;
-    show("native-chat");
-    return transcriptView?.refresh();
+    if(openChat.hidden||openChat.disabled||bridgeBusy||snapshot?.capabilities?.transcript!==true)return;
+    if(snapshot.workspaces.some(w=>w.id===snapshot.selectedWorkspaceId)){
+      show("native-chat");
+      return transcriptView?.refresh();
+    }
+    // A newly configured desktop may still have no workspace. This is
+    // navigation only: do not implicitly create or select any workspace.
+    if(snapshot.capabilities.workspaces!==true)return;
+    show("team");
+    const field=$(snapshot.workspaces.length?"native-workspace-choice":"native-workspace-title");
+    if(field&&!field.disabled)field.focus();
   };
   enable.onclick=()=>{
     if(!confirmed()||providers.runtimeEnabled||bridgeBusy||bridgeUncertain||lifecyclePending||sessionUncertain()||priorBlockers()||transcriptView?.hasActiveModel())return;
@@ -1469,7 +1480,8 @@ function createTranscriptView(){
     else if(bridgeBusy)status="等待原生服务…";
     else if(!snapshot)status="原生状态未确认，请读取原生记录。";
     else if(snapshot.capabilities.transcript!==true)status="当前服务未开放原生记录能力。";
-    else if(!scope)status="尚未选择原生工作区，请到团队任务中创建或选择。";
+    else if(!scope)status=snapshot.capabilities.workspaces===true?
+      "尚未选择原生工作区，请创建或选择工作区后继续。":"未选择原生工作区，当前服务不提供工作区管理。";
     else if(box.pending)status=box.pending.receipt?"原生提交回执已取得，记录尚待核验。仅可读取，不会重发。":"保存结果未确认。请读取原生记录并人工核对，不会重发。";
     else if(!fresh)status="原生记录尚未读取或版本已变更，请读取当前记录。";
     else if(!tail)status=loaded.window===true?"正在查看较早记录；返回最新记录后可继续对话，草稿保留。":"仍有后续记录，请加载到末尾后保存。";
@@ -1523,9 +1535,15 @@ function createTranscriptView(){
     // request's terminal result. Native confirmation still fences every send.
     openModelSettings.hidden=context.hidden;
     openModelSettings.disabled=bridgeBusy||[...states.values()].some(box=>waiting(box.model));
-    openModelSettings.textContent=profile?"切换 / 管理模型":"配置模型";
-    openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||!!scope&&!recoveryNavigation;
-    openWorkspaces.textContent=scope?"查看未结束任务 / 选择工作区":"选择工作区";
+    const savedModel=metadataConfirmed&&providers.profiles.some(p=>p.state==="enabled"&&p.transport!=="unavailable");
+    openModelSettings.textContent=profile?"切换 / 管理模型":
+      !metadataConfirmed||providers?.sessionUncertain===true?"读取 / 配置模型":
+      !snapshot.capabilities.runtime?"启用模型服务":savedModel?"启用已有模型":"连接模型";
+    openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||
+      (scope?!recoveryNavigation:snapshot?.capabilities.workspaces!==true);
+    openWorkspaces.disabled=bridgeBusy;
+    openWorkspaces.textContent=scope?"查看未结束任务 / 选择工作区":
+      snapshot?.workspaces.length?"选择工作区":"创建工作区";
     checkModelButton.hidden=!waiting(modelState)||modelState?.state==="requesting";
     checkModelButton.disabled=bridgeBusy||!scope;
     cancelModel.hidden=!(snapshot?.capabilities.runtime===true&&modelState?.status?.phase==="dispatch-uncertain"&&!modelState.status.cancelRequested&&!modelState.cancelRequested&&!modelState.cancelUnknown&&modelState.status.revision===snapshot?.revision);
@@ -1773,10 +1791,28 @@ function createTranscriptView(){
     focus.focus();
   };
   function profileSettingsFocus(){
-    const choice=$("provider-choice"),controls=$("provider-controls");
-    return activeModelProfile(providers)&&!controls.hidden&&!choice.disabled?choice:$("provider-refresh");
+    const enable=$("provider-enable"),choice=$("provider-choice"),controls=$("provider-controls"),
+      endpoint=$("provider-endpoint");
+    // Focus the next real, enabled control for this read-back session.
+    // Reopening a saved configuration never implicitly connects or provides a key.
+    if(providers?.runtimeEnabled===false&&!enable.hidden&&!enable.disabled)return enable;
+    if(providers?.runtimeEnabled===true&&!controls.hidden){
+      const selectable=providers.profiles.some(p=>p.state==="enabled"&&p.transport!=="unavailable");
+      if(selectable&&!choice.disabled)return choice;
+      if(!endpoint.disabled)return endpoint;
+    }
+    return $("provider-refresh");
   }
-  openWorkspaces.onclick=()=>show("team");
+  openWorkspaces.onclick=()=>{
+    if(openWorkspaces.hidden||openWorkspaces.disabled||bridgeBusy)return;
+    show("team");
+    // Prior-run recovery may be read-only on an older host lacking workspace
+    // management; preserve navigation to the real review panel in that case.
+    if(snapshot?.capabilities.workspaces===true){
+      const field=$(snapshot.workspaces.length?"native-workspace-choice":"native-workspace-title");
+      if(field&&!field.disabled)field.focus();
+    }
+  };
   checkModelButton.onclick=()=>checkModel(false);
   cancelModel.onclick=()=>{
     const s=snapshot,scope=currentScope(),m=scope?draft(keyOf(scope)).model:null;

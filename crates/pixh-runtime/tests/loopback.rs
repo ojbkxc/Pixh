@@ -1109,9 +1109,70 @@ fn native_consent_foreign_prompt_cannot_consume_matching_numeric_scope() {
     Arc::try_unwrap(actor_b).ok().unwrap().shutdown().unwrap();
 }
 
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+fn v7_scope() -> pixh_store::team_domain::Scope {
+    pixh_store::team_domain::Scope {
+        workspace: scope().workspace,
+        epoch: scope().epoch,
+    }
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+fn open_model_v7(app_root: &std::path::Path, revision: u64) -> CatalogActor {
+    let profile = HostProfile::open(app_root).unwrap();
+    assert!(profile.root().join("catalog-v2.sqlite3").is_file());
+    assert!(
+        profile
+            .root()
+            .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+            .is_file()
+    );
+    let p = CatalogActor::preview_compatible_v7_model_open(profile, v7_scope(), revision).unwrap();
+    assert_eq!(p.view().kind, pixh_store::CompatibleV7OpenKind::Model);
+    assert_eq!(p.view().revision, revision);
+    CatalogActor::open_compatible_v7(p.approve_by_host()).unwrap()
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+fn migrate_fixture_v7(
+    app_root: &std::path::Path,
+    actor: CatalogActor,
+    revision: u64,
+) -> (CatalogActor, Vec<u8>) {
+    actor.enable_team_catalog(revision).unwrap();
+    actor.enable_team_execution(revision).unwrap();
+    actor.shutdown().unwrap();
+    let profile = HostProfile::open(app_root).unwrap();
+    let profile_root = profile.root().to_owned();
+    let before = fs::read(profile_root.join("catalog-v2.sqlite3")).unwrap();
+    let actor = CatalogActor::open(profile, HostCapabilities::default()).unwrap();
+    let p = actor
+        .preview_project_storage_migration(v7_scope(), revision)
+        .unwrap();
+    assert_eq!(
+        actor
+            .commit_project_storage_migration(p.approve_by_host())
+            .unwrap()
+            .schema_version,
+        7
+    );
+    actor.shutdown().unwrap();
+    assert_eq!(
+        fs::read(profile_root.join("catalog-v5.pre-project-tool-product-backup.sqlite3")).unwrap(),
+        before
+    );
+    (open_model_v7(app_root, revision), before)
+}
 #[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
 #[test]
 fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
+    persisted_actor_lifecycle(false);
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+#[test]
+fn compatible_v7_model_actor_activation_consent_reply_cancel_and_reopen() {
+    persisted_actor_lifecycle(true);
+}
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+fn persisted_actor_lifecycle(v7: bool) {
     use pixh_provider::registry::ActivationCredential;
     use pixh_runtime::{
         profile_activation::{ActivationError, activate_current_profile_worker},
@@ -1140,6 +1201,18 @@ fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
             .select_workspace(revision, Some(scope().workspace))
             .unwrap();
     }
+    let (actor, compatible_preimage) = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+        {
+            let (compatible, before) =
+                migrate_fixture_v7(&scratch.0, Arc::try_unwrap(actor).ok().unwrap(), revision);
+            (Arc::new(compatible), Some(before))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
+        unreachable!("test-only feature")
+    } else {
+        (actor, None)
+    };
     let listen = listener();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
@@ -1156,7 +1229,8 @@ fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
 
     let setup = actor.model_runtime_setup_state().unwrap();
     assert_eq!(setup.revision, revision);
-    assert!(!setup.body_storage && !setup.runtime_enabled);
+    assert_eq!(setup.body_storage, v7);
+    assert!(!setup.runtime_enabled);
     assert!(matches!(
         actor.provider_snapshot(),
         Err(StoreError::CapabilitiesDisabled)
@@ -1169,9 +1243,18 @@ fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
         actor.enable_model_runtime(revision - 1),
         Err(StoreError::RevisionConflict)
     ));
-    let backup = profile_root.join("catalog-v2.pre-runtime-backup.sqlite3");
-    let v2_bytes = fs::read(profile_root.join("catalog-v2.sqlite3")).unwrap();
-    assert!(!backup.exists());
+    let backup = profile_root.join(if v7 {
+        "catalog-v5.pre-project-tool-product-backup.sqlite3"
+    } else {
+        "catalog-v2.pre-runtime-backup.sqlite3"
+    });
+    let v2_bytes = if let Some(before) = compatible_preimage {
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        before
+    } else {
+        assert!(!backup.exists());
+        fs::read(profile_root.join("catalog-v2.sqlite3")).unwrap()
+    };
     assert_eq!(actor.model_runtime_setup_state().unwrap(), setup);
     no_request(&listen);
 
@@ -1458,7 +1541,16 @@ fn persisted_actor_activation_consent_and_exact_reply_without_second_lease() {
 
     // A subsequent ordinary startup reads the same body journal but does not
     // silently regrant runtime or create/activate a provider worker.
-    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    let reopened = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+        {
+            open_model_v7(&scratch.0, final_revision)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
+        unreachable!("test-only feature")
+    } else {
+        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap()
+    };
     let setup = reopened.model_runtime_setup_state().unwrap();
     assert_eq!(setup.revision, final_revision);
     assert!(setup.body_storage && !setup.runtime_enabled);
@@ -1529,13 +1621,21 @@ fn prior_session_crash_child_fixture_only() {
     );
     let marker = root.join(PRIOR_CRASH_MARKER);
     assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_file());
-    assert_eq!(
-        fs::read(&marker).unwrap(),
-        b"owned synthetic prior-runtime fixture"
-    );
-
-    let actor =
-        CatalogActor::open_with_body_storage(HostProfile::open(&root).unwrap(), caps()).unwrap();
+    let marker_bytes = fs::read(&marker).unwrap();
+    #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+    let v7 = marker_bytes == b"owned synthetic prior-runtime v7 fixture";
+    #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
+    let v7 = false;
+    assert!(v7 || marker_bytes == b"owned synthetic prior-runtime fixture");
+    let actor = if v7 {
+        CatalogActor::open(
+            HostProfile::open(&root).unwrap(),
+            HostCapabilities::default(),
+        )
+        .unwrap()
+    } else {
+        CatalogActor::open_with_body_storage(HostProfile::open(&root).unwrap(), caps()).unwrap()
+    };
     actor
         .create_workspace(0, scope().workspace, scope().epoch, "Prior fixture", 1)
         .unwrap();
@@ -1543,10 +1643,28 @@ fn prior_session_crash_child_fixture_only() {
         actor.select_workspace(1, Some(scope().workspace)).unwrap(),
         2
     );
-    let user = actor
-        .append_user_message_body_local(2, scope(), "prior question")
-        .unwrap();
+    let user = if v7 {
+        actor
+            .append_user_message_local(2, scope(), "prior question")
+            .unwrap()
+    } else {
+        actor
+            .append_user_message_body_local(2, scope(), "prior question")
+            .unwrap()
+    };
     assert_eq!(user.revision, 3);
+    let actor = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+        {
+            let (actor, _) = migrate_fixture_v7(&root, actor, user.revision);
+            actor.enable_model_runtime(user.revision).unwrap();
+            actor
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
+        unreachable!("test-only feature")
+    } else {
+        actor
+    };
     let selection = ModelSelection {
         profile_id: 17,
         profile_revision: 3,
@@ -1570,6 +1688,15 @@ fn prior_session_crash_child_fixture_only() {
 #[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
 #[test]
 fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
+    prior_session_recovery(false);
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+#[test]
+fn compatible_v7_prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
+    prior_session_recovery(true);
+}
+#[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
+fn prior_session_recovery(v7: bool) {
     use pixh_provider::registry::ActivationCredential;
     use pixh_runtime::profile_activation::activate_current_profile_worker;
     use pixh_store::{
@@ -1580,7 +1707,11 @@ fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
     let scratch = Scratch::new();
     fs::write(
         scratch.0.join(PRIOR_CRASH_MARKER),
-        b"owned synthetic prior-runtime fixture",
+        if v7 {
+            b"owned synthetic prior-runtime v7 fixture".as_slice()
+        } else {
+            b"owned synthetic prior-runtime fixture".as_slice()
+        },
     )
     .unwrap();
     let listen = listener();
@@ -1614,10 +1745,38 @@ fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
     };
     assert_eq!(status.code(), Some(79));
     no_request(&listen);
+    let backup = if v7 {
+        let profile = scratch.profile();
+        Some(
+            fs::read(
+                profile
+                    .root()
+                    .join("catalog-v5.pre-project-tool-product-backup.sqlite3"),
+            )
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+    if v7 {
+        // Local-only C4a cannot claim authority over this prior fenced model.
+        assert!(
+            CatalogActor::preview_compatible_v7_open(scratch.profile(), v7_scope(), 4).is_err()
+        );
+    }
 
     // A real new exclusive lease begins runtime-disabled.
-    let actor =
-        Arc::new(CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap());
+    let actor = Arc::new(if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+        {
+            open_model_v7(&scratch.0, 4)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
+        unreachable!("test-only feature")
+    } else {
+        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap()
+    });
     let setup = actor.model_runtime_setup_state().unwrap();
     assert_eq!(setup.revision, 4);
     assert!(setup.body_storage && !setup.runtime_enabled);
@@ -1802,7 +1961,16 @@ fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
     worker.shutdown().unwrap();
     Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
 
-    let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+    let reopened = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+        {
+            open_model_v7(&scratch.0, final_revision)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
+        unreachable!("test-only feature")
+    } else {
+        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap()
+    };
     assert!(
         !reopened
             .model_runtime_setup_state()
@@ -1831,6 +1999,18 @@ fn prior_session_recovery_never_replays_and_new_user_gets_exact_reply() {
     assert_eq!(page.entries[3].text, "fresh deliberate reply");
     no_request(&listen);
     reopened.shutdown().unwrap();
+    if let Some(before) = backup {
+        let profile = scratch.profile();
+        assert_eq!(
+            fs::read(
+                profile
+                    .root()
+                    .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+            )
+            .unwrap(),
+            before
+        );
+    }
 }
 
 #[cfg(feature = "native-team-execution-rehearsal")]
