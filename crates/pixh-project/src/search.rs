@@ -80,7 +80,8 @@ pub(crate) fn find_matches_in_text(
 
     for (line_idx, line) in text.lines().enumerate() {
         let line_no = u32::try_from(line_idx.saturating_add(1)).unwrap_or(u32::MAX);
-        // One extra hit distinguishes an exact fit from a truncated result.
+        // One extra hit is enough to establish truncation. Never allocate
+        // offsets for every hit in an attacker-sized valid text line.
         let limit = query
             .max_matches
             .saturating_sub(matches.len())
@@ -111,21 +112,18 @@ pub(crate) fn find_matches_in_text(
 
 #[cfg(any(target_os = "linux", test))]
 fn find_exact_offsets(line: &str, needle: &str, limit: usize) -> Vec<(usize, usize)> {
-    if needle.is_empty() {
+    if needle.is_empty() || limit == 0 {
         return Vec::new();
     }
     let mut offsets = Vec::new();
-    let mut cursor = 0;
-    let mut column = 1;
-    while let Some(rel) = line[cursor..].find(needle) {
-        let start = cursor + rel;
-        column += line[cursor..start].chars().count();
+    let mut previous_start = 0;
+    let mut column = 1usize;
+    for (start, _) in line.match_indices(needle).take(limit) {
+        // Count only the newly traversed UTF-8 characters, never the
+        // entire prefix again for each hit.
+        column = column.saturating_add(line[previous_start..start].chars().count());
         offsets.push((start, column));
-        if offsets.len() == limit {
-            break;
-        }
-        column += needle.chars().count();
-        cursor = start + needle.len();
+        previous_start = start;
     }
     offsets
 }
@@ -137,22 +135,19 @@ fn find_ascii_insensitive_offsets(
     limit: usize,
 ) -> Vec<(usize, usize)> {
     let hay = line.as_bytes();
-    if needle_ascii.is_empty() || needle_ascii.len() > hay.len() {
+    if needle_ascii.is_empty() || needle_ascii.len() > hay.len() || limit == 0 {
         return Vec::new();
     }
     let mut offsets = Vec::new();
     let mut i = 0;
-    let mut previous = 0;
-    let mut column = 1;
-    while i + needle_ascii.len() <= hay.len() {
+    let mut previous_start = 0;
+    let mut column = 1usize;
+    while offsets.len() < limit && i + needle_ascii.len() <= hay.len() {
         if hay[i..i + needle_ascii.len()].eq_ignore_ascii_case(needle_ascii) {
             if line.is_char_boundary(i) {
-                column += line[previous..i].chars().count();
-                previous = i;
+                column = column.saturating_add(line[previous_start..i].chars().count());
                 offsets.push((i, column));
-                if offsets.len() == limit {
-                    break;
-                }
+                previous_start = i;
             }
             i += needle_ascii.len();
         } else {
@@ -168,7 +163,7 @@ fn find_unicode_insensitive_offsets(
     needle_lower: &str,
     limit: usize,
 ) -> Vec<(usize, usize)> {
-    if needle_lower.is_empty() {
+    if needle_lower.is_empty() || limit == 0 {
         return Vec::new();
     }
     // Map each byte position in `lowered` back to the original (byte_start, char_col).
@@ -187,13 +182,13 @@ fn find_unicode_insensitive_offsets(
     }
     let mut offsets = Vec::new();
     let mut cursor = 0;
-    while let Some(rel) = lowered[cursor..].find(needle_lower) {
+    while offsets.len() < limit {
+        let Some(rel) = lowered[cursor..].find(needle_lower) else {
+            break;
+        };
         let start = cursor + rel;
         if let Some(&(orig_byte, orig_col)) = map.get(start) {
             offsets.push((orig_byte, orig_col));
-            if offsets.len() == limit {
-                break;
-            }
         }
         cursor = start + needle_lower.len();
     }
@@ -227,6 +222,62 @@ fn bounded_excerpt(line: &str, match_byte_start: usize, max_bytes: usize) -> Str
 mod tests {
     use super::*;
 
+    #[test]
+    fn pathological_single_line_hits_are_capped_before_collection() {
+        // Valid maximum-size text with a million potential hits. Only two
+        // offsets are retained to distinguish one result from truncation.
+        let line = "a".repeat(crate::MAX_TEXT_BYTES);
+        assert_eq!(find_exact_offsets(&line, "a", 2), vec![(0, 1), (1, 2)]);
+        assert_eq!(
+            find_ascii_insensitive_offsets(&line, b"A", 2),
+            vec![(0, 1), (1, 2)]
+        );
+        let mut hits = Vec::new();
+        let mut truncated = false;
+        find_matches_in_text(
+            &["safe.txt".into()],
+            &line,
+            &SearchQuery {
+                pattern: "a".into(),
+                case_sensitive: true,
+                max_matches: 1,
+                max_depth: 0,
+            },
+            &mut hits,
+            &mut truncated,
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn bounded_offsets_preserve_utf8_columns_and_exact_cap() {
+        assert_eq!(find_exact_offsets("你a好a", "a", 2), vec![(3, 2), (7, 4)]);
+        assert_eq!(
+            find_ascii_insensitive_offsets("你a好A", b"a", 2),
+            vec![(3, 2), (7, 4)]
+        );
+        assert_eq!(
+            find_unicode_insensitive_offsets("甲Ä乙ä", "ä", 2),
+            vec![(3, 2), (8, 4)]
+        );
+        let mut hits = Vec::new();
+        let mut truncated = false;
+        find_matches_in_text(
+            &[],
+            "a\na",
+            &SearchQuery {
+                pattern: "a".into(),
+                case_sensitive: true,
+                max_matches: 2,
+                max_depth: 0,
+            },
+            &mut hits,
+            &mut truncated,
+        );
+        assert_eq!(hits.len(), 2);
+        assert!(!truncated);
+    }
     #[test]
     fn search_preserves_columns_and_only_flags_an_extra_match() {
         let path = [String::from("notes.txt")];

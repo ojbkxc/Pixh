@@ -126,7 +126,7 @@ pub(crate) fn native_open(
     native_open_with_control(parent, name, data, false)
 }
 
-fn native_open_with_control(
+pub(crate) fn native_open_with_control(
     parent: Option<&OwnedHandle>,
     mut name: Vec<u16>,
     data: bool,
@@ -336,6 +336,31 @@ pub(crate) mod read_list {
         })
     }
 
+    // Metadata-only custody walk through the native app-data ancestors.
+    // Windows AppData is commonly hidden; this exception never applies to
+    // a granted root or any listing/read target. No reparse, device, remote,
+    // offline/recall, pending-delete or non-directory handle is accepted.
+    pub(crate) fn native_ancestor_identity(h: &OwnedHandle, volume: u64) -> Result<FileIdInfo> {
+        let t: FileAttributeTagInfo = query(h, 9)?;
+        let s: FileStandardInfo = query(h, 1)?;
+        let i = file_identity(h)?;
+        let b: FileBasicInfo = query(h, 0)?;
+        if unsafe { GetFileType(h.as_raw_handle()) } != FILE_TYPE_DISK
+            || t.attributes & (REJECT_ATTRIBUTES & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+                != 0
+            || t.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || t.tag != 0
+            || t.attributes != b.attributes
+            || i.volume != volume
+            || i.id == [0; 16]
+            || s.directory != 1
+            || s.delete_pending != 0
+        {
+            return Err(Refusal::Unsafe);
+        }
+        Ok(i)
+    }
+
     // Deliberately narrower than cross-platform product vocabulary: fixture names
     // are ASCII and only known non-secret names, no DOS device/extension aliases.
     pub(crate) fn path_component(name: &str) -> Result<Vec<u16>> {
@@ -407,7 +432,7 @@ pub(crate) mod read_list {
     /// Sealed by crate-private constructors. The existing fixture has no
     /// policy; the scoped owned grant must check actual owner/DACL on every
     /// handle, including reopened data, before and after content/metadata IO.
-    pub(crate) trait CustodyPolicy {
+    pub(crate) trait CustodyPolicy: Send + Sync {
         fn verify(&self, handle: &OwnedHandle, anchor: bool) -> Result<()>;
     }
 
@@ -425,6 +450,18 @@ pub(crate) mod read_list {
             }
         }
         Ok(before)
+    }
+
+    pub(crate) fn verify_owned_anchor(
+        h: &OwnedHandle,
+        volume: u64,
+        policy: Option<&dyn CustodyPolicy>,
+    ) -> Result<FileIdInfo> {
+        let observed = checked_stamp(h, volume, policy, true)?;
+        if !observed.directory {
+            return Err(Refusal::Unsafe);
+        }
+        Ok(observed.id)
     }
 
     struct Held {
@@ -449,10 +486,7 @@ pub(crate) mod read_list {
             volume: u64,
             custody: Option<Box<dyn CustodyPolicy>>,
         ) -> Result<Self> {
-            let a = checked_stamp(&anchor, volume, custody.as_deref(), true)?;
-            if !a.directory {
-                return Err(Refusal::Unsafe);
-            }
+            let anchor_id = verify_owned_anchor(&anchor, volume, custody.as_deref())?;
             let h = relative(&anchor, root_name, false, custody.is_some())?;
             let s = checked_stamp(&h, volume, custody.as_deref(), false)?;
             if !s.directory {
@@ -460,7 +494,7 @@ pub(crate) mod read_list {
             }
             let result = Self {
                 anchor,
-                anchor_id: a.id,
+                anchor_id,
                 root: Held { h, stamp: s },
                 volume,
                 root_name: root_name.to_owned(),

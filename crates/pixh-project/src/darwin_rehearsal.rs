@@ -337,6 +337,25 @@ pub struct DarwinProtectedRootPolicy {
 }
 
 impl DarwinProtectedRootPolicy {
+    /// Kernel entropy only; no renderer or predictable fallback. Half the
+    /// positive u64 range remains available for checked monotonic IDs.
+    pub fn session_seed() -> Result<u64, Error> {
+        let mut bytes = [0u8; 8];
+        // SAFETY: caller-owned writable buffer within getentropy's bound.
+        if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+            return Err(Error::Unavailable);
+        }
+        let seed = u64::from_ne_bytes(bytes) & (u64::MAX >> 1);
+        if seed == 0 {
+            return Err(Error::Unavailable);
+        }
+        Ok(seed)
+    }
+
+    pub fn available(&self) -> bool {
+        self.check().is_ok()
+    }
+
     /// Native host only, after its actual app-local profile exists. The
     /// account comes from getpwuid_r, not HOME or renderer input.
     pub fn current_user(app_root: &Path) -> Result<Self, Error> {
@@ -514,6 +533,7 @@ impl DarwinProjectCandidate {
         self.root.check_root()?;
         Ok(DarwinProjectGrant {
             binding: self.binding,
+            approved: current,
             root: self.root,
         })
     }
@@ -526,10 +546,22 @@ impl DarwinProjectCandidate {
 /// No storage, provider request, tool execution or default product IPC.
 pub struct DarwinProjectGrant {
     binding: Binding,
+    approved: CurrentWorkspace,
     root: Root,
 }
 
 impl DarwinProjectGrant {
+    /// Native metadata-only receipt observation; performs no directory
+    /// enumeration and reads no file content.
+    pub fn revalidate(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+    ) -> Result<(), Error> {
+        self.binding.check(selected, request)?;
+        self.root.check_root()
+    }
+
     pub fn list(
         &self,
         selected: CurrentWorkspace,
@@ -553,6 +585,169 @@ impl DarwinProjectGrant {
     ) -> Result<TextFile, Error> {
         self.binding.check(selected, request)?;
         self.root.read_held_regular(components, held, || {})
+    }
+}
+
+/// Native-only metadata receipt. No absolute path or file data; the ordinary
+/// Mac metadata product intentionally has no file-content command.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DarwinMetadataDescriptor {
+    pub grant_id: u64,
+    pub scope: CurrentWorkspace,
+    pub display_name: String,
+    pub can_read_text: bool,
+}
+
+/// A volatile, one-active-grant session. The actual native host serializes
+/// access, supplies authoritative selected scope and checks closing/origin
+/// before and after operations. No actor, persistence, renderer constructor,
+/// or synthetic user choice is exposed. Owns the actual retained root FD.
+pub struct DarwinMetadataSession {
+    active: Option<DarwinProjectGrant>,
+    pending: Option<u64>,
+    next: Option<u64>,
+}
+
+impl DarwinMetadataSession {
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self::from_seed(DarwinProtectedRootPolicy::session_seed()?))
+    }
+
+    fn from_seed(seed: u64) -> Self {
+        Self {
+            active: None,
+            pending: None,
+            next: Some(seed),
+        }
+    }
+
+    pub fn reserve(&mut self) -> Result<u64, Error> {
+        if self.pending.is_some() {
+            return Err(Error::Unavailable);
+        }
+        let id = self.next.take().ok_or(Error::Unavailable)?;
+        if id == 0 {
+            return Err(Error::Unavailable);
+        }
+        self.next = id.checked_add(1);
+        self.pending = Some(id);
+        Ok(id)
+    }
+
+    /// Cancel only the exact pending native choice. The ID is not recycled
+    /// and a previously approved active folder remains unchanged.
+    pub fn abandon(&mut self, id: u64) -> Result<(), Error> {
+        if self.pending != Some(id) {
+            return Err(Error::ScopeMismatch);
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    fn access(grant: &DarwinProjectGrant, scope: CurrentWorkspace) -> AccessRequest {
+        AccessRequest {
+            grant_id: grant.binding.grant_id,
+            workspace_id: scope.workspace_id,
+            workspace_epoch: scope.workspace_epoch,
+            expected_revision: scope.revision,
+        }
+    }
+
+    fn descriptor(
+        grant: &DarwinProjectGrant,
+        scope: CurrentWorkspace,
+    ) -> Result<DarwinMetadataDescriptor, Error> {
+        let name = grant
+            .root
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| valid_component(name))
+            .ok_or(Error::InvalidPath)?;
+        Ok(DarwinMetadataDescriptor {
+            grant_id: grant.binding.grant_id,
+            scope,
+            display_name: name.to_owned(),
+            can_read_text: false,
+        })
+    }
+
+    /// Install the actual native-confirmed, consumed grant only for the
+    /// exact reservation and acquisition revision. The final native guard
+    /// checks live authoritative scope/origin/closing after filesystem
+    /// revalidation and before replacing the previous active descriptor.
+    /// Failure consumes the reservation but preserves prior active ownership.
+    pub fn install(
+        &mut self,
+        id: u64,
+        grant: DarwinProjectGrant,
+        scope: CurrentWorkspace,
+        final_native_guard: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<DarwinMetadataDescriptor, Error> {
+        self.abandon(id)?;
+        if grant.binding.grant_id != id || grant.approved != scope {
+            return Err(Error::ScopeMismatch);
+        }
+        grant.revalidate(scope, Self::access(&grant, scope))?;
+        let descriptor = Self::descriptor(&grant, scope)?;
+        final_native_guard()?;
+        self.active = Some(grant);
+        Ok(descriptor)
+    }
+
+    pub fn current(
+        &self,
+        scope: CurrentWorkspace,
+    ) -> Result<Option<DarwinMetadataDescriptor>, Error> {
+        let Some(grant) = self.active.as_ref().filter(|grant| {
+            grant.binding.workspace_id == scope.workspace_id
+                && grant.binding.workspace_epoch == scope.workspace_epoch
+        }) else {
+            return Ok(None);
+        };
+        grant.revalidate(scope, Self::access(grant, scope))?;
+        Self::descriptor(grant, scope).map(Some)
+    }
+
+    fn active(
+        &self,
+        scope: CurrentWorkspace,
+        request: AccessRequest,
+    ) -> Result<&DarwinProjectGrant, Error> {
+        let grant = self.active.as_ref().ok_or(Error::ScopeMismatch)?;
+        grant.binding.check(scope, request)?;
+        Ok(grant)
+    }
+
+    pub fn list(
+        &self,
+        scope: CurrentWorkspace,
+        request: AccessRequest,
+        components: &[String],
+    ) -> Result<DirectoryListing, Error> {
+        self.active(scope, request)?
+            .list(scope, request, components)
+    }
+
+    /// Revoke actual retained descriptor without touching the folder: a
+    /// rename/replacement never prevents revoking the original authority.
+    pub fn revoke(
+        &mut self,
+        scope: CurrentWorkspace,
+        request: AccessRequest,
+        final_native_guard: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.active(scope, request)?;
+        final_native_guard()?;
+        drop(self.active.take());
+        Ok(())
+    }
+
+    /// Drop the actual handle and permanently disable this volatile session.
+    pub fn close(&mut self) {
+        self.pending = None;
+        self.next = None;
+        drop(self.active.take());
     }
 }
 
@@ -877,11 +1072,20 @@ mod tests {
         fs,
         io::Write,
         os::unix::fs::{DirBuilderExt, symlink},
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{SystemTime, UNIX_EPOCH},
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+    // Every fixture shares a real temporary-parent directory. Production's
+    // full pre/post ancestor stamps intentionally detect directory changes;
+    // another test creating/removing its sibling can otherwise invalidate an
+    // unrelated APFS operation. Serialize only fixture lifetime, not the
+    // deliberate threaded in-fixture mutation proofs.
+    static FIXTURE_SERIAL: Mutex<()> = Mutex::new(());
 
     fn reserve_fixture_id(sequence: &AtomicU64) -> Option<u64> {
         sequence
@@ -897,9 +1101,13 @@ mod tests {
         format!("pixh-darwin-project-{pid}-{timestamp}-{sequence}")
     }
 
-    struct Fixture(PathBuf);
+    struct Fixture {
+        path: PathBuf,
+        _serial: MutexGuard<'static, ()>,
+    }
     impl Fixture {
         fn new() -> Self {
+            let serial = FIXTURE_SERIAL.lock().expect("fixture lock poisoned");
             let path = std::env::temp_dir()
                 .canonicalize()
                 .unwrap()
@@ -911,10 +1119,13 @@ mod tests {
                         .as_nanos(),
                 ));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            Self {
+                path,
+                _serial: serial,
+            }
         }
         fn directory(&self, name: &str) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.path.join(name);
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             path
         }
@@ -924,7 +1135,7 @@ mod tests {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(self.0.join(name))
+                .open(self.path.join(name))
                 .unwrap();
             file.write_all(contents).unwrap();
             file.sync_all().unwrap();
@@ -935,7 +1146,7 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             // Unique test fixture only; never cleaned by production code.
-            fs::remove_dir_all(&self.0).unwrap();
+            fs::remove_dir_all(&self.path).unwrap();
         }
     }
 
@@ -975,6 +1186,132 @@ mod tests {
         }
     }
 
+    // Actual disposable APFS handles and exact test-only affirmation.
+    // This verifies core state transitions, NOT a real picker or OS dialog.
+    #[test]
+    fn metadata_session_actual_grant_denial_stale_replacement_revoke_close() {
+        let fixture = Fixture::new();
+        let (path, policy) = protected_fixture(&fixture);
+        let _held = fixture.regular("home/Projects/sample/note.txt", b"metadata only");
+        let different = fixture.directory("home/Projects/other");
+        let _other = fixture.regular("home/Projects/other/other.txt", b"other metadata");
+        let make_grant = |id, scope, folder: &Path| {
+            DarwinProjectCandidate::from_native_selection(id, scope, folder, policy.clone())
+                .unwrap()
+                .approve_after_native_confirmation(scope)
+                .unwrap()
+        };
+        let mut session = DarwinMetadataSession::from_seed(41);
+        let scope = selected(10);
+        let first = session.reserve().unwrap();
+        assert_eq!(first, 41);
+        assert_eq!(session.reserve(), Err(Error::Unavailable));
+        let receipt = session
+            .install(first, make_grant(first, scope, &path), scope, || Ok(()))
+            .unwrap();
+        assert_eq!(receipt.display_name, "sample");
+        assert!(!receipt.can_read_text);
+        assert_eq!(receipt.scope, scope);
+        assert_eq!(session.current(scope), Ok(Some(receipt)));
+        let request = scoped_request(10);
+        let listing = session.list(scope, request, &[]).unwrap();
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "note.txt");
+        assert_eq!(listing.entries[0].bytes, Some(13));
+        assert_eq!(
+            session.list(selected(11), request, &[]),
+            Err(Error::ScopeMismatch)
+        );
+        assert_eq!(
+            session.current(CurrentWorkspace {
+                workspace_epoch: 3,
+                ..scope
+            }),
+            Ok(None)
+        );
+
+        // Picker canceled: no synthetic grant, no old descriptor change.
+        let denied = session.reserve().unwrap();
+        assert_eq!(denied, 42);
+        session.abandon(denied).unwrap();
+        assert_eq!(session.current(scope).unwrap().unwrap().grant_id, first);
+
+        // Positive test-only choice becomes stale before local installation.
+        let stale = session.reserve().unwrap();
+        let stale_grant = make_grant(stale, scope, &different);
+        assert_eq!(
+            session.install(stale, stale_grant, scope, || Err(Error::ScopeMismatch)),
+            Err(Error::ScopeMismatch)
+        );
+        assert_eq!(session.current(scope).unwrap().unwrap().grant_id, first);
+        let changed_revision = session.reserve().unwrap();
+        assert_eq!(
+            session.install(
+                changed_revision,
+                make_grant(changed_revision, scope, &different),
+                selected(11),
+                || panic!("stale grant advanced")
+            ),
+            Err(Error::ScopeMismatch)
+        );
+
+        // Only separately confirmed replacement displaces the old real FD.
+        let replacement = session.reserve().unwrap();
+        assert_eq!(replacement, 45);
+        let receipt = session
+            .install(
+                replacement,
+                make_grant(replacement, scope, &different),
+                scope,
+                || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(receipt.display_name, "other");
+        assert_eq!(session.list(scope, request, &[]), Err(Error::ScopeMismatch));
+        let exact = AccessRequest {
+            grant_id: replacement,
+            ..request
+        };
+        assert_eq!(
+            session.list(scope, exact, &[]).unwrap().entries[0].name,
+            "other.txt"
+        );
+        fs::rename(&different, fixture.path.join("home/Projects/former-other")).unwrap();
+        fixture.directory("home/Projects/other");
+        assert_eq!(session.current(scope), Err(Error::Changed));
+        assert_eq!(session.list(scope, exact, &[]), Err(Error::Changed));
+        // Moving root cannot prevent revoking actual retained authority.
+        assert_eq!(
+            session.revoke(scope, exact, || Err(Error::ScopeMismatch)),
+            Err(Error::ScopeMismatch)
+        );
+        assert_eq!(session.current(scope), Err(Error::Changed));
+        session.revoke(scope, exact, || Ok(())).unwrap();
+        assert_eq!(session.current(scope), Ok(None));
+        assert_eq!(session.list(scope, exact, &[]), Err(Error::ScopeMismatch));
+        let pending = session.reserve().unwrap();
+        session.close();
+        assert_eq!(session.abandon(pending), Err(Error::ScopeMismatch));
+        assert_eq!(session.reserve(), Err(Error::Unavailable));
+        assert_eq!(session.current(scope), Ok(None));
+    }
+
+    #[test]
+    fn metadata_session_native_entropy_and_checked_id_exhaustion() {
+        let mut kernel = DarwinMetadataSession::new().unwrap();
+        let seed = kernel.reserve().unwrap();
+        assert!((1..=(u64::MAX >> 1)).contains(&seed));
+        kernel.close();
+        assert_eq!(kernel.reserve(), Err(Error::Unavailable));
+        let mut exhausted = DarwinMetadataSession::from_seed(u64::MAX - 1);
+        assert_eq!(exhausted.reserve(), Ok(u64::MAX - 1));
+        assert_eq!(exhausted.abandon(u64::MAX), Err(Error::ScopeMismatch));
+        exhausted.abandon(u64::MAX - 1).unwrap();
+        assert_eq!(exhausted.reserve(), Ok(u64::MAX));
+        exhausted.abandon(u64::MAX).unwrap();
+        assert_eq!(exhausted.reserve(), Err(Error::Unavailable));
+    }
+
     #[test]
     fn protected_native_candidate_exact_scope_and_held_preview() {
         let fixture = Fixture::new();
@@ -994,6 +1331,11 @@ mod tests {
             .unwrap()
             .approve_after_native_confirmation(selected(10))
             .unwrap();
+        assert_eq!(grant.revalidate(selected(10), scoped_request(10)), Ok(()));
+        assert_eq!(
+            grant.revalidate(selected(11), scoped_request(10)),
+            Err(Error::ScopeMismatch)
+        );
         assert_eq!(
             grant
                 .list(selected(10), scoped_request(10), &[])
@@ -1033,7 +1375,7 @@ mod tests {
             grant.list(selected(11), foreign, &[]),
             Err(Error::ScopeMismatch)
         );
-        let renamed = fixture.0.join("home/Projects/former");
+        let renamed = fixture.path.join("home/Projects/former");
         fs::rename(&path, &renamed).unwrap();
         fixture.directory("home/Projects/sample");
         assert_eq!(
@@ -1050,16 +1392,16 @@ mod tests {
         let outside = fixture.directory("outside");
         let writable = fixture.directory("home/Projects/writable");
         fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
-        symlink("sample", fixture.0.join("home/Projects/alias")).unwrap();
+        symlink("sample", fixture.path.join("home/Projects/alias")).unwrap();
         for forbidden in [
-            fixture.0.join("home"),
-            fixture.0.join("home/Documents"),
-            fixture.0.join("home/Library"),
+            fixture.path.join("home"),
+            fixture.path.join("home/Documents"),
+            fixture.path.join("home/Library"),
             fixture
-                .0
+                .path
                 .join("home/Library/Application Support/com.ojbkxc.pixh"),
-            fixture.0.join("home/Applications"),
-            fixture.0.join("home/Projects/alias"),
+            fixture.path.join("home/Applications"),
+            fixture.path.join("home/Projects/alias"),
             outside,
             writable,
         ] {
@@ -1077,7 +1419,7 @@ mod tests {
         // selection and the human decision. Actual scratch files only.
         let candidate =
             DarwinProjectCandidate::from_native_selection(41, selected(10), &path, policy).unwrap();
-        fs::rename(&path, fixture.0.join("home/Projects/former")).unwrap();
+        fs::rename(&path, fixture.path.join("home/Projects/former")).unwrap();
         fixture.directory("home/Projects/sample");
         assert!(matches!(
             candidate.approve_after_native_confirmation(selected(10)),
@@ -1108,19 +1450,37 @@ mod tests {
     }
 
     #[test]
+    fn fixture_lifetime_holds_parent_serialization_through_cleanup() {
+        let fixture = Fixture::new();
+        let old = fixture.path.clone();
+        assert!(matches!(
+            FIXTURE_SERIAL.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        drop(fixture);
+        assert!(!old.exists());
+        let next = Fixture::new();
+        assert_ne!(next.path, old);
+    }
+
+    #[test]
     fn actual_apfs_list_and_held_regular_only() {
         let fixture = Fixture::new();
         fixture.directory("folder");
         let held = fixture.regular("note.txt", b"Pixh fixture");
         fixture.regular(".hidden", b"excluded");
         fixture.regular("hard.txt", b"linked");
-        fs::hard_link(fixture.0.join("hard.txt"), fixture.0.join("alias.txt")).unwrap();
-        symlink("note.txt", fixture.0.join("link.txt")).unwrap();
-        symlink("folder", fixture.0.join("linkdir")).unwrap();
-        let fifo = CString::new(fixture.0.join("fifo").as_os_str().as_bytes()).unwrap();
+        fs::hard_link(
+            fixture.path.join("hard.txt"),
+            fixture.path.join("alias.txt"),
+        )
+        .unwrap();
+        symlink("note.txt", fixture.path.join("link.txt")).unwrap();
+        symlink("folder", fixture.path.join("linkdir")).unwrap();
+        let fifo = CString::new(fixture.path.join("fifo").as_os_str().as_bytes()).unwrap();
         // SAFETY: unique new path inside the owned fixture; no FIFO is opened.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let root = Root::open_fixture(&fixture.0).unwrap();
+        let root = Root::open_fixture(&fixture.path).unwrap();
         let listing = root.list_with_observation(&[], || {}).unwrap();
         assert_eq!(
             listing
@@ -1162,7 +1522,7 @@ mod tests {
         let other = fixture.regular("second.txt", b"second");
         let nontext = fixture.regular("binary.txt", b"\0");
         let large = fixture.regular("large.txt", &vec![b'x'; MAX_TEXT_BYTES + 1]);
-        let root = Root::open_fixture(&fixture.0).unwrap();
+        let root = Root::open_fixture(&fixture.path).unwrap();
         assert_eq!(
             root.read_held_regular(&relative("first.txt"), &other, || {}),
             Err(Error::Changed)
@@ -1190,13 +1550,13 @@ mod tests {
         let fixture = Fixture::new();
         let selected = fixture.directory("selected");
         let root = Root::open_fixture(&selected).unwrap();
-        fs::rename(&selected, fixture.0.join("former")).unwrap();
+        fs::rename(&selected, fixture.path.join("former")).unwrap();
         fixture.directory("selected");
         assert_eq!(root.list_with_observation(&[], || {}), Err(Error::Changed));
-        let root = Root::open_fixture(&fixture.0).unwrap();
+        let root = Root::open_fixture(&fixture.path).unwrap();
         fixture.directory("branch");
         let file = fixture.regular("branch/note.txt", b"old");
-        let change = fixture.0.join("branch/note.txt");
+        let change = fixture.path.join("branch/note.txt");
         assert_eq!(
             root.read_held_regular(&relative("branch/note.txt"), &file, || {
                 std::thread::spawn(move || fs::write(change, b"updated").unwrap())
@@ -1205,8 +1565,8 @@ mod tests {
             }),
             Err(Error::Changed)
         );
-        let branch = fixture.0.join("branch");
-        let former = fixture.0.join("moved");
+        let branch = fixture.path.join("branch");
+        let former = fixture.path.join("moved");
         assert_eq!(
             root.list_with_observation(&relative("branch"), || {
                 std::thread::spawn(move || {

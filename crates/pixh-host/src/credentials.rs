@@ -2,8 +2,10 @@
 //!
 //! Secrets are never written to disk, never exposed through `Debug`, `Display`,
 //! `Clone`, or `Serialize`, and are bound strictly to `(profile_id, canonical_endpoint)`.
-//! Any endpoint mismatch wipes and removes the stored secret immediately so a
-//! credential can never be sent to a different endpoint.
+//! This isolated native library is not the product provider's credential
+//! owner and is not an OS keychain. Secret access and explicit rebind wipe
+//! mismatched entries; the read-only status query reports a mismatch without
+//! changing custody. An actual profile transition must explicitly invalidate.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -180,7 +182,10 @@ impl CredentialVault {
         Ok(())
     }
 
-    /// Reports presence status without exposing secret bytes or endpoint strings.
+    /// Read-only presence observation, never an authorization or profile
+    /// transition. A mismatch reports EndpointChanged without wiping; the
+    /// native owner must call rebind_or_invalidate on any actual rebind.
+    /// Never exposes secret bytes or endpoint strings.
     pub fn status(&self, profile_id: u64, canonical_endpoint: &str) -> CredentialPresence {
         match self.entries.get(&profile_id) {
             None => CredentialPresence::Missing,

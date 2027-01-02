@@ -416,6 +416,105 @@ impl OwnedProjectReadFixture {
     }
 }
 
+/// Explicitly separate synthetic C5 product-actor fixture. Its constructor
+/// always creates the same disposable, protected owned scratch hierarchy;
+/// no caller path, real profile or production root policy. Unlike the
+/// Stage A/B fixed one-read fixture, the *product actor's own* consumed
+/// permit now governs the local operation. No change to that old API.
+#[cfg(feature = "private-linux-project-product-fixture")]
+pub struct OwnedProductGrantFixture(OwnedProjectReadFixture);
+
+#[cfg(feature = "private-linux-project-product-fixture")]
+impl OwnedProductGrantFixture {
+    pub fn new(acquired: CurrentWorkspace) -> Result<Self, Error> {
+        OwnedProjectReadFixture::new(acquired).map(Self)
+    }
+
+    /// Actual protected synthetic root retained for lifetime of borrow.
+    /// Only trusted test code uses it with the real typed actor permit.
+    pub fn grant_and_access(
+        &self,
+        current: CurrentWorkspace,
+    ) -> Result<(&ProjectGrant, AccessRequest), Error> {
+        let grant = self.0.grant.as_ref().ok_or(Error::Unavailable)?;
+        let access = self.0.access(current);
+        grant.revalidate_native_candidate()?;
+        grant.observe_live_protected_scope(current, access)?;
+        Ok((grant, access))
+    }
+
+    pub fn observe(&self, current: CurrentWorkspace) -> Result<LiveGrantObservation<'_>, Error> {
+        self.0.observe(current)
+    }
+
+    pub fn finish(self) -> Result<(), Error> {
+        self.0.finish()
+    }
+}
+
+/// Fixed disposable C5 worker fixture owning the actual protected grant
+/// and its scratch. No arbitrary caller path, no production policy bypass.
+/// Outstanding operation prevents fixture cleanup: do not remove live or
+/// unknown roots just to report success.
+#[cfg(feature = "private-linux-project-product-fixture")]
+pub struct OwnedProductCustodyFixture {
+    owner: Option<crate::ProjectGrantCustody>,
+    fixture: Option<OwnedProjectReadFixture>,
+}
+#[cfg(feature = "private-linux-project-product-fixture")]
+impl OwnedProductCustodyFixture {
+    pub fn new(acquired: CurrentWorkspace) -> Result<Self, Error> {
+        let mut fixture = OwnedProjectReadFixture::new(acquired)?;
+        let grant = fixture.grant.take().ok_or(Error::Unavailable)?;
+        let owner = crate::ProjectGrantCustody::from_approved_native_grant(
+            grant,
+            acquired,
+            fixture.access(acquired),
+        )?;
+        Ok(Self {
+            owner: Some(owner),
+            fixture: Some(fixture),
+        })
+    }
+    pub fn begin_operation(&self) -> Result<crate::ProjectGrantUse, Error> {
+        self.owner
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .begin_operation()
+    }
+    pub fn revoke(&self) {
+        if let Some(owner) = &self.owner {
+            owner.revoke();
+        }
+    }
+    pub fn finish(mut self) -> Result<(), Error> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.operation_active())
+        {
+            return Err(Error::Unavailable);
+        }
+        drop(self.owner.take());
+        self.fixture.take().ok_or(Error::Unavailable)?.finish()
+    }
+}
+#[cfg(feature = "private-linux-project-product-fixture")]
+impl Drop for OwnedProductCustodyFixture {
+    fn drop(&mut self) {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.operation_active())
+        {
+            self.revoke();
+            if let Some(fixture) = &mut self.fixture {
+                fixture.scratch.cleanup_attempted = true;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -116,6 +116,16 @@ impl HostProfile {
     /// 'app_root' is from the native shell's OS app-local-data resolver,
     /// with an existing trusted parent; never an IPC or project-directory input.
     pub fn open(app_root: &Path) -> Result<Self, HostError> {
+        Self::open_mode(app_root, true)
+    }
+
+    /// Existing maintenance profile only. No directory or lock-file
+    /// creation even when an expected leaf has disappeared.
+    pub fn open_existing(app_root: &Path) -> Result<Self, HostError> {
+        Self::open_mode(app_root, false)
+    }
+
+    fn open_mode(app_root: &Path, create: bool) -> Result<Self, HostError> {
         if !app_root.is_absolute()
             || app_root
                 .components()
@@ -123,12 +133,21 @@ impl HostProfile {
         {
             return Err(HostError::UnsafeProfile);
         }
-        prepare_directory(app_root)?;
         let root = app_root.join(PROFILE);
-        prepare_directory(&root)?;
+        if create {
+            prepare_directory(app_root)?;
+            prepare_directory(&root)?;
+        } else {
+            check_dir(&fs::symlink_metadata(app_root)?)?;
+            check_dir(&fs::symlink_metadata(&root)?)?;
+        }
         let lock_path = root.join(LOCK);
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -142,7 +161,7 @@ impl HostProfile {
         }
         match fs::symlink_metadata(&lock_path) {
             Ok(meta) => check_lock(&meta)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         let lock = options.open(&lock_path)?;
@@ -177,6 +196,31 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn existing_profile_never_creates_missing_root_or_lock_and_retains_lease() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("existing-only");
+        assert!(HostProfile::open_existing(&app).is_err());
+        assert!(!app.exists());
+        private_dir_builder().create(&app).unwrap();
+        assert!(HostProfile::open_existing(&app).is_err());
+        assert!(!app.join(PROFILE).exists());
+        private_dir_builder().create(app.join(PROFILE)).unwrap();
+        let lock = app.join(PROFILE).join(LOCK);
+        assert!(HostProfile::open_existing(&app).is_err());
+        assert!(!lock.exists());
+        let lease = HostProfile::open(&app).unwrap();
+        assert!(matches!(
+            HostProfile::open_existing(&app),
+            Err(HostError::Occupied)
+        ));
+        drop(lease);
+        let existing = HostProfile::open_existing(&app).unwrap();
+        assert!(matches!(HostProfile::open(&app), Err(HostError::Occupied)));
+        drop(existing);
+        assert!(lock.is_file());
+    }
 
     struct Scratch(PathBuf);
     impl Scratch {

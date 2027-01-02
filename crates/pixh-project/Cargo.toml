@@ -13,6 +13,8 @@ private-macos-project-rehearsal = ["native-macos-project-core"]
 native-macos-project-core = []
 live-grant-observation = ["dep:sha2"]
 private-linux-project-read-fixture = ["live-grant-observation"]
+# Separate dev-only synthetic owned root for C5 product actor integration.
+private-linux-project-product-fixture = ["private-linux-project-read-fixture"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.192"
