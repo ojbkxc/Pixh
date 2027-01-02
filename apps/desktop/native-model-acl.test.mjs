@@ -8,7 +8,7 @@ const read = path => readFileSync(new URL(path, native), "utf8");
 const json = path => JSON.parse(read(path));
 const commands = block => [...block.matchAll(/"([a-z][a-z0-9_]*)"/g)].map(match => match[1]);
 const permission = command => `allow-${command.replaceAll("_", "-")}`;
-const PRODUCT_ONLY = ["list_provider_models", "get_purge_settings", "set_purge_settings", "preview_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
+const PRODUCT_ONLY = ["pi_session_request", "list_provider_models", "get_purge_settings", "set_purge_settings", "preview_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
 
 test("team wave is exact isolated native handler, manifest and main-window ACL",()=>{
   const build=read("build.rs"),main=read("src/main.rs");

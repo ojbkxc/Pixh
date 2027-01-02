@@ -60,11 +60,16 @@ export async function openPixh(pi,ctx) {
     res.setHeader("Referrer-Policy","no-referrer");
     res.setHeader("X-Content-Type-Options","nosniff");
     const reply = (status,data={}) => {
-      res.writeHead(status,{"Content-Type":"application/json"});
-      res.end(JSON.stringify(data));
+      const body = JSON.stringify(data);
+      res.writeHead(status,{"Content-Type":"application/json","Content-Length":Buffer.byteLength(body)});
+      res.end(body);
     };
     try {
       if (closed || "http://"+req.headers.host !== origin) return reply(403);
+      if (req.method === "GET" && req.url === "/pixh/proof") {
+        res.writeHead(200,{"Content-Type":"text/plain","Content-Length":16});
+        return res.end(secret.slice(0,16));
+      }
       if (req.method === "GET" && assets.has(req.url)) {
         const [path,mime] = assets.get(req.url);
         const raw = await readFile(new URL(path,import.meta.url));

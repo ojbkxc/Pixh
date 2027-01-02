@@ -1773,6 +1773,28 @@ pub(crate) async fn enable_model_runtime(
         .await
         .map_err(|_| UNKNOWN)?
 }
+#[path = "model_host/pi_session.rs"]
+mod pi_session;
+
+#[tauri::command]
+pub(crate) async fn pi_session_request(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: pi_session::Payload = parse(&request, &["link", "action", "expected", "text"])?;
+    tauri::async_runtime::spawn_blocking(move || {
+        owner.require_open()?;
+        if !allowed_main(&window) {
+            return Err(REFUSED);
+        }
+        pi_session::exchange(payload).ok_or(UNAVAILABLE)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+}
+
 #[tauri::command]
 pub(crate) async fn list_provider_models(
     window: WebviewWindow,
