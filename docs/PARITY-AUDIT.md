@@ -1,5 +1,7 @@
 # Pixh 功能对等审计（Wave 1 / v1.0.2 开发态）
 
+> **历史快照**：本文记录 v1.0.2 开发早期（`21ead2a`）的对等审计，不代表 v1.0.3 的当前能力或发布状态。最新架构见 [architecture.md](architecture.md)，下载与发布说明见 [README.md](../README.md)。
+
 - **审计基准提交**：`ojbkxc/PIXH` `main` @ `21ead2a`（含 Track 6 新增 `crates/language-service/src/stdio_host.rs`、`crates/language-service/tests/stdio_host.rs`、`crates/plugin-manager/tests/lifecycle_e2e.rs`）
 - **本地已核对参考仓库**：
   - `pi-agent-desktop`：`/home/antigravity/ojbkxc/pi-agent-desktop`（Next.js/React + Tauri + Rust 私有 crates）

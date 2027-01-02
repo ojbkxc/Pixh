@@ -2,7 +2,7 @@
 
 Pixh is an independent AI agent desktop workbench for Windows, macOS, and Linux, with a GPT-style workspace and team collaboration.
 
-**Latest release: [v1.0.2](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.2) (detached signatures included).** Pixh is an independently authored project with a fresh source history. Third-party dependencies are pinned and attributed. The compatibility edition remains available in [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop).
+**Latest release: [v1.0.3](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.3) (detached signatures included).** Pixh is an independently authored project with a fresh source history. Third-party dependencies are pinned and attributed. The compatibility edition remains available in [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop).
 
 [Releases](https://github.com/ojbkxc/Pixh/releases) · [Architecture](docs/architecture.md) · [Website source](docs/index.html)
 
@@ -10,7 +10,7 @@ Pixh is an independent AI agent desktop workbench for Windows, macOS, and Linux,
 
 Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，采用 GPT 风格界面并保留团队协作能力。
 
-**最新版本：[v1.0.2](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.2)（附独立签名）。** Pixh 采用独立实现和全新源码历史；必要的第三方依赖固定版本并保留署名。原 [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop) 仓库继续保留兼容版。
+**最新版本：[v1.0.3](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.3)（附独立签名）。** Pixh 采用独立实现和全新源码历史；必要的第三方依赖固定版本并保留署名。原 [pi-agent-desktop](https://github.com/ojbkxc/pi-agent-desktop) 仓库继续保留兼容版。
 
 ## 界面预览 / Screenshots
 
@@ -29,13 +29,13 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 | 平台 / Platform | 下载 / Download | 说明 / Note |
 | --- | --- | --- |
-| Windows x64 | [Pixh-1.0.2-windows-x64.exe](https://github.com/ojbkxc/Pixh/releases/download/v1.0.2/Pixh-1.0.2-windows-x64.exe) | NSIS · 简体中文 · `currentUser` |
-| macOS Apple Silicon (arm64) | [Pixh-1.0.2-macos-arm64.dmg](https://github.com/ojbkxc/Pixh/releases/download/v1.0.2/Pixh-1.0.2-macos-arm64.dmg) | DMG · 未验证公证 |
-| macOS Intel (x64) | [Pixh-1.0.2-macos-x64.dmg](https://github.com/ojbkxc/Pixh/releases/download/v1.0.2/Pixh-1.0.2-macos-x64.dmg) | DMG · 未验证公证 |
-| Linux x64 | [Pixh-1.0.2-linux-x64.deb](https://github.com/ojbkxc/Pixh/releases/download/v1.0.2/Pixh-1.0.2-linux-x64.deb) | Debian 包 |
-| SHA-256 校验和 | [SHA256SUMS.txt](https://github.com/ojbkxc/Pixh/releases/download/v1.0.2/SHA256SUMS.txt) | 校验下载字节一致性 |
+| Windows x64 | [Pixh-1.0.3-windows-x64.exe](https://github.com/ojbkxc/Pixh/releases/download/v1.0.3/Pixh-1.0.3-windows-x64.exe) | NSIS · 简体中文 · `currentUser` |
+| macOS Apple Silicon (arm64) | [Pixh-1.0.3-macos-arm64.dmg](https://github.com/ojbkxc/Pixh/releases/download/v1.0.3/Pixh-1.0.3-macos-arm64.dmg) | DMG · 未验证公证 |
+| macOS Intel (x64) | [Pixh-1.0.3-macos-x64.dmg](https://github.com/ojbkxc/Pixh/releases/download/v1.0.3/Pixh-1.0.3-macos-x64.dmg) | DMG · 未验证公证 |
+| Linux x64 | [Pixh-1.0.3-linux-x64.deb](https://github.com/ojbkxc/Pixh/releases/download/v1.0.3/Pixh-1.0.3-linux-x64.deb) | Debian 包 |
+| SHA-256 校验和 | [SHA256SUMS.txt](https://github.com/ojbkxc/Pixh/releases/download/v1.0.3/SHA256SUMS.txt) | 校验下载字节一致性（安装包与 `.sig`） |
 
-> v1.0.2 附带 Tauri 格式的独立签名和 SHA-256 校验和。Windows 代码签名、Apple 签名和公证及自动更新均未验证。 [旧版 v1.0.1](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.1) 仍可下载。
+> v1.0.3 附带四个安装包各自的 Tauri 格式独立签名（`.sig`）和 SHA-256 校验和。Windows 代码签名、Apple 签名和公证及自动更新均未验证。[v1.0.2](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.2) 与 [v1.0.1](https://github.com/ojbkxc/Pixh/releases/tag/v1.0.1) 仍可下载。
 
 [版本](https://github.com/ojbkxc/Pixh/releases) · [架构](docs/architecture.md) · [官网源码](docs/index.html)
 
@@ -43,9 +43,9 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 ## Development / 开发状态
 
-The source targets v1.0.3; it is not yet released. The v1.0.2 downloads above remain the current published version until the new release is independently verified.
+The v1.0.3 installers above were built, verified and published by the protected four-platform GitHub Actions workflow. The earlier v1.0.2 and v1.0.1 releases remain available and were not modified.
 
-源码正在准备 v1.0.3，尚未发布。在新版本独立验证完成之前，上述 v1.0.2 下载仍是当前公开版本。
+上述 v1.0.3 安装包由受保护的四平台 GitHub Actions 流程构建、校验并发布；旧版 v1.0.2 与 v1.0.1 保持可下载且未被修改。
 
 ### 模型对话入门
 
@@ -53,9 +53,9 @@ The source targets v1.0.3; it is not yet released. The v1.0.2 downloads above re
 2. 填写服务商提供的完整 HTTPS Chat Completions 地址（包含接口路径）和模型 ID。选择认证方式，按需输入 API Key，确认创建并启用配置。
 3. 在「工作区对话」中选择「发送给模型」并确认。本地笔记不会发送给模型。密钥只在当前会话有效，重启后需重新输入。
 
-The source includes the Rust execution-state and durable SQLite storage core, a guarded native Tauri workspace boundary, the original GPT-style workbench, team execution primitives, provider transport and plugin contracts. Model and team workflows are being integrated and verified. A compiled or privately inspected candidate alone does not establish a public, installed, signed or notarized release.
+The source includes the Rust execution-state and durable SQLite storage core, a guarded native Tauri workspace boundary, the original GPT-style workbench, team execution primitives, provider transport and plugin contracts. v1.0.3 adds bounded project search and workspace tools, Anthropic Messages streaming, model discovery, a six-way team execution pool, credential custody, the sandboxed LSP stdio host and a broader reviewed plugin lifecycle. OS code signing, notarization and automatic updates remain disabled; detached updater-format signatures are not OS-trusted signatures.
 
-源码已包含 Rust 执行状态及 SQLite 持久化核心、原生 Tauri 工作区边界、原创 GPT 风格工作台、团队执行基础、模型传输和插件契约。模型与团队完整工作流仍在集成和验证。编译或私有安装包字节检查通过，并不等于正式发布、真实安装、签名或公证完成。
+源码已包含 Rust 执行状态及 SQLite 持久化核心、原生 Tauri 工作区边界、原创 GPT 风格工作台、团队执行基础、模型传输和插件契约。v1.0.3 新增有界项目搜索与工作区工具、Anthropic Messages 流式协议、模型发现、六路团队执行池、凭据保管、沙箱化 LSP stdio 宿主及更完整的受审核插件生命周期。操作系统代码签名、公证和自动更新仍未启用；独立更新签名不等同于系统信任的签名。
 
 ```sh
 cargo test --locked --workspace
