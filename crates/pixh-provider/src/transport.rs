@@ -499,6 +499,9 @@ impl Transport {
         if prepared_bytes.is_empty() || prepared_bytes.len() > MAX_REQUEST_BYTES {
             return Err(Failure::before(FailureKind::InvalidRequest));
         }
+        // Reject noncanonical bodies before sending any key or request bytes.
+        crate::anthropic::validate_request_bytes(&prepared_bytes)
+            .map_err(|_| Failure::before(FailureKind::InvalidRequest))?;
         let key = anthropic_key_header(api_key)?;
         let builder = self
             .post_sse(endpoint, prepared_bytes)
