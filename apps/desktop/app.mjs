@@ -1,6 +1,6 @@
 import {renderMarkdown} from "./markdown.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, projectScope } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, projectScope, projectComponents } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -994,28 +994,35 @@ async function refreshNative(initial=false){
  * native workspace. Nothing is copied to history, localStorage, a composer,
  * a model request or an export. Native picker/consent owns root authority. */
 function createProjectView(){
-  const panel=$("project-files"),status=$("project-status"),
+  const panel=$("project-files"),status=$("project-status"),unavailable=$("project-unavailable"),
     refresh=$("project-refresh"),choose=$("project-choose"),revoke=$("project-revoke"),
-    browse=$("project-browse"),up=$("project-up"),where=$("project-location"),list=$("project-list"),
+    browse=$("project-browse"),up=$("project-up"),root=$("project-root"),where=$("project-location"),list=$("project-list"),
     preview=$("project-preview"),previewTitle=$("project-preview-title"),previewBody=$("project-preview-body");
   let stateKey=null,grant=undefined,components=[],listing=null,readback=null,message="",unknown=false,rendered=null;
+  let visibilityEpoch=0,focusTarget=null;
   const key=s=>{const scope=projectScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch,scope.expectedRevision]):null};
   const current=()=>projectScope(snapshot);
   const fresh=()=>!!current()&&stateKey===key(snapshot);
-  const blocked=()=>bridgeBusy||!fresh()||grant===undefined;
+  const blocked=()=>bridgeBusy||!panel.open||!fresh()||grant===undefined;
   const mutationBlocked=()=>blocked()||bridgeUncertain||unknown;
-  function clearFiles(){components=[];listing=null;readback=null}
+  function clearFiles(){components=[];listing=null;readback=null;focusTarget=null}
+  function allowedPath(path,allowEmpty=true){try{projectComponents(path,allowEmpty);return true}catch{return false}}
   function clearState(){grant=undefined;clearFiles();message="";unknown=false;rendered=null}
   function equalGrant(a,b){return a===null?b===null:!!a&&!!b&&Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(k=>a[k]===b[k])}
   function update(){
     const active=view==="native-chat",scope=current(),nextKey=active?key(snapshot):null;
-    if(nextKey!==stateKey){clearState();stateKey=nextKey;panel.open=false;}
+    if(nextKey!==stateKey){++visibilityEpoch;clearState();stateKey=nextKey;panel.open=false;}
     panel.hidden=!active||!scope;
+    unavailable.hidden=!active||!snapshot||!!scope||
+      !(snapshot.capabilities.modelSetup===true||snapshot.capabilities.workspaces===true||snapshot.capabilities.projectReadOnly===true);
+    unavailable.textContent=unavailable.hidden?"":snapshot.capabilities.projectReadOnly===true?
+      "请先创建或选择原生工作区，再读取项目授权。":"当前桌面版本未提供项目文件只读授权，不会尝试访问文件。";
     refresh.disabled=bridgeBusy;
     choose.disabled=mutationBlocked();choose.hidden=grant===undefined;
     revoke.hidden=!grant;revoke.disabled=mutationBlocked()||!grant;
     browse.hidden=!grant;browse.disabled=blocked()||unknown||!grant;
     up.hidden=!listing||!components.length;up.disabled=blocked()||unknown||!listing||!components.length;
+    root.hidden=up.hidden;root.disabled=up.disabled;
     panel.setAttribute("aria-busy",String(bridgeBusy));
     status.textContent=bridgeBusy?"等待读取原生项目状态…":unknown?"上次授权操作结果未确认，请读取项目状态核对，不会自动重新授权。":message||
       (grant===undefined?"请读取当前工作区的项目授权。":grant===null?"尚未选择文件夹。仅通过系统选择器授权本机只读访问。":"已授权文件夹："+grant.displayName+"。点击读取文件列表。");
@@ -1024,7 +1031,7 @@ function createProjectView(){
     const signature=[grant,listing,readback,components,blocked(),unknown,view];
     if(rendered?.every((v,i)=>v===signature[i]))return;
     rendered=signature;
-    const focused=list.contains(document.activeElement)?document.activeElement.id:null;
+    const focused=list.contains(document.activeElement)?document.activeElement.dataset.projectEntry:null;
     where.textContent=grant?[grant.displayName,...components].join(" / "):"";
     list.replaceChildren();
     if(listing){
@@ -1033,10 +1040,13 @@ function createProjectView(){
       const ordered=[...listing.entries].sort((a,b)=>Number(b.kind==="directory")-Number(a.kind==="directory"));
       for(const [index,entry] of ordered.entries()){
         const item=el("li"),control=el("button",entry.kind==="directory"?"打开文件夹："+entry.name:"预览："+entry.name);
-        control.type="button";control.id="project-item-"+index;control.disabled=blocked()||unknown||
-          (entry.kind==="file"&&entry.bytes>1048576)||components.length>=16;
+        const validRelative=allowedPath([...components,entry.name],false);
+        control.type="button";control.id="project-item-"+index;control.dataset.projectEntry=entry.name;
+        control.disabled=blocked()||unknown||!validRelative||(entry.kind==="file"&&entry.bytes>1048576);
         control.onclick=()=>openEntry(entry);
-        item.append(control,el("span",entry.kind==="directory"?"文件夹":entry.bytes>1048576?"超过 1 MiB · 不预览":entry.bytes+" 字节","section-hint"));
+        const hint=!validRelative?"路径超出只读访问范围":entry.kind==="directory"?"文件夹":
+          entry.bytes>1048576?"超过 1 MiB · 不预览":entry.bytes+" 字节";
+        item.append(control,el("span",hint,"section-hint"));
         list.append(item);
       }
       if(listing.excluded)list.append(el("li","已跳过 "+listing.excluded+" 个不允许读取的条目。","section-hint"));
@@ -1044,11 +1054,19 @@ function createProjectView(){
     preview.hidden=!readback;
     previewTitle.textContent=readback?readback.name+" · "+readback.bytes+" 字节":"";
     previewBody.textContent=readback?.text??"";
-    if(focused){const target=$(focused);if(target&&!target.disabled)target.focus();else if(!browse.disabled&&!browse.hidden)browse.focus()}
+    const entryButton=name=>[...list.querySelectorAll("button[data-project-entry]")].find(b=>b.dataset.projectEntry===name);
+    if(focusTarget&&!bridgeBusy&&panel.open){
+      const target=focusTarget.kind==="location"?where:focusTarget.kind==="preview"?previewBody:entryButton(focusTarget.name);
+      focusTarget=null;
+      if(target&&!target.disabled&&!target.hidden)target.focus();else if(!browse.disabled&&!browse.hidden)browse.focus();
+    }else if(focused&&!bridgeBusy){
+      const target=entryButton(focused);if(target&&!target.disabled)target.focus();else if(!browse.disabled&&!browse.hidden)browse.focus();
+    }
   }
-  async function sameSnapshot(before){
+  async function sameSnapshot(before,expectedEpoch){
+    if(visibilityEpoch!==expectedEpoch||view!=="native-chat"||!panel.open)throw Error("project panel changed");
     const actual=await bridge.snapshot();
-    if(key(actual)!==key(before)||view!=="native-chat"||!panel.open)throw Error("project scope changed");
+    if(visibilityEpoch!==expectedEpoch||key(actual)!==key(before)||view!=="native-chat"||!panel.open)throw Error("project scope changed");
     return actual;
   }
   function failRead(next){
@@ -1056,17 +1074,19 @@ function createProjectView(){
     stateKey=key(next);
   }
   async function safeRead(work){
-    if(!current()||bridgeBusy)return;
-    const prior=snapshot;
+    if(!current()||bridgeBusy||!panel.open)return;
+    const prior=snapshot,expectedEpoch=visibilityEpoch;
     return nativeOperation(async()=>{
       try{
-        const before=await sameSnapshot(prior);
+        const before=await sameSnapshot(prior,expectedEpoch);
         const result=await work(before);
-        const next=await sameSnapshot(before);
+        const next=await sameSnapshot(before,expectedEpoch);
         stateKey=key(next);result();return next;
       }catch{
         const next=await bridge.snapshot();
-        failRead(next);return next;
+        failRead(next);
+        if(visibilityEpoch!==expectedEpoch)message="项目面板已关闭或切换。上次读取未显示，请重新读取项目授权。";
+        return next;
       }
     });
   }
@@ -1076,14 +1096,14 @@ function createProjectView(){
   });
   function changeGrant(kind){
     if(mutationBlocked()||!grant&&kind==="revoke"||!current())return;
-    const prior=snapshot,known=grant;
+    const prior=snapshot,known=grant,expectedEpoch=visibilityEpoch;
     return nativeOperation(async()=>{
       try{
-        const before=await sameSnapshot(prior);
+        const before=await sameSnapshot(prior,expectedEpoch);
         // The native chooser is the only source of a root. No renderer path,
         // approval boolean or automatically repeated operation is accepted.
         const receipt=kind==="choose"?await bridge.chooseProjectRoot(before):await bridge.revokeProjectGrant(before,known);
-        const next=await sameSnapshot(before),actual=await bridge.projectGrant(next);
+        const next=await sameSnapshot(before,expectedEpoch),actual=await bridge.projectGrant(next);
         if(kind==="choose"&&receipt.status==="denied"){
           if(!equalGrant(known,actual))throw Error();
           message="未批准选择文件夹。原授权保持不变。";
@@ -1094,7 +1114,7 @@ function createProjectView(){
           if(actual!==null)throw Error();
           message="已撤销当前工作区的文件夹授权。";
         }
-        await sameSnapshot(next);
+        await sameSnapshot(next,expectedEpoch);
         clearFiles();grant=actual;unknown=false;stateKey=key(next);return next;
       }catch{
         clearFiles();grant=undefined;unknown=true;
@@ -1104,30 +1124,42 @@ function createProjectView(){
   }
   choose.onclick=()=>changeGrant("choose");revoke.onclick=()=>changeGrant("revoke");
   function readDirectory(path){
-    if(blocked()||unknown||!grant)return;
-    const selected=grant;
+    if(blocked()||unknown||!grant||!allowedPath(path))return;
+    const selected=grant;readback=null;
     return safeRead(async before=>{
       const result=await bridge.listProjectDirectory(before,selected,path);
-      return ()=>{components=[...path];listing=result;readback=null;message="已读取当前文件列表。仅显示允许访问的条目。"};
+      return ()=>{components=[...path];listing=result;readback=null;focusTarget={kind:"location"};message="已读取当前文件列表。仅显示允许访问的条目。"};
     });
   }
   browse.onclick=()=>readDirectory(components);
   up.onclick=()=>{if(listing&&components.length)return readDirectory(components.slice(0,-1))};
+  root.onclick=()=>{if(listing&&components.length)return readDirectory([])};
   function openEntry(entry){
-    if(blocked()||unknown||!grant||!listing||components.length>=16||!listing.entries.includes(entry))return;
-    const path=[...components,entry.name];
+    if(blocked()||unknown||!grant||!listing||!listing.entries.includes(entry))return;
+    const path=[...components,entry.name];if(!allowedPath(path,false))return;
     if(entry.kind==="directory")return readDirectory(path);
     if(entry.kind!=="file"||entry.bytes>1048576)return;
-    const selected=grant;
+    const selected=grant;readback=null;
     return safeRead(async before=>{
       const result=await bridge.readProjectText(before,selected,path);
-      return ()=>{readback={name:entry.name,bytes:result.bytes,text:result.text};message="已读取文本预览。内容不会自动加入对话或发送。"};
+      return ()=>{readback={name:entry.name,bytes:result.bytes,text:result.text};focusTarget={kind:"preview"};message="已读取文本预览。内容不会自动加入对话或发送。"};
     });
   }
-  panel.ontoggle=()=>{
-    if(!panel.open){clearFiles();rendered=null;update()}
+  // Observe removals of the open attribute, not merely the final toggle
+  // event: an open→close→open in one turn may coalesce into a single event.
+  // Every closure invalidates outstanding disclosure readbacks.
+  const visibility=new MutationObserver(records=>{
+    if(records.some(record=>record.oldValue!==null)){
+      ++visibilityEpoch;clearFiles();rendered=null;update();
+    }
+  });
+  visibility.observe(panel,{attributes:true,attributeFilter:["open"],attributeOldValue:true});
+  // Opening updates the control gates but never reads the filesystem.
+  panel.ontoggle=()=>update();
+  $("project-close-preview").onclick=()=>{
+    if(!readback)return;
+    focusTarget={kind:"entry",name:readback.name};readback=null;rendered=null;update();
   };
-  $("project-close-preview").onclick=()=>{readback=null;rendered=null;update();if(!browse.hidden)browse.focus()};
   return {update};
 }
 

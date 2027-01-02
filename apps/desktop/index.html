@@ -200,6 +200,7 @@
             刷新记录
           </button>
         </div>
+        <p id="project-unavailable" class="section-hint" hidden></p>
         <details id="project-files" class="project-files" hidden>
           <summary id="project-files-summary">项目文件（只读）</summary>
           <p class="section-hint">仅在当前原生工作区，通过系统选择器授权一个本机文件夹。不会自动读取、上传或加入对话，重启后需重新授权。</p>
@@ -210,8 +211,9 @@
             <button id="project-revoke" type="button" hidden>撤销授权</button>
             <button id="project-browse" type="button" hidden>读取文件列表</button>
             <button id="project-up" type="button" hidden>返回上级</button>
+            <button id="project-root" type="button" hidden>返回授权文件夹</button>
           </div>
-          <p id="project-location" class="section-hint"></p>
+          <p id="project-location" class="section-hint" tabindex="-1"></p>
           <ul id="project-list" aria-label="当前项目目录"></ul>
           <div id="project-preview" hidden role="region" aria-labelledby="project-preview-title">
             <div class="project-controls"><h3 id="project-preview-title"></h3><button id="project-close-preview" type="button">关闭预览</button></div>
