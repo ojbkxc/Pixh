@@ -1,6 +1,7 @@
 """Candidate-only Windows parser and literal C# compilation guard. Never launches Pixh."""
 from __future__ import annotations
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -29,8 +30,14 @@ def compiled_result(rc,stdout):
     if valid_block not in lines:return "INVALID"
     if phase.startswith("PARSE_"):
         label=phase.removeprefix("PARSE_")
-        for code in PARSE_ERRORS:
-            if "PIXH_UIA_COMPILE_PARSE_ERROR="+label+":"+code in lines:return phase+":"+code
+        observed=[]
+        for line in lines:
+            match=re.fullmatch("PIXH_UIA_COMPILE_PARSE_ERROR="+label+r":([A-Za-z]+):L([0-9]{1,5}):C([0-9]{1,4})",line)
+            if match and match[1] in PARSE_ERRORS:
+                l,c=int(match[2]),int(match[3])
+                if ((l==0 and c==0) or 1<=l<=10000 and 1<=c<=1000) and match[2]==str(l) and match[3]==str(c):
+                    observed.append(phase+":"+match[1]+f":L{l}:C{c}")
+        if len(observed)==1:return observed[0]
     return phase
 
 

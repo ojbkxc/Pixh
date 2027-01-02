@@ -94,8 +94,8 @@ function ExactDialog([IntPtr]$h){
  Require ((Title $d) -ceq 'Pixh - Enable native team catalog' -and [PixhReadOnly]::GetForegroundWindow() -eq $d -and
           [PixhReadOnly]::IsWindowEnabled($d) -and (WinPid $d) -eq $ProductPid) 'dialog-focus'
  $uia=[System.Windows.Automation.AutomationElement]::FromHandle($d)
- Require ($null -ne $uia -and $uia.Current.ProcessId -eq $ProductPid -and [int64]$uia.Current.NativeWindowHandle -eq $d.ToInt64()
-          -and -not $uia.Current.IsOffscreen) 'dialog'
+ Require ($null -ne $uia -and $uia.Current.ProcessId -eq $ProductPid -and [int64]$uia.Current.NativeWindowHandle -eq $d.ToInt64() -and
+          -not $uia.Current.IsOffscreen) 'dialog'
  $children=$uia.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
  Require ($children.Count -le 64) 'dialog'
  $body=@(foreach($child in $children){

@@ -16,9 +16,14 @@ foreach($item in @(@('COMMON','team_execution_windows_uia_common.ps1'),
  if($errors.Count -ne 0){
   $known=@('UnexpectedToken','MissingEndCurlyBrace','MissingEndParenthesisInExpression','MissingEndParenthesisInMethodCall',
            'TerminatorExpectedAtEndOfString','MissingExpression','InvalidVariableReferenceWithDrive')
-  $code='OTHER'
-  foreach($parseError in $errors){if($parseError.ErrorId -cin $known){$code=$parseError.ErrorId;break}}
-  [Console]::WriteLine('PIXH_UIA_COMPILE_PARSE_ERROR='+$label+':'+$code);throw 'parse'
+  $selected=$errors[0];$code='OTHER'
+  if($selected.ErrorId -cin $known){$code=$selected.ErrorId}
+  $line=0;$column=0
+  if($null -ne $selected.Extent){
+   $l=$selected.Extent.StartLineNumber;$c=$selected.Extent.StartColumnNumber
+   if($l -ge 1 -and $l -le 10000 -and $c -ge 1 -and $c -le 1000){$line=$l;$column=$c}
+  }
+  [Console]::WriteLine('PIXH_UIA_COMPILE_PARSE_ERROR='+$label+':'+$code+':L'+$line+':C'+$column);throw 'parse'
  }
  $commands=@($ast.FindAll({param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Add-Type'},$true))
  $literals=@(foreach($command in $commands){

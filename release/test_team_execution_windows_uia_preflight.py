@@ -55,6 +55,14 @@ class WindowsUiaPolicyTests(unittest.TestCase):
         for forbidden in (".Invoke(", "SetFocus(", "SendKeys", "SetForegroundWindow", "PostMessage", "SendInput","DevTools","WebDriver","SetValue(", "Toggle("):
             self.assertNotIn(forbidden,source)
 
+    def test_ps51_no_leading_binary_continuation_in_uia_scripts(self):
+        import re
+        for path in (uia.SCRIPT,uia.SCRIPT.with_name("team_execution_windows_uia_common.ps1"),uia.DENIAL_SCRIPT):
+            source=path.read_text(encoding="ascii")
+            self.assertIsNone(re.search(r"(?m)^\s*-(?:and|or|eq|ne|ceq|cne|gt|ge|lt|le|match|cmatch|in|notin|contains|band|bor)\b",source))
+        source=uia.DENIAL_SCRIPT.read_text(encoding="ascii")
+        self.assertIn("$d.ToInt64() -and\n          -not $uia.Current.IsOffscreen",source)
+
     def test_denial_source_only_fixed_owner_bound_actions(self):
         source=uia.DENIAL_SCRIPT.read_text(encoding="ascii")
         common=uia.SCRIPT.with_name("team_execution_windows_uia_common.ps1").read_text(encoding="ascii")
@@ -78,8 +86,11 @@ class WindowsUiaPolicyTests(unittest.TestCase):
         complete="\n".join(["PIXH_UIA_COMPILE_PHASE="+p for p in PHASES]+["PIXH_UIA_COMPILE_READY"])+"\n"
         self.assertEqual(compiled_result(0,complete.encode()),"READY")
         self.assertEqual(compiled_result(0,b"PIXH_UIA_COMPILE_READY"),"INVALID")
-        failure=b"PIXH_UIA_COMPILE_PHASE=PARSE_COMMON\nPIXH_UIA_COMPILE_PARSE_ERROR=COMMON:UnexpectedToken\nPIXH_UIA_COMPILE_BLOCKED=PARSE_COMMON\n"
-        self.assertEqual(compiled_result(1,failure),"PARSE_COMMON:UnexpectedToken")
+        failure=b"PIXH_UIA_COMPILE_PHASE=PARSE_COMMON\nPIXH_UIA_COMPILE_PARSE_ERROR=COMMON:UnexpectedToken:L97:C12\nPIXH_UIA_COMPILE_BLOCKED=PARSE_COMMON\n"
+        self.assertEqual(compiled_result(1,failure),"PARSE_COMMON:UnexpectedToken:L97:C12")
+        self.assertEqual(compiled_result(1,failure.replace(b"L97:C12",b"L10001:C12")),"PARSE_COMMON")
+        self.assertEqual(compiled_result(1,failure.replace(b"L97:C12",b"L0:C12")),"PARSE_COMMON")
+        self.assertEqual(compiled_result(1,failure.replace(b"L97:C12",b"L0:C0")),"PARSE_COMMON:UnexpectedToken:L0:C0")
         self.assertEqual(compiled_result(1,b"private-secret"),"INVALID")
         source=SCRIPT.read_text(encoding="ascii")
         for required in ("Parser]::ParseFile","StringConstantExpressionAst","-TypeDefinition $sources","COMPILE_COMMON","COMPILE_DENIAL"):
