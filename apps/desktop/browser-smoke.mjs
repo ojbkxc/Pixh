@@ -1840,7 +1840,8 @@ try{
       const data = {
         runtimeEnabled: true, transcriptBody: true, sessionUncertain: false,
         catalogRevision: 1, activeProfileId: null, activeProfileRevision: null,
-        profiles: [],
+        profiles: [{id:"9",revision:1,model:"saved-model",mode:"bearer-required",state:"enabled",credentialStatus:"missing",
+          ...(localEnabled?{transport:"public-https"}:{})}],
       };
       const calls = [];
       window.__presetFixture = {calls};
@@ -1858,7 +1859,7 @@ try{
               credentialStatus: p.mode === "anonymous" ? "anonymous" : "ready",
               ...(localEnabled ? {transport: p.transport} : {}),
             };
-            data.profiles = [row];
+            data.profiles.push(row);
             data.activeProfileId = "10";
             data.activeProfileRevision = 3;
             return {status: "activated", catalogRevision: data.catalogRevision, profileId: "10", profileRevision: 3};
@@ -1887,7 +1888,18 @@ try{
     await page.locator("#provider-controls").waitFor({state: "visible"});
     assert.equal(await page.locator('[data-provider-preset="ollama"]').isHidden(), !localEnabled);
     assert.equal(await page.locator('[data-provider-preset="lmstudio"]').isHidden(), !localEnabled);
-    // DeepSeek fills HTTPS endpoint/model, clears typed key, focuses #provider-key, no IPC.
+    // Manual destination changes clear a key typed for the previous host.
+    // They do not mutate saved profiles or dispatch anything.
+    await page.locator("#provider-endpoint").fill("https://first.invalid/v1/chat/completions");
+    await page.locator("#provider-key").fill("previous-destination-draft");
+    const beforeEdit=await page.evaluate(()=>window.__presetFixture.calls.length);
+    await page.locator("#provider-endpoint").fill("https://second.invalid/v1/chat/completions");
+    assert.equal(await page.locator("#provider-key").inputValue(),"");
+    await page.getByText("服务地址已变更，已清除创建配置的 API Key。请核对地址后重新输入。",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>window.__presetFixture.calls.length),beforeEdit);
+    // New template clears both scoped transient drafts, focuses #provider-key, no IPC.
+    await page.locator("#provider-choice").selectOption("9");
+    await page.locator("#provider-activate-key").fill("saved-profile-draft");
     await page.locator("#provider-key").fill("should-be-cleared");
     const callsBefore = await page.evaluate(() => window.__presetFixture.calls.length);
     await page.locator('[data-provider-preset="deepseek"]').click();
@@ -1895,6 +1907,7 @@ try{
     assert.equal(await page.locator("#provider-model").inputValue(), "deepseek-chat");
     assert.equal(await page.locator("#provider-mode").inputValue(), "bearer-required");
     assert.equal(await page.locator("#provider-key").inputValue(), "");
+    assert.equal(await page.locator("#provider-activate-key").inputValue(),"");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "provider-key");
     assert.equal(await page.evaluate(() => window.__presetFixture.calls.length), callsBefore);
     if (localEnabled) {

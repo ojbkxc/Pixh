@@ -352,6 +352,7 @@
                 <button type="button" class="preset-chip" data-provider-preset="ollama" data-local-preset hidden>Ollama（本机）</button>
                 <button type="button" class="preset-chip" data-provider-preset="lmstudio" data-local-preset hidden>LM Studio（本机）</button>
               </div>
+              <p class="section-hint">模板仅填入示例地址与模型 ID，不验证服务或模型是否可用，不会自动连接。请按实际服务修改。</p>
               <div id="provider-transport-field" hidden>
                 <label for="provider-transport">模型服务类型</label>
                 <select id="provider-transport"><option value="public-https">远程 HTTPS 服务</option><option value="local-loopback-anonymous">本机 HTTP 服务（无需密钥）</option></select>
@@ -363,7 +364,7 @@
               <input id="provider-model" maxlength="128" autocomplete="off" required>
               <label id="provider-mode-label" for="provider-mode">认证方式</label>
               <select id="provider-mode"><option value="bearer-required">Bearer API Key</option><option value="anonymous">无需密钥</option></select>
-              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显）</label>
+              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显；更改服务地址后需重新输入）</label>
               <input id="provider-key" type="password" maxlength="8192" autocomplete="off" required>
               <button id="provider-create-submit" type="submit">确认并创建模型配置</button>
             </form>

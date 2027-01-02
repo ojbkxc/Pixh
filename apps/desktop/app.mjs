@@ -1351,6 +1351,15 @@ function createProviderView(){
     endpoint.value="";keyInput.value="";mode.value=localChoice()?"anonymous":"bearer-required";
     message="";update();
   };
+  // A manually edited destination must never inherit a credential typed
+  // for the previous destination. Native confirmation is still required.
+  // The separate activation form keeps its own selected-profile draft.
+  endpoint.oninput=()=>{
+    if(!keyInput.value)return;
+    keyInput.value="";
+    message="服务地址已变更，已清除创建配置的 API Key。请核对地址后重新输入。";
+    update();
+  };
   mode.onchange=keys;
   choice.onchange=()=>{activateKey.value="";update()};
   function reportIssue(issue,password){
@@ -3040,8 +3049,10 @@ function setupProviderPresets() {
       if (!preset) return;
       const transportField = $("provider-transport-field");
       if (preset.transport === "local-loopback-anonymous" && transportField.hidden) return;
-      // Never carry a typed secret from one provider preset to another.
+      // A new provider template is an explicit change of setup context.
+      // Clear both transient credential drafts; do not reuse or persist them.
       $("provider-key").value = "";
+      $("provider-activate-key").value = "";
       const transport = $("provider-transport");
       if (!transportField.hidden && transport.value !== preset.transport) {
         transport.value = preset.transport;
