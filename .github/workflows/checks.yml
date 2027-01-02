@@ -49,7 +49,11 @@ jobs:
           rustc -vV | grep -Fx "host: $EXPECTED_HOST"
           git rev-parse HEAD
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --exclude pixh-desktop --all-features --all-targets -- -D warnings
+      - name: Annotate Clippy diagnostics on changed files
+        shell: bash
+        run: |
+          echo "::add-matcher::.github/clippy.json"
+          cargo clippy --message-format=short --locked --workspace --exclude pixh-desktop --all-features --all-targets -- -D warnings
       - run: cargo test --locked --workspace --exclude pixh-desktop --all-features --all-targets
       - run: cargo build --locked --workspace --exclude pixh-desktop
       - name: Verify Windows local NTFS project containment fixture
