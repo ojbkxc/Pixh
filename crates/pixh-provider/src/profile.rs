@@ -103,6 +103,30 @@ impl ProviderProfile {
             .map_err(ProfileError::Transport)
     }
 
+    #[cfg(feature = "project-product-wire-preparation")]
+    #[allow(dead_code)] // called only within the sealed product proof boundary
+    pub(crate) async fn stream_product_project_tool(
+        &self,
+        transport: &Transport,
+        policy: crate::registry::ProfileSetupTransport,
+        body: PreparedRequestBody,
+        expected_sha256: [u8; 32],
+        cancellation: &Cancellation,
+    ) -> Result<crate::project_tool::ParsedCall, ProfileError> {
+        let key = self.request_key(cancellation)?;
+        transport
+            .stream_product_project_tool(
+                &self.endpoint,
+                key,
+                policy,
+                body,
+                expected_sha256,
+                cancellation,
+            )
+            .await
+            .map_err(ProfileError::Transport)
+    }
+
     fn request_key(&self, cancellation: &Cancellation) -> Result<Option<&str>, ProfileError> {
         if cancellation.is_cancelled() {
             return Err(ProfileError::Transport(Failure {

@@ -18,7 +18,7 @@ use std::{
 
 #[cfg(all(target_os = "linux", feature = "native-project-local-tool-boundary"))]
 #[path = "project_local_tool.rs"]
-mod local_tool;
+pub(crate) mod local_tool;
 
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 

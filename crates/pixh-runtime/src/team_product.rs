@@ -1,7 +1,10 @@
 //! Native worker-owned prepared team task. The shared team context builder
 //! uses exact durable task, member and accepted dependency results. No direct
 //! renderer authority, separate registry, fake transcript or automatic retry.
-use crate::{RuntimeError, execution_binding, team_rehearsal::context};
+use crate::{
+    RuntimeError, execution_binding,
+    team_rehearsal::{Context, context_with_lookup},
+};
 use pixh_core::{Intent, RunPhase};
 use pixh_provider::{
     profile::CredentialStatus,
@@ -52,6 +55,19 @@ pub(crate) struct TeamPreparation {
     selection: ModelSelection,
     request_sha256: [u8; 32],
     challenge: DispatchConsentChallenge,
+}
+
+fn context(
+    actor: &CatalogActor,
+    scope: Scope,
+    task: TaskId,
+    revision: u64,
+) -> Result<Context, RuntimeError> {
+    // Product dependency readback never goes through the v5-only rehearsal
+    // actor gate. The same exact pure context builder remains authoritative.
+    context_with_lookup(actor, scope, task, revision, |id| {
+        actor.read_team_execution(scope, revision, id)
+    })
 }
 
 pub(crate) fn prepare(

@@ -19,6 +19,10 @@ project-local-read-e2e-rehearsal = ["project-initial-e2e-rehearsal", "dep:pixh-p
 project-continuation-e2e-rehearsal = ["project-local-read-e2e-rehearsal", "pixh-provider/project-continuation-e2e-rehearsal"]
 project-storage-readonly-support = ["project-tool-product"]
 project-storage-migration = ["project-storage-readonly-support"]
+# Explicit pre-actor local-only compatibility; no model/project dispatch.
+project-storage-ordinary-compat = ["project-storage-migration"]
+project-storage-ordinary-model = ["project-storage-ordinary-compat"]
+project-storage-ordinary-team = ["project-storage-ordinary-model"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

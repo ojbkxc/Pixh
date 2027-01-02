@@ -867,6 +867,42 @@ test("unknown profile lifecycle outcome stays blocked, exact read-only reconcili
   }
 });
 
+test("model-only settings routes an unselected workspace to the real workspace controls without creating or selecting",async()=>{
+  const w=disconnectWorkbench("success");let view=null,reads=0,focused=null;
+  w.scope.show=x=>{view=x};w.scope.transcriptView={hasActiveModel:()=>false,refresh:async()=>{reads++}};
+  for(const id of ["native-workspace-title","native-workspace-choice"])w.nodes.get(id).focus=()=>{focused=id};
+  const button=w.nodes.get("provider-open-chat");
+  for(const workspaces of [[],disconnectSnap.workspaces]){
+    w.scope.snapshot={...disconnectSnap,workspaces,selectedWorkspaceId:null,capabilities:{...disconnectSnap.capabilities,workspaces:true}};
+    w.render();assert.equal(button.hidden,false);assert.equal(button.disabled,false);
+    assert.equal(button.textContent,workspaces.length?"选择原生工作区":"创建原生工作区");
+    await button.onclick();assert.equal(view,"team");assert.equal(focused,workspaces.length?"native-workspace-choice":"native-workspace-title");
+    assert.deepEqual(w.calls,[]);assert.equal(reads,0);
+  }
+  w.scope.snapshot={...disconnectSnap,selectedWorkspaceId:null};w.render();assert.equal(button.hidden,true);
+  view=null;await button.onclick();assert.equal(view,null);
+  assert.deepEqual(w.calls,[]);
+});
+
+test("native chat onboarding directs focus to verified enable, new profile, or saved-profile activation without mutation",()=>{
+  const w=modelWorkbench("success"),button=w.nodes.get("model-open-settings");let opened=null,focused=null;
+  w.scope.show=x=>{opened=x};
+  for(const id of ["provider-enable","provider-endpoint","provider-choice","provider-refresh"])w.nodes.get(id).focus=()=>{focused=id};
+  const set=(s,metadata)=>{
+    w.scope.snapshot=s;w.scope.providers=metadata;
+    vm.runInContext("renderNative()",w.scope);
+    button.onclick();assert.equal(opened,"settings");
+    assert.deepEqual(w.counts(),[0,0,0]);
+  };
+  set(stopped(2),disabled);assert.equal(button.textContent,"启用模型服务");assert.equal(focused,"provider-enable");
+  set(snap(2),enabledEmpty);assert.equal(button.textContent,"连接模型");assert.equal(focused,"provider-endpoint");
+  const inactive={...ready,activeProfileId:null,activeProfileRevision:null,profiles:[{...profile,credentialStatus:"missing"}]};
+  set(snap(2),inactive);assert.equal(button.textContent,"启用已有模型");assert.equal(focused,"provider-choice");
+  w.nodes.get("provider-choice").disabled=true;w.nodes.get("provider-endpoint").disabled=true;
+  set(snap(2),inactive);assert.equal(focused,"provider-refresh");
+  set(snap(2),null);assert.equal(button.textContent,"读取 / 配置模型");assert.equal(focused,"provider-refresh");
+});
+
 test("current verified model identity remains visible independently of the last terminal model outcome",async()=>{
   const w=modelWorkbench("success"),chip=w.nodes.get("transcript-model-selection");
   await w.draftAndSend();w.finish();await w.nodes.get("model-check").onclick();

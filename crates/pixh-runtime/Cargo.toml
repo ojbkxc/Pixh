@@ -16,6 +16,9 @@ native-team-execution-product = ["native-team-execution-rehearsal", "native-prof
 native-team-execution-rehearsal = ["native-worker", "pixh-store/team-execution-rehearsal"]
 native-worker = ["dep:tokio"]
 native-profile-activation = ["pixh-store/provider-profile-metadata", "pixh-provider/persisted-activation"]
+# Explicit model-compatible storage test path; no default app activation.
+native-project-storage-ordinary-model = ["native-worker", "native-profile-activation", "pixh-store/project-storage-ordinary-model"]
+native-project-storage-ordinary-team = ["native-project-storage-ordinary-model", "native-team-execution-product", "pixh-store/project-storage-ordinary-team"]
 
 [dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"], optional = true }

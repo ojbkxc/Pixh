@@ -2,15 +2,24 @@
 //! unique committed admission bound to this native session. No constructor
 //! from historical journal, provider text, renderer DTO or consent boolean.
 use super::{HostError, MAX_REVISION, ProjectHost, ScopeKey, VerifiedLiveProjectGrant};
+use crate::native_consent::{ConsentText, project_tool_presentation};
 use pixh_core::RunPhase;
-use pixh_project::{DirectoryListing, EntryKind as ProjectEntryKind, TextFile};
-use pixh_provider::project_tool::{MAX_PROJECT_TOOL_OUTPUT_BYTES, ParsedCall, Tool};
+use pixh_project::{CurrentWorkspace, DirectoryListing, EntryKind as ProjectEntryKind, TextFile};
+use pixh_provider::{
+    project_tool::{MAX_PROJECT_TOOL_OUTPUT_BYTES, ParsedCall, Tool},
+    registry::project_evidence::{
+        InitialBinding, InitialPreparationWitness, VerifiedInitialToolRequest,
+    },
+};
 use pixh_store::{
-    CatalogActor,
+    CatalogActor, ModelSelection,
     team_domain::{Scope, TaskId},
 };
-use pixh_tool_broker::project_protocol::{
-    Admission, DirectoryEntry, EntryKind, Header, LocalResult, Origin, OutputBody,
+use pixh_tool_broker::{
+    durable::ProjectFact,
+    project_protocol::{
+        Admission, DirectoryEntry, EntryKind, Header, LocalResult, Origin, OutputBody,
+    },
 };
 
 /// No public or crate-level constructor. Future native actor admission
@@ -36,41 +45,85 @@ impl ActualLocalResult {
     }
 }
 
-// Current global revision must be the exact successful local admission
-// transition's revision; a prior-session or ambiguous admission cannot be
-// reconstructed here. Expected revision is the tag25 pre-state CAS.
+/// Candidate comparison is strictly separated from committed local IO.
+/// Neither stage can produce a durable admission receipt.
 #[allow(dead_code)]
-fn validate_admission(
-    grant: &VerifiedLiveProjectGrant<'_>,
-    admitted: &AdmittedLocalTool,
+#[derive(Clone, Copy)]
+enum ComparisonStage {
+    BeforeAdmission,
+    AfterCommittedAdmission,
+}
+
+#[allow(dead_code)]
+fn compare_grant(
+    selected: CurrentWorkspace,
+    fact: ProjectFact,
+    admission: Admission,
+    call: &ParsedCall,
+    stage: ComparisonStage,
 ) -> Result<(), HostError> {
-    let a = admitted.admission;
-    let t = a.header.turn;
-    if a.header.expected_revision.checked_add(1) != Some(grant.scope.revision)
-        || grant.scope.revision > MAX_REVISION
-        || t.key.workspace.get() != grant.scope.workspace_id
-        || t.key.epoch.get() != grant.scope.workspace_epoch
-        || a.call_sha256 != admitted.call.request_sha256()
-        || a.review_sha256 != a.expected_review_sha256()
-        || a.grant.grant_id != grant.grant_id
-        || a.grant.revision != grant.acquired_revision
-        || a.grant.scope_sha256 != grant.scope_sha256
+    let turn = admission.header.turn;
+    let expected = match stage {
+        ComparisonStage::BeforeAdmission => Some(admission.header.expected_revision),
+        ComparisonStage::AfterCommittedAdmission => {
+            admission.header.expected_revision.checked_add(1)
+        }
+    };
+    if expected != Some(selected.revision)
+        || !(1..=MAX_REVISION).contains(&selected.revision)
+        || !(1..=MAX_REVISION).contains(&admission.header.expected_revision)
+        || turn.key.workspace.get() != selected.workspace_id
+        || turn.key.epoch.get() != selected.workspace_epoch
+        || fact.grant_id == 0
+        || !(1..=admission.header.expected_revision).contains(&fact.revision)
+        || fact.scope_sha256 == [0; 32]
+        || admission.call_sha256 == [0; 32]
+        || admission.call_sha256 != call.request_sha256()
+        || admission.review_sha256 == [0; 32]
+        || admission.review_sha256 != admission.expected_review_sha256()
+        || admission.grant != fact
     {
         return Err(HostError::ScopeChanged);
     }
     Ok(())
 }
 
-// Re-read the real, same native-owned actor. These checks are additional
-// live identity/fence checks, never evidence that tag25 committed.
 #[allow(dead_code)]
-fn current(
+fn grant_fact(grant: &VerifiedLiveProjectGrant<'_>) -> ProjectFact {
+    ProjectFact {
+        grant_id: grant.grant_id,
+        revision: grant.acquired_revision,
+        scope_sha256: grant.scope_sha256,
+    }
+}
+
+#[allow(dead_code)]
+fn initial_binding_matches(
+    initial: &InitialBinding,
+    selection: &ModelSelection,
+    exact_request_sha256: [u8; 32],
+) -> bool {
+    exact_request_sha256 != [0; 32]
+        && initial.request_sha256 == exact_request_sha256
+        && initial.context_sha256 != [0; 32]
+        && initial.context_sha256 == selection.context_sha256
+        && initial.profile.id().get() == selection.profile_id
+        && initial.profile.revision() == selection.profile_revision
+        && initial.model.as_str() == selection.model
+}
+
+// Same actor, same grant and exact selected revision at BOTH stages; this
+// checks actual live identity but never asserts a Requested or tag25 commit.
+#[allow(dead_code)]
+fn current_for(
     actor: &CatalogActor,
     grant: &VerifiedLiveProjectGrant<'_>,
-    admitted: &AdmittedLocalTool,
-) -> Result<(), HostError> {
-    validate_admission(grant, admitted)?;
-    let t = admitted.admission.header.turn;
+    admission: Admission,
+    call: &ParsedCall,
+    stage: ComparisonStage,
+) -> Result<ModelSelection, HostError> {
+    compare_grant(grant.scope, grant_fact(grant), admission, call, stage)?;
+    let t = admission.header.turn;
     let Origin::Team {
         task,
         member,
@@ -146,7 +199,99 @@ fn current(
     active.handle.revalidate_native_candidate()?;
     grant.host.current_scope(key, &mut snapshot)?;
     grant.host.ensure_open()?;
-    Ok(())
+    Ok(readback.binding.selection)
+}
+
+#[allow(dead_code)]
+fn current(
+    actor: &CatalogActor,
+    grant: &VerifiedLiveProjectGrant<'_>,
+    admitted: &AdmittedLocalTool,
+) -> Result<(), HostError> {
+    current_for(
+        actor,
+        grant,
+        admitted.admission,
+        &admitted.call,
+        ComparisonStage::AfterCommittedAdmission,
+    )
+    .map(|_| ())
+}
+
+/// Move-only native comparison for an upcoming C5 actor-issued Requested
+/// challenge. The real live ProjectGrant guard and provider evidence remain
+/// retained; scalar hashes cannot replace their ownership. No serialization,
+/// clone, approval, tag25 write, local file operation or disclosure.
+///
+/// IMPORTANT: C4b ordinary v7 compatibility cannot commit Requested/tag25.
+/// This type intentionally exposes only revalidation and potential display,
+/// not a native decision API. The future C5 native owner must separately
+/// require its actual fresh actor challenge and exact worker incarnation;
+/// only that owner may then display consent and construct a committed
+/// AdmittedLocalTool from the unique positive actor permit. Never display
+/// this plan merely because a caller constructed an Admission candidate.
+#[allow(dead_code)]
+pub(crate) struct PendingLocalReadReview<'a> {
+    actor: &'a CatalogActor,
+    grant: VerifiedLiveProjectGrant<'a>,
+    evidence: VerifiedInitialToolRequest,
+    witness: &'a InitialPreparationWitness,
+    admission: Admission,
+}
+
+#[allow(dead_code)]
+impl<'a> PendingLocalReadReview<'a> {
+    pub(crate) fn prepare(
+        actor: &'a CatalogActor,
+        grant: VerifiedLiveProjectGrant<'a>,
+        evidence: VerifiedInitialToolRequest,
+        witness: &'a InitialPreparationWitness,
+        admission: Admission,
+    ) -> Result<Self, HostError> {
+        let plan = Self {
+            actor,
+            grant,
+            evidence,
+            witness,
+            admission,
+        };
+        plan.revalidate()?;
+        Ok(plan)
+    }
+
+    /// The eventual trusted native owner calls before AND after the OS
+    /// dialog, while the same grant/actor/evidence remain held. Caller still
+    /// owes the unique live C5 Requested challenge; this is not approval.
+    pub(crate) fn revalidate(&self) -> Result<(), HostError> {
+        if !self.evidence.matches_preparation_witness(self.witness) {
+            return Err(HostError::ScopeChanged);
+        }
+        let binding = self.evidence.binding();
+        let selection = current_for(
+            self.actor,
+            &self.grant,
+            self.admission,
+            self.evidence.call(),
+            ComparisonStage::BeforeAdmission,
+        )?;
+        if !initial_binding_matches(
+            &binding,
+            &selection,
+            self.admission.header.turn.initial_request_sha256,
+        ) {
+            return Err(HostError::ScopeChanged);
+        }
+        Ok(())
+    }
+
+    /// Presentation only. No native dialog is invoked here. Once C5 can
+    /// verify the actual same-actor Requested challenge, its trusted owner
+    /// can use this exact prompt in the existing native consent adapter.
+    pub(crate) fn presentation(&self) -> Result<ConsentText, HostError> {
+        self.revalidate()?;
+        project_tool_presentation::local(self.grant.scope, self.admission, self.evidence.call())
+            .ok_or(HostError::Refused)
+    }
 }
 
 #[allow(dead_code)]
@@ -234,6 +379,167 @@ mod tests {
         durable::ProjectFact,
         project_protocol::{BodyRef, TurnIdentity},
     };
+
+    #[test]
+    fn candidate_scope_comparison_never_equals_committed_admission() {
+        use pixh_provider::registry::{ModelId, ProfileId, ProfileVersion};
+        let call = ParsedCall::from_complete_fields(
+            "fixture-call".into(),
+            Tool::ReadText.name(),
+            r#"{"components":["doc.txt"]}"#.into(),
+        )
+        .unwrap();
+        // Synthetic scalar comparison only: no actor, retained provider
+        // evidence, grant, approval or AdmittedLocalTool is constructed.
+        let selected = CurrentWorkspace {
+            workspace_id: 4,
+            workspace_epoch: 7,
+            revision: 13,
+        };
+        let fact = ProjectFact {
+            grant_id: 12,
+            revision: 7,
+            scope_sha256: [12; 32],
+        };
+        let mut admission = Admission {
+            header: Header {
+                expected_revision: 13,
+                turn: TurnIdentity {
+                    key: RunKey {
+                        workspace: WorkspaceId::new(4).unwrap(),
+                        epoch: WorkspaceEpoch::new(7).unwrap(),
+                        run: RunId::new(1).unwrap(),
+                    },
+                    fence: DispatchFence::from_persisted(2).unwrap(),
+                    origin: Origin::Team {
+                        task: 3,
+                        member: 5,
+                        binding_revision: 6,
+                    },
+                    profile_id: 8,
+                    profile_revision: 9,
+                    selection_sha256: [10; 32],
+                    initial_request_sha256: [11; 32],
+                },
+            },
+            call_sha256: call.request_sha256(),
+            grant: fact,
+            review_sha256: [0; 32],
+        };
+        admission.review_sha256 = admission.expected_review_sha256();
+        let before = ComparisonStage::BeforeAdmission;
+        let after = ComparisonStage::AfterCommittedAdmission;
+        let committed = CurrentWorkspace {
+            revision: 14,
+            ..selected
+        };
+        assert_eq!(
+            compare_grant(selected, fact, admission, &call, before),
+            Ok(())
+        );
+        assert_eq!(
+            compare_grant(selected, fact, admission, &call, after),
+            Err(HostError::ScopeChanged)
+        );
+        assert_eq!(
+            compare_grant(committed, fact, admission, &call, before),
+            Err(HostError::ScopeChanged)
+        );
+        // Scalar post-state comparator acceptance is NOT a minted permit.
+        assert_eq!(
+            compare_grant(committed, fact, admission, &call, after),
+            Ok(())
+        );
+        for wrong in [
+            CurrentWorkspace {
+                revision: 12,
+                ..selected
+            },
+            CurrentWorkspace {
+                workspace_id: 5,
+                ..selected
+            },
+            CurrentWorkspace {
+                workspace_epoch: 8,
+                ..selected
+            },
+        ] {
+            assert_eq!(
+                compare_grant(wrong, fact, admission, &call, before),
+                Err(HostError::ScopeChanged)
+            );
+        }
+        for wrong in [
+            ProjectFact {
+                grant_id: 13,
+                ..fact
+            },
+            ProjectFact {
+                revision: 8,
+                ..fact
+            },
+            ProjectFact {
+                scope_sha256: [2; 32],
+                ..fact
+            },
+        ] {
+            assert_eq!(
+                compare_grant(selected, wrong, admission, &call, before),
+                Err(HostError::ScopeChanged)
+            );
+        }
+        let different_wire = ParsedCall::from_complete_fields(
+            "fixture-call".into(),
+            Tool::ReadText.name(),
+            r#"{ "components": ["doc.txt"] }"#.into(),
+        )
+        .unwrap();
+        assert_eq!(
+            compare_grant(selected, fact, admission, &different_wire, before),
+            Err(HostError::ScopeChanged)
+        );
+        let mut wrong_review = admission;
+        wrong_review.review_sha256 = [3; 32];
+        assert_eq!(
+            compare_grant(selected, fact, wrong_review, &call, before),
+            Err(HostError::ScopeChanged)
+        );
+
+        let selection = ModelSelection {
+            profile_id: 8,
+            profile_revision: 9,
+            model: "fixture".into(),
+            context_sha256: [5; 32],
+        };
+        let initial = InitialBinding {
+            profile: ProfileVersion::new(ProfileId::from_raw(8).unwrap(), 9).unwrap(),
+            model: ModelId::new("fixture").unwrap(),
+            context_sha256: [5; 32],
+            request_sha256: [11; 32],
+        };
+        assert!(initial_binding_matches(&initial, &selection, [11; 32]));
+        assert!(!initial_binding_matches(&initial, &selection, [12; 32]));
+        for wrong in [
+            ModelSelection {
+                profile_id: 7,
+                ..selection.clone()
+            },
+            ModelSelection {
+                profile_revision: 10,
+                ..selection.clone()
+            },
+            ModelSelection {
+                model: "other".into(),
+                ..selection.clone()
+            },
+            ModelSelection {
+                context_sha256: [6; 32],
+                ..selection.clone()
+            },
+        ] {
+            assert!(!initial_binding_matches(&initial, &wrong, [11; 32]));
+        }
+    }
 
     #[test]
     fn canonical_local_result_binding_is_not_an_admission_or_disclosure() {

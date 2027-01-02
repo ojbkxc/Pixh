@@ -176,13 +176,30 @@ pub(super) struct ProjectStorageReadOnlyCustody {
 }
 impl ProjectStorageReadOnlyCustody {
     pub(super) fn verify_nodes(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        self.verify_nodes_with_root_policy(profile, false)
+    }
+    fn verify_nodes_with_root_policy(
+        &self,
+        profile: &HostProfile,
+        provider_sidecars: bool,
+    ) -> Result<(), StoreError> {
         if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
             return Err(StoreError::UnsafeStore);
         }
         reject_legacy(profile.root())?;
-        self.root.verify()?;
+        // Only the already approved model-compatible writer can maintain
+        // the fixed provider catalog sidecar. Root identity remains held;
+        // the active catalog and predecessor retain full stamps.
+        if provider_sidecars {
+            #[cfg(feature = "project-storage-ordinary-model")]
+            self.root.verify_identity()?;
+            #[cfg(not(feature = "project-storage-ordinary-model"))]
+            return Err(StoreError::CapabilitiesDisabled);
+        } else {
+            self.root.verify()?;
+        }
         self.database.verify()?;
-        // This slice is read-only. It never attempts hot rollback recovery
+        // This slice never attempts hot rollback recovery. It never attempts hot rollback recovery
         // and never removes any existing journal, WAL or shared memory.
         no_backup_sidecars(&self.database.path)?;
         if self.database.stamp.uid != self.root.stamp.uid
@@ -241,8 +258,10 @@ impl ProjectStorageReadOnlyCustody {
 /// read-only SQLite handle. The eventual CatalogActor may move these parts
 /// into its own storage, retaining custody and a central read-only gate.
 pub(super) struct VerifiedReadOnlyProjectStorage {
-    pub(super) profile: HostProfile,
+    // Drop SQLite before releasing the sole profile lease on a refused or
+    // abandoned pre-actor preview.
     pub(super) conn: Connection,
+    pub(super) profile: HostProfile,
     pub(super) state: Catalog,
     pub(super) head: Head,
     pub(super) custody: ProjectStorageReadOnlyCustody,
@@ -264,8 +283,15 @@ fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 fn validate_connection(conn: &Connection, version: i64) -> Result<(), StoreError> {
-    if !conn.is_readonly(rusqlite::DatabaseName::Main)?
-        || conn.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))? != 1
+    validate_connection_mode(conn, version, true)
+}
+fn validate_connection_mode(
+    conn: &Connection,
+    version: i64,
+    readonly: bool,
+) -> Result<(), StoreError> {
+    if conn.is_readonly(rusqlite::DatabaseName::Main)? != readonly
+        || conn.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))? != i64::from(readonly)
         || conn.query_row("PRAGMA trusted_schema", [], |r| r.get::<_, i64>(0))? != 0
         || conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 1
         || conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))? != 2
@@ -389,6 +415,242 @@ impl VerifiedReadOnlyProjectStorage {
             state,
             head,
             custody,
+        })
+    }
+}
+
+#[cfg(feature = "project-storage-ordinary-compat")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompatibleV7OpenKind {
+    Local,
+    #[cfg(feature = "project-storage-ordinary-model")]
+    Model,
+    #[cfg(feature = "project-storage-ordinary-team")]
+    Team,
+}
+#[cfg(feature = "project-storage-ordinary-compat")]
+impl CompatibleV7OpenKind {
+    pub(super) fn is_model(self) -> bool {
+        #[cfg(feature = "project-storage-ordinary-model")]
+        {
+            matches!(self, Self::Model) || self.is_team()
+        }
+        #[cfg(not(feature = "project-storage-ordinary-model"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+    pub(super) fn is_team(self) -> bool {
+        #[cfg(feature = "project-storage-ordinary-team")]
+        {
+            matches!(self, Self::Team)
+        }
+        #[cfg(not(feature = "project-storage-ordinary-team"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+}
+#[cfg(feature = "project-storage-ordinary-compat")]
+pub(super) struct CompatibleV7Custody(ProjectStorageReadOnlyCustody, CompatibleV7OpenKind, bool);
+#[cfg(feature = "project-storage-ordinary-compat")]
+impl CompatibleV7Custody {
+    #[cfg(feature = "project-storage-ordinary-model")]
+    pub(super) fn model_compatible(&self) -> bool {
+        self.1.is_model()
+    }
+    #[cfg(feature = "project-storage-ordinary-team")]
+    pub(super) fn team_compatible(&self) -> bool {
+        self.1.is_team()
+    }
+    #[cfg(feature = "project-storage-ordinary-model")]
+    pub(super) fn grant_provider_sidecars(
+        &mut self,
+        profile: &HostProfile,
+    ) -> Result<(), StoreError> {
+        if !self.model_compatible() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.0.verify_nodes(profile)?;
+        self.2 = true;
+        Ok(())
+    }
+    pub(super) fn verify_nodes(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        self.0.verify_nodes_with_root_policy(profile, self.2)
+    }
+    // Called only after the existing actor's transaction has returned. The
+    // live catalog may have changed; the retained predecessor may not.
+    pub(super) fn refresh(
+        &mut self,
+        profile: &HostProfile,
+        conn: &Connection,
+        state: &Catalog,
+        head: Head,
+    ) -> Result<(), StoreError> {
+        let provider_sidecars = self.2;
+        let custody = &mut self.0;
+        custody.root.verify_identity()?;
+        custody.database.verify_identity()?;
+        for node in [&mut custody.root, &mut custody.database] {
+            let next = HeldNode::stamp(&node.path, node.directory)?;
+            if Stamp::from(&node.handle.metadata()?) != next {
+                return Err(StoreError::UnsafeStore);
+            }
+            node.stamp = next;
+        }
+        custody.verify_nodes_with_root_policy(profile, provider_sidecars)?;
+        if metadata(conn)? != head
+            || state.revision != head.revision
+            || schema_version(conn)? != PRODUCT_TOOL_VERSION
+        {
+            return Err(StoreError::CorruptState);
+        }
+        custody.verify_nodes_with_root_policy(profile, provider_sidecars)
+    }
+}
+
+#[cfg(feature = "project-storage-ordinary-compat")]
+impl VerifiedReadOnlyProjectStorage {
+    // No project or fixture history is eligible. The separate model policy
+    // admits only ordinary captured, fenced prior model uncertainty.
+    pub(super) fn verify_compatible(&self, kind: CompatibleV7OpenKind) -> Result<(), StoreError> {
+        self.custody
+            .verify(&self.profile, &self.conn, &self.state, self.head)?;
+        if self.custody.version() != PRODUCT_TOOL_VERSION || !self.custody.predecessor_verified() {
+            return Err(StoreError::UnsupportedSchema);
+        }
+        if self.state.desks.values().any(|desk| {
+            !desk.project_runs.is_empty()
+                || desk.workspace.list().any(|run| {
+                    if run.phase == RunPhase::Closed {
+                        return false;
+                    }
+                    if let Some(binding) = desk
+                        .team_runs
+                        .bindings()
+                        .find(|binding| binding.key == run.key)
+                    {
+                        if !kind.is_team() || desk.models.contains_key(&run.key.run) {
+                            return true;
+                        }
+                        // Exact ordinary prior cohort only. No project state,
+                        // live worker, result or previous terminal assertion.
+                        return !matches!(
+                            run.phase,
+                            RunPhase::Queued | RunPhase::DispatchUncertain
+                        ) || (run.phase == RunPhase::Queued) != run.fence.is_none()
+                            || run.result_id.is_some()
+                            || !desk
+                                .team_runs
+                                .read_execution(
+                                    &desk.workspace,
+                                    self.state.revision,
+                                    binding.task.task,
+                                )
+                                .is_ok_and(|prior| {
+                                    prior.is_some_and(|prior| {
+                                        prior.binding == *binding
+                                            && prior.run == *run
+                                            && prior.result.is_none()
+                                            && prior.termination.is_none()
+                                    })
+                                });
+                    }
+                    if let Some(binding) = desk.models.get(&run.key.run) {
+                        return !kind.is_model()
+                            || binding.key != run.key
+                            || run.phase != RunPhase::DispatchUncertain
+                            || run.fence.is_none()
+                            || run.result_id.is_some()
+                            || desk.model_ends.contains_key(&run.key.run);
+                    }
+                    run.phase != RunPhase::Queued
+                })
+        }) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(feature = "tool-execution-rehearsal")]
+        if self
+            .state
+            .desks
+            .values()
+            .any(|desk| !desk.tool_fixtures.is_empty())
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_compatible(
+        self,
+        kind: CompatibleV7OpenKind,
+    ) -> Result<CatalogStore, StoreError> {
+        self.verify_compatible(kind)?;
+        let Self {
+            profile,
+            conn,
+            state,
+            head,
+            custody,
+        } = self;
+        // The same lease stays held. Drop the read-only connection BEFORE
+        // opening exactly one writable handle; never use ordinary setup.
+        drop(conn);
+        custody.verify_nodes(&profile)?;
+        let mut conn = Connection::open_with_flags(
+            &custody.database.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        conn.pragma_update(None, "query_only", "OFF")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "synchronous", "EXTRA")?;
+        custody.verify_nodes(&profile)?;
+        validate_connection_mode(&conn, PRODUCT_TOOL_VERSION, false)?;
+        if conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))? != 3 {
+            return Err(StoreError::UnsafeStore);
+        }
+        let page = unsigned(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)?;
+        let max = MAX_DB_BYTES / page;
+        let actual =
+            unsigned(conn.query_row(&format!("PRAGMA max_page_count={max}"), [], |r| r.get(0))?)?;
+        if actual != max {
+            return Err(StoreError::Bound);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_connection_mode(&tx, PRODUCT_TOOL_VERSION, false)?;
+        let actual = reconstruct(&tx)?;
+        if actual.0 != state || actual.1 != head {
+            return Err(StoreError::RevisionConflict);
+        }
+        let predecessor = custody
+            .predecessor
+            .as_ref()
+            .ok_or(StoreError::CorruptState)?;
+        verify_predecessor(&tx, head, predecessor)?;
+        custody.verify_nodes(&profile)?;
+        tx.rollback()?;
+        custody.verify_nodes(&profile)?;
+        if metadata(&conn)? != head {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(CatalogStore {
+            conn,
+            state,
+            head,
+            profile,
+            poisoned: false,
+            #[cfg(feature = "project-initial-e2e-rehearsal")]
+            initial_fixture: None,
+            project_storage_readonly: None,
+            project_migration_sealed: false,
+            project_storage_compatible: Some(CompatibleV7Custody(custody, kind, false)),
         })
     }
 }

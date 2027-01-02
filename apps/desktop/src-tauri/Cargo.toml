@@ -28,6 +28,7 @@ path = "src/bin/macos-quit-rehearsal.rs"
 required-features = ["native-macos-quit-rehearsal"]
 
 [features]
+native-macos-project-chooser-rehearsal = ["native-os-consent", "dep:pixh-project", "pixh-project/native-macos-project-core", "objc2-app-kit/NSOpenPanel", "objc2-app-kit/NSSavePanel"]
 native-macos-quit-rehearsal = ["native-model-runtime", "objc2-app-kit/NSMenu", "objc2-app-kit/NSMenuItem", "objc2-app-kit/NSEvent"]
 native-project-product = ["native-team-execution-product", "dep:pixh-project"]
 native-project-live-grant-observation = ["native-project-product", "pixh-project/live-grant-observation"]

@@ -107,4 +107,3 @@ test("deleteLocalNote removes only the targeted message and keeps conversation i
   assert.deepEqual(empty.conversations[0].messages, []);
   assert.doesNotThrow(() => validateWorkspace(empty));
 });
-

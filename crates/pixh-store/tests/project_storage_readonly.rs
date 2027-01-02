@@ -488,3 +488,275 @@ fn native_migration_refuses_nonclosed_run_in_another_workspace_and_readonly_owne
     assert_eq!(fs::read(root.join(DB)).unwrap(), current);
     assert!(!root.join(BACKUP).exists());
 }
+
+#[cfg(feature = "project-storage-ordinary-compat")]
+fn actual_v7(s: &Scratch) -> (Scope, u64) {
+    let (scope, rev) = build_v5(s, "Compatible desk");
+    let actor = CatalogActor::open(s.profile(), HostCapabilities::default()).unwrap();
+    let approval = actor
+        .preview_project_storage_migration(scope, rev)
+        .unwrap()
+        .approve_by_host();
+    assert_eq!(
+        actor
+            .commit_project_storage_migration(approval)
+            .unwrap()
+            .schema_version,
+        7
+    );
+    actor.shutdown().unwrap();
+    (scope, rev)
+}
+#[cfg(feature = "project-storage-ordinary-compat")]
+fn compatible(s: &Scratch, scope: Scope, rev: u64) -> CatalogActor {
+    let p = CatalogActor::preview_compatible_v7_open(s.profile(), scope, rev).unwrap();
+    assert_eq!(p.view().scope, scope);
+    assert_eq!(p.view().revision, rev);
+    assert_eq!(p.view().schema_version, 7);
+    assert!(HostProfile::open(&s.0).is_err());
+    CatalogActor::open_compatible_v7(p.approve_by_host()).unwrap()
+}
+
+#[cfg(feature = "project-storage-ordinary-compat")]
+#[test]
+fn compatible_v7_local_writer_preserves_predecessor_and_reopens_real_history() {
+    use pixh_core::{RunId, RunKey};
+    use pixh_store::TeamAction;
+    use pixh_team::MemberKind;
+    let s = Scratch::new();
+    let (scope, rev) = actual_v7(&s);
+    let root = s.root();
+    let old = fs::read(root.join(BACKUP)).unwrap();
+    let migrated = fs::read(root.join(DB)).unwrap();
+    let actor = compatible(&s, scope, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), migrated);
+    assert_eq!(actor.snapshot().unwrap().revision, rev);
+    assert!(!actor.team_catalog_setup_state().unwrap().team_enabled);
+    assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+    assert!(actor.enable_model_runtime(rev).is_err());
+    assert!(actor.provider_snapshot().is_err());
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(actor.select_workspace(rev, None).is_err());
+    assert!(actor.preview_project_storage_migration(scope, rev).is_err());
+    assert_eq!(fs::read(root.join(DB)).unwrap(), migrated);
+    let team = actor.enable_team_catalog(rev).unwrap();
+    assert!(team.team_enabled);
+    assert_eq!(team.revision, rev);
+    let created = actor
+        .mutate_team(
+            scope,
+            rev,
+            TeamAction::CreateMember {
+                kind: MemberKind::Human,
+                name: "Local reviewer".into(),
+                role_label: "Review".into(),
+            },
+        )
+        .unwrap();
+    let rev = created.receipt.revision;
+    assert_eq!(created.snapshot.members.len(), 1);
+    let saved = actor
+        .append_user_message_body_local(
+            rev,
+            transcript(scope),
+            &"synthetic later body ".repeat(150),
+        )
+        .unwrap();
+    let rev = saved.revision;
+    assert!(
+        actor
+            .record_confirmed_reply_body_local(
+                rev,
+                transcript(scope),
+                saved.request_id,
+                "unconfirmed reply"
+            )
+            .is_err()
+    );
+    assert!(
+        actor
+            .append_user_message_body_local(rev - 1, transcript(scope), "stale")
+            .is_err()
+    );
+    let queued = actor
+        .queue_local(scope.workspace, scope.epoch, rev)
+        .unwrap();
+    let key = RunKey {
+        workspace: scope.workspace,
+        epoch: scope.epoch,
+        run: RunId::new(queued.runs[0].id.parse().unwrap()).unwrap(),
+    };
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    let actor = compatible(&s, scope, queued.revision);
+    assert!(!actor.team_catalog_setup_state().unwrap().team_enabled);
+    assert!(actor.enable_team_catalog(queued.revision).is_err());
+    let cancelled = actor.cancel_queued_local(key, queued.revision).unwrap();
+    let done = cancelled.revision;
+    assert!(actor.enable_team_catalog(done).unwrap().team_enabled);
+    assert_eq!(actor.read_team(scope, done).unwrap().members.len(), 1);
+    actor.shutdown().unwrap();
+    let current = fs::read(root.join(DB)).unwrap();
+    assert_ne!(current, migrated);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    let reader = CatalogActor::open_project_storage_supported(s.profile()).unwrap();
+    confirm_readonly(&reader, scope, done, 7, 2);
+    reader.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert!(matches!(
+        CatalogActor::open(s.profile(), HostCapabilities::default()),
+        Err(StoreError::UnsupportedSchema)
+    ));
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    let conn =
+        Connection::open_with_flags(root.join(DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let forbidden:i64=conn.query_row("SELECT count(*) FROM request_journal WHERE hex(substr(payload,1,1)) IN ('12','13','14','15','16','17','18','19','1A','1B','1C','1D','1E','1F','20','21','22','23','24')",[],|r|r.get(0)).unwrap();
+    assert_eq!(forbidden, 0);
+}
+#[cfg(feature = "project-storage-ordinary-compat")]
+#[test]
+fn compatible_v7_preview_denial_stale_and_replaced_backup_never_write() {
+    let s = Scratch::new();
+    let (scope, rev) = actual_v7(&s);
+    let root = s.root();
+    let current = fs::read(root.join(DB)).unwrap();
+    let old = fs::read(root.join(BACKUP)).unwrap();
+    assert!(CatalogActor::preview_compatible_v7_open(s.profile(), scope, rev - 1).is_err());
+    let p = CatalogActor::preview_compatible_v7_open(s.profile(), scope, rev).unwrap();
+    assert_eq!(p.deny().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    let stale = CatalogActor::preview_compatible_v7_open(s.profile(), scope, rev)
+        .unwrap()
+        .approve_by_host();
+    fs::rename(root.join(BACKUP), root.join("owned-test-moved-backup")).unwrap();
+    save_backup(&root, &old);
+    assert!(CatalogActor::open_compatible_v7(stale).is_err());
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    let journal = root.join(format!("{DB}-journal"));
+    fs::write(&journal, b"synthetic retained hot journal").unwrap();
+    assert!(CatalogActor::preview_compatible_v7_open(s.profile(), scope, rev).is_err());
+    assert_eq!(
+        fs::read(&journal).unwrap(),
+        b"synthetic retained hot journal"
+    );
+    fs::remove_file(journal).unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    let actor = compatible(&s, scope, rev);
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+}
+
+#[cfg(feature = "project-storage-ordinary-model")]
+#[test]
+fn compatible_v7_model_scope_stays_dormant_until_separate_enable_and_preserves_custody() {
+    use pixh_store::{ApprovedProviderMetadata, CompatibleV7OpenKind, ProfileMode};
+    let s = Scratch::new();
+    let (scope, rev) = actual_v7(&s);
+    let root = s.root();
+    let current = fs::read(root.join(DB)).unwrap();
+    let old = fs::read(root.join(BACKUP)).unwrap();
+    let preview = CatalogActor::preview_compatible_v7_model_open(s.profile(), scope, rev).unwrap();
+    assert_eq!(preview.view().kind, CompatibleV7OpenKind::Model);
+    assert_eq!(preview.deny().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    let preview = CatalogActor::preview_compatible_v7_model_open(s.profile(), scope, rev).unwrap();
+    assert!(HostProfile::open(&s.0).is_err());
+    let actor = CatalogActor::open_compatible_v7(preview.approve_by_host()).unwrap();
+    assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+    assert!(actor.provider_snapshot().is_err());
+    assert!(actor.enable_model_runtime(rev - 1).is_err());
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert!(actor.enable_model_runtime(rev).unwrap().runtime_enabled);
+    let provider = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                "http://127.0.0.1:32177/v1/chat/completions",
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.provider_snapshot().unwrap().revision,
+        provider.catalog_revision
+    );
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(actor.preview_project_storage_migration(scope, rev).is_err());
+    assert_eq!(actor.snapshot().unwrap().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    // Even in the model-compatible session, the exact predecessor remains
+    // pinned. Replacing it with the same bytes cannot authorize more writes.
+    fs::rename(root.join(BACKUP), root.join("owned-v7-model-moved-backup")).unwrap();
+    save_backup(&root, &old);
+    assert!(actor.snapshot().is_err());
+    assert!(actor.provider_snapshot().is_err());
+    assert!(
+        actor
+            .append_user_message_body_local(rev, transcript(scope), "not committed")
+            .is_err()
+    );
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), current);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+}
+
+#[cfg(feature = "project-storage-ordinary-team")]
+#[test]
+fn compatible_v7_team_kind_is_separate_and_all_session_grants_remain_explicit() {
+    use pixh_store::CompatibleV7OpenKind;
+    let s = Scratch::new();
+    let (scope, rev) = actual_v7(&s);
+    let root = s.root();
+    let preimage = fs::read(root.join(DB)).unwrap();
+    let old = fs::read(root.join(BACKUP)).unwrap();
+    let preview = CatalogActor::preview_compatible_v7_team_open(s.profile(), scope, rev).unwrap();
+    assert_eq!(preview.view().kind, CompatibleV7OpenKind::Team);
+    assert_eq!(preview.deny().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), preimage);
+    let preview = CatalogActor::preview_compatible_v7_team_open(s.profile(), scope, rev).unwrap();
+    let actor = CatalogActor::open_compatible_v7(preview.approve_by_host()).unwrap();
+    let setup = actor.team_execution_setup_state().unwrap();
+    assert!(
+        setup.execution_storage
+            && !setup.team_enabled
+            && !setup.execution_enabled
+            && !setup.runtime_enabled
+    );
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(actor.provider_snapshot().is_err());
+    assert!(actor.prior_team_candidates(scope, rev).unwrap().is_empty());
+    actor.enable_team_catalog(rev).unwrap();
+    assert!(actor.enable_team_execution(rev - 1).is_err());
+    let enabled = actor.enable_team_execution(rev).unwrap();
+    assert!(enabled.execution_enabled && !enabled.runtime_enabled);
+    assert!(actor.provider_snapshot().is_err());
+    actor.enable_model_runtime(rev).unwrap();
+    assert!(actor.team_execution_setup_state().unwrap().runtime_enabled);
+    assert!(actor.preview_project_storage_migration(scope, rev).is_err());
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), preimage);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    // The team capability is not persisted as a grant. A subsequent model
+    // compatible lease cannot enable team execution even with the feature.
+    let model = CatalogActor::preview_compatible_v7_model_open(s.profile(), scope, rev).unwrap();
+    let actor = CatalogActor::open_compatible_v7(model.approve_by_host()).unwrap();
+    actor.enable_team_catalog(rev).unwrap();
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(
+        !actor
+            .team_execution_setup_state()
+            .unwrap()
+            .execution_enabled
+    );
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), preimage);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+}

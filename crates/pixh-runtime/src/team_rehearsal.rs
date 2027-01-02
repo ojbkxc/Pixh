@@ -24,14 +24,24 @@ pub(crate) fn context(
     task_id: TaskId,
     revision: u64,
 ) -> Result<Context, RuntimeError> {
-    let snapshot = actor.read_team(scope, revision)?;
-    pixh_store::team_request_context(&snapshot, scope, task_id, revision, |id| {
+    context_with_lookup(actor, scope, task_id, revision, |id| {
         actor.team_execution_read_fixture(scope, revision, id)
     })
-    .map_err(|error| match error {
-        pixh_store::StoreError::InvalidInput => RuntimeError::BindingMismatch,
-        pixh_store::StoreError::Bound => RuntimeError::ContextBound,
-        other => other.into(),
+}
+pub(crate) fn context_with_lookup(
+    actor: &CatalogActor,
+    scope: Scope,
+    task_id: TaskId,
+    revision: u64,
+    lookup: impl FnMut(TaskId) -> Result<Option<TeamExecutionReadback>, pixh_store::StoreError>,
+) -> Result<Context, RuntimeError> {
+    let snapshot = actor.read_team(scope, revision)?;
+    pixh_store::team_request_context(&snapshot, scope, task_id, revision, lookup).map_err(|error| {
+        match error {
+            pixh_store::StoreError::InvalidInput => RuntimeError::BindingMismatch,
+            pixh_store::StoreError::Bound => RuntimeError::ContextBound,
+            other => other.into(),
+        }
     })
 }
 

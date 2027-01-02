@@ -88,13 +88,31 @@ enum ConsentKind {
     TeamResultReview,
     #[cfg(feature = "native-team-execution-product")]
     TeamPriorClose,
-    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    #[cfg(any(
+        all(feature = "native-project-product", target_os = "linux"),
+        all(
+            test,
+            target_os = "macos",
+            feature = "native-macos-project-chooser-rehearsal"
+        )
+    ))]
     ProjectReadOnly,
     #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
     ProjectToolLocal,
     #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
     ProjectToolDisclosure,
 }
+
+// Candidate-only adapter: no main window command, permission or ordinary
+// project capability is registered. The test build type-checks real AppKit
+// bindings without presenting a dialog or touching user data.
+#[cfg(all(
+    test,
+    target_os = "macos",
+    feature = "native-macos-project-chooser-rehearsal"
+))]
+#[path = "native_macos_project.rs"]
+mod macos_project;
 
 pub(crate) struct ConsentText(String, ConsentKind);
 impl ConsentKind {
@@ -128,7 +146,14 @@ impl ConsentKind {
             Self::TeamResultReview => "Pixh - Review team task result",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamPriorClose => "Pixh - End prior local team task",
-            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            #[cfg(any(
+                all(feature = "native-project-product", target_os = "linux"),
+                all(
+                    test,
+                    target_os = "macos",
+                    feature = "native-macos-project-chooser-rehearsal"
+                )
+            ))]
             Self::ProjectReadOnly => "Pixh - Allow local project reading",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolLocal => "Pixh - Confirm one local project operation",
@@ -167,7 +192,14 @@ impl ConsentKind {
             Self::TeamResultReview => "Confirm review",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamPriorClose => "End local task",
-            #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+            #[cfg(any(
+                all(feature = "native-project-product", target_os = "linux"),
+                all(
+                    test,
+                    target_os = "macos",
+                    feature = "native-macos-project-chooser-rehearsal"
+                )
+            ))]
             Self::ProjectReadOnly => "Allow read-only access",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolLocal => "Read locally once",

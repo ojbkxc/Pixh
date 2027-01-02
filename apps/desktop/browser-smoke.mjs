@@ -875,6 +875,54 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH persistent verified model context PASS",width);
   }
+  // A fresh model-only desktop has no native workspace. All setup and
+  // navigation commands here are a synthetic IPC fixture, never a provider
+  // request or proof of an OS consent dialog.
+  for(const width of [1280,390,320]){
+    const context=await browser.newContext({viewport:{width,height:800}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:0,workspaces:[],selectedWorkspaceId:null,runs:[],capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true,modelProfileLifecycle:true}};
+      const data={runtimeEnabled:false,transcriptBody:false,sessionUncertain:false,catalogRevision:null,activeProfileId:null,activeProfileRevision:null,profiles:[]};
+      const calls=[];window.__onboarding={s,data,calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return structuredClone(data);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="enable_model_runtime"&&p.expectedRevision===0&&!s.capabilities.runtime){
+          s.capabilities.runtime=true;data.runtimeEnabled=true;data.transcriptBody=true;data.catalogRevision=0;
+          return {status:"enabled",revision:0,transcriptBody:true};
+        }
+        if(c==="create_provider_profile"&&p.expectedCatalogRevision===0&&p.endpoint==="https://example.invalid/v1/chat/completions"&&p.model==="fixture-model"&&p.mode==="anonymous"&&p.credential===null&&p.transport==="public-https"){
+          data.catalogRevision=3;data.activeProfileId="1";data.activeProfileRevision=3;
+          data.profiles=[{id:"1",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous",transport:"public-https"}];
+          return {status:"activated",catalogRevision:3,profileId:"1",profileRevision:3};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);
+    const modelSettings=page.locator("#model-open-settings");
+    await modelSettings.getByText("启用模型服务",{exact:true}).waitFor();
+    assert.equal(await page.locator("#model-send").isVisible(),false);
+    await modelSettings.click();assert.equal(await page.evaluate(()=>document.activeElement.id),"provider-enable");
+    await page.locator("#provider-enable").click();await page.getByText("原生模型服务已启用。",{exact:true}).waitFor();
+    await page.locator("#provider-endpoint").fill("https://example.invalid/v1/chat/completions");
+    await page.locator("#provider-model").fill("fixture-model");
+    await page.locator("#provider-mode").selectOption("anonymous");
+    await page.locator("#provider-create-submit").click();
+    await page.getByText("模型配置已启用，发送前仍需原生确认。",{exact:true}).waitFor();
+    const workspace=page.locator("#provider-open-chat");assert.equal(await workspace.textContent(),"创建原生工作区");
+    await workspace.click();await page.locator("#native-workspace-title").waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"native-workspace-title");
+    await page.getByText("原生工作区可用；当前服务未提供团队执行能力。",{exact:true}).waitFor();
+    assert.equal(await page.locator('[data-native-action="queue"]').isEnabled(),false);
+    const writes=await page.evaluate(()=>window.__onboarding.calls.filter(({c})=>!["get_snapshot","get_provider_profiles","get_purge_settings"].includes(c)));
+    assert.deepEqual(writes,[{c:"enable_model_runtime",p:{expectedRevision:0}},{c:"create_provider_profile",p:{expectedCatalogRevision:0,endpoint:"https://example.invalid/v1/chat/completions",model:"fixture-model",mode:"anonymous",credential:null,transport:"public-https"}}]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH model-only onboarding navigation PASS (synthetic IPC)",width);
+  }
   // Existing Team page: setup → model runtime → member configuration.
   // Synthetic IPC exactly mirrors the native DTO; no dispatch or model call.
   for(const [width,lost] of [[1280,false],[390,false],[320,false],[390,true]]){
@@ -1038,6 +1086,155 @@ try{
     assert.deepEqual(writes.map(({c})=>c),lost?["send_team_task","send_team_task"]:["send_team_task","send_team_task","review_team_result"]);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic native Team action PASS (not real dispatch)",width,lost);
+  }
+  // Actual team prerequisite UI: exact synthetic readbacks, actionable
+  // navigation only; no implicit binding, mutation, dispatch or provider.
+  for(const [width,scenario] of [[1280,"assignment"],[390,"binding"],[320,"model"],[390,"dependency"]]){
+    const context=await browser.newContext({viewport:{width,height:850}});
+    await context.addInitScript(scenario=>{
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true,teamCatalog:true,teamManualLifecycle:true}};
+      const member={id:"4",kind:"agent-seat",name:"Planner",roleLabel:"Plan",configRevision:3};
+      const task={id:"5",kind:"planned-execution",title:"Plan task",description:"Prepare plan",assignee:"4",assignmentRevision:6,dependencies:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:"execution-prerequisites-met",blockedBy:[]};
+      const dependency={...task,id:"6",title:"Review plan",description:"Earlier task"};
+      if(scenario==="assignment"){task.assignee=null;task.status="unassigned"}
+      if(scenario==="dependency"){task.dependencies=["6"];task.blockedBy=["6"];task.status="dependency-blocked"}
+      const binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
+      const connected=scenario!=="model",calls=[];window.__blockers={calls};
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:connected?"anonymous":"missing"}],activeProfileId:connected?"10":null,activeProfileRevision:connected?3:null};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:true,bodyStorage:true,teamStorage:true,runtimeEnabled:true};
+        if(c==="get_team_execution_setup")return {revision:s.revision,teamEnabled:true,executionStorage:true,executionSetupEnabled:true,runtimeEnabled:true,teamExecution:false};
+        if(c==="get_team_catalog_capabilities")return {schema:1,...scope(),capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"){check(p);return {...scope(),members:[member],tasks:scenario==="dependency"?[task,dependency]:[task]}}
+        if(c==="read_team_member_profiles"){check(p);return {...scope(),bindings:scenario==="binding"?[]:[binding],teamExecution:false}}
+        if(c==="read_team_execution"){check(p);if(p.taskId!=="5"&&!(scenario==="dependency"&&p.taskId==="6"))throw Error();return null}
+        throw Error("unexpected native mutation or command");
+      }};
+    },scenario);
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    await page.locator("#catalog-refresh").click();await page.locator("#team-action-read-5").click();
+    const reason={assignment:"请先为此任务分配计划智能体席位。",binding:"负责人的模型绑定缺失或不再匹配当前已连接模型，请重新绑定。",
+      model:"尚无已连接的模型；请启用模型服务并连接配置。",dependency:"等待计划依赖：Review plan · #6（实际结果尚未获审核接受）。"}[scenario];
+    await page.getByText(reason,{exact:true}).waitFor();
+    assert.equal(await page.locator("#team-action-send-5").count(),0);
+    const next=page.locator("#team-action-blocker-5");assert.equal(await next.isEnabled(),true);await next.click();
+    if(scenario==="assignment"){
+      await page.locator("#catalog-field-memberId").waitFor();assert.equal(await page.evaluate(()=>document.activeElement.id),"catalog-field-memberId");
+    }else if(scenario==="binding"){
+      assert.equal(await page.locator("#team-member-profiles").evaluate(e=>e.open),true);
+      assert.equal(await page.locator("#team-member-choice").inputValue(),"4");
+      assert.equal(await page.locator("#team-profile-choice").inputValue(),"");
+      assert.equal(await page.locator("#team-member-profile-save").isEnabled(),false);
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"team-profile-choice");
+    }else if(scenario==="model"){
+      await page.locator("#provider-choice").waitFor();assert.equal(await page.evaluate(()=>document.activeElement.id),"provider-choice");
+    }else{
+      await page.locator("#team-action-send-6").waitFor();
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"team-action-read-6");
+    }
+    const readOnly=["get_snapshot","get_provider_profiles","get_purge_settings","read_transcript","get_team_catalog_setup","get_team_execution_setup","get_team_catalog_capabilities","read_team_catalog","read_team_member_profiles","read_team_execution"];
+    assert.equal(await page.evaluate(readOnly=>window.__blockers.calls.some(({c})=>!readOnly.includes(c)),readOnly),false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH team prerequisite guidance PASS (synthetic IPC)",width,scenario);
+  }
+  // Follow only a selected verified run, through actual typed synthetic
+  // phase/readback. No streaming text, auto launch or action replay.
+  for(const [width,scenario] of [[1280,"switch"],[390,"cancel"],[320,"failure"]]){
+    const context=await browser.newContext({viewport:{width,height:850}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true,teamCatalog:true,teamManualLifecycle:true}};
+      const member={id:"4",kind:"agent-seat",name:"Planner",roleLabel:"Plan",configRevision:3};
+      const task={id:"5",kind:"planned-execution",title:"Plan task",description:"Prepare plan",assignee:"4",assignmentRevision:6,dependencies:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:"execution-prerequisites-met",blockedBy:[]};
+      const nextTask={...task,id:"6",title:"Dependent task",dependencies:["5"],blockedBy:["5"],status:"dependency-blocked"};
+      const binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
+      const calls=[];let row=null;
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      window.__follow={calls,fail:false,complete(){
+        if(!row||row.phase!=="dispatch-uncertain")throw Error("wrong run");
+        ++s.revision;row.phase="closed";s.runs[0].phase="closed";
+        if(row.cancelRequested){row.termination="remote-outcome-unknown"}
+        else{row.result={id:"21",body:"Verified terminal fixture reply",review:"unreviewed"};s.runs[0].resultState="unreviewed"}
+      }};
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:true,bodyStorage:true,teamStorage:true,runtimeEnabled:true};
+        if(c==="get_team_execution_setup")return {revision:s.revision,teamEnabled:true,executionStorage:true,executionSetupEnabled:true,runtimeEnabled:true,teamExecution:false};
+        if(c==="get_team_catalog_capabilities")return {schema:1,...scope(),capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"){check(p);return {...scope(),members:[member],tasks:[task,nextTask]}}
+        if(c==="read_team_member_profiles"){check(p);return {...scope(),bindings:[binding],teamExecution:false}}
+        if(c==="read_team_execution"){
+          check(p);if(p.taskId==="6")return null;if(p.taskId!=="5"||window.__follow.fail)throw Error("readback unavailable");
+          return row?{...structuredClone(row),...scope()}:null;
+        }
+        if(c==="send_team_task"){
+          check(p);if(p.taskId!=="5"||p.bindingRevision!==7||row)throw Error();
+          s.revision+=2;
+          s.runs=[{id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"}];
+          row={...scope(),taskId:"5",runId:"20",phase:"dispatch-uncertain",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:null};
+          return {status:"admitted",revision:s.revision,taskId:"5",runId:"20"};
+        }
+        if(c==="cancel_team_task"){
+          check(p);if(p.taskId!=="5"||p.runId!=="20"||!row||row.cancelRequested)throw Error();
+          row.cancelRequested=true;s.runs[0].cancelRequested=true;++s.revision;return {status:"requested",revision:s.revision};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    await page.locator("#catalog-refresh").click();await page.locator("#team-action-read-5").click();
+    await page.locator("#team-action-send-5").click();
+    await page.getByText("计划执行任务 · 执行结果待确认",{exact:true}).waitFor();
+    const count=()=>page.evaluate(()=>window.__follow.calls.filter(({c,p})=>c==="read_team_execution"&&p.taskId==="5").length);
+    if(scenario==="switch"){
+      await page.locator("#team-action-read-6").click();
+      await page.getByText("有未结束的原生任务，请先核对该运行。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-send-6").count(),0);
+      const previous=await count();await page.waitForTimeout(2300);assert.equal(await count(),previous);
+      await page.locator("#team-action-read-5").click();
+      await page.getByText("当前任务会自动核对实际运行状态；不会自动重试请求。",{exact:true}).waitFor();
+      await page.evaluate(()=>window.__follow.complete());
+      await page.getByText("Verified terminal fixture reply",{exact:true}).waitFor();
+      await page.getByText("计划执行任务 · 已关闭 · 待审核",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-review-accept-5").isEnabled(),true);
+    }else if(scenario==="cancel"){
+      await page.locator("#team-action-cancel-5").click();
+      await page.getByText("取消请求已记录，不代表远端已停止。",{exact:true}).waitFor();
+      await page.evaluate(()=>window.__follow.complete());
+      await page.getByText("计划执行任务 · 已关闭 · 远端结果未知",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-review-accept-5").count(),0);
+      assert.equal(await page.locator(".team-result-body").count(),0);
+    }else{
+      await page.evaluate(()=>{window.__follow.fail=true});
+      await page.getByText("自动核对未完成。请手动刷新运行状态；不会重发请求。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-cancel-5").count(),0);
+      assert.equal(await page.locator("#team-action-send-5").count(),0);
+      const previous=await count();await page.waitForTimeout(2300);assert.equal(await count(),previous);
+    }
+    const writes=await page.evaluate(()=>window.__follow.calls.filter(({c})=>["send_team_task","cancel_team_task","review_team_result","send_model_message","queue_run"].includes(c)).map(({c})=>c));
+    assert.deepEqual(writes,scenario==="cancel"?["send_team_task","cancel_team_task"]:["send_team_task"]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH selected team status follow PASS (synthetic IPC)",width,scenario);
   }
   // Cold restart recovery is visible with catalog/runtime inactive; only a
   // true native prior cohort can produce a closure action.

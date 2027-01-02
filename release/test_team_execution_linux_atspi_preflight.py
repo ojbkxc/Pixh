@@ -180,8 +180,21 @@ class Tests(unittest.TestCase):
         self.assertNotIn(str(launcher.ROOT/"release/team_execution_installed_linux.py"),argv)
         self.assertIn(ax.ENV+"="+ax.INTENT,argv);self.assertFalse(any("synthetic" in p for p in argv))
         workflow=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
-        branch="refs/heads/"+gate.LINUX_ATSPI_BRANCH
-        self.assertEqual(workflow.count("runner.os == 'Linux' && github.ref != '"+branch+"'"),2)
+        # Generic interactive Linux tools/preflight are positively scoped;
+        # neither read-only AT-SPI nor the four-host startup-only matrix
+        # can match this exact workflow condition on a candidate push.
+        interactive=("runner.os == 'Linux' && (github.ref == '"+gate.CANDIDATE_REF+
+                     "' || (github.event_name == 'workflow_dispatch' && inputs.linux_loopback))")
+        for title in ("Install matching Linux accessibility and WebDriver tools",
+                      "Verify isolated Linux UI environment before compilation"):
+            step=workflow.split("- name: "+title+"\n",1)[1].split("- name:",1)[0]
+            self.assertEqual([line.strip() for line in step.splitlines() if line.strip().startswith("if:")],
+                             ["if: "+interactive])
+            self.assertNotIn(gate.LINUX_ATSPI_REF,step)
+            self.assertNotIn(gate.STARTUP_MATRIX_REF,step)
+        atspi=workflow.split("- name: Install only standard Linux AT-SPI read-only tools\n",1)[1].split("- name:",1)[0]
+        self.assertIn("if: github.ref == '"+gate.LINUX_ATSPI_REF+"' && runner.os == 'Linux'",atspi)
+        self.assertNotIn("tauri-driver",atspi)
         self.assertIn("export "+ax.ENV+"="+ax.INTENT,workflow)
         self.assertNotIn("upload-artifact",workflow)
         with patch.object(install,"guard") as guard:
