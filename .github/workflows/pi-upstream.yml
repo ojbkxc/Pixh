@@ -41,6 +41,7 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund --save-exact "@earendil-works/pi-coding-agent@$PI_VERSION"
           npm ls --depth=0
           node check-session.mjs
+          node "$GITHUB_WORKSPACE/scripts/pi/check-client.mjs" "$GITHUB_WORKSPACE/apps/pi/extension.mjs"
           printf '%s\n' '{"type":"get_commands","id":"1"}' |
             timeout 30 node_modules/.bin/pi --mode rpc --no-tools --no-session --no-extensions --no-mcp --no-skills --no-context-files --no-approve -e "$GITHUB_WORKSPACE/apps/pi/extension.mjs" > commands.jsonl
           node -e 'const rows=require("node:fs").readFileSync("commands.jsonl","utf8").trim().split("\n").map(JSON.parse);require("node:assert").ok(rows.some(r=>r.success && r.command==="get_commands" && r.data.commands.some(c=>c.name==="pixh")))'
