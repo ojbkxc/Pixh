@@ -9,7 +9,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 function Require([bool]$ok,[string]$code){if(-not $ok){throw $code}}
 function OutputJson($value){ConvertTo-Json -InputObject $value -Depth 4 -Compress}
-$allowed=@('process','window','uia-root','tree','control','control-owner','control-pattern','changed','action','readback')
+$allowed=@('process','window','uia-root','tree','control','control-owner','control-pattern','changed','action','readback','main-window-missing','main-window-disabled','main-window-ambiguous','additional-owned-window','main-window-unstable','main-window-changed')
 $stage='startup'
 trap {
  $reason=$_.Exception.Message
@@ -34,12 +34,26 @@ $names=@{
 }
 # The common helper checks executable, exact kernel FILETIME, CIM ancestry,
 # visible top-level HWND and the registered WebView2 runtime image/version.
+# Diagnostics contain only fixed categories, never foreign titles/classes/paths.
+function ScanMainWindow {
+ $owned=@([PixhReadOnly]::Owned([uint32]$ProductPid))
+ $main=@($owned|Where-Object {(Title $_) -ceq 'Pixh' -and [PixhReadOnly]::GetWindow($_,4) -eq [IntPtr]::Zero})
+ if($main.Count -eq 0){return @{status='main-window-missing'}}
+ if($main.Count -gt 1){return @{status='main-window-ambiguous'}}
+ if(-not [PixhReadOnly]::IsWindowEnabled($main[0])){return @{status='main-window-disabled'}}
+ if($owned.Count -ne 1){return @{status='additional-owned-window'}}
+ return @{status='ready';handle=$main[0]}
+}
 function CheckedRows($root,[IntPtr]$h){
  $rows=Rows;[void](Product $rows)
- Require ((MainWindow) -eq $h) 'changed'
+ $scan=ScanMainWindow
+ Require ($scan.status -ceq 'ready') $scan.status
+ Require ($scan.handle -eq $h) 'main-window-changed'
  Require ($null -ne $root -and $root.Current.ProcessId -eq $ProductPid -and [int64]$root.Current.NativeWindowHandle -eq $h.ToInt64() -and $root.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window -and -not $root.Current.IsOffscreen) 'uia-root'
- # Any additional owned top-level HWND could be a modal. Never act through it.
- Require (@([PixhReadOnly]::Owned([uint32]$ProductPid)).Count -eq 1) 'window'
+ # Any additional visible same-process top-level HWND could be a modal.
+ # Retain the exact singleton rule before every read or navigation.
+ $actual=[System.Windows.Automation.AutomationElement]::FromHandle($h)
+ Require ($null -ne $actual -and [System.Windows.Automation.Automation]::Compare($actual,$root)) 'uia-root'
  return ,$rows
 }
 function Named($root,[string]$name,$type){
@@ -72,12 +86,21 @@ function NavigateOnce($root,[IntPtr]$h,[string]$name){
  $pattern.Invoke()
  [void](CheckedRows $root $h)
 }
+# Cold startup can briefly expose additional owned windows. Observe only;
+# accept nothing until two consecutive exact singleton samples agree.
+# Once a navigation action is attempted, this settle loop is never reused.
 $deadline=[DateTime]::UtcNow.AddSeconds(12)
+$first=[IntPtr]::Zero;$h=[IntPtr]::Zero;$lastReason='main-window-missing'
 do {
  $rows=Rows;[void](Product $rows)
- try{$h=MainWindow;break}catch{if($_.Exception.Message -cne 'window'){throw};Start-Sleep -Milliseconds 300}
+ $scan=ScanMainWindow
+ if($scan.status -ceq 'ready'){
+  if($first -ne [IntPtr]::Zero -and $scan.handle -eq $first){$h=$scan.handle;break}
+  $first=$scan.handle;$lastReason='main-window-unstable'
+ }else{$first=[IntPtr]::Zero;$lastReason=$scan.status}
+ Start-Sleep -Milliseconds 300
 }while([DateTime]::UtcNow -lt $deadline)
-Require ($null -ne (Get-Variable h -ErrorAction SilentlyContinue)) 'window'
+Require ($h -ne [IntPtr]::Zero) $lastReason
 $root=[System.Windows.Automation.AutomationElement]::FromHandle($h)
 $rows=CheckedRows $root $h
 # Require actual WebView2 descendant before reading renderer controls.

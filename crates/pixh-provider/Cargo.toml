@@ -8,6 +8,8 @@ license.workspace = true
 
 [features]
 persisted-activation = []
+# Pure bounded team profile custody; no actor or runtime authority.
+persisted-team-profile-set = ["persisted-activation"]
 # Private owned TLS listener and reserved fixture transport; never default.
 anthropic-worker-tls-fixture = ["persisted-activation"]
 project-tool-response = ["dep:serde"]

@@ -6,6 +6,8 @@ use pixh_provider::{registry::ModelId, transport::Endpoint};
 use std::sync::Arc;
 use url::Url;
 mod protocol_v2;
+#[cfg(feature = "team-profile-set-activation")]
+pub(crate) mod team_activation;
 pub use protocol_v2::{
     ApprovedAnthropicMetadata, ProtocolMigrationPlan, ProtocolMigrationReceipt,
     ProtocolProviderMetadata, ProtocolProviderSnapshot, ProtocolProviderSummary,

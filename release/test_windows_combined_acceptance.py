@@ -35,6 +35,14 @@ class Tests(unittest.TestCase):
    for v in (0,1,"true",False,None):self.assertEqual(u.parse_observation(json.dumps(dict(u.EXPECTED,**{k:v})).encode(),0),u.blocked())
   self.assertEqual(u.parse_observation(b'{"status":"blocked","status":"blocked","reason":"process","phase":"settings"}',0),u.blocked())
   self.assertEqual(u.parse_observation(json.dumps(u.EXPECTED).encode(),1),u.blocked())
+ def test_window_settle_diagnostics(self):
+  for reason in ("main-window-missing","main-window-disabled","main-window-ambiguous",
+                 "additional-owned-window","main-window-unstable","main-window-changed"):
+   receipt={"status":"blocked","reason":reason,"phase":"startup"}
+   self.assertEqual(u.parse_observation(json.dumps(receipt).encode(),0),receipt)
+   self.assertEqual(u.parse_observation(json.dumps(dict(receipt,detail="raw")).encode(),0),u.blocked())
+  receipt={"status":"blocked","reason":"some-other-window-title","phase":"startup"}
+  self.assertEqual(u.parse_observation(json.dumps(receipt).encode(),0),u.blocked())
  def test_final(self):
   ctx=c.admit(*self.fixture());build=b.build_record(ctx,ctx["overlaySha256"],"d"*64,(20,"e"*64))
   asset={"schemaVersion":1,"version":ctx["version"],"tag":"v"+ctx["version"],"sourceCommit":ctx["sourceCommit"],"target":ctx["target"],"asset":f"Pixh-{ctx['version']}-windows-x64.exe","bytes":123,"sha256":"f"*64};flags={k:True for k in ("normalBinaryExecution","normalWindowObserved","normalExitVerified","profileReopenVerified","profileRemoved","productStartupNoMigration","productStartupNoProviderMetadata")}
@@ -65,6 +73,19 @@ class Tests(unittest.TestCase):
   self.assertTrue(script.isascii())
   self.assertEqual(script.count("$pattern.Invoke()"),1)
   self.assertEqual(script.count("NavigateOnce $root $h $names."),2)
+  # The startup loop remains observation-only and cannot accept a second
+  # visible same-process window, a disabled main window, or a changed HWND.
+  self.assertIn("if($owned.Count -ne 1){return @{status='additional-owned-window'}}",script)
+  self.assertIn("if(-not [PixhReadOnly]::IsWindowEnabled($main[0]))",script)
+  self.assertIn("$deadline=[DateTime]::UtcNow.AddSeconds(12)",script)
+  self.assertIn("$scan.handle -eq $first",script)
+  self.assertIn("$first=[IntPtr]::Zero;$lastReason=$scan.status",script)
+  self.assertIn("Require ($h -ne [IntPtr]::Zero) $lastReason",script)
+  self.assertIn("Require ($scan.handle -eq $h) 'main-window-changed'",script)
+  self.assertIn("Compare($actual,$root)",script)
+  startup=script.split("# Cold startup can briefly expose",1)[1].split("$root=[System.Windows.Automation.AutomationElement]::FromHandle($h)",1)[0]
+  self.assertNotIn(".Invoke(",startup)
+  self.assertNotIn("NavigateOnce",startup)
   for token in ("SendKeys","SetForegroundWindow","SetValue","Invoke-WebRequest","SetFocus"):
    self.assertNotIn(token,script)
 if __name__=="__main__":

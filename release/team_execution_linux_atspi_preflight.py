@@ -96,6 +96,29 @@ def launch(native,installer,expected):
     return validate_final_preflight(result,context,build,asset)
 
 
+def launch_lsp(native,installer,expected):
+    import linux_lsp_acceptance as lsp
+    env=os.environ.copy();no_secret_env(env)
+    context=source_context("linux-x64");lsp.checked(context)
+    require(lsp.requested(env) and env.get(lsp.ENV)==lsp.INTENT and env.get("GITHUB_REF")==lsp.REF
+            and env.get("PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL")=="1"
+            and native==Path("/usr/bin/pixh") and native.resolve(strict=True)==native
+            and file_digest(native)==expected,"lsp-installed-launch-admission")
+    temp=Path(env["RUNNER_TEMP"]).resolve(strict=True)
+    require(installer.is_relative_to(temp) and installer.resolve(strict=True)==installer
+            and installer.name==f"Pixh-{context['version']}-linux-x64.deb","lsp-installed-launch-package")
+    asset=file_digest(installer)
+    require(0<asset[0]<=lsp.MAX_ASSET,"lsp-installed-launch-size")
+    raw=receipt_path(context).read_bytes();build=json.loads(raw)
+    require(build==lsp.build_record(context,build["baselineNativeSha256"],expected),"lsp-installed-launch-build")
+    result=verified_namespace_process(env,["--lsp-status","--installed-native",str(native),"--installer",str(installer)],180,
+                                      atspi_readonly=True)
+    require(file_digest(native)==expected and file_digest(installer)==asset
+            and source_context("linux-x64")==context and receipt_path(context).read_bytes()==raw,
+            "lsp-installed-launch-byte-change")
+    return lsp.verify_status(result,context,build,asset)
+
+
 def renderer_binary():
     entries=command("dpkg-query","-L",WEBKIT_PACKAGE).decode().splitlines()
     require(len(entries)<=4096,"team-atspi-renderer-package-bound")
@@ -223,12 +246,16 @@ def within(box,frame):
 def action_exposure(api,item):
     action=item.get_action_iface();require(action is not None,"team-atspi-action-pattern")
     n=api.Action.get_n_actions(action);require(0<n<=8,"team-atspi-action-pattern")
-    matches=sum(api.Action.get_action_name(action,i) in ("click","press","activate") for i in range(n))
-    require(matches==1,"team-atspi-action-pattern")
+    matches=[i for i in range(n) if api.Action.get_action_name(action,i) in ("click","press","activate")]
+    require(len(matches)==1,"team-atspi-action-pattern")
+    return action,matches[0]
 
 
-def read_controls(api,root_pid,frame,ownership,deadline):
-    """Bounded read-only semantic navigation exposure; no actions called."""
+def read_owned_nodes(api,root_pid,frame,ownership,deadline,specs):
+    """One bounded owned AT-SPI tree traversal for fixed semantic observations.
+    Specs map static internal keys to (label,allowed roles,state,action exposure).
+    Never invoke actions here. No renderer-provided path, label, or role.
+    """
     desktop=api.get_desktop(0)
     require(desktop is not None,"team-atspi-desktop")
     count=desktop.get_child_count();require(0<=count<=64,"team-atspi-desktop-bound")
@@ -263,12 +290,14 @@ def read_controls(api,root_pid,frame,ownership,deadline):
         mode=ownership(item)
         # Only inspect the fixed semantic labels after proving actual owner.
         name=item.get_name()
-        key=next((key for key,label in CONTROLS.items() if name==label),None)
-        if key is not None and item.get_role_name() in ("push button","button"):
-            require(key not in seen_controls,"team-atspi-control-ambiguous");seen_controls.add(key)
-            if states(api,item,"SHOWING","VISIBLE","ENABLED","SENSITIVE"):
+        role=item.get_role_name()
+        keys=[key for key,(label,roles,_,_) in specs.items() if name==label and role in roles]
+        require(len(keys)<=1,"team-atspi-control-ambiguous")
+        if keys:
+            key=keys[0];require(key not in seen_controls,"team-atspi-control-ambiguous");seen_controls.add(key)
+            if node_state(api,item,specs[key][2]):
                 require(within(extents(api,item),frame),"team-atspi-control-geometry")
-                action_exposure(api,item)
+                if specs[key][3]:action_exposure(api,item)
                 found[key]=(mode,item)
         if depth>=32:
             require(item.get_child_count()==0,"team-atspi-tree-depth")
@@ -277,18 +306,88 @@ def read_controls(api,root_pid,frame,ownership,deadline):
         require(0<=num<=2048,"team-atspi-tree-child-count")
         require(visited+len(stack)+num<=2048,"team-atspi-tree-node-count")
         stack.extend((item.get_child_at_index(i),item,depth+1) for i in reversed(range(num)))
-    if set(found)!=set(CONTROLS):return None
+    if set(found)!=set(specs):return None
     # Re-read the exact same fixed controls; not an action or focus command.
     for key,(mode,item) in found.items():
-        require(ownership(item)==mode and item.get_name()==CONTROLS[key]
-            and states(api,item,"SHOWING","VISIBLE","ENABLED","SENSITIVE")
-            and within(extents(api,item),frame),"team-atspi-control-changed")
-        action_exposure(api,item)
-    return {key:mode for key,(mode,item) in found.items()}
+        label,roles,state,action=specs[key]
+        require(ownership(item)==mode and item.get_name()==label and item.get_role_name() in roles
+            and node_state(api,item,state) and within(extents(api,item),frame),"team-atspi-control-changed")
+        if action:action_exposure(api,item)
+    return found
+
+def node_state(api,item,mode):
+    if not states(api,item,"SHOWING","VISIBLE"):return False
+    if mode=="enabled":return states(api,item,"ENABLED","SENSITIVE")
+    if mode=="disabled":return not states(api,item,"ENABLED") and not states(api,item,"SENSITIVE")
+    require(mode=="visible","team-atspi-control-state-policy")
+    return True
+
+def read_controls(api,root_pid,frame,ownership,deadline):
+    specs={key:(label,("push button","button"),"enabled",True) for key,label in CONTROLS.items()}
+    found=read_owned_nodes(api,root_pid,frame,ownership,deadline,specs)
+    return None if found is None else {key:mode for key,(mode,_) in found.items()}
+
+# Exact ordinary UI route: three navigation-only actions, one explicit read.
+# These labels are the real nativeLsp UI controls, not a production test path.
+_LSP_BUTTON=("push button","button")
+_LSP_STATUS=("status bar","notification","label","text","paragraph","static")
+LSP_NAVIGATION=(
+    ("settings","设置"),
+    ("security","凭据与权限"),
+    ("navigation","打开本机语言服务"),
+)
+LSP_READ="读取原生语言服务状态"
+LSP_START="原生选择并确认启动"
+LSP_INITIAL="请读取当前原生语言服务状态。"
+LSP_IDLE="当前原生未开启会话。只依据实际状态，不自动执行。"
+
+def lsp_read_idle(api,root_pid,frame,ownership,recheck,window_check,deadline):
+    require(callable(getattr(api.Action,"do_action",None)),"team-atspi-lsp-action-api")
+    owners={}
+    def wait_nodes(specs):
+        while time.monotonic()<deadline:
+            recheck();window_check()
+            result=read_owned_nodes(api,root_pid,frame,ownership,deadline,specs)
+            if result is not None:return result
+            time.sleep(.2)
+        raise ValueError("team-atspi-lsp-control-unavailable")
+    def invoke(key,label,found):
+        # Called only with four fixed navigation/read labels. Revalidate
+        # owner, window, exact role, name, action exposure and current state
+        # immediately before the single actual action; never retry a write.
+        recheck();window_check()
+        mode,item=found[key]
+        require(item.get_name()==label and item.get_role_name() in _LSP_BUTTON
+                and ownership(item)==mode and node_state(api,item,"enabled")
+                and within(extents(api,item),frame),"team-atspi-lsp-action-changed")
+        action,index=action_exposure(api,item)
+        require(api.Action.do_action(action,index) is True,"team-atspi-lsp-action-refused")
+        owners[key]=mode
+    for key,label in LSP_NAVIGATION:
+        invoke(key,label,wait_nodes({key:(label,_LSP_BUTTON,"enabled",True)}))
+    found=wait_nodes({"read":(LSP_READ,_LSP_BUTTON,"enabled",True),
+                      "initialStatus":(LSP_INITIAL,_LSP_STATUS,"visible",False),
+                      "start":(LSP_START,_LSP_BUTTON,"disabled",False)})
+    owners["initialStatus"]=found["initialStatus"][0]
+    invoke("read",LSP_READ,found)
+    idle=wait_nodes({"idleStatus":(LSP_IDLE,_LSP_STATUS,"visible",False),
+                     "start":(LSP_START,_LSP_BUTTON,"enabled",True)})
+    owners["idleStatus"]=idle["idleStatus"][0]
+    require(idle["start"][0]==found["start"][0],"team-atspi-lsp-start-owner-changed")
+    owners["start"]=idle["start"][0]
+    recheck();window_check()
+    return owners
 
 
-def run_installed(native,installer):
-    verify_isolated_rustc(os.environ);context=source_context("linux-x64");scoped(context,os.environ)
+def run_installed(native,installer,*,lsp_status=False):
+    require(type(lsp_status) is bool,"team-atspi-mode")
+    verify_isolated_rustc(os.environ);context=source_context("linux-x64")
+    if lsp_status:
+        import linux_lsp_acceptance as lsp
+        lsp.checked(context)
+        require(lsp.requested(os.environ) and os.environ.get(lsp.ENV)==lsp.INTENT
+                and os.environ.get("GITHUB_REF")==lsp.REF,"team-atspi-lsp-scope")
+    else:scoped(context,os.environ)
     require(native==Path("/usr/bin/pixh") and native.resolve(strict=True)==native
             and command("dpkg-query","-S",str(native)).decode().strip()=="pixh: /usr/bin/pixh"
             and command("dpkg-query","-W","-f=${Status}\t${Version}\t${Architecture}","pixh").decode()
@@ -299,7 +398,8 @@ def run_installed(native,installer):
     asset=file_digest(installer);native_digest=file_digest(native)
     require(0<asset[0]<=MAX_ASSET,"team-atspi-asset-size")
     raw=receipt_path(context).read_bytes();build=json.loads(raw)
-    require(build==build_record(context,build["baselineNativeSha256"],native),"team-atspi-build")
+    require(build==(lsp.build_record(context,build["baselineNativeSha256"],native_digest)
+                    if lsp_status else build_record(context,build["baselineNativeSha256"],native)),"team-atspi-build")
     namespace=verify_namespace(os.environ);display=private_display(os.environ,namespace)
     renderer,renderer_digest=renderer_binary();listeners({})
     api=atspi_api();bus=bus_identity(namespace);enable_linux_subreaper()
@@ -350,21 +450,25 @@ def run_installed(native,installer):
             wait_for(lambda:(root/"profile-v1"/"catalog-v2.sqlite3").is_file(),"team-atspi-profile-ready")
             before=profile_identity(root);owned=cleanup_identity(root,"linux-x64")
             verify_product_startup_disabled(root)
-            deadline=time.monotonic()+25
-            controls=None
-            while time.monotonic()<deadline:
-                recheck()
+            def window_check():
                 require(native_window(proc.pid)==(window,frame),"team-atspi-window-changed")
-                controls=read_controls(api,proc.pid,frame,owns,deadline)
-                if controls is not None:break
-                time.sleep(.2)
-            require(controls is not None,"team-atspi-controls-unavailable")
+            if lsp_status:
+                controls=lsp_read_idle(api,proc.pid,frame,owns,recheck,window_check,time.monotonic()+45)
+            else:
+                deadline=time.monotonic()+25
+                controls=None
+                while time.monotonic()<deadline:
+                    recheck();window_check()
+                    controls=read_controls(api,proc.pid,frame,owns,deadline)
+                    if controls is not None:break
+                    time.sleep(.2)
+                require(controls is not None,"team-atspi-controls-unavailable")
             recheck()
             require(native_window(proc.pid)==(window,frame) and profile_identity(root)==before,
                     "team-atspi-profile-or-window-changed")
             verify_product_startup_disabled(root)
-            # Only normal window close for owned-process cleanup; no business
-            # control, focus, consent or AT-SPI action is ever invoked.
+            # LSP mode used only fixed navigation/read-only status controls.
+            # Neither mode invokes a business start, model, consent or picker.
             linux_close(proc.pid,"Pixh")
             require(proc.wait(timeout=20)==0,"team-atspi-normal-exit")
             quiescent,_=wait_linux_group_quiescent(proc.pid);require(quiescent,"team-atspi-process-cleanup")
@@ -381,21 +485,23 @@ def run_installed(native,installer):
                 if wm.poll() is None:wm.terminate();wm.wait(timeout=10)
     require(file_digest(native)==native_digest and file_digest(installer)==asset
             and receipt_path(context).read_bytes()==raw,"team-atspi-final-bytes")
-    return expected_receipt(context,build,asset,controls)
+    return (lsp.expected_status(context,build,asset,controls) if lsp_status
+            else expected_receipt(context,build,asset,controls))
 
 
 if __name__=="__main__":
     import argparse
     print("PIXH_TEAM_UI_STAGE python-imports-ready",file=sys.stderr,flush=True)
     parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lsp-status",action="store_true")
     parser.add_argument("--installed-native",type=Path,required=True)
     parser.add_argument("--installer",type=Path,required=True)
     args=parser.parse_args()
     try:
-        print(canonical(run_installed(args.installed_native,args.installer)).decode(),end="")
+        print(canonical(run_installed(args.installed_native,args.installer,lsp_status=args.lsp_status)).decode(),end="")
     except Exception as exc:
         reason=exc.args[0] if isinstance(exc,ValueError) and len(exc.args)==1 else None
-        if type(reason) is str and re.fullmatch(r"team-atspi-[a-z0-9-]{1,80}",reason):
+        if type(reason) is str and re.fullmatch(r"(?:team-atspi|lsp-installed)-[a-z0-9-]{1,80}",reason):
             code=reason
         elif isinstance(exc,subprocess.CalledProcessError):code="team-atspi-command-refused"
         elif isinstance(exc,subprocess.TimeoutExpired):code="team-atspi-command-timeout"

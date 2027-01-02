@@ -6,6 +6,8 @@ fn main() {
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
     let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
     let model_runtime = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_RUNTIME").is_some();
+    let anthropic_runtime =
+        std::env::var_os("CARGO_FEATURE_NATIVE_ANTHROPIC_MODEL_RUNTIME").is_some();
     let workspace_combined = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_COMBINED").is_some();
     let workspace_linux = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_LINUX").is_some();
     let workspace_windows = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_WINDOWS").is_some();
@@ -23,6 +25,25 @@ fn main() {
         std::env::var_os("CARGO_FEATURE_NATIVE_WINDOWS_PROJECT_PRODUCT").is_some();
     let project_product = linux_project || windows_project;
     let project_worker = std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_WORKER_PRODUCT").is_some();
+    assert!(
+        !anthropic_runtime
+            || (model_runtime
+                && !workspace_combined
+                && !model_discovery
+                && !team_product
+                && !team_execution_product
+                && !team_wave_product
+                && !project_product
+                && !project_worker
+                && !lsp_reviewed
+                && !plugin_management
+                && !smoke
+                && !transcript_smoke
+                && !runtime_smoke
+                && !team_webview_smoke
+                && !quit_rehearsal),
+        "explicit Anthropic v8 model-only candidate is incompatible with other native owners"
+    );
     assert!(
         !project_worker || linux_project,
         "C5 native worker requires the explicit Linux project product"

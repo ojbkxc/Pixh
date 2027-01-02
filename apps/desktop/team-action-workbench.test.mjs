@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createBridge,validateSnapshot,validateTeamExecution,validatePriorTeamCandidates,waveMutationBlocked} from "./bridge.mjs";
+import {createBridge,validateSnapshot,validateTeamExecution,validatePriorTeamCandidates,waveMutationBlocked,teamRunContinuity} from "./bridge.mjs";
 const caps={runtime:true,teams:true,transcript:true,workspaces:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamCatalog:true,teamManualLifecycle:true,teamExecutionSetup:true,teamExecutionActions:true};
 const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"}],selectedWorkspaceId:"1",runs:[],capabilities:caps};
 const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:8};
@@ -120,4 +120,29 @@ test("actor-owned wave status blocks conflicting operations but not exact wave r
   assert.deepEqual((await b.readTeamWave(wave,["5"])).rows,[{taskId:"5",execution:row}]);
   assert.deepEqual(await b.cancelTeamTask(wave,row),{status:"requested",revision:11});
   assert.deepEqual(calls.map(([c])=>c),["read_team_wave","cancel_team_task"]);
+});
+
+test("six exact wave rows include one closed cancel and five immutable actual terminal bodies",async()=>{
+  const waveCaps={...caps,teamExecutionWave:true,teamWaveMutationBlocked:false};
+  const tasks=Array.from({length:6},(_,i)=>String(i+5));
+  const runs=tasks.map((task,i)=>({id:String(20+i),workspaceId:"1",workspaceEpoch:"7",phase:"closed",cancelRequested:i===1,resultState:i===1?"none":i===0?"accepted":i===2?"rejected":"unreviewed"}));
+  const snap={...s,revision:30,capabilities:waveCaps,runs};
+  const rows=tasks.map((taskId,i)=>({taskId,execution:{workspaceId:"1",workspaceEpoch:"7",revision:30,taskId,runId:runs[i].id,phase:"closed",
+    cancelRequested:runs[i].cancelRequested,profileId:"10",profileRevision:3,model:"fixture-model",termination:i===1?"remote-outcome-unknown":null,
+    result:i===1?null:{id:String(100+i),body:"Actual fixture result "+taskId,review:runs[i].resultState}}}));
+  let reply={workspaceId:"1",workspaceEpoch:"7",revision:30,rows};
+  const b=createBridge({invoke:async()=>reply});
+  assert.deepEqual(await b.readTeamWave(snap,tasks),reply);
+  for(const bad of [{...reply,revision:29},{...reply,workspaceEpoch:"8"},{...reply,rows:rows.slice(0,5)},{...reply,rows:[...rows.slice(0,5),{...rows[5],execution:{...rows[5].execution,result:{...rows[5].execution.result,review:"accepted"}}}]}]){
+    reply=bad;await assert.rejects(b.readTeamWave(snap,tasks));
+  }
+  const previous=rows[3].execution,next={...previous,revision:31};
+  assert.equal(teamRunContinuity(previous,next),true);
+  assert.equal(teamRunContinuity(previous,{...next,result:{...next.result,review:"accepted"}}),true);
+  for(const bad of [{...next,runId:"26"},{...next,profileRevision:4},{...next,phase:"queued"},{...next,result:null},
+    {...next,result:{...next.result,id:"999"}},{...next,result:{...next.result,body:"Different valid body"}},
+    {...previous,result:{...previous.result,review:"accepted"}}])
+    assert.equal(teamRunContinuity(previous,bad),false);
+  assert.equal(teamRunContinuity(rows[0].execution,{...rows[0].execution,revision:31,result:{...rows[0].execution.result,review:"rejected"}}),false);
+  assert.equal(teamRunContinuity(rows[1].execution,{...rows[1].execution,revision:31,cancelRequested:false}),false);
 });

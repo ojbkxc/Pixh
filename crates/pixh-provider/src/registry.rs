@@ -668,6 +668,8 @@ pub mod execution;
 pub mod models_probe;
 #[cfg(feature = "project-tool-response")]
 pub mod project_evidence;
+#[cfg(feature = "persisted-team-profile-set")]
+mod team_profile_set;
 
 #[cfg(feature = "persisted-activation")]
 mod setup;

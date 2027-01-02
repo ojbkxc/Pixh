@@ -23,3 +23,14 @@ native-reviewed-host = ["dep:sha2"]
 name = "language-service-stdio-fixture"
 path = "src/bin/language-service-stdio-fixture.rs"
 required-features = ["synthetic-stdio"]
+
+# Test-only ordinary-argv peers; never part of desktop product dependencies.
+[[bin]]
+name = "language-service-reviewed-stdio-fixture"
+path = "src/bin/language-service-reviewed-stdio-fixture.rs"
+required-features = ["synthetic-stdio"]
+
+[[bin]]
+name = "language-service-reviewed-stdio-blocked-fixture"
+path = "src/bin/language-service-reviewed-stdio-blocked-fixture.rs"
+required-features = ["synthetic-stdio"]

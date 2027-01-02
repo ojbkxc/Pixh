@@ -1095,10 +1095,121 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic native Team action PASS (not real dispatch)",width,lost);
   }
+  // Closed C5: authoritative existing route reactivation, then distinct
+  // explicit same-member/profile/model binding. Synthetic native receipts,
+  // no real provider, key, file, route state edit or process.
+  for(const [width,scenario] of [[1280,"warm"],[390,"cold"],[320,"missing-eligibility"]]){
+    const context=await browser.newContext({viewport:{width,height:900}});
+    await context.addInitScript(scenario=>{
+      let runtime=scenario!=="cold",team=runtime,execution=runtime,catalogRevision=4,activateCalls=0;
+      const caps={runtime,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true,modelProfileLifecycle:true,
+        modelDiscovery:true,teamSetup:true,teamCatalog:team,teamManualLifecycle:team,teamExecutionSetup:true,teamExecutionActions:true,projectReadOnly:true,
+        storageCompatibleV7ProjectInitial:true,projectTaskExecution:true,projectTaskMutationBlocked:false,projectTaskSetupAllowed:false,
+        projectTaskRunIdle:true,projectTaskReactivationAllowed:true};
+      const s={schema:1,revision:16,workspaces:[{id:"1",workspaceEpoch:"7",title:"C5 historical"}],selectedWorkspaceId:"1",
+        runs:[{id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"closed",cancelRequested:false,resultState:"accepted"}],capabilities:caps};
+      const row=(id,revision,eligible,state="enabled")=>({id,revision,model:"fixture-model",mode:"anonymous",state,credentialStatus:"missing",transport:"local-loopback-anonymous",projectReactivationEligible:eligible});
+      const profiles=[row("10",4,true),row("11",2,false),row("12",2,false,"disabled")];
+      if(scenario==="missing-eligibility")delete profiles[1].projectReactivationEligible;
+      let activeProfileId=null,activeProfileRevision=null;
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      const members=[{id:"4",kind:"agent-seat",name:"Bound",roleLabel:"Plan",configRevision:3},{id:"6",kind:"agent-seat",name:"Unbound",roleLabel:"Plan",configRevision:5}];
+      let binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
+      const calls=[];window.__reactivation={calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:runtime,transcriptBody:true,sessionUncertain:false,catalogRevision:runtime?catalogRevision:null,profiles:runtime?structuredClone(profiles):[],activeProfileId,activeProfileRevision};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="read_transcript")return {...scope(),entries:[],nextAfterRevision:null};
+        if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:team,bodyStorage:true,teamStorage:true,runtimeEnabled:runtime};
+        if(c==="enable_team_catalog"){
+          if(team||runtime||p.expectedRevision!==s.revision)throw Error();team=true;caps.teamCatalog=caps.teamManualLifecycle=true;
+          return {status:"enabled",revision:s.revision,bodyStorage:true,teamStorage:true,teamEnabled:true};
+        }
+        if(c==="get_team_execution_setup")return {revision:s.revision,teamEnabled:team,executionStorage:true,executionSetupEnabled:execution,runtimeEnabled:runtime,teamExecution:false};
+        if(c==="enable_team_execution_setup"){
+          if(!team||execution||runtime||p.expectedRevision!==s.revision)throw Error();execution=true;
+          return {status:"enabled",revision:s.revision,executionStorage:true,executionSetupEnabled:true,teamExecution:false};
+        }
+        if(c==="enable_model_runtime"){
+          if(!team||!execution||runtime||p.expectedRevision!==s.revision)throw Error();runtime=true;caps.runtime=true;
+          return {status:"enabled",revision:s.revision,transcriptBody:true};
+        }
+        if(c==="get_team_catalog_capabilities")return {schema:1,...scope(),capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog")return {...scope(),members,tasks:[]};
+        if(c==="read_team_member_profiles")return {...scope(),bindings:[binding],teamExecution:false};
+        if(c==="activate_provider_profile"){
+          if(Object.keys(p).length!==5||p.expectedCatalogRevision!==catalogRevision||p.profileId!=="10"||p.profileRevision!==profiles[0].revision||
+            p.credential!==null||p.transport!=="local-loopback-anonymous"||!runtime)throw Error("invalid existing route activation");
+          activateCalls++;if(scenario==="warm"&&activateCalls===1)return {status:"denied"};
+          profiles[0].revision++;catalogRevision++;activeProfileId="10";activeProfileRevision=profiles[0].revision;profiles[0].credentialStatus="anonymous";
+          return {status:"activated",catalogRevision,profileId:"10",profileRevision:activeProfileRevision};
+        }
+        if(c==="bind_team_member_profile"){
+          if(Object.keys(p).length!==9||p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision||p.memberId!=="4"||p.memberRevision!==3||
+            p.expectedBindingRevision!==binding.bindingRevision||p.expectedProviderCatalogRevision!==catalogRevision||p.profileId!=="10"||p.profileRevision!==activeProfileRevision)throw Error("invalid existing binding");
+          s.revision++;binding={...binding,bindingRevision:s.revision,providerCatalogRevision:catalogRevision,profileRevision:activeProfileRevision};
+          return {status:"bound",revision:s.revision,binding,teamExecution:false};
+        }
+        throw Error("unexpected native command "+c);
+      }};
+    },scenario);
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(scenario==="cold"){
+      await page.locator("#mode-tab-settings").click();await page.locator('[data-settings-filter="providers"]').click();
+      await page.locator("#provider-refresh").click();
+      await page.getByText("请先读取并确认当前原生团队目录和执行配置已启用，再启用项目模式的模型服务。不会自动启用。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#provider-enable").isEnabled(),false);
+      await page.locator("#provider-c5-setup-guide").click();
+      assert.equal(await page.evaluate(()=>document.activeElement.id),"team-setup-refresh");
+      assert.ok(await page.evaluate(()=>!window.__reactivation.calls.some(({c})=>c==="enable_model_runtime")));
+      await page.locator("#team-setup-refresh").click();await page.locator("#team-setup-enable").click();
+      await page.getByText("原生团队目录已启用。请读取所选工作区目录。",{exact:true}).waitFor();
+      await page.locator("#team-execution-refresh").click();await page.locator("#team-execution-enable").click();
+      await page.getByText("执行配置已启用；现在可启用模型服务，再读取成员绑定。",{exact:true}).waitFor();
+    }
+    await page.locator("#mode-tab-settings").click();await page.locator('[data-settings-filter="providers"]').click();await page.locator("#provider-refresh").click();
+    if(scenario==="cold"){await page.locator("#provider-enable").click();await page.getByText("原生模型服务已启用。",{exact:true}).waitFor();}
+    assert.equal(await page.locator("#provider-create").isVisible(),false);
+    assert.equal(await page.locator("#provider-disconnect").isVisible(),false);
+    assert.equal(await page.locator("#model-discovery").isVisible(),false);
+    assert.equal(await page.locator("#provider-list button").count(),0);
+    if(scenario==="missing-eligibility"){
+      assert.equal(await page.locator("#provider-activate-submit").isEnabled(),false);
+    }else{
+      await page.locator("#provider-choice option[value='10']").waitFor({state:"attached"});
+      assert.equal(await page.locator("#provider-choice option[value='11']").count(),0);
+      assert.equal(await page.locator("#provider-choice option[value='12']").count(),0);
+      await page.locator("#provider-choice").selectOption("10");await page.locator("#provider-activate-submit").click();
+      if(scenario==="warm"){
+        await page.getByText("未批准模型配置，未发送请求。",{exact:true}).waitFor();
+        await page.locator("#provider-activate-submit").click();
+      }
+      await page.getByText("同一既有配置已重新启用并核验。请在团队配置中明确更新同一席位的模型绑定；未自动发送任务。",{exact:true}).waitFor();
+      await page.locator("#mode-tab-team").click();await page.locator("#team-execution-refresh").click();
+      await page.locator("#team-member-profiles summary").click();await page.locator("#team-member-profiles-refresh").click();
+      await page.locator("#team-member-choice option[value='4']").waitFor({state:"attached"});
+      assert.equal(await page.locator("#team-member-choice option[value='6']").count(),0);
+      assert.equal(await page.locator("#team-profile-choice option[value='11']").count(),0);
+      await page.locator("#team-member-choice").selectOption("4");await page.locator("#team-profile-choice").selectOption("10");
+      await page.locator("#team-member-profile-save").click();
+      await page.waitForFunction(()=>document.getElementById("team-member-profiles-status").textContent==="成员模型绑定已核验；启动前仍需重新核验，尚未运行。");
+      assert.equal(await page.locator("#team-member-profile-save").isEnabled(),false);
+    }
+    const calls=await page.evaluate(()=>window.__reactivation.calls);
+    const writes=calls.filter(({c})=>["activate_provider_profile","bind_team_member_profile","create_provider_profile","set_provider_profile_state","forget_provider_credential","discover_provider_models","send_model_message","send_project_task","send_team_wave"].includes(c));
+    assert.deepEqual(writes.map(({c})=>c),scenario==="missing-eligibility"?[]:scenario==="warm"?["activate_provider_profile","activate_provider_profile","bind_team_member_profile"]:["activate_provider_profile","bind_team_member_profile"]);
+    assert.ok(calls.every(({p})=>!p||!Object.keys(p).some(key=>["endpoint","approved","rootPath"].includes(key))));
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH closed C5 reactivation PASS (synthetic IPC)",width,scenario);
+  }
   // C5 only: actual typed native setup, one explicit send, independent local
   // cancellation and exact final-ledger readbacks. Synthetic IPC, no real
   // model, OS approval, file read or disclosure.
-  for(const [width,scenario] of [[1280,"completed"],[390,"denied"],[320,"cancel"],[390,"lost"],[320,"absent"],[390,"review-lost"]]){
+  for(const [width,scenario] of [[1280,"completed"],[390,"denied"],[320,"cancel"],[390,"lost"],[320,"absent"],[390,"review-lost"],[390,"deny-cancel-retry"]]){
     const context=await browser.newContext({viewport:{width,height:900}});
     await context.addInitScript(scenario=>{
       const caps={runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true,
@@ -1131,6 +1242,12 @@ try{
         if(c==="send_project_task"){
           check(p);if(Object.keys(p).length!==4||p.taskId!=="5"||!grantReady||s.runs.length)throw Error();
           if(scenario==="denied")return {status:"denied-before-admission",...scope(),taskId:"5"};
+          if(scenario==="deny-cancel-retry"){
+            caps.projectTaskMutationBlocked=true;caps.projectTaskSetupAllowed=false;caps.projectTaskRunIdle=false;cancelled=false;
+            await new Promise(resolve=>release=resolve);
+            caps.projectTaskMutationBlocked=false;caps.projectTaskSetupAllowed=true;caps.projectTaskRunIdle=true;
+            return {status:"denied-before-admission",...scope(),taskId:"5"};
+          }
           s.revision+=2;caps.projectTaskMutationBlocked=true;caps.projectTaskSetupAllowed=false;caps.projectTaskRunIdle=false;
           s.runs.push({id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"});stage="local-result-recorded";
           await new Promise(resolve=>release=resolve);
@@ -1189,7 +1306,18 @@ try{
       await page.evaluate(()=>window.__c5.grant());await verify.click();
       await page.waitForFunction(()=>!document.getElementById("project-task-send").disabled);
       await send.focus();await page.keyboard.press("Enter");
-      if(scenario==="denied"){
+      if(scenario==="deny-cancel-retry"){
+        // An explicit denied-before-admission receipt plus unchanged actual
+        // snapshot and null typed binding retire only that local cancel key.
+        for(let attempt=0;attempt<2;attempt++){
+          await page.waitForFunction(()=>window.__c5.waiting());
+          const cancel=page.locator("#project-task-cancel");assert.equal(await cancel.isEnabled(),true);await cancel.click();
+          await page.getByText("原生已接收本地取消请求；不代表已持久记录或远端已停止。",{exact:true}).waitFor();
+          await page.evaluate(()=>window.__c5.finish());
+          await page.getByText("未批准初次请求；未记录本次项目任务运行。",{exact:true}).waitFor();
+          if(attempt===0){await verify.click();await page.waitForFunction(()=>!document.getElementById("project-task-send").disabled);await send.click();}
+        }
+      }else if(scenario==="denied"){
         await page.getByText("未批准初次请求；未记录本次项目任务运行。",{exact:true}).waitFor();
         assert.equal(await page.locator("#project-task-result").isVisible(),false);
       }else{
@@ -1233,7 +1361,7 @@ try{
     }
     const calls=await page.evaluate(()=>window.__c5.calls);
     const writes=calls.filter(({c})=>["send_project_task","cancel_project_task","review_project_task_result","send_model_message","send_team_task","send_team_wave","append_user_message","queue_run","create_workspace","select_workspace","choose_project_root","read_project_text"].includes(c));
-    assert.deepEqual(writes.map(({c})=>c),scenario==="absent"?[]:scenario==="cancel"?["send_project_task","cancel_project_task"]:scenario==="completed"?["send_project_task","review_project_task_result","review_project_task_result"]:scenario==="review-lost"?["send_project_task","review_project_task_result"]:["send_project_task"]);
+    assert.deepEqual(writes.map(({c})=>c),scenario==="absent"?[]:scenario==="cancel"?["send_project_task","cancel_project_task"]:scenario==="deny-cancel-retry"?["send_project_task","cancel_project_task","send_project_task","cancel_project_task"]:scenario==="completed"?["send_project_task","review_project_task_result","review_project_task_result"]:scenario==="review-lost"?["send_project_task","review_project_task_result"]:["send_project_task"]);
     assert.ok(calls.every(({p})=>!p||!Object.keys(p).some(key=>["approved","grantId","rootPath","credential","toolArguments"].includes(key))));
     assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("Fixture final")),false);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
@@ -1412,7 +1540,7 @@ try{
   // Explicit wave selection -> native batch receipt -> actual ordered
   // readback; individual cancel/review retain the original scoped API.
   // Synthetic fixture only, no actual provider or native OS confirmation.
-  for(const [width,scenario] of [[1280,"six"],[390,"denied"],[320,"unknown"],[390,"absent"],[390,"cold"],[390,"stale-cancel"],[320,"stale-read-fail"]]){
+  for(const [width,scenario] of [[1280,"six"],[390,"denied"],[320,"unknown"],[390,"absent"],[390,"cold"],[390,"stale-cancel"],[320,"stale-read-fail"],[1280,"follow"],[390,"follow-hidden"],[320,"follow-corrupt"],[390,"follow-limit"],[390,"follow-cas"]]){
     const context=await browser.newContext({viewport:{width,height:850}});
     await context.addInitScript(scenario=>{
       const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"},{id:"2",workspaceEpoch:"8",title:"Other"}],selectedWorkspaceId:"1",runs:[],
@@ -1421,7 +1549,13 @@ try{
         binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
       const tasks=Array.from({length:7},(_,i)=>({id:String(i+5),kind:"planned-execution",title:"Wave task "+(i+5),description:"Fixture only",assignee:"4",assignmentRevision:6,
         dependencies:i===6?["5"]:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:i===6?"dependency-blocked":"execution-prerequisites-met",blockedBy:i===6?["5"]:[]}));
-      const rows=new Map(),calls=[];let staleOnce=false,failRead=false;const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      const rows=new Map(),calls=[];let staleOnce=false,failRead=false,advanceRead=false;
+      // Deterministic local timer harness: only the existing 2-second
+      // read-follow timer is virtualized, no native outcomes or calls.
+      const timers=new Map();let nextTimer=1000000;
+      const set=window.setTimeout.bind(window),clear=window.clearTimeout.bind(window);
+      window.setTimeout=(fn,ms,...args)=>{if(ms!==2000)return set(fn,ms,...args);const id=nextTimer++;timers.set(id,()=>fn(...args));return id};
+      window.clearTimeout=id=>{if(!timers.delete(id))clear(id)};const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
       const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
       const actual=id=>rows.has(id)?{...rows.get(id),...scope()}:null;
       const close=(id,cancelled=false)=>{
@@ -1436,7 +1570,9 @@ try{
         s.runs.push({id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"});
         rows.set("5",{taskId:"5",runId:"20",phase:"dispatch-uncertain",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:null});
       }
-      window.__wave={calls,restoreReads(){failRead=false},complete(){for(const [id,row] of rows)if(row.phase!=="closed")close(id,row.cancelRequested);s.capabilities.teamWaveMutationBlocked=false}};
+      window.__wave={calls,restoreReads(){failRead=false},timerCount:()=>timers.size,tick(){const entry=timers.entries().next().value;if(!entry)throw Error("no pending timer");timers.delete(entry[0]);entry[1]()},
+        corrupt(){rows.get("5").result.body="Tampered terminal body";s.revision++},advanceRead(){advanceRead=true},
+        complete(){for(const [id,row] of rows)if(row.phase!=="closed")close(id,row.cancelRequested);s.capabilities.teamWaveMutationBlocked=false}};
       window.pixhHost={invoke:async(c,p)=>{
         calls.push({c,p});
         if(c==="get_snapshot")return structuredClone(s);
@@ -1450,9 +1586,9 @@ try{
         if(c==="read_team_catalog"){check(p);return {...scope(),members:[member],tasks}}
         if(c==="read_team_member_profiles"){check(p);return {...scope(),bindings:[binding],teamExecution:false}}
         if(c==="read_team_execution"){check(p);if(failRead)throw Error("readback unavailable");return actual(p.taskId)}
-        if(c==="read_team_wave"){check(p);if(scenario==="absent"||Object.keys(p).length!==4||p.taskIds.length<1||p.taskIds.length>6)throw Error();return {...scope(),rows:p.taskIds.map(taskId=>({taskId,execution:actual(taskId)}))}}
+        if(c==="read_team_wave"){check(p);if(advanceRead){advanceRead=false;s.revision++;throw "native team revision changed"}if(scenario==="absent"||Object.keys(p).length!==4||p.taskIds.length<1||p.taskIds.length>6)throw Error();return {...scope(),rows:p.taskIds.map(taskId=>({taskId,execution:actual(taskId)}))}}
         if(c==="send_team_wave"){
-          check(p);if(Object.keys(p).length!==4||rows.size||p.tasks.some(x=>Object.keys(x).length!==2||x.bindingRevision!==7)||p.tasks.length!==(scenario==="six"?6:2)||p.tasks.some((x,i)=>x.taskId!==String(i+5)))throw Error("unexpected wave payload");
+          check(p);if(Object.keys(p).length!==4||rows.size||p.tasks.some(x=>Object.keys(x).length!==2||x.bindingRevision!==7)||p.tasks.length!==(["six","follow"].includes(scenario)?6:2)||p.tasks.some((x,i)=>x.taskId!==String(i+5)))throw Error("unexpected wave payload");
           if(scenario==="denied")return {status:"denied",revision:s.revision};
           if(scenario==="absent")throw Error();
           const expected=s.revision,runs=p.tasks.map((task,i)=>({taskId:task.taskId,runId:String(20+i),armRevision:expected+2*(i+1)}));
@@ -1508,7 +1644,7 @@ try{
         await page.locator("#team-wave-select-11").uncheck();
       }
       await page.locator("#team-wave-select-6").check();
-      if(scenario==="six"){
+      if(["six","follow"].includes(scenario)){
         for(const id of [7,8,9,10])await page.locator("#team-wave-select-"+id).check();
         assert.equal(await page.locator("#team-wave-select-11").isEnabled(),false);
       }
@@ -1547,6 +1683,59 @@ try{
         await page.locator("#team-action-cancel-6").click();
         await page.getByText("取消请求已记录，不代表远端已停止。",{exact:true}).waitFor();
         assert.equal(await cancelCalls(),2);
+      }else if(scenario.startsWith("follow")){
+        await page.getByText("本批 "+(scenario==="follow"?6:2)+" 项任务的运行记录已核验。以实际状态为准，未自动安排依赖。",{exact:true}).waitFor();
+        const timerCount=()=>page.evaluate(()=>window.__wave.timerCount());
+        const tick=()=>page.evaluate(()=>window.__wave.tick());
+        const batchReads=()=>page.evaluate(()=>window.__wave.calls.filter(({c})=>c==="read_team_wave").length);
+        await page.waitForFunction(()=>window.__wave.timerCount()===1);
+        if(scenario==="follow"){
+          await page.locator("#team-wave-open-6").click();await page.locator("#team-action-cancel-6").click();
+          await page.getByText("取消请求已记录，不代表远端已停止。",{exact:true}).waitFor();
+          const prior=await batchReads(),single=await page.evaluate(()=>window.__wave.calls.filter(({c})=>c==="read_team_execution").length);
+          assert.equal(await timerCount(),1);await tick();await page.waitForFunction(()=>window.__wave.timerCount()===1);
+          await page.getByText("正在自动核对本批实际状态；不会自动重试。",{exact:true}).waitFor();
+          assert.equal(await batchReads(),prior+1);
+          assert.equal(await page.evaluate(()=>window.__wave.calls.filter(({c})=>c==="read_team_execution").length),single);
+          await page.evaluate(()=>window.__wave.complete());await tick();
+          await page.getByText("本批全部实际终态已核验；可分别读取或审核。",{exact:true}).waitFor();
+          assert.equal(await timerCount(),0);
+          assert.equal(await page.locator("#team-wave-results li").count(),6);
+          assert.equal(await page.locator("#team-wave-results li").filter({hasText:"实际结果 #"}).count(),5);
+          assert.equal(await page.locator("#team-wave-results li").filter({hasText:"远端结果未知"}).count(),1);
+          await page.locator("#team-wave-open-5").click();await page.getByText("Fixture result 5",{exact:true}).waitFor();
+        }else if(scenario==="follow-hidden"){
+          await page.locator("#mode-tab-settings").click();assert.equal(await timerCount(),0);
+          const before=await batchReads();await page.locator("#mode-tab-team").click();
+          await page.getByText("已暂停批次自动核对；返回后请手动刷新实际状态。",{exact:true}).waitFor();
+          assert.equal(await timerCount(),0);assert.equal(await batchReads(),before);
+          await verify.click();await page.waitForFunction(()=>window.__wave.timerCount()===1);
+          await page.evaluate(()=>{Object.defineProperty(document,"hidden",{configurable:true,value:true});document.dispatchEvent(new Event("visibilitychange"))});
+          assert.equal(await timerCount(),0);
+          await page.evaluate(()=>{delete document.hidden;document.dispatchEvent(new Event("visibilitychange"))});
+          assert.equal(await timerCount(),0);
+        }else if(scenario==="follow-cas"){
+          const base=await batchReads();
+          await page.evaluate(()=>window.__wave.advanceRead());await tick();
+          await page.waitForFunction(()=>window.__wave.timerCount()===1);
+          assert.equal(await batchReads(),base+2); // one fresh-revision read-only recheck, no send
+          await page.getByText("正在自动核对本批实际状态；不会自动重试。",{exact:true}).waitFor();
+        }else if(scenario==="follow-corrupt"){
+          await page.evaluate(()=>window.__wave.corrupt());await tick();
+          await page.getByText("批次自动核对未完成。请手动刷新实际状态；不会重发请求。",{exact:true}).waitFor();
+          assert.equal(await timerCount(),0);assert.equal(await page.locator("#team-wave-results li").filter({hasText:"实际结果 #"}).count(),0);
+          await verify.click();await page.getByText("原生状态未确认",{exact:true}).waitFor();
+          assert.equal(await page.locator("#team-wave").isVisible(),false);
+          assert.equal(await timerCount(),0);
+        }else{
+          const base=await batchReads();
+          for(let i=0;i<60;i++){
+            await tick();
+            if(i<59)await page.waitForFunction(()=>window.__wave.timerCount()===1);
+          }
+          await page.getByText("批次自动核对已达上限；请手动刷新实际状态。",{exact:true}).waitFor();
+          assert.equal(await timerCount(),0);assert.equal(await batchReads(),base+60);
+        }
       }else{
         await page.getByText("本批 6 项任务的运行记录已核验。以实际状态为准，未自动安排依赖。",{exact:true}).waitFor();
         assert.equal(await page.locator("#team-wave-results li").count(),6);
@@ -1581,8 +1770,8 @@ try{
     }
     const calls=await page.evaluate(()=>window.__wave.calls);
     const writes=calls.filter(({c})=>["send_team_wave","cancel_team_task","review_team_result","send_team_task","send_model_message","queue_run","create_workspace","select_workspace","append_user_message","create_provider_profile","activate_provider_profile","forget_provider_credential"].includes(c));
-    assert.deepEqual(writes.map(({c})=>c),["absent","cold"].includes(scenario)?[]:scenario==="six"?["send_team_wave","cancel_team_task","review_team_result"]:scenario.startsWith("stale")?["send_team_wave","cancel_team_task","cancel_team_task"]:["send_team_wave"]);
-    if(!["absent","cold"].includes(scenario))assert.deepEqual(writes[0].p,{workspaceId:"1",workspaceEpoch:"7",expectedRevision:8,tasks:Array.from({length:scenario==="six"?6:2},(_,i)=>({taskId:String(i+5),bindingRevision:7}))});
+    assert.deepEqual(writes.map(({c})=>c),["absent","cold"].includes(scenario)?[]:scenario==="six"?["send_team_wave","cancel_team_task","review_team_result"]:scenario==="follow"?["send_team_wave","cancel_team_task"]:scenario.startsWith("stale")?["send_team_wave","cancel_team_task","cancel_team_task"]:["send_team_wave"]);
+    if(!["absent","cold"].includes(scenario))assert.deepEqual(writes[0].p,{workspaceId:"1",workspaceEpoch:"7",expectedRevision:8,tasks:Array.from({length:["six","follow"].includes(scenario)?6:2},(_,i)=>({taskId:String(i+5),bindingRevision:7}))});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH team wave PASS (synthetic IPC)",width,scenario);
   }

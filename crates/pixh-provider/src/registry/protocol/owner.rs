@@ -18,6 +18,17 @@ impl FreshAnthropicCredential {
     pub fn from_native_input(value: String) -> Self {
         Self(Zeroizing::new(value))
     }
+    /// Validate without copying, exposing or installing the key. Native
+    /// setup must perform this check before stopping an old worker or
+    /// committing a new provider generation. Actual credential installation
+    /// still independently validates against the same transport grammar.
+    pub fn validate(&self) -> Result<(), CredentialError> {
+        if crate::custody::valid_bearer(self.0.as_str()) {
+            Ok(())
+        } else {
+            Err(CredentialError::InvalidBearer)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,5 +607,21 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure, Failure::before(FailureKind::InvalidRequest));
         assert!(matches!(listener.accept(),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_fresh_anthropic_key_preflight_reuses_actual_custody_grammar() {
+    assert!(
+        FreshAnthropicCredential::from_native_input("synthetic-fixture-key".into())
+            .validate()
+            .is_ok()
+    );
+    for invalid in ["", "bad key", "line\nfeed", "密钥"] {
+        assert_eq!(
+            FreshAnthropicCredential::from_native_input(invalid.into()).validate(),
+            Err(CredentialError::InvalidBearer)
+        );
     }
 }

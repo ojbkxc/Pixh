@@ -41,6 +41,8 @@ export const waveMutationBlocked=s=>s?.capabilities?.teamWaveMutationBlocked===t
 export const projectInitialMode=s=>s?.capabilities?.storageCompatibleV7ProjectInitial===true;
 export const projectTaskMutationBlocked=s=>s?.capabilities?.projectTaskMutationBlocked===true;
 export const projectSetupBlocked=s=>projectInitialMode(s)&&s?.capabilities?.projectTaskSetupAllowed!==true;
+export const projectReactivationAllowed=s=>projectInitialMode(s)&&s?.capabilities?.projectTaskReactivationAllowed===true&&!projectTaskMutationBlocked(s);
+const projectProviderReadBlocked=s=>projectSetupBlocked(s)&&!projectReactivationAllowed(s);
 export const projectRunBlocked=s=>projectInitialMode(s)&&s?.capabilities?.projectTaskRunIdle!==true;
 export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true&&!projectInitialMode(s);
 export function workspaceTitle(value){
@@ -327,6 +329,25 @@ export function validateTeamExecution(value,s,taskId){
   }else if(run.resultState!=="none"||(value.phase==="closed"?!["not-attempted","remote-outcome-unknown","cancelled-before-dispatch"].includes(value.termination):value.termination!==null))teamError();
   return {...value,result:result===null?null:{...result}};
 }
+/** Continuity of already validated observations of one retained native run.
+ * The initial result is trusted native readback. Once observed, immutable
+ * terminal identity/body/reason cannot silently change on later reads. */
+export function teamRunContinuity(prior,next){
+  if(prior===null)return true;
+  if(!prior||!next||next.revision<prior.revision||
+    ["workspaceId","workspaceEpoch","taskId","runId","profileId","profileRevision","model"].some(key=>prior[key]!==next[key]))return false;
+  const phaseOrder=["queued","dispatch-uncertain","closed"];
+  if(!phaseOrder.includes(prior.phase)||!phaseOrder.includes(next.phase)||phaseOrder.indexOf(next.phase)<phaseOrder.indexOf(prior.phase)||
+    prior.cancelRequested&&!next.cancelRequested)return false;
+  const sameResult=(a,b)=>a===null?b===null:!!b&&a.id===b.id&&a.body===b.body&&a.review===b.review;
+  if(next.revision===prior.revision)return next.phase===prior.phase&&next.cancelRequested===prior.cancelRequested&&
+    next.termination===prior.termination&&sameResult(prior.result,next.result);
+  if(prior.phase!=="closed")return true;
+  if(next.phase!=="closed"||next.cancelRequested!==prior.cancelRequested||next.termination!==prior.termination)return false;
+  if(prior.result===null)return next.result===null;
+  return !!next.result&&next.result.id===prior.result.id&&next.result.body===prior.result.body&&
+    (prior.result.review===next.result.review||prior.result.review==="unreviewed"&&["accepted","rejected"].includes(next.result.review));
+}
 export function validatePriorTeamCandidates(value,s){
   const scope=teamActionScope(s);
   if(!scope||s.capabilities.runtime||!exact(value,["workspaceId","workspaceEpoch","revision","candidates"])||
@@ -510,7 +531,7 @@ function validateProjectText(value,s,grant){
 }
 const modelName=x=>typeof x==="string"&&/^[A-Za-z0-9._:/-]{1,128}$/.test(x);
 const profileMode=x=>["anonymous","bearer-required"].includes(x);
-export function validateProviderProfiles(value,requireSessionUncertain,requireTransport){
+export function validateProviderProfiles(value,requireSessionUncertain,requireTransport,requireReactivation=false){
   const hasSession=record(value)&&Object.hasOwn(value,"sessionUncertain");
   if((requireSessionUncertain!==undefined&&hasSession!==requireSessionUncertain)||
     (hasSession&&typeof value.sessionUncertain!=="boolean")||
@@ -522,8 +543,9 @@ export function validateProviderProfiles(value,requireSessionUncertain,requireTr
   const ids=new Set();
   const hasTransport=requireTransport??value.profiles.some(p=>record(p)&&Object.hasOwn(p,"transport"));
   const profiles=value.profiles.map(p=>{
-    if(!exact(p,["id","revision","model","mode","state","credentialStatus",...(hasTransport?["transport"]:[])])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
+    if(!exact(p,["id","revision","model","mode","state","credentialStatus",...(hasTransport?["transport"]:[]),...(requireReactivation?["projectReactivationEligible"]:[])])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
       !["enabled","disabled","removed"].includes(p.state)||!["anonymous","missing","ready"].includes(p.credentialStatus)||
+      (requireReactivation&&(typeof p.projectReactivationEligible!=="boolean"||p.projectReactivationEligible&&(p.state!=="enabled"||p.transport==="unavailable")))||
       (hasTransport&&(!["public-https","local-loopback-anonymous","unavailable"].includes(p.transport)||
         (p.transport==="local-loopback-anonymous"&&p.mode!=="anonymous")||
         (p.state==="removed"&&p.transport!=="unavailable"))))modelError();
@@ -785,7 +807,7 @@ export function createBridge(host){
     },
     async enableTeamCatalog(s,known){
       s=validateSnapshot(s);known=validateTeamSetup(known,s);
-      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s)||known.teamEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectRunBlocked(s)||known.teamEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
       return teamEnableReceipt(await invoke("enable_team_catalog",{expectedRevision:s.revision}),known);
     },
     async teamExecutionSetup(s){
@@ -794,7 +816,7 @@ export function createBridge(host){
     },
     async enableTeamExecutionSetup(s,known){
       s=validateSnapshot(s);known=validateTeamExecutionSetup(known,s);
-      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s)||!known.teamEnabled||known.executionSetupEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectRunBlocked(s)||!known.teamEnabled||known.executionSetupEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
       return executionSetupReceipt(await invoke("enable_team_execution_setup",{expectedRevision:s.revision}),known);
     },
     async readTeamMemberProfiles(s,setup){
@@ -804,14 +826,17 @@ export function createBridge(host){
     },
     async bindTeamMemberProfile(s,setup,catalog,bindings,known,memberId,profileId){
       s=validateSnapshot(s);setup=validateTeamExecutionSetup(setup,s);
-      const scope=teamCatalogScope(s);
-      if(!scope||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s)||!setup.executionSetupEnabled||!setup.runtimeEnabled||s.runs.some(r=>r.phase!=="closed")||!validRevision(s.revision+1))teamError();
+      const scope=teamCatalogScope(s),reactivate=projectReactivationAllowed(s);
+      if(!scope||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s)||!setup.executionSetupEnabled||!setup.runtimeEnabled||s.runs.some(r=>r.phase!=="closed")||!validRevision(s.revision+1))teamError();
       catalog=validateTeamCatalog(catalog,scope,scope.expectedRevision,true);
       bindings=validateTeamMemberProfiles(bindings,scope);
-      known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true);
+      known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true,reactivate);
       const member=catalog.members.find(m=>m.id===memberId&&m.kind==="agent-seat"),
         profile=known.profiles.find(p=>p.id===profileId&&p.state==="enabled"&&p.transport!=="unavailable"),prior=bindings.bindings.find(row=>row.memberId===memberId);
       if(!known.runtimeEnabled||known.sessionUncertain||!positiveRevision(known.catalogRevision)||!member||!profile||
+        reactivate&&(!prior||prior.memberRevision!==member.configRevision||prior.profileId!==profile.id||prior.model!==profile.model||
+          prior.profileRevision>=profile.revision||prior.providerCatalogRevision>known.catalogRevision||
+          profile.projectReactivationEligible!==true||activeModelProfile(known)?.id!==profile.id||known.activeProfileRevision!==profile.revision)||
         (prior&&prior.memberRevision===member.configRevision&&prior.providerCatalogRevision===known.catalogRevision&&prior.profileId===profile.id&&prior.profileRevision===profile.revision&&prior.model===profile.model))teamError();
       const payload={...scope,memberId,memberRevision:member.configRevision,expectedBindingRevision:prior?.bindingRevision??null,
         expectedProviderCatalogRevision:known.catalogRevision,profileId,profileRevision:profile.revision};
@@ -1073,8 +1098,8 @@ export function createBridge(host){
       return validateTranscriptReceipt(receipt,s);
     },
     async providerProfiles(s){
-      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s))modelError();
-      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true);
+      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s))modelError();
+      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true,projectReactivationAllowed(s));
       if(actual.runtimeEnabled!==s.capabilities.runtime)modelError();
       return actual;
     },
@@ -1098,8 +1123,12 @@ export function createBridge(host){
       if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
       return validatePurgeSettings(value.settings);
     },
-    async enableModelRuntime(s){
-      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s))modelError();
+    async enableModelRuntime(s,teamSetup){
+      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s))modelError();
+      if(projectInitialMode(s)){
+        const actual=validateTeamExecutionSetup(teamSetup,s);
+        if(!actual.teamEnabled||!actual.executionSetupEnabled||actual.runtimeEnabled)modelError();
+      }
       return enableReceipt(await invoke("enable_model_runtime",{expectedRevision:s.revision}),s);
     },
     async createProviderProfile(known,endpoint,model,mode,credential,transport,s){
@@ -1111,11 +1140,12 @@ export function createBridge(host){
       return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint,model,mode,credential,...(supported?{transport}:{})}),known);
     },
     async activateProviderProfile(known,profileId,profileRevision,credential,s){
-      if(s!==undefined&&(waveMutationBlocked(validateSnapshot(s))||projectTaskMutationBlocked(s)||projectSetupBlocked(s)))modelError();
-      const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true;
-      known=validateProviderProfiles(known,supported?true:undefined,supported);
+      if(s!==undefined&&(waveMutationBlocked(validateSnapshot(s))||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s)))modelError();
+      const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true,reactivate=projectReactivationAllowed(s);
+      known=validateProviderProfiles(known,supported?true:undefined,supported,reactivate);
       const profile=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision&&p.state==="enabled");
-      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||profile.transport==="unavailable"||providerCredentialIssue(profile.mode,credential))modelError();
+      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||profile.transport==="unavailable"||
+        reactivate&&profile.projectReactivationEligible!==true||providerCredentialIssue(profile.mode,credential))modelError();
       return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential,...(supported?{transport:profile.transport}:{})}),known,profile);
     },
     async setProviderProfileState(s,known,profileId,profileRevision,state){

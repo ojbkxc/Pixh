@@ -1,0 +1,77 @@
+name: Pixh private installed Linux LSP status
+on:
+  push:
+    branches: [private-lsp/linux-installed-status-v1]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/private-lsp/linux-installed-status-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: pixh-private-linux-lsp-installed-status
+      cancel-in-progress: false
+    env:
+      PIXH_TARGET_PLATFORM: linux-x64
+      PIXH_LINUX_LSP_ACCEPTANCE_INTENT: verify-installed-linux-lsp-status-v1
+      PIXH_EXPECTED_SOURCE: ${{ github.sha }}
+    steps:
+      - name: Refuse unauthorized private entrypoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/private-lsp/linux-installed-status-v1
+          test "$GITHUB_WORKFLOW_REF" = "ojbkxc/Pixh/.github/workflows/linux-lsp-installed-status.yml@$GITHUB_REF"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_ENVIRONMENT:$RUNNER_OS:$RUNNER_ARCH" = github-hosted:Linux:X64
+          test "$GITHUB_SHA" = "$PIXH_EXPECTED_SOURCE"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ojbkxc/Pixh
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Bind exact tree and verify private LSP status policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          origin="$(git remote get-url origin)"
+          case "$origin" in
+            https://github.com/ojbkxc/Pixh|https://github.com/ojbkxc/Pixh.git) ;;
+            *) exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          export PIXH_EXPECTED_TREE="$tree"
+          printf 'PIXH_EXPECTED_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+          python -c 'import sys; sys.path.insert(0,"release"); from private_product_build import source_context; source_context("linux-x64")'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Install only required native and standard accessibility dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool iproute2 libglib2.0-bin python3-gi gir1.2-atspi-2.0 at-spi2-core x11-utils
+      - name: Compile normal baseline native binary
+        run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile and test exact reviewed LSP product
+        run: python release/private_product_build.py --platform linux-x64 --linux-lsp-acceptance
+      - name: Inspect installer, install, observe owned idle LSP status, reopen and remove
+        shell: bash
+        env:
+          PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL: '1'
+        run: |
+          set -euo pipefail
+          xvfb-run --auto-servernum --server-args="-screen 0 1600x1000x24" dbus-run-session -- python release/private_candidate.py --platform linux-x64 --normal-launch --system-install --linux-lsp-acceptance

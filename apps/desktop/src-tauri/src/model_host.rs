@@ -88,6 +88,8 @@ pub(crate) struct ModelHost {
     actor: RwLock<Option<Arc<CatalogActor>>>,
     session: Mutex<Session>,
     closing: AtomicBool,
+    #[cfg(feature = "native-anthropic-model-runtime")]
+    protocol_storage: AtomicBool,
     purge: Arc<RwLock<PurgeSettings>>,
     purge_path: PathBuf,
 }
@@ -98,12 +100,25 @@ impl ModelHost {
             actor: RwLock::new(Some(actor)),
             session: Mutex::new(Session::default()),
             closing: AtomicBool::new(false),
+            #[cfg(feature = "native-anthropic-model-runtime")]
+            protocol_storage: AtomicBool::new(false),
             purge: Arc::new(RwLock::new(purge)),
             purge_path,
         }
     }
+    pub(crate) fn legacy_model_available(&self) -> bool {
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        if self.protocol_storage.load(Ordering::Acquire) {
+            return false;
+        }
+        true
+    }
+    #[cfg(feature = "native-anthropic-model-runtime")]
+    pub(crate) fn mark_protocol_storage(&self) {
+        self.protocol_storage.store(true, Ordering::Release);
+    }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Session>, &'static str> {
-        if self.closing.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || !self.legacy_model_available() {
             return Err(UNAVAILABLE);
         }
         let state = self.session.try_lock().map_err(|_| UNAVAILABLE)?;
@@ -111,7 +126,7 @@ impl ModelHost {
         if state.project_active.is_some() {
             return Err(UNAVAILABLE);
         }
-        if self.closing.load(Ordering::Acquire) {
+        if self.closing.load(Ordering::Acquire) || !self.legacy_model_available() {
             return Err(UNAVAILABLE);
         }
         Ok(state)
@@ -243,6 +258,36 @@ impl ModelHost {
             }
         }
     }
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    fn project_runtime_enable_preflight(
+        actor: &CatalogActor,
+        expected: u64,
+    ) -> Result<(), &'static str> {
+        match actor.project_product_policy(expected) {
+            // Not the actual retained ProjectInitial mode. Preserve the
+            // existing ordinary enable path.
+            Err(StoreError::CapabilitiesDisabled) => Ok(()),
+            Err(StoreError::RevisionConflict) => Err(REFUSED),
+            Err(_) => Err(UNAVAILABLE),
+            Ok(policy) => {
+                let setup = actor
+                    .team_execution_setup_state()
+                    .map_err(|_| UNAVAILABLE)?;
+                if policy.revision != expected
+                    || !policy.run_idle
+                    || setup.revision != expected
+                    || !setup.team_enabled
+                    || !setup.execution_storage
+                    || !setup.execution_enabled
+                    || setup.runtime_enabled
+                {
+                    return Err(REFUSED);
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn enable(&self, window: &WebviewWindow, expected: u64) -> Result<Value, &'static str> {
         safe_revision(expected)?;
         let session = self.lock()?;
@@ -255,12 +300,16 @@ impl ModelHost {
         if before.revision != expected || before.runtime_enabled {
             return Err(REFUSED);
         }
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_runtime_enable_preflight(actor, expected)?;
         if !self.decision(window, ConsentText::enable(before.body_storage, expected))? {
             return Ok(
                 json!({"status":"denied","revision":before.revision,"transcriptBody":before.body_storage}),
             );
         }
         self.require_open()?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_runtime_enable_preflight(actor, expected)?;
         let after = actor.enable_model_runtime(expected).map_err(|_| UNKNOWN)?;
         if after.revision != expected || !after.runtime_enabled || !after.body_storage {
             return Err(UNKNOWN);
@@ -287,6 +336,15 @@ impl ModelHost {
         if !state.body_storage {
             return Err(UNAVAILABLE);
         }
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        let (snapshot, project_eligible) = match actor
+            .project_reactivation_snapshot(state.revision)
+            .map_err(|_| UNAVAILABLE)?
+        {
+            Some(view) => (view.snapshot, Some(view.eligible)),
+            None => (actor.provider_snapshot().map_err(|_| UNAVAILABLE)?, None),
+        };
+        #[cfg(not(all(target_os = "linux", feature = "native-project-worker-product")))]
         let snapshot = actor.provider_snapshot().map_err(|_| UNAVAILABLE)?;
         safe_revision(snapshot.revision)?;
         if session.uncertain
@@ -327,9 +385,18 @@ impl ModelHost {
             } else {
                 "missing"
             };
-            profiles.push(json!({"id":row.version.id.to_string(), "revision":row.version.revision,
+            let wire = json!({"id":row.version.id.to_string(), "revision":row.version.revision,
                 "model":row.model, "mode":mode_name(row.mode), "state":state_name(row.state), "credentialStatus":credential_status,
-                "transport":transport_name(row.transport)}));
+                "transport":transport_name(row.transport)});
+            #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+            let wire = {
+                let mut wire = wire;
+                if let Some(eligible) = &project_eligible {
+                    wire["projectReactivationEligible"] = json!(eligible.contains(&row.version));
+                }
+                wire
+            };
+            profiles.push(wire);
         }
         if active_version.is_some() && !found_active {
             return Err(UNKNOWN);
@@ -1593,7 +1660,7 @@ fn model_host(
     window: &WebviewWindow,
     host: &State<'_, NativeHost>,
 ) -> Result<Arc<ModelHost>, &'static str> {
-    if !allowed_main(window) {
+    if !allowed_main(window) || !host.model.legacy_model_available() {
         return Err(REFUSED);
     }
     Ok(host.model.clone())
@@ -1867,6 +1934,84 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    #[test]
+    fn c5_runtime_enable_requires_actual_current_team_execution_setup() {
+        use pixh_core::{WorkspaceEpoch, WorkspaceId};
+        use pixh_store::HostCapabilities;
+        use pixh_team::Scope;
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let scope = Scope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        let actor = CatalogActor::open(
+            HostProfile::open(&app).unwrap(),
+            HostCapabilities::default(),
+        )
+        .unwrap();
+        actor
+            .create_workspace(0, scope.workspace, scope.epoch, "C5 setup boundary", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(scope.workspace)).unwrap();
+        // Ordinary startup is not forced through team-first setup.
+        assert_eq!(
+            ModelHost::project_runtime_enable_preflight(&actor, 2),
+            Ok(())
+        );
+        actor.enable_team_catalog(2).unwrap();
+        actor.enable_team_execution(2).unwrap();
+        actor.shutdown().unwrap();
+
+        let actor = CatalogActor::open(
+            HostProfile::open(&app).unwrap(),
+            HostCapabilities::default(),
+        )
+        .unwrap();
+        let preview = actor.preview_project_storage_migration(scope, 2).unwrap();
+        actor
+            .commit_project_storage_migration(preview.approve_by_host())
+            .unwrap();
+        actor.shutdown().unwrap();
+
+        let preview = CatalogActor::preview_project_initial_v7_open(
+            HostProfile::open(&app).unwrap(),
+            scope,
+            2,
+        )
+        .unwrap();
+        let actor = CatalogActor::open_project_initial_v7(preview.approve_by_host()).unwrap();
+        let before = actor.model_runtime_setup_state().unwrap();
+        assert_eq!(
+            ModelHost::project_runtime_enable_preflight(&actor, 2),
+            Err(REFUSED)
+        );
+        assert_eq!(actor.model_runtime_setup_state().unwrap(), before);
+        actor.enable_team_catalog(2).unwrap();
+        assert_eq!(
+            ModelHost::project_runtime_enable_preflight(&actor, 2),
+            Err(REFUSED)
+        );
+        assert_eq!(actor.model_runtime_setup_state().unwrap(), before);
+        actor.enable_team_execution(2).unwrap();
+        assert_eq!(
+            ModelHost::project_runtime_enable_preflight(&actor, 1),
+            Err(REFUSED)
+        );
+        assert_eq!(
+            ModelHost::project_runtime_enable_preflight(&actor, 2),
+            Ok(())
+        );
+        assert_eq!(actor.model_runtime_setup_state().unwrap(), before);
+        actor.enable_model_runtime(2).unwrap();
+        assert_eq!(
+            ModelHost::project_runtime_enable_preflight(&actor, 2),
+            Err(REFUSED)
+        );
+        actor.shutdown().unwrap();
+    }
+
     #[test]
     fn renderer_shutdown_mark_is_nonblocking_and_revokes_native_access() {
         let scratch = Scratch::new();

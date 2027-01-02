@@ -7,6 +7,10 @@ use pixh_core::Review;
 mod team_wave;
 #[cfg(feature = "team-execution-wave-rehearsal")]
 pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};
+#[cfg(feature = "team-profile-set-activation")]
+mod team_profile_set;
+#[cfg(feature = "team-profile-set-activation")]
+pub use team_profile_set::TeamProfileSetActivation;
 #[cfg(feature = "team-execution-product")]
 enum LiveTeamTargets {
     None,
@@ -65,8 +69,9 @@ mod selected_model_status;
 pub use project_storage_readonly_actor::ProjectStorageReadback;
 #[cfg(feature = "provider-protocol-journal")]
 pub use protocol_model_actor::{
-    ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest, ProtocolModelMigrationPreview,
-    ProtocolModelRecoveryPreview, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
+    NativeProtocolStartup, ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest,
+    ProtocolModelMigrationPreview, ProtocolModelRecoveryPreview, ProtocolModelSetupState,
+    ProtocolModelStorage, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
 };
 #[cfg(feature = "provider-protocol-activation")]
 pub use provider_protocol_actor::{
@@ -186,6 +191,14 @@ pub struct ModelRuntimeSetupState {
     pub body_storage: bool,
     pub runtime_enabled: bool,
 }
+/// Same-actor, read-only projection of already configured, eligible
+/// existing provider versions. No credential, endpoint or authority.
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectReactivationSnapshot {
+    pub snapshot: ProviderSnapshot,
+    pub eligible: Vec<ProviderVersion>,
+}
 /// Native readback of a durable model admission left by a prior leased
 /// session. No fence, destination, credentials, transcript text or authority.
 #[cfg(feature = "provider-profile-metadata")]
@@ -303,6 +316,8 @@ pub struct HostService {
     team_execution_enabled: bool,
     #[cfg(feature = "team-execution-product")]
     live_team_target: LiveTeamTargets,
+    #[cfg(feature = "team-profile-set-activation")]
+    pending_team_profile_set: Option<Arc<()>>,
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     live_project_initial_product: Option<project_initial_actor::LiveProductInitial>,
     #[cfg(feature = "team-execution-product")]
@@ -514,6 +529,8 @@ impl HostService {
                 team_execution_enabled: false,
                 #[cfg(feature = "team-execution-product")]
                 live_team_target: LiveTeamTargets::None,
+                #[cfg(feature = "team-profile-set-activation")]
+                pending_team_profile_set: None,
                 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
                 live_project_initial_product: None,
                 #[cfg(feature = "team-execution-product")]
@@ -845,28 +862,23 @@ impl HostService {
     }
 
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
-    fn project_existing_reactivation_metadata(
+    fn project_reactivation_context(
         &self,
         auth: &HostAuthority,
-        expected: u64,
-        version: ProviderVersion,
-    ) -> Result<ApprovedProviderMetadata, StoreError> {
+    ) -> Result<(pixh_team::Scope, &Desk, pixh_team::Snapshot), StoreError> {
         if !self.store.compatible_v7_project_initial()
             || self.store.state.project_initial_setup_idle()
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
         self.model_runtime_authority(auth)?;
+        self.store.available()?;
         if !self.store.state.project_initial_run_idle()
             || self.live_project_initial_product.is_some()
             || self.live_team_target.is_some()
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
-        let metadata = self.actor_enabled_provider_metadata(auth, expected, version)?;
-        // At least one exact still-configured member owns this prior
-        // profile ID/model. No arbitrary existing profile may take
-        // over closed project history.
         let selected = self.store.state.selected.ok_or(StoreError::InvalidInput)?;
         let desk = self
             .store
@@ -879,21 +891,91 @@ impl HostService {
             epoch: desk.workspace.epoch(),
         };
         let team = self.team_read(auth, scope, self.store.state.revision)?;
-        if !desk.member_profiles.values().any(|binding| {
+        Ok((scope, desk, team))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_has_bound_profile(
+        scope: pixh_team::Scope,
+        desk: &Desk,
+        team: &pixh_team::Snapshot,
+        expected: u64,
+        version: ProviderVersion,
+        model: &str,
+    ) -> bool {
+        // At least one exact still-configured member owns this prior
+        // profile ID/model. No arbitrary existing profile may take
+        // over closed project history.
+        desk.member_profiles.values().any(|binding| {
             binding.scope == scope
                 && binding.profile.id == version.id
                 && binding.profile.revision <= version.revision
                 && binding.provider_catalog_revision <= expected
-                && binding.model == metadata.model()
+                && binding.model == model
                 && team.members.iter().any(|member| {
                     member.id == binding.member
                         && member.config_revision == binding.member_revision
                         && member.kind == pixh_team::MemberKind::AgentSeat
                 })
-        }) {
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_existing_reactivation_metadata(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
+        let (scope, desk, team) = self.project_reactivation_context(auth)?;
+        let metadata = self.actor_enabled_provider_metadata(auth, expected, version)?;
+        if !Self::project_has_bound_profile(scope, desk, &team, expected, version, metadata.model())
+        {
             return Err(StoreError::CapabilitiesDisabled);
         }
         Ok(metadata)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn read_project_reactivation_snapshot(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<Option<ProjectReactivationSnapshot>, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.available()?;
+        if self.store.state.revision != expected || self.store.head.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        if !self.store.compatible_v7_project_initial()
+            || self.store.state.project_initial_setup_idle()
+        {
+            return Ok(None);
+        }
+        let (scope, desk, team) = self.project_reactivation_context(auth)?;
+        // One verified read-only metadata snapshot, one actor-selected team
+        // context. No row-wise DB reopens and no renderer inference.
+        let snapshot = ProviderCatalog::read_existing_project_snapshot(&self.store)?;
+        let eligible = snapshot
+            .profiles
+            .iter()
+            .filter(|row| {
+                row.state == ProfileState::Enabled
+                    && row.transport != ProviderTransport::Unavailable
+                    && snapshot.revision < MAX_REV
+                    && row.version.revision < MAX_REV
+                    && Self::project_has_bound_profile(
+                        scope,
+                        desk,
+                        &team,
+                        snapshot.revision,
+                        row.version,
+                        &row.model,
+                    )
+            })
+            .map(|row| row.version)
+            .collect();
+        Ok(Some(ProjectReactivationSnapshot { snapshot, eligible }))
     }
 
     #[cfg(feature = "provider-profile-metadata")]
@@ -2420,6 +2502,8 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(feature = "team-profile-set-activation")]
+    TeamProfileSet(Box<team_profile_set::TeamProfileSetMessage>),
     #[cfg(feature = "provider-protocol-journal")]
     ProtocolJournal(Box<protocol_model_actor::JournalCommand>),
     #[cfg(feature = "provider-protocol-activation")]
@@ -2528,6 +2612,8 @@ enum Message {
         ProviderVersion,
         SyncSender<Result<ProviderCommit, StoreError>>,
     ),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectReactivationSnapshot(u64, SyncSender<Result<Option<ProjectReactivationSnapshot>, StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     CheckProjectExistingReactivation(
         u64,
@@ -3421,6 +3507,15 @@ impl CatalogActor {
                                 target_os = "linux",
                                 feature = "project-storage-project-initial"
                             ))]
+                            Message::ProjectReactivationSnapshot(expected, reply) => {
+                                let _ = reply.send(
+                                    service.read_project_reactivation_snapshot(&auth, expected),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
                             Message::CheckProjectExistingReactivation(expected, version, reply) => {
                                 let _ = reply.send(
                                     service
@@ -3471,6 +3566,10 @@ impl CatalogActor {
                             Message::SelectedModelReadback(scope, user, rev, reply) => {
                                 let _ = reply
                                     .send(service.selected_model_readback(&auth, scope, user, rev));
+                            }
+                            #[cfg(feature = "team-profile-set-activation")]
+                            Message::TeamProfileSet(command) => {
+                                service.handle_team_profile_set_message(&auth, *command);
                             }
                             #[cfg(feature = "provider-protocol-activation")]
                             Message::ProtocolProvider(command) => {
@@ -3628,6 +3727,22 @@ impl CatalogActor {
         self.send(Message::ProviderActivate(expected, version, tx))?;
         receive(rx)
     }
+    /// Read-only existing-route eligibility. None means the selected
+    /// actor mode is not closed ProjectInitial history. An unavailable
+    /// or conflicted actor never fabricates an empty eligibility list.
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub fn project_reactivation_snapshot(
+        &self,
+        expected_global_revision: u64,
+    ) -> Result<Option<ProjectReactivationSnapshot>, StoreError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProjectReactivationSnapshot(
+            expected_global_revision,
+            reply,
+        ))?;
+        receive(rx)
+    }
+
     /// Native-only read-only preflight. The activation commit independently
     /// repeats all selected-member, profile, revision and idle checks.
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]

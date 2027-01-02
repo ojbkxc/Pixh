@@ -26,7 +26,9 @@ EXPECTED = {
 PHASES = frozenset(("startup", "settings", "security", "readback"))
 REASONS = frozenset(("process", "window", "uia-root", "tree", "control",
                      "control-owner", "control-pattern", "changed", "action",
-                     "readback", "uia-unavailable", "probe-invalid", "probe-timeout"))
+                     "readback", "uia-unavailable", "probe-invalid", "probe-timeout",
+                     "main-window-missing", "main-window-disabled", "main-window-ambiguous",
+                     "additional-owned-window", "main-window-unstable", "main-window-changed"))
 
 
 def blocked(reason="probe-invalid", phase="startup"):

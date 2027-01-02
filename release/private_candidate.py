@@ -255,8 +255,13 @@ def main():
     parser.add_argument("--team-execution-loopback",action="store_true",
                         help="explicit Linux isolated native UI proof while exact package is installed")
     product_flags.add_argument("--windows-combined-acceptance",action="store_true")
+    product_flags.add_argument("--linux-lsp-acceptance",action="store_true")
     args = parser.parse_args()
     from windows_combined_acceptance import requested as combined_requested, is_context as combined_context
+    from linux_lsp_acceptance import requested as lsp_requested, is_context as lsp_context
+    require(args.linux_lsp_acceptance is lsp_requested(os.environ)
+            and (not args.linux_lsp_acceptance or (args.system_install and args.normal_launch
+                 and args.platform=="linux-x64")),"candidate-linux-lsp-mode")
     require(args.windows_combined_acceptance is combined_requested(os.environ)
             and (not args.windows_combined_acceptance or (args.system_install and args.normal_launch
                  and args.platform=="windows-x64")),"candidate-windows-combined-mode")
@@ -291,7 +296,7 @@ def main():
     require(args.reset_team_product is reset_requested(os.environ),"candidate-reset-product-mode")
     require(args.team_execution_acceptance is execution_requested(os.environ),
             "candidate-execution-acceptance-mode")
-    product_requested=args.model_runtime_product or args.reset_team_product or args.team_execution_acceptance or args.windows_combined_acceptance
+    product_requested=args.model_runtime_product or args.reset_team_product or args.team_execution_acceptance or args.windows_combined_acceptance or args.linux_lsp_acceptance
     require(not args.reset_team_product or args.system_install,"reset-product-requires-system-install")
     require(not args.team_execution_acceptance or args.system_install,
             "execution-acceptance-requires-system-install")
@@ -324,6 +329,7 @@ def main():
         from private_product_build import verify_product_build
         product = verify_product_build(platform, native, source, tree, before)
         require(combined_context(product) is args.windows_combined_acceptance,"candidate-windows-combined-receipt-mode")
+        require(lsp_context(product) is args.linux_lsp_acceptance,"candidate-linux-lsp-receipt-mode")
         require(reset_context(product) is args.reset_team_product,"candidate-product-receipt-mode")
         require(execution_context(product) is args.team_execution_acceptance,
                 "candidate-execution-acceptance-receipt-mode")
@@ -431,6 +437,7 @@ def main():
             if win_preflight_requested: options["team_windows_preflight"]=True
             if win_uia_requested: options["team_windows_uia_preflight"]=True
             if args.windows_combined_acceptance: options["windows_combined_acceptance"]=True
+            if args.linux_lsp_acceptance: options["linux_lsp_acceptance"]=True
             installed = verify_system_install(candidate, record, ident, platform, work, before,
                                               notice_plan, payload, normal, product_runtime=product is not None,**options)
             if product is not None:
@@ -442,6 +449,16 @@ def main():
                         "product-installed-native-binding")
                 launch["nativeProductBuild"] = product
             print(json.dumps(installed, separators=(",", ":")))
+            if args.linux_lsp_acceptance:
+                from private_product_build import source_context, verify_product_build
+                from linux_lsp_acceptance import verify_final
+                ctx=source_context(platform)
+                require(verify_product_build(platform,native,source,tree,before)==product
+                        and file_digest(candidate)==(size,digest) and file_digest(payload)==before,
+                        "candidate-linux-lsp-held-custody")
+                observed=verify_final(ctx,product,candidate_receipt,installed,record,notice_plan.inventory_sha256)
+                print("PIXH_INSTALLED_LINUX_LSP_STATUS_VERIFIED "+json.dumps(observed,separators=(",",":")),flush=True)
+                return  # private read-only evidence; never create exportable receipt pair
             if args.windows_combined_acceptance:
                 from private_product_build import source_context, verify_product_build
                 from windows_combined_uia_probe import verify_final

@@ -1215,9 +1215,48 @@ mod actual_product_owner {
                     ProfileState::Enabled,
                 )
                 .unwrap();
+            // Additional real existing profiles with the very same route/model
+            // but no member binding must never become eligible on reopen.
+            let mut catalog_revision = enabled.catalog_revision;
+            if case == 5 {
+                let unbound = actor
+                    .create_provider_profile(
+                        catalog_revision,
+                        ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                            &destination,
+                            model,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let unbound_enabled = actor
+                    .set_provider_profile_state(
+                        unbound.catalog_revision,
+                        unbound.version,
+                        ProfileState::Enabled,
+                    )
+                    .unwrap();
+                let disabled = actor
+                    .create_provider_profile(
+                        unbound_enabled.catalog_revision,
+                        ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                            &destination,
+                            model,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                catalog_revision = disabled.catalog_revision;
+            }
+            assert!(
+                actor
+                    .project_reactivation_snapshot(revision)
+                    .unwrap()
+                    .is_none()
+            );
             let worker = activate_current_profile_worker_for_transport_with_purge(
                 actor.clone(),
-                enabled.catalog_revision,
+                catalog_revision,
                 enabled.version,
                 ActivationCredential::from_native_input(None),
                 Timeouts {
@@ -1627,8 +1666,31 @@ mod actual_product_owner {
                 // Metadata exists, but only a new explicit same-route
                 // runtime activation and same-member/profile rebind are allowed.
                 let provider_before = reopened.provider_snapshot().unwrap();
-                assert_eq!(provider_before.profiles.len(), 1);
+                assert_eq!(provider_before.profiles.len(), 3);
                 let saved = provider_before.profiles[0].version;
+                let unbound = provider_before.profiles[1].version;
+                let disabled = provider_before.profiles[2].version;
+                let exact = reopened
+                    .project_reactivation_snapshot(revision)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(exact.snapshot, provider_before);
+                assert_eq!(exact.eligible, vec![saved]);
+                assert!(
+                    reopened
+                        .project_reactivation_snapshot(revision - 1)
+                        .is_err()
+                );
+                assert!(
+                    reopened
+                        .check_project_existing_reactivation(provider_before.revision, unbound)
+                        .is_err()
+                );
+                assert!(
+                    reopened
+                        .check_project_existing_reactivation(provider_before.revision, disabled)
+                        .is_err()
+                );
                 reopened
                     .check_project_existing_reactivation(provider_before.revision, saved)
                     .unwrap();

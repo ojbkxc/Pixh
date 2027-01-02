@@ -8,6 +8,8 @@ pub mod jsonrpc;
 pub mod lifecycle;
 pub mod positions;
 pub mod query;
+#[cfg(all(feature = "synthetic-stdio", target_os = "linux"))]
+pub mod reviewed_fixture;
 #[cfg(all(feature = "native-reviewed-host", target_os = "linux"))]
 pub mod reviewed_host;
 pub mod stdio_host;

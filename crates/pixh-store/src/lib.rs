@@ -2330,8 +2330,6 @@ pub use pixh_project::LiveGrantObservation;
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use project_storage_readonly::CompatibleV7OpenKind;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
-pub use service::ProjectInitialProductModeView;
-#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 pub use service::{
     ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
     ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
@@ -2346,6 +2344,8 @@ pub use service::{
 pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView};
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
 pub use service::{NativeV7Startup, NativeV7StartupPreview, NativeV7StartupView};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use service::{ProjectInitialProductModeView, ProjectReactivationSnapshot};
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 pub use service::{
     ProjectProductFinalText, ProjectProductPolicyView, ProjectProductStage, ProjectProductStatus,
@@ -2897,8 +2897,9 @@ pub use model::{ModelBinding, ModelContext, ModelEndReason, ModelReadback, Model
 pub use protocol_model::{Binding as ProtocolModelBinding, ProtocolModelReadback};
 #[cfg(feature = "provider-protocol-journal")]
 pub use service::{
-    ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest, ProtocolModelMigrationPreview,
-    ProtocolModelRecoveryPreview, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
+    NativeProtocolStartup, ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest,
+    ProtocolModelMigrationPreview, ProtocolModelRecoveryPreview, ProtocolModelSetupState,
+    ProtocolModelStorage, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
 };
 pub mod purge;
 mod transcript;
@@ -2911,6 +2912,8 @@ mod team;
 pub use pixh_team as team_domain;
 pub use team::{TeamAction, TeamCommit};
 mod service;
+#[cfg(feature = "team-profile-set-activation")]
+pub use service::TeamProfileSetActivation;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
     SnapshotRun, SnapshotWorkspace, TeamCatalogSetupState,

@@ -166,7 +166,7 @@ def installed_proof(native, resource_root, platform, work, identity, expected, p
     return notices,proof
 
 def install_deb(candidate, platform, work, identity, expected, plan, *, product_runtime=False, team_execution_loopback=False,
-                team_linux_atspi_preflight=False):
+                team_linux_atspi_preflight=False,linux_lsp_acceptance=False):
     for field,value in (("Package","pixh"),("Architecture","amd64"),("Version",identity["version"])):
         require(command("dpkg-deb","-f",str(candidate),field).decode().strip()==value,
                 "deb-install-metadata")
@@ -194,6 +194,12 @@ def install_deb(candidate, platform, work, identity, expected, plan, *, product_
             from team_execution_linux_launch import launch
             proof=launch(Path("/usr/bin/pixh"),candidate,expected)
             result=(result[0],{**result[1],"teamExecutionLoopback":proof})
+        if linux_lsp_acceptance:
+            require(platform=="linux-x64" and product_runtime is True and not team_execution_loopback and not team_linux_atspi_preflight,
+                    "linux-lsp-install-mode")
+            from team_execution_linux_atspi_preflight import launch_lsp
+            observed=launch_lsp(Path("/usr/bin/pixh"),candidate,expected)
+            result=(result[0],{**result[1],"linuxLspStatus":observed})
         if team_linux_atspi_preflight:
             require(platform=="linux-x64" and product_runtime is True and not team_execution_loopback,
                     "team-linux-atspi-preflight-install-mode")
@@ -359,8 +365,17 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
                           *, product_runtime=False,team_execution_loopback=False,team_macos_ax_preflight=False,
                             team_windows_preflight=False,team_windows_uia_preflight=False,team_linux_atspi_preflight=False,
-                            windows_combined_acceptance=False):
+                            windows_combined_acceptance=False,linux_lsp_acceptance=False):
     from windows_combined_acceptance import requested, ENV, INTENT, REF
+    import linux_lsp_acceptance as lsp
+    require(type(linux_lsp_acceptance) is bool and linux_lsp_acceptance is lsp.requested(os.environ)
+            and (not linux_lsp_acceptance or (platform=="linux-x64" and product_runtime is True
+                 and not team_execution_loopback and not team_linux_atspi_preflight
+                 and not windows_combined_acceptance and not team_macos_ax_preflight
+                 and not team_windows_preflight and not team_windows_uia_preflight
+                 and os.environ.get(lsp.ENV)==lsp.INTENT and os.environ.get("GITHUB_REF")==lsp.REF)),
+            "linux-lsp-install-mode")
+
     require(type(windows_combined_acceptance) is bool and windows_combined_acceptance is requested(os.environ)
             and (not windows_combined_acceptance or (platform=="windows-x64" and product_runtime is True
                  and not any((team_windows_preflight,team_windows_uia_preflight,team_execution_loopback,team_macos_ax_preflight,team_linux_atspi_preflight))
@@ -392,12 +407,17 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
             "team-ui-install-mode")
     candidate,work=Path(candidate),Path(work)
     guard(candidate,record,identity,platform,work,os.environ)
+    if linux_lsp_acceptance:
+        from private_product_build import source_context,verify_product_build,native_path
+        context=source_context(platform);lsp.checked(context)
+        verify_product_build(platform,native_path(platform),context["sourceCommit"],context["sourceTree"],expected)
     options={"team_execution_loopback":True} if team_execution_loopback else {}
     if team_linux_atspi_preflight: options["team_linux_atspi_preflight"]=True
     if team_macos_ax_preflight: options["team_macos_ax_preflight"]=True
     if team_windows_preflight: options["team_windows_preflight"]=True
     if team_windows_uia_preflight: options["team_windows_uia_preflight"]=True
     if windows_combined_acceptance: options["windows_combined_acceptance"]=True
+    if linux_lsp_acceptance: options["linux_lsp_acceptance"]=True
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                          extracted_native,private_normal_proof,product_runtime=product_runtime,**options)
 
@@ -405,7 +425,7 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                   extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False,
                                   team_macos_ax_preflight=False,team_windows_preflight=False,team_windows_uia_preflight=False,
-                                  team_linux_atspi_preflight=False,windows_combined_acceptance=False):
+                                  team_linux_atspi_preflight=False,windows_combined_acceptance=False,linux_lsp_acceptance=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
@@ -419,6 +439,7 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
     if platform=="linux-x64":
         options={"team_execution_loopback":True} if team_execution_loopback else {}
         if team_linux_atspi_preflight: options["team_linux_atspi_preflight"]=True
+        if linux_lsp_acceptance: options["linux_lsp_acceptance"]=True
         result=install_deb(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     elif platform=="windows-x64":
         options={"team_windows_preflight":True} if team_windows_preflight else {}

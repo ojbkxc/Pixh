@@ -17,6 +17,27 @@ use std::time::Instant;
 
 const APPROVAL_AGE: Duration = Duration::from_secs(90);
 
+/// Routing under the same exclusive profile lease. No provider or runtime
+/// authority is granted by selecting the existing protocol journal.
+pub enum NativeProtocolStartup {
+    Ordinary(HostProfile),
+    Protocol(Box<CatalogActor>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProtocolModelStorage {
+    BodyV3,
+    ProtocolV8,
+    Unsupported,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtocolModelSetupState {
+    pub revision: u64,
+    pub storage: ProtocolModelStorage,
+    pub runtime_enabled: bool,
+    pub unresolved_runs: u64,
+}
+
 pub struct ProtocolModelMigrationPreview {
     authority: Arc<()>,
     head: Head,
@@ -166,6 +187,77 @@ impl HostService {
             return Err(StoreError::CapabilitiesDisabled);
         }
         Ok(())
+    }
+    fn journal_native_setup_state(
+        &self,
+        auth: &HostAuthority,
+    ) -> Result<ProtocolModelSetupState, StoreError> {
+        self.verify_authority(auth)?;
+        let version = schema_version(&self.store.conn)?;
+        verify_schema(&self.store.conn, version)?;
+        if metadata(&self.store.conn)? != self.store.head
+            || self.store.state.revision != self.store.head.revision
+        {
+            return Err(StoreError::CorruptState);
+        }
+        let unresolved_runs = u64::try_from(
+            self.store
+                .state
+                .desks
+                .values()
+                .flat_map(|desk| desk.workspace.list())
+                .filter(|run| run.phase != RunPhase::Closed)
+                .count(),
+        )
+        .map_err(|_| StoreError::Bound)?;
+        Ok(ProtocolModelSetupState {
+            revision: self.store.state.revision,
+            storage: match version {
+                BODY_VERSION => ProtocolModelStorage::BodyV3,
+                PROTOCOL_MODEL_VERSION => ProtocolModelStorage::ProtocolV8,
+                _ => ProtocolModelStorage::Unsupported,
+            },
+            runtime_enabled: self.capabilities.runtime,
+            unresolved_runs,
+        })
+    }
+    fn journal_native_migrate(
+        &mut self,
+        auth: &HostAuthority,
+        preview: ProtocolModelMigrationPreview,
+    ) -> Result<ProtocolModelSetupState, StoreError> {
+        if self.store.protocol_worker_claim.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.journal_migrate(auth, preview)?;
+        // The old ordinary session grant is not a protocol model grant.
+        // Only this native product transition resets it; legacy rehearsal
+        // API remains available for existing private tests.
+        self.capabilities.runtime = false;
+        self.live_protocol_activation = None;
+        self.journal_native_setup_state(auth)
+    }
+    fn journal_native_enable(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<ProtocolModelSetupState, StoreError> {
+        let before = self.journal_native_setup_state(auth)?;
+        if before.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        if before.storage != ProtocolModelStorage::ProtocolV8
+            || before.runtime_enabled
+            || before.unresolved_runs != 0
+            || self.store.protocol_worker_claim.is_some()
+            || !self.prior_protocol_recovery.is_empty()
+            || self.live_protocol_activation.is_some()
+            || !self.live_protocol_runs.is_empty()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.enable_model_runtime(auth, expected)?;
+        self.journal_native_setup_state(auth)
     }
     fn journal_migration_preview(
         &self,
@@ -741,6 +833,12 @@ impl HostService {
 }
 
 pub(super) enum JournalCommand {
+    NativeSetupState(SyncSender<Result<ProtocolModelSetupState, StoreError>>),
+    NativeMigrate(
+        ProtocolModelMigrationPreview,
+        SyncSender<Result<ProtocolModelSetupState, StoreError>>,
+    ),
+    NativeEnable(u64, SyncSender<Result<ProtocolModelSetupState, StoreError>>),
     PreviewMigration(
         u64,
         SyncSender<Result<ProtocolModelMigrationPreview, StoreError>>,
@@ -814,6 +912,15 @@ pub(super) enum JournalCommand {
 impl JournalCommand {
     pub(super) fn handle(self, service: &mut HostService, auth: &HostAuthority) {
         match self {
+            Self::NativeSetupState(reply) => {
+                let _ = reply.send(service.journal_native_setup_state(auth));
+            }
+            Self::NativeMigrate(preview, reply) => {
+                let _ = reply.send(service.journal_native_migrate(auth, preview));
+            }
+            Self::NativeEnable(rev, reply) => {
+                let _ = reply.send(service.journal_native_enable(auth, rev));
+            }
             Self::PreviewMigration(rev, reply) => {
                 let _ = reply.send(service.journal_migration_preview(auth, rev));
             }
@@ -871,6 +978,50 @@ impl JournalCommand {
     }
 }
 impl CatalogActor {
+    /// Called only by the explicitly selected non-default native protocol
+    /// build. Existing ordinary profiles keep their exact owned lease for
+    /// the original startup path; no fallback on unknown/corrupt metadata.
+    /// A positively verified v8 schema is reconstructed by the actual
+    /// protocol actor open. Runtime remains off and no provider DB is opened.
+    pub fn prepare_native_protocol_startup(
+        profile: HostProfile,
+    ) -> Result<NativeProtocolStartup, StoreError> {
+        let root = profile.root();
+        reject_legacy(root)?;
+        check_sidecars(root)?;
+        let db = root.join(DB);
+        if !check_file(&db, true)? {
+            return Ok(NativeProtocolStartup::Ordinary(profile));
+        }
+        // Read-only classification under the exclusive HostProfile lease.
+        // A hot rollback journal may make this classification fail; never
+        // infer a different mode from failure or mutate a foreign database.
+        let conn = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let version = schema_version(&conn)?;
+        if app != APP_ID {
+            return Err(StoreError::UnsupportedSchema);
+        }
+        verify_schema(&conn, version)?;
+        if version == PROTOCOL_MODEL_VERSION {
+            check_health(&conn)?;
+            reconstruct(&conn)?;
+        }
+        drop(conn);
+        check_file(&db, false)?;
+        check_sidecars(root)?;
+        if version == PROTOCOL_MODEL_VERSION {
+            return Ok(NativeProtocolStartup::Protocol(Box::new(
+                Self::open_protocol_model_journal(profile)?,
+            )));
+        }
+        Ok(NativeProtocolStartup::Ordinary(profile))
+    }
+
     /// Existing v8 only, explicit native review context; no initialization,
     /// implicit migration, runtime grant or ordinary app startup.
     pub fn open_protocol_model_journal(profile: HostProfile) -> Result<Self, StoreError> {
@@ -890,6 +1041,26 @@ impl CatalogActor {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::ProtocolJournal(Box::new(f(tx))))?;
         receive(rx)
+    }
+    /// Native readback only; does not inspect provider metadata.
+    pub fn protocol_model_setup_state(&self) -> Result<ProtocolModelSetupState, StoreError> {
+        self.protocol_journal_send(JournalCommand::NativeSetupState)
+    }
+    /// Product native affirmative decision for the exact v3 preview. Leaves
+    /// runtime off even when the previous ordinary session was enabled.
+    pub fn migrate_protocol_model_for_native_setup(
+        &self,
+        preview: ProtocolModelMigrationPreview,
+    ) -> Result<ProtocolModelSetupState, StoreError> {
+        self.protocol_journal_send(|reply| JournalCommand::NativeMigrate(preview, reply))
+    }
+    /// Separate native affirmative session grant over exact verified v8,
+    /// never migrates or touches provider metadata and refuses unresolved.
+    pub fn enable_protocol_model_session_after_host_approval(
+        &self,
+        expected: u64,
+    ) -> Result<ProtocolModelSetupState, StoreError> {
+        self.protocol_journal_send(|reply| JournalCommand::NativeEnable(expected, reply))
     }
     pub fn preview_protocol_model_migration(
         &self,
@@ -1092,6 +1263,151 @@ mod tests {
         assert_eq!(actor.select_workspace(1, Some(scope.workspace)).unwrap(), 2);
         actor.enable_model_runtime(2).unwrap();
         (actor, scope)
+    }
+
+    #[test]
+    fn explicit_native_startup_retains_ordinary_lease_and_reopens_verified_v8_inert() {
+        let scratch = Scratch::new();
+        let profile =
+            match CatalogActor::prepare_native_protocol_startup(scratch.profile()).unwrap() {
+                NativeProtocolStartup::Ordinary(profile) => profile,
+                NativeProtocolStartup::Protocol(_) => panic!("fresh profile must remain ordinary"),
+            };
+        assert!(!profile.root().join(DB).exists());
+        let actor = CatalogActor::open(profile, HostCapabilities::default()).unwrap();
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(1).unwrap(),
+        };
+        actor
+            .create_workspace(0, scope.workspace, scope.epoch, "Fixture", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(scope.workspace)).unwrap();
+        actor.enable_model_runtime(2).unwrap();
+        let user = actor
+            .append_user_message_body_local(2, scope, "original fixture message")
+            .unwrap();
+        actor.shutdown().unwrap();
+
+        let profile =
+            match CatalogActor::prepare_native_protocol_startup(scratch.profile()).unwrap() {
+                NativeProtocolStartup::Ordinary(profile) => profile,
+                NativeProtocolStartup::Protocol(_) => panic!("v3 must never migrate at startup"),
+            };
+        assert!(HostProfile::open(&scratch.0.join("app")).is_err());
+        let actor = CatalogActor::open(profile, HostCapabilities::default()).unwrap();
+        assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+        actor.enable_model_runtime(user.revision).unwrap();
+        let migration = actor
+            .preview_protocol_model_migration(user.revision)
+            .unwrap();
+        actor
+            .migrate_protocol_model_after_host_approval(migration)
+            .unwrap();
+        actor.shutdown().unwrap();
+
+        let actor = match CatalogActor::prepare_native_protocol_startup(scratch.profile()).unwrap()
+        {
+            NativeProtocolStartup::Protocol(actor) => *actor,
+            NativeProtocolStartup::Ordinary(_) => {
+                panic!("verified v8 must select explicit protocol actor")
+            }
+        };
+        let state = actor.model_runtime_setup_state().unwrap();
+        assert_eq!(state.revision, user.revision);
+        assert!(state.body_storage && !state.runtime_enabled);
+        assert_eq!(actor.snapshot().unwrap().revision, user.revision);
+        assert!(HostProfile::open(&scratch.0.join("app")).is_err());
+        let page = actor
+            .read_transcript(TranscriptRead {
+                scope,
+                expected_revision: user.revision,
+                after_revision: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(page.entries[0].text, "original fixture message");
+        actor.shutdown().unwrap();
+        assert!(
+            !scratch
+                .0
+                .join("app")
+                .join("profile-v1")
+                .join("provider-profiles-v1.sqlite3")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn native_protocol_migration_revokes_old_session_and_new_enable_is_separate() {
+        let scratch = Scratch::new();
+        let (actor, scope) = setup(&scratch);
+        let user = actor
+            .append_user_message_body_local(2, scope, "saved fixture")
+            .unwrap();
+        let before = actor.protocol_model_setup_state().unwrap();
+        assert_eq!(before.storage, ProtocolModelStorage::BodyV3);
+        assert!(before.runtime_enabled);
+        // Denial consumes/drops preview without a write.
+        drop(
+            actor
+                .preview_protocol_model_migration(user.revision)
+                .unwrap(),
+        );
+        assert_eq!(actor.protocol_model_setup_state().unwrap(), before);
+        let preview = actor
+            .preview_protocol_model_migration(user.revision)
+            .unwrap();
+        let after = actor
+            .migrate_protocol_model_for_native_setup(preview)
+            .unwrap();
+        assert_eq!(after.storage, ProtocolModelStorage::ProtocolV8);
+        assert_eq!(after.revision, user.revision);
+        assert!(!after.runtime_enabled);
+        assert!(matches!(
+            actor.protocol_provider_snapshot(user.revision),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        assert!(matches!(
+            actor.enable_protocol_model_session_after_host_approval(user.revision + 1),
+            Err(StoreError::RevisionConflict)
+        ));
+        let enabled = actor
+            .enable_protocol_model_session_after_host_approval(user.revision)
+            .unwrap();
+        assert!(enabled.runtime_enabled);
+        assert_eq!(enabled.revision, after.revision);
+        assert!(matches!(
+            actor.enable_protocol_model_session_after_host_approval(user.revision),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        actor.shutdown().unwrap();
+        assert!(
+            !scratch
+                .0
+                .join("app")
+                .join("profile-v1")
+                .join("provider-profiles-v1.sqlite3")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn explicit_native_startup_refuses_foreign_schema_without_fallback_or_rewrite() {
+        let scratch = Scratch::new();
+        let actor = ordinary(&scratch);
+        actor.shutdown().unwrap();
+        let profile = scratch.profile();
+        let path = profile.root().join(DB);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "application_id", 123_i64).unwrap();
+        drop(conn);
+        let bytes = fs::read(&path).unwrap();
+        assert!(matches!(
+            CatalogActor::prepare_native_protocol_startup(profile),
+            Err(StoreError::UnsupportedSchema)
+        ));
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     // Actual provider owner with a disposable fixture key held in memory.
