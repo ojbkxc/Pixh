@@ -872,3 +872,43 @@ async fn openai_execution_surfaces_real_usage_or_none_when_omitted() {
     assert_eq!(evidence.usage(), None);
     handle.join().unwrap();
 }
+
+#[cfg(feature = "persisted-activation")]
+#[tokio::test]
+async fn reviewed_local_listing_gets_only_the_exact_anonymous_route() {
+    use pixh_provider::registry::{
+        ActivationCredential, ProfileSetupTransport, model_listing::ModelListing,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let query = ModelListing::review(
+        &format!("{base}/chat/completions"),
+        &format!("{base}/models"),
+        ProfileSetupTransport::LocalLoopbackAnonymous,
+        ActivationCredential::from_native_input(None),
+    )
+    .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let (header, body) = read_http_request(&mut socket);
+        assert!(header.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        assert!(header_values(&header, "authorization").is_empty());
+        assert!(header_values(&header, "x-api-key").is_empty());
+        assert!(body.is_empty());
+        write_response(
+            &mut socket,
+            "200 OK",
+            "application/json",
+            br#"{"data":[{"id":"fixture"},{"id":"fixture"},{"id":"bad id"}]}"#,
+        );
+    });
+    let models = query.fetch_after_native_approval().await.unwrap();
+    server.join().unwrap();
+    assert_eq!(models, vec![ModelId::new("fixture").unwrap()]);
+}

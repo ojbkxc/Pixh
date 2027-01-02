@@ -665,6 +665,8 @@ mod tests {
 }
 
 pub mod execution;
+#[cfg(feature = "persisted-activation")]
+pub mod model_listing;
 #[cfg(feature = "project-tool-response")]
 pub mod project_evidence;
 
