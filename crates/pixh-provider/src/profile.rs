@@ -140,6 +140,75 @@ impl ProviderProfile {
     }
 }
 
+/// Memory-only Anthropic Messages profile bound strictly to one admitted
+/// `/messages` endpoint and its isolated `x-api-key` credential.
+/// No Clone, Debug, Display or Serialize exists for this object; the stored key
+/// is scrubbed via `Zeroizing<String>` on replacement, clear or drop and is
+/// never reusable across endpoints or shared with Bearer profiles.
+pub struct AnthropicProfile {
+    endpoint: Endpoint,
+    credentials: Credentials,
+}
+
+impl AnthropicProfile {
+    pub fn new(endpoint: Endpoint) -> Result<Self, ProfileError> {
+        if !endpoint.canonical_url().path().ends_with("/messages") {
+            return Err(ProfileError::Transport(Failure::before(
+                FailureKind::InvalidEndpoint,
+            )));
+        }
+        Ok(Self {
+            endpoint,
+            credentials: Credentials::new(AuthenticationMode::BearerRequired),
+        })
+    }
+
+    pub fn https(url: &str) -> Result<Self, ProfileError> {
+        let endpoint = Endpoint::https(url).map_err(ProfileError::Transport)?;
+        Self::new(endpoint)
+    }
+
+    pub fn loopback_http(url: &str) -> Result<Self, ProfileError> {
+        let endpoint = Endpoint::loopback_http(url).map_err(ProfileError::Transport)?;
+        Self::new(endpoint)
+    }
+
+    pub fn credential_status(&self) -> CredentialStatus {
+        self.credentials.status()
+    }
+
+    pub fn set_api_key(&mut self, key: String) -> Result<(), CredentialError> {
+        self.credentials.set(key)
+    }
+
+    pub fn clear_api_key(&mut self) {
+        self.credentials.clear();
+    }
+
+    pub async fn stream_messages(
+        &self,
+        transport: &Transport,
+        prepared_bytes: Vec<u8>,
+        cancellation: &Cancellation,
+        emit: impl FnMut(crate::anthropic::Event),
+    ) -> Result<crate::anthropic::Usage, ProfileError> {
+        if cancellation.is_cancelled() {
+            return Err(ProfileError::Transport(Failure::before(
+                FailureKind::Cancelled,
+            )));
+        }
+        let key = self
+            .credentials
+            .for_request()
+            .map_err(ProfileError::Credential)?
+            .ok_or(ProfileError::Credential(CredentialError::MissingBearer))?;
+        transport
+            .stream_anthropic_messages(&self.endpoint, key, prepared_bytes, cancellation, emit)
+            .await
+            .map_err(ProfileError::Transport)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

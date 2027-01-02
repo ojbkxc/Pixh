@@ -226,6 +226,7 @@ pub struct CompletionEvidence {
     context_sha256: [u8; 32],
     request_sha256: [u8; 32],
     body: String,
+    usage: Option<crate::Usage>,
 }
 impl CompletionEvidence {
     /// Verify process-local registry identity only; caller must additionally
@@ -248,6 +249,11 @@ impl CompletionEvidence {
     pub fn body(&self) -> &str {
         &self.body
     }
+    /// Verified token usage emitted by the upstream stream, if provided.
+    /// Returns `None` when the upstream omitted usage; never fabricated.
+    pub fn usage(&self) -> Option<&crate::Usage> {
+        self.usage.as_ref()
+    }
     /// Consume only after the owner verifies exact durable binding.
     pub fn into_body(self) -> String {
         self.body
@@ -257,6 +263,7 @@ impl CompletionEvidence {
 #[derive(Default)]
 struct Collector {
     body: String,
+    usage: Option<crate::Usage>,
     finished: bool,
     done: bool,
     refusal: bool,
@@ -318,9 +325,10 @@ impl Collector {
                 };
                 self.finished = true;
             }
-            Event::Usage(_) => {
-                // Usage is not persisted in this slice. The underlying parser
-                // already validates its shape and refuses duplicate records.
+            Event::Usage(usage) => {
+                // The underlying decoder already validates arithmetic consistency
+                // and refuses duplicate usage records.
+                self.usage = Some(usage);
             }
             Event::Done => {
                 if !self.finished {
@@ -334,14 +342,14 @@ impl Collector {
         }
         Ok(())
     }
-    fn complete(self) -> Result<String, ReplyError> {
+    fn complete(self) -> Result<(String, Option<crate::Usage>), ReplyError> {
         if !self.finished || !self.done {
             return Err(ReplyError::InvalidTerminal);
         }
         if let Some(error) = self.non_success {
             return Err(error);
         }
-        Ok(self.body)
+        Ok((self.body, self.usage))
     }
 }
 
@@ -638,7 +646,7 @@ impl ProviderRegistry {
             return Err(ExecutionFailure::after(ExecutionErrorKind::Reply(error)));
         }
         result.map_err(ExecutionFailure::registry)?;
-        let body = collector
+        let (body, usage) = collector
             .complete()
             .map_err(|error| ExecutionFailure::after(ExecutionErrorKind::Reply(error)))?;
         // Publish completion at this final cancellation boundary. A later
@@ -653,6 +661,7 @@ impl ProviderRegistry {
             context_sha256,
             request_sha256,
             body,
+            usage,
         })
     }
 }
@@ -913,7 +922,7 @@ mod tests {
         })
         .unwrap();
         c.accept(Event::Done).unwrap();
-        assert_eq!(c.complete().unwrap().len(), MAX_ASSISTANT_BODY_BYTES);
+        assert_eq!(c.complete().unwrap().0.len(), MAX_ASSISTANT_BODY_BYTES);
         let mut blank = Collector::default();
         blank.accept(delta(0, " \n")).unwrap();
         blank

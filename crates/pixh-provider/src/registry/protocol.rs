@@ -191,6 +191,21 @@ impl ProfileDraft {
         }
     }
 
+    /// Creates a fresh empty `AnthropicProfile` bound to this draft's exact
+    /// canonical destination. Never copies, shares, or inherits credentials.
+    pub fn empty_anthropic_profile(
+        &self,
+    ) -> Result<crate::profile::AnthropicProfile, crate::profile::ProfileError> {
+        let url = self.endpoint.canonical_url();
+        match url.scheme() {
+            "https" => crate::profile::AnthropicProfile::https(url.as_str()),
+            "http" => crate::profile::AnthropicProfile::loopback_http(url.as_str()),
+            _ => Err(crate::profile::ProfileError::Transport(
+                crate::transport::Failure::before(crate::transport::FailureKind::InvalidEndpoint),
+            )),
+        }
+    }
+
     /// Trusted host attestation *only* after a real affirmative native setup
     /// decision and exact durable profile generation verification. This
     /// consumes the plan but cannot create a profile, activate a worker or

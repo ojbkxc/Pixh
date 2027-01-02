@@ -757,6 +757,7 @@ mod tests {
 
 mod custody;
 mod endpoint_admission;
+pub mod models;
 pub mod profile;
 pub mod registry;
 pub mod transport;

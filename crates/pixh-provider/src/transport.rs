@@ -72,7 +72,6 @@ pub enum FailureKind {
     InvalidContentType,
     ResponseTooLarge,
     Decode(DecodeError),
-    #[cfg(test)]
     AnthropicDecode(crate::anthropic::Error),
     #[cfg(all(
         feature = "project-tool-response",
@@ -95,13 +94,13 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
-    fn before(kind: FailureKind) -> Self {
+    pub(crate) fn before(kind: FailureKind) -> Self {
         Self {
             kind,
             delivery: Delivery::NotAttempted,
         }
     }
-    fn after(kind: FailureKind) -> Self {
+    pub(crate) fn after(kind: FailureKind) -> Self {
         Self {
             kind,
             delivery: Delivery::MayHaveReachedProvider,
@@ -203,6 +202,9 @@ impl Cancellation {
         let mut rx = self.0.subscribe();
         let _ = rx.wait_for(|flag| *flag).await;
     }
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
 }
 
 struct Limited(Vec<u8>);
@@ -256,10 +258,7 @@ pub(crate) fn request_bytes(request: &Value) -> Result<Vec<u8>, Failure> {
     Ok(body.0)
 }
 
-fn auth_header(key: Option<&str>) -> Result<Option<header::HeaderValue>, Failure> {
-    let Some(key) = key else {
-        return Ok(None);
-    };
+pub(crate) fn bearer_header(key: &str) -> Result<header::HeaderValue, Failure> {
     if !crate::custody::valid_bearer(key) {
         return Err(Failure::before(FailureKind::InvalidCredential));
     }
@@ -269,7 +268,21 @@ fn auth_header(key: Option<&str>) -> Result<Option<header::HeaderValue>, Failure
     let mut value = header::HeaderValue::from_str(&formatted)
         .map_err(|_| Failure::before(FailureKind::InvalidCredential))?;
     value.set_sensitive(true);
-    Ok(Some(value))
+    Ok(value)
+}
+
+pub(crate) fn anthropic_key_header(api_key: &str) -> Result<header::HeaderValue, Failure> {
+    if !crate::custody::valid_bearer(api_key) {
+        return Err(Failure::before(FailureKind::InvalidCredential));
+    }
+    let mut value = header::HeaderValue::from_str(api_key)
+        .map_err(|_| Failure::before(FailureKind::InvalidCredential))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn auth_header(key: Option<&str>) -> Result<Option<header::HeaderValue>, Failure> {
+    key.map(bearer_header).transpose()
 }
 
 /// The client pools connections; there is no process-per-stream or
@@ -301,7 +314,6 @@ impl BodyDecoder for Decoder {
         self.cancel();
     }
 }
-#[cfg(test)]
 impl BodyDecoder for crate::anthropic::StreamingDecoder {
     type Event = crate::anthropic::Event;
     fn feed_body(
@@ -338,6 +350,14 @@ impl BodyDecoder for crate::project_tool::ProjectToolDecoder {
 impl Transport {
     pub fn new(timeouts: Timeouts) -> Result<Self, Failure> {
         Self::with_resolver(timeouts, PublicResolver::system())
+    }
+
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub(crate) fn timeouts(&self) -> Timeouts {
+        self.timeouts
     }
 
     fn with_resolver(timeouts: Timeouts, resolver: PublicResolver) -> Result<Self, Failure> {
@@ -444,6 +464,59 @@ impl Transport {
             .body(body)
     }
 
+    /// Streams an Anthropic Messages SSE response over an already-admitted
+    /// HTTPS or explicit loopback-only `Endpoint` whose path ends with
+    /// `/messages`. Sends `x-api-key` (marked sensitive) and
+    /// `anthropic-version: 2023-06-01`, with no redirects or auto-retries.
+    pub async fn stream_anthropic_messages(
+        &self,
+        endpoint: &Endpoint,
+        api_key: &str,
+        prepared_bytes: Vec<u8>,
+        cancellation: &Cancellation,
+        emit: impl FnMut(crate::anthropic::Event),
+    ) -> Result<crate::anthropic::Usage, Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        // Re-verify endpoint admission so only public HTTPS or explicit literal
+        // loopback HTTP destinations can ever receive an Anthropic API key.
+        let url = endpoint.canonical_url();
+        match url.scheme() {
+            "https" => {
+                Endpoint::https(url.as_str())?;
+            }
+            "http" => {
+                Endpoint::loopback_http(url.as_str())?;
+            }
+            _ => {
+                return Err(Failure::before(FailureKind::InvalidEndpoint));
+            }
+        }
+        if !url.path().ends_with("/messages") {
+            return Err(Failure::before(FailureKind::InvalidEndpoint));
+        }
+        if prepared_bytes.is_empty() || prepared_bytes.len() > MAX_REQUEST_BYTES {
+            return Err(Failure::before(FailureKind::InvalidRequest));
+        }
+        let key = anthropic_key_header(api_key)?;
+        let builder = self
+            .post_sse(endpoint, prepared_bytes)
+            .header(crate::anthropic::KEY_HEADER, key)
+            .header(
+                crate::anthropic::VERSION_HEADER,
+                crate::anthropic::API_VERSION,
+            );
+        let mut decoder = crate::anthropic::StreamingDecoder::new();
+        self.drive_body(builder, cancellation, &mut decoder, emit)
+            .await?;
+        decoder.verified_usage().ok_or_else(|| {
+            Failure::after(FailureKind::AnthropicDecode(
+                crate::anthropic::Error::Incomplete,
+            ))
+        })
+    }
+
     /// Private literal-loopback synthetic fixture only. This API and its
     /// protocol-specific authentication header are absent in normal builds.
     /// No caller can use it for HTTPS, DNS/LAN or real provider credentials.
@@ -462,35 +535,13 @@ impl Transport {
         // Reuse the existing, literal-loopback-only admission gate without
         // an implicit exception in the HTTPS path.
         Endpoint::loopback_http(endpoint.canonical_url().as_str())?;
-        if !endpoint.canonical_url().path().ends_with("/messages") {
-            return Err(Failure::before(FailureKind::InvalidEndpoint));
-        }
-        if prepared_bytes.is_empty() || prepared_bytes.len() > MAX_REQUEST_BYTES {
-            return Err(Failure::before(FailureKind::InvalidRequest));
-        }
         // Deliberately accept the fixed fixture key only. There is no real API
         // key input, no Bearer reuse or arbitrary header selection.
         if fixture_key != ANTHROPIC_FIXTURE_KEY {
             return Err(Failure::before(FailureKind::InvalidCredential));
         }
-        let mut key = header::HeaderValue::from_str(fixture_key)
-            .map_err(|_| Failure::before(FailureKind::InvalidCredential))?;
-        key.set_sensitive(true);
-        let builder = self
-            .post_sse(endpoint, prepared_bytes)
-            .header(crate::anthropic::KEY_HEADER, key)
-            .header(
-                crate::anthropic::VERSION_HEADER,
-                crate::anthropic::API_VERSION,
-            );
-        let mut decoder = crate::anthropic::StreamingDecoder::new();
-        self.drive_body(builder, cancellation, &mut decoder, emit)
-            .await?;
-        decoder.verified_usage().ok_or_else(|| {
-            Failure::after(FailureKind::AnthropicDecode(
-                crate::anthropic::Error::Incomplete,
-            ))
-        })
+        self.stream_anthropic_messages(endpoint, fixture_key, prepared_bytes, cancellation, emit)
+            .await
     }
 
     /// Test-only anonymous literal-loopback request. No product registry,
@@ -679,7 +730,7 @@ impl Transport {
     }
 }
 
-async fn wait<T>(
+pub(crate) async fn wait<T>(
     operation: impl Future<Output = Result<T, reqwest::Error>>,
     cancellation: &mut watch::Receiver<bool>,
     deadline: Instant,
