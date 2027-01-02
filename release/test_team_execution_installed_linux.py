@@ -1,5 +1,6 @@
 """Offline contracts only: no OS dialogs or actual installed binary executed."""
 from email.message import Message
+import http.client
 from pathlib import Path
 import unittest
 from unittest.mock import patch,Mock
@@ -10,6 +11,7 @@ import team_execution_linux_launch as launcher
 import test_team_execution_acceptance as acceptance_tests
 from team_execution_loopback_fixture import *
 import team_execution_linux_ui as ui
+import team_execution_installed_linux as driver
 
 
 def headers(raw):
@@ -139,6 +141,71 @@ class Tests(unittest.TestCase):
             recheck.side_effect=lambda:order.append("recheck")
             client.click("#team-setup-refresh",recheck)
             self.assertEqual(order,["recheck",("click","item")])
+
+    def test_webdriver_wire_errors_keep_only_fixed_operation_phase_type(self):
+        client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="private-session"
+        path="/session/private-session/element/private-element/text"
+        for exc,kind in ((http.client.RemoteDisconnected("private-body"),"remote-disconnect"),
+                        (http.client.BadStatusLine("private-line"),"bad-status-line"),
+                        (http.client.LineTooLong("private-line"),"line-too-long"),
+                        (TimeoutError("private-address"),"timeout"),
+                        (ConnectionResetError("private-address"),"connection-reset")):
+            conn=Mock();conn.getresponse.side_effect=exc
+            with self.subTest(kind=kind),patch.object(ui.http.client,"HTTPConnection",return_value=conn):
+                with self.assertRaisesRegex(ui.WebDriverTransportError,"^webdriver-http-text-headers-"+kind+"$"):
+                    client.request("GET",path)
+                conn.request.assert_called_once();conn.close.assert_called_once()
+        conn=Mock();response=conn.getresponse.return_value;response.status=200
+        response.read.side_effect=http.client.IncompleteRead(b"private-data",123)
+        with patch.object(ui.http.client,"HTTPConnection",return_value=conn):
+            with self.assertRaisesRegex(ValueError,"^webdriver-http-text-body-incomplete-read$"):
+                client.request("GET",path)
+        response.read.side_effect=None;response.read.return_value=b"private response";response.status=503
+        with patch.object(ui.http.client,"HTTPConnection",return_value=conn):
+            with self.assertRaisesRegex(ValueError,"^webdriver-http-text-status-503$"):
+                client.request("GET",path)
+
+    def test_remote_disconnected_readback_only_once_after_exact_modal_disposition(self):
+        client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+        recheck=Mock();modal=(driver.TEAM_TITLE,"Enable local team catalog")
+        error=ui.WebDriverTransportError("elements","headers","remote-disconnect")
+        with patch.object(client,"element",side_effect=[error,"item"]) as element, \
+             patch.object(client,"property",side_effect=[True,"expected"]) as prop, \
+             patch.object(client,"window",return_value="window") as window, \
+             patch.object(client,"act") as action,patch.object(client,"start") as start:
+            driver.wait_ui_readback(client,"#team-setup-status",("expected",),"team-enabled",recheck,"window",modal)
+            self.assertEqual(element.call_count,2);self.assertEqual(prop.call_count,2)
+            self.assertEqual(recheck.call_count,2);window.assert_called_once()
+            action.assert_not_called();start.assert_not_called()
+            self.assertIsNone(client._readback_deadline)
+
+    def test_readback_refuses_lost_identity_second_disconnect_and_other_errors(self):
+        modal=(driver.TEAM_TITLE,"Enable local team catalog")
+        for stage,selector,disp,error,ownership,handle,expected in (
+            ("task-assigned","#catalog-board",None,ui.WebDriverTransportError("text","headers","remote-disconnect"),None,"window","team-ui-read-task-assigned-text-headers-remote-disconnect"),
+            ("team-enabled","#team-setup-status",modal,ui.WebDriverTransportError("text","body","incomplete-read"),None,"window","team-ui-read-team-enabled-text-body-incomplete-read"),
+            ("team-enabled","#team-setup-status",modal,ui.WebDriverTransportError("click","headers","remote-disconnect"),None,"window","team-ui-read-team-enabled-click-headers-remote-disconnect"),
+            ("team-enabled","#team-setup-status",modal,ui.WebDriverTransportError("elements","headers","remote-disconnect"),ValueError("team-ui-ownership-changed"),"window","team-ui-ownership-changed"),
+            ("team-enabled","#team-setup-status",modal,ui.WebDriverTransportError("elements","headers","remote-disconnect"),None,"different","team-ui-readback-session-changed"),
+            ("team-enabled","#team-setup-status",modal,ui.WebDriverTransportError("elements","headers","remote-disconnect"),None,"window","team-ui-read-team-enabled-elements-headers-remote-disconnect"),
+        ):
+            client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+            recheck=Mock(side_effect=ownership)
+            with self.subTest(expected=expected),patch.object(client,"element",side_effect=error) as element, \
+                 patch.object(client,"window",return_value=handle) as window, \
+                 patch.object(client,"act") as action,patch.object(client,"start") as start:
+                with self.assertRaisesRegex(ValueError,"^"+expected+"$"):
+                    driver.wait_ui_readback(client,selector,("expected",),stage,recheck,"window",disp)
+                self.assertEqual(element.call_count,2 if expected=="team-ui-read-team-enabled-elements-headers-remote-disconnect" else 1)
+                action.assert_not_called();start.assert_not_called()
+                self.assertIsNone(client._readback_deadline)
+        client=ui.WebDriver(Path("/usr/bin/pixh"));client.session="session"
+        error=ui.WebDriverTransportError("elements","headers","remote-disconnect")
+        recheck=Mock(side_effect=lambda:setattr(client,"session","another"))
+        with patch.object(client,"element",side_effect=error),patch.object(client,"window") as window:
+            with self.assertRaisesRegex(ValueError,"team-ui-readback-session-changed"):
+                driver.wait_ui_readback(client,"#team-setup-status",("expected",),"team-enabled",recheck,"window",modal)
+            window.assert_not_called()
 
     def test_explicit_loopback_dispatch_and_linux_only_install_hook(self):
         fixture=acceptance_tests.Tests();args=fixture.context();args[1]["inputs"]["linux_loopback"]="true"

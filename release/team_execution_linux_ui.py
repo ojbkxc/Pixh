@@ -189,31 +189,75 @@ def permitted_command(method,path,body,native,session,action):
                             and suffix=="element/"+token(item)+"/value" and body=={"text":value})
     return False
 
+def wire_operation(method,path,session,action):
+    # Called only after permitted_command. Never echo session/element tokens.
+    if path=="/status":return "status"
+    if path=="/session":return "session"
+    suffix=path[len("/session/"+token(session)+"/"):]
+    if suffix=="elements":return "elements"
+    if suffix in ("url","title"):return suffix
+    if suffix=="window/handles":return "handles"
+    if method=="GET":
+        return {"displayed":"displayed","enabled":"enabled","text":"text",
+                "property/value":"value","selected":"selected"}[suffix.split("/",2)[2]]
+    return {"click":"click","clear":"clear","keys":"keys"}[action[0]]
+
+
+class WebDriverTransportError(ValueError):
+    def __init__(self,operation,phase,category):
+        self.operation=operation;self.phase=phase;self.category=category
+        super().__init__("webdriver-http-"+operation+"-"+phase+"-"+category)
+
+
+def wire_error_category(exc):
+    # RemoteDisconnected is both an HTTPException and ConnectionResetError:
+    # classify it first, with no raw status line, bytes or address.
+    for klass,category in ((http.client.RemoteDisconnected,"remote-disconnect"),
+        (http.client.IncompleteRead,"incomplete-read"),(http.client.BadStatusLine,"bad-status-line"),
+        (http.client.LineTooLong,"line-too-long"),(http.client.UnknownProtocol,"unknown-protocol"),
+        (http.client.CannotSendRequest,"send-state"),(http.client.ResponseNotReady,"response-state"),
+        (http.client.HTTPException,"protocol"),(TimeoutError,"timeout"),
+        (ConnectionResetError,"connection-reset"),(ConnectionRefusedError,"connection-refused"),
+        (BrokenPipeError,"broken-pipe"),(OSError,"os")):
+        if isinstance(exc,klass):return category
+    raise ValueError("webdriver-http-exception-kind")
+
 class WebDriver:
     def __init__(self, native):
         self.native = native
         self.session = None
         self._action = None
+        self._readback_deadline = None
 
     def request(self, method, path, body=None):
         # Fixed direct loopback, no environment proxy, redirect, arbitrary URL,
         # script, navigation, Tauri IPC, or developer-tools API.
         require(permitted_command(method,path,body,self.native,self.session,self._action),
                 "webdriver-command-refused")
-        conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=15)
+        operation=wire_operation(method,path,self.session,self._action)
+        timeout=15
+        if self._readback_deadline is not None:
+            timeout=min(timeout,self._readback_deadline-time.monotonic())
+            require(timeout>0,"webdriver-readback-deadline")
+        conn=None;phase="send"
         try:
+            conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
             raw = json.dumps(body).encode() if body is not None else None
             conn.request(method, path, body=raw,
                          headers={"Content-Type":"application/json","Connection":"close"})
-            response = conn.getresponse()
-            raw = response.read(MAX_RESPONSE+1)
-            require(len(raw) <= MAX_RESPONSE and response.status == 200,
-                    "webdriver-http-response")
+            phase="headers";response = conn.getresponse()
+            phase="body";raw = response.read(MAX_RESPONSE+1)
+            require(len(raw) <= MAX_RESPONSE,"webdriver-http-"+operation+"-body-limit")
+            status=response.status
+            require(type(status) is int and 100<=status<=599,"webdriver-http-"+operation+"-status-invalid")
+            require(status==200,"webdriver-http-"+operation+"-status-"+str(status))
             doc = json.loads(raw, object_pairs_hook=json_unique)
             require(type(doc) is dict and set(doc) == {"value"}, "webdriver-envelope")
             return doc["value"]
+        except (http.client.HTTPException,OSError) as exc:
+            raise WebDriverTransportError(operation,phase,wire_error_category(exc)) from None
         finally:
-            conn.close()
+            if conn is not None:conn.close()
 
     def ready(self):
         value = self.request("GET", "/status")

@@ -224,12 +224,12 @@ class Tests(unittest.TestCase):
         client=Mock();dialogs=Mock();fixture=Mock();fixture.counts.return_value=(0,0)
         dialogs.focus.side_effect=subprocess.CalledProcessError(1,["xdotool","private-id"])
         with self.assertRaisesRegex(ValueError,"^team-ui-check-ui-focus-command-xdotool$"):
-            driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock())
+            driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock(),"window")
         client.click.assert_not_called()
         dialogs.focus.side_effect=None
         client.click.side_effect=http.client.RemoteDisconnected("private remote body")
         with self.assertRaisesRegex(ValueError,"^team-ui-check-ui-click-webdriver-http$"):
-            driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock())
+            driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock(),"window")
         client.click.assert_called_once()
         fixture.authorize_once.assert_not_called()
 

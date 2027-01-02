@@ -28,7 +28,7 @@ from team_execution_acceptance import build_record,MAX_ASSET,INTENT
 from team_execution_linux_launch import verify_isolated_rustc
 from team_execution_loopback_fixture import *
 from team_execution_linux_ui import (
-    TEAM,SETTINGS,PORT as DRIVER_PORT,NATIVE_PORT,WebDriver,NativeDialogs,
+    TEAM,SETTINGS,PORT as DRIVER_PORT,NATIVE_PORT,WebDriver,WebDriverTransportError,NativeDialogs,
     verify_namespace,exact_tools,process_isolated,private_display,owned_child,wait_for,
     listeners,exact_inspector,verify_atspi_api,
 )
@@ -87,7 +87,70 @@ def content_contains(client,selector,parts):
     return all(part in text(client,selector) for part in parts)
 
 
-def exercise(client,dialogs,fixture,root,recheck):
+READBACK_STAGES={
+    "team-enabled":("#team-setup-status",(TEAM_TITLE,"Enable local team catalog")),
+    "execution-enabled":("#team-execution-status",(EXEC_TITLE,"Enable local execution setup")),
+    "runtime-enabled":("#provider-status",(ENABLE_TITLE,"Enable for this session")),
+    "profile-denied":("#provider-status",(SETUP_TITLE,"Cancel")),
+    "profile-approved":("#provider-status",(SETUP_TITLE,"Confirm setup")),
+    "task-assigned":("#catalog-board",None),
+    "member-bound":("#team-member-profiles-status",(BIND_TITLE,"Bind member model")),
+    "send-denied":("#catalog-board",(SEND_TITLE,"Cancel")),
+    "review-accepted":("#catalog-board",(REVIEW_TITLE,"Confirm review")),
+    "cancel-recorded":("#catalog-board",None),
+}
+
+
+def wait_ui_readback(client,selector,parts,stage,recheck,window,disposition=None):
+    require(stage in READBACK_STAGES and READBACK_STAGES[stage]==(selector,disposition),
+            "team-ui-readback-stage")
+    # Exactly the original 25 s observation budget, and at most one
+    # observation retry after a genuine native decision has dismissed.
+    # No replay of any action, setup, model request, or modal response.
+    require(client._readback_deadline is None,"team-ui-readback-reentrant")
+    initial_session=client.session
+    require(type(initial_session) is str and initial_session,"team-ui-readback-session")
+    deadline=time.monotonic()+25
+    client._readback_deadline=deadline
+    recovered=False
+    prefix="team-ui-read-"+stage+"-"
+    try:
+        while time.monotonic()<deadline:
+            try:
+                if content_contains(client,selector,parts):
+                    require(time.monotonic()<=deadline,"team-ui-readback-deadline")
+                    return
+            except WebDriverTransportError as exc:
+                # Only RemoteDisconnected at the read-only selector/display/
+                # text observation; no other protocol or connection errors.
+                if recovered or disposition is None or exc.category!="remote-disconnect" or exc.operation not in ("elements","displayed","text"):
+                    raise ValueError(prefix+exc.operation+"-"+exc.phase+"-"+exc.category) from None
+                recovered=True
+                # Revalidate the originally pinned native process, group,
+                # namespace, driver, bytes and listeners; then exact same
+                # session and originally pinned window. Any recheck failure
+                # is terminal. Never open a new session or re-click.
+                recheck()
+                require(time.monotonic()<deadline and client.session==initial_session,
+                        "team-ui-readback-session-changed")
+                try:
+                    current=client.window()
+                except WebDriverTransportError as recheck_error:
+                    raise ValueError(prefix+"recheck-"+recheck_error.operation+"-"+recheck_error.category) from None
+                require(current==window and client.session==initial_session,
+                        "team-ui-readback-session-changed")
+                recheck()
+            except ValueError as exc:
+                code=refusal_code(exc)
+                if code and code.startswith("webdriver-http-"):
+                    raise ValueError(prefix+code[len("webdriver-http-"):]) from None
+                raise
+            time.sleep(min(.1,max(0,deadline-time.monotonic())))
+        raise ValueError(prefix+"timeout")
+    finally:
+        client._readback_deadline=None
+
+def exercise(client,dialogs,fixture,root,recheck,window):
     def counts(expected):
         require(fixture.counts()==(expected,0),"team-ui-unexpected-request")
     def before(expected,authorize=None):
@@ -110,28 +173,30 @@ def exercise(client,dialogs,fixture,root,recheck):
             dialogs.focus(dialogs.main)
         with environment_check("ui-select"):
             client.select(selector,selector+' option[value="'+str(value)+'"]',str(value),label,recheck)
-    def wait_text(selector,*parts):
+    def wait_text(stage,selector,*parts,disposition=None):
         with environment_check("ui-readback"):
-            wait_for(lambda:content_contains(client,selector,parts),"team-ui-visible-readback")
+            wait_ui_readback(client,selector,parts,stage,recheck,window,disposition)
     def decision(title,button,body,count,authorize=None):
         with environment_check("ui-dialog"):
             dialogs.decision(title,button,body,before(count,authorize))
+        # Only after the verified native dialog disposition and dismissal.
+        return (title,button)
     recheck();counts(0)
     click(TEAM);click("#team-setup-refresh")
     rev=revision(root);click("#team-setup-enable")
-    decision(TEAM_TITLE,"Enable local team catalog",(f"Catalog revision: {rev}","verify a private backup",
+    modal=decision(TEAM_TITLE,"Enable local team catalog",(f"Catalog revision: {rev}","verify a private backup",
              "does not enable model runtime"),0)
-    wait_text("#team-setup-status","原生团队目录已启用")
+    wait_text("team-enabled","#team-setup-status","原生团队目录已启用",disposition=modal)
     click("#team-execution-refresh")
     rev=revision(root);click("#team-execution-enable")
-    decision(EXEC_TITLE,"Enable local execution setup",(f"Catalog revision: {rev}","upgrade it to v5",
+    modal=decision(EXEC_TITLE,"Enable local execution setup",(f"Catalog revision: {rev}","upgrade it to v5",
              "does not activate a provider"),0)
-    wait_text("#team-execution-status","执行配置已启用")
+    wait_text("execution-enabled","#team-execution-status","执行配置已启用",disposition=modal)
     click(SETTINGS)
     rev=revision(root);click("#provider-enable")
-    decision(ENABLE_TITLE,"Enable for this session",(f"Catalog revision: {rev}",
+    modal=decision(ENABLE_TITLE,"Enable for this session",(f"Catalog revision: {rev}",
              "does not send a model request"),0)
-    wait_text("#provider-status","原生模型服务已启用")
+    wait_text("runtime-enabled","#provider-status","原生模型服务已启用",disposition=modal)
     def fill_profile():
         choose("#provider-transport","local-loopback-anonymous","本机 HTTP 服务（无需密钥）")
         enter("#provider-endpoint",ENDPOINT);enter("#provider-model",MODEL)
@@ -142,12 +207,12 @@ def exercise(client,dialogs,fixture,root,recheck):
                 and client.property(key,"property/value")=="","team-ui-local-no-credential")
     fill_profile();click("#provider-create-submit")
     setup=(ENDPOINT,"Model: "+MODEL,"Anonymous; no credential.",LOCAL_WARNING,"No model request will be sent by setup.")
-    decision(SETUP_TITLE,"Cancel",setup,0)
-    wait_text("#provider-status","未批准模型配置")
+    modal=decision(SETUP_TITLE,"Cancel",setup,0)
+    wait_text("profile-denied","#provider-status","未批准模型配置",disposition=modal)
     counts(0)
     fill_profile();click("#provider-create-submit")
-    decision(SETUP_TITLE,"Confirm setup",setup,0)
-    wait_text("#provider-status","模型配置已启用，发送前仍需原生确认。")
+    modal=decision(SETUP_TITLE,"Confirm setup",setup,0)
+    wait_text("profile-approved","#provider-status","模型配置已启用，发送前仍需原生确认。",disposition=modal)
     profile,profile_rev=profile_row(client);counts(0)
     click(TEAM);click("#catalog-refresh")
     click("#catalog-create-member");choose("#catalog-field-kind","agent-seat","计划智能体席位（未配置运行时）")
@@ -160,15 +225,15 @@ def exercise(client,dialogs,fixture,root,recheck):
         task=visible_id(client,title);require(task not in tasks,"team-ui-task-id");tasks.append(task)
         click(f"#catalog-assign-{task}");choose("#catalog-field-memberId",member,f"{MEMBER} · #{member}")
         click("#catalog-save")
-        wait_text("#catalog-board",title+f" · #{task}","负责人："+MEMBER+f" · #{member}")
+        wait_text("task-assigned","#catalog-board",title+f" · #{task}","负责人："+MEMBER+f" · #{member}")
     click("#team-member-profiles > summary");click("#team-member-profiles-refresh")
     choose("#team-member-choice",member,f"{MEMBER} · #{member}")
     choose("#team-profile-choice",profile,f"{MODEL} · #{profile} / v{profile_rev}")
     click("#team-member-profile-save")
-    decision(BIND_TITLE,"Bind member model",("Member: "+MEMBER+f" / id {member} / revision ",
+    modal=decision(BIND_TITLE,"Bind member model",("Member: "+MEMBER+f" / id {member} / revision ",
              f"Profile: {profile} / revision {profile_rev}","Model: "+MODEL,"Destination: "+ENDPOINT,
              LOCAL_WARNING,"No credential is copied"),0)
-    wait_text("#team-member-profiles-status","成员模型绑定已核验")
+    wait_text("member-bound","#team-member-profiles-status","成员模型绑定已核验",disposition=modal)
     def send(task,index,approve):
         counts(index)
         click(f"#team-action-read-{task}");click(f"#team-action-send-{task}")
@@ -176,9 +241,9 @@ def exercise(client,dialogs,fixture,root,recheck):
               "Destination: "+ENDPOINT,"Model: "+MODEL,f"Profile: {profile} / revision {profile_rev}",
               f"Context: task description, member role and 0 dependency records; {len(context_text(index).encode())} content bytes",
               LOCAL_WARNING,"No automatic resend")
-        decision(SEND_TITLE,"Send task once" if approve else "Cancel",body,index,index if approve else None)
-    send(tasks[0],0,False)
-    wait_text("#catalog-board","未批准本次操作。");counts(0)
+        return decision(SEND_TITLE,"Send task once" if approve else "Cancel",body,index,index if approve else None)
+    modal=send(tasks[0],0,False)
+    wait_text("send-denied","#catalog-board","未批准本次操作。",disposition=modal);counts(0)
     send(tasks[0],0,True)
     wait_for(lambda:fixture.counts()==(1,0),"team-ui-first-post")
     def refresh_until(task,parts,seconds=20):
@@ -196,9 +261,9 @@ def exercise(client,dialogs,fixture,root,recheck):
     require(len(set(run_ids))==len(set(result_ids))==1,"team-ui-review-binding")
     run,result=strict_id(run_ids[0]),strict_id(result_ids[0])
     click(f"#team-action-review-accept-{tasks[0]}")
-    decision(REVIEW_TITLE,"Confirm review",(f"Task: {tasks[0]}",f"Run: {run}",f"Result: {result}",
+    modal=decision(REVIEW_TITLE,"Confirm review",(f"Task: {tasks[0]}",f"Run: {run}",f"Result: {result}",
              f"Result body: {len(REPLY.encode())} bytes","accepted result may satisfy","No model request"),1)
-    wait_text("#catalog-board","审核接受已核验。","已接受",REPLY);counts(1)
+    wait_text("review-accepted","#catalog-board","审核接受已核验。","已接受",REPLY,disposition=modal);counts(1)
     send(tasks[1],1,True)
     require(fixture.pending.wait(8),"team-ui-unknown-post");counts(2)
     # Hold the second actual stream and request cancellation; native worker
@@ -206,7 +271,7 @@ def exercise(client,dialogs,fixture,root,recheck):
     click(f"#team-action-cancel-{tasks[1]}")
     # A click alone is not a committed cancellation. A natural EOF or
     # refused/unknown acknowledgement must not pass as a cancel proof.
-    wait_text("#catalog-board","取消请求已记录，不代表远端已停止。")
+    wait_text("cancel-recorded","#catalog-board","取消请求已记录，不代表远端已停止。")
     counts(2)
     refresh_until(tasks[1],("远端结果未知","已关闭"));counts(2)
     require(not content_contains(client,"#catalog-board",("任务运行记录已核验。","待审核")),"team-ui-unknown-result")
@@ -450,7 +515,7 @@ def run_installed(native,installer):
                     m=re.fullmatch(r"\(uint32 ([1-9]\d*),\)\s*",out);require(m is not None,"team-ui-atspi-bus")
                     process_isolated(int(m.group(1)),namespace)
                 with environment_check("exercise"):
-                    tasks,member,run,result=exercise(client,dialogs,fixture,root,recheck)
+                    tasks,member,run,result=exercise(client,dialogs,fixture,root,recheck,window)
                 with environment_check("normal-exit"):
                     recheck();require(client.window()==window,"team-ui-window-changed")
                     observed=cleanup_identity(root,"linux-x64")
