@@ -4691,7 +4691,7 @@ function setupSettingsCategories() {
     }
     for (const card of cards) {
       const matches = activeFilter === "all" || card.dataset.settingsGroup === activeFilter;
-      const supported=card.id==="native-feature-nav-card"?routes.length>0:card.id==="native-lsp-card"?snapshot?.capabilities?.nativeLsp===true:card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
+      const supported=card.id==="pi-card"?snapshot?.capabilities?.piSession===true:card.id==="native-feature-nav-card"?routes.length>0:card.id==="native-lsp-card"?snapshot?.capabilities?.nativeLsp===true:card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
       card.hidden = !matches||!supported;
       const hiddenByOffline = offline && card.id === "purge-card";
       if (matches && supported && !hiddenByOffline) visibleCount++;
@@ -4730,3 +4730,110 @@ projectView=createProjectView();
 render();
 show(view, false);
 if (bridge) refreshNative(true);
+
+// pi owns the agent session. Keep the link, draft and readback out of both
+// Pixh stores and invalidate every outstanding request when the dialog closes.
+function setupPiSession() {
+  const modal=$("pi-dialog"), connect=$("pi-connect"), compose=$("pi-compose");
+  const field=$("pi-link"), draft=$("pi-text"), log=$("pi-log"), status=$("pi-status");
+  const send=$("pi-send"), stop=$("pi-stop"), tools=$("pi-tools");
+  let link="", current=null, generation=0, timer, notice="";
+  function clear() {
+    generation++;
+    clearTimeout(timer);
+    link=field.value=draft.value=notice=status.textContent=$("pi-tool-list").textContent="";
+    current=null;
+    log.replaceChildren();
+    compose.hidden=tools.hidden=true;
+    tools.open=false;
+    connect.hidden=false;
+    $("pi-title").textContent="本机 pi";
+  }
+  function controls(){
+    send.disabled=!current?.model||current.busy||current.pending||!draft.value.trim();
+    stop.disabled=!current?.busy||current.pending;
+  }
+  function render(result){
+    const follow=log.scrollHeight-log.clientHeight-log.scrollTop<72;
+    const rows=result.partial?[...result.rows,{label:"pi · 正在生成",text:result.partial}]:result.rows;
+    if(!current||current.revision!==result.revision||current.partial!==result.partial){
+      log.replaceChildren();
+      for(const row of rows){
+        const item=el("article");
+        item.append(el("strong",row.label),el("p",row.text));
+        log.append(item);
+      }
+      if(!rows.length)log.append(el("p","当前分支暂无可显示的消息。"));
+      if(follow)log.scrollTop=log.scrollHeight;
+    }
+    current=result;
+    $("pi-title").textContent=[result.provider,result.model].filter(Boolean).join(" / ")||"本机 pi";
+    $("pi-tool-list").textContent=result.tools.join("、")||"工具已关闭";
+    tools.hidden=compose.hidden=false;
+    status.textContent=notice||(result.pending?"等待终端确认":result.busy?"pi 正在运行…":result.model?"已连接 · 仅显示近期记录":"请在 pi 终端选择模型");
+    controls();
+  }
+  async function refresh(id){
+    if(id!==generation||!modal.open||!link)return;
+    try{
+      const data=await bridge.piSession(snapshot,link,"read");
+      if(id!==generation||!modal.open)return;
+      const first=compose.hidden;
+      render(data);
+      if(first)draft.focus();
+      timer=setTimeout(()=>refresh(id),data.busy?400:1500);
+    }catch{
+      if(id!==generation)return;
+      clear();
+      status.textContent="连接失败或已断开。请在原 pi 会话中重新运行 /pixh 并粘贴链接。";
+      field.focus();
+    }
+  }
+  async function act(action){
+    if(!current||!modal.open||(action==="send"?send:stop).disabled)return;
+    const id=++generation, expected=current.revision, text=action==="send"?draft.value:null;
+    clearTimeout(timer);
+    current=null;
+    controls();
+    status.textContent="请在 pi 终端核对并确认。";
+    try{
+      await bridge.piSession(snapshot,link,action,expected,text);
+      if(id!==generation)return;
+      if(text!==null&&draft.value===text)draft.value="";
+      notice="";
+    }catch{
+      if(id!==generation)return;
+      notice="操作未确认，请先在 pi 终端核对结果。";
+    }
+    await refresh(id);
+  }
+  $("pi-open").onclick=()=>{
+    if(snapshot?.capabilities?.piSession!==true)return;
+    clear();
+    modal.showModal();
+  };
+  connect.onsubmit=e=>{
+    e.preventDefault();
+    if(connect.hidden)return;
+    link=field.value.trim();
+    field.value="";
+    if(!link)return;
+    connect.hidden=true;
+    status.textContent="正在核对本机 pi 会话…";
+    refresh(++generation);
+  };
+  draft.oninput=()=>{notice="";controls()};
+  compose.onsubmit=e=>{e.preventDefault();act("send")};
+  stop.onclick=()=>act("stop");
+  modal.onkeydown=e=>{
+    e.stopPropagation();
+    if(e.target===draft&&e.key==="Enter"&&!e.isComposing&&(e.ctrlKey||e.metaKey)){
+      e.preventDefault();
+      if(!e.repeat)act("send");
+    }
+  };
+  $("pi-close").onclick=()=>modal.close();
+  modal.onclose=clear;
+  window.addEventListener("pagehide",()=>{modal.close();clear()});
+}
+setupPiSession();

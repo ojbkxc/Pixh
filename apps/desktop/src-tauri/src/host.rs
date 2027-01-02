@@ -296,6 +296,14 @@ impl NativeHost {
         #[cfg(feature = "native-model-runtime")]
         if legacy_model
             && capabilities
+                .insert("piSession".to_owned(), true.into())
+                .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if legacy_model
+            && capabilities
                 .insert("modelListing".to_owned(), true.into())
                 .is_some()
         {
@@ -872,6 +880,7 @@ mod tests {
         assert_eq!(wire["capabilities"]["runtime"], false);
         for key in [
             "modelSetup",
+            "piSession",
             "modelRecovery",
             "modelDisconnect",
             "modelProfileLifecycle",
@@ -979,6 +988,11 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("transcriptWindow");
+            assert_eq!(wire["capabilities"]["piSession"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("piSession");
             assert_eq!(wire["capabilities"]["modelListing"], true);
             restored["capabilities"]
                 .as_object_mut()

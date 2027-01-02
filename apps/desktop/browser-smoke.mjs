@@ -2840,7 +2840,7 @@ try{
         selectedWorkspaceId: "1", runs: [],
         capabilities: {
           runtime: true, teams: false, transcript: true,
-          modelSetup: true, modelDisconnect: true, modelLocalTransport: localEnabled, modelListing: localEnabled,
+          modelSetup: true, modelDisconnect: true, modelLocalTransport: localEnabled, modelListing: localEnabled, piSession: localEnabled,
         },
       };
       const data = {
@@ -2854,6 +2854,11 @@ try{
       window.pixhHost = {
         invoke: async (c, p) => {
           calls.push({c, p: structuredClone(p)});
+          if (c === "pi_session_request") {
+            if (p.action==="read") return {revision:"a".repeat(64),provider:"fixture",model:"demo",
+              tools:["read"],busy:false,pending:false,rows:[{label:"pi",text:"<img src=x>"}],partial:""};
+            return {accepted:true};
+          }
           if (c === "get_snapshot") return structuredClone(snap);
           if (c === "get_provider_profiles") return structuredClone(data);
           if (c === "get_purge_settings") return {settings: {enabled: false, presetPosition: "head", presetText: "", rewriteRules: []}};
@@ -2895,6 +2900,24 @@ try{
     await page.locator("#provider-controls").waitFor({state: "visible"});
     assert.equal(await page.locator('[data-provider-preset="ollama"]').isHidden(), !localEnabled);
     assert.equal(await page.locator('[data-provider-preset="lmstudio"]').isHidden(), !localEnabled);
+    assert.equal(await page.locator("#pi-open").isVisible(),localEnabled);
+    if(localEnabled){
+      const secret="b".repeat(64);
+      await page.click("#pi-open");
+      await page.fill("#pi-link","http://127.0.0.1:45678/#"+secret);
+      await page.press("#pi-link","Enter");
+      await page.locator("#pi-text").waitFor();
+      assert.equal(await page.inputValue("#pi-link"),"");
+      assert.equal(await page.locator("#pi-log img").count(),0);
+      assert.equal(await page.locator("#pi-log p").textContent(),"<img src=x>");
+      await page.fill("#pi-text","private test");
+      await page.press("#pi-text","Control+Enter");
+      await page.waitForFunction(()=>document.getElementById("pi-text").value==="");
+      assert.equal(await page.evaluate(()=>window.__presetFixture.calls.filter(x=>x.c==="pi_session_request"&&x.p.action==="send").length),1);
+      await page.click("#pi-close");
+      await page.waitForFunction(()=>!document.getElementById("pi-log").childElementCount);
+      assert.equal(await page.evaluate(key=>JSON.stringify(localStorage).includes(key),secret),false);
+    }
     // Manual destination changes clear a key typed for the previous host.
     // They do not mutate saved profiles or dispatch anything.
     await page.locator("#provider-endpoint").fill("https://first.invalid/v1/chat/completions");

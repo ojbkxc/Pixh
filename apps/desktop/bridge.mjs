@@ -13,6 +13,8 @@ const validTitle=x=>typeof x==="string"&&x.length<=256;
 const invalid=()=>{throw Error("invalid native snapshot")};
 /** @returns {HostSnapshot} */
 export function validateSnapshot(s){
+  if(s?.capabilities && Object.hasOwn(s.capabilities,"piSession") &&
+    (typeof s.capabilities.piSession!=="boolean" || (s.capabilities.piSession && s.capabilities.modelSetup!==true)))invalid();
   if(s?.capabilities && Object.hasOwn(s.capabilities,"modelListing") &&
     (typeof s.capabilities.modelListing!=="boolean" ||
       (s.capabilities.modelListing && s.capabilities.modelLocalTransport!==true)))invalid();
@@ -38,7 +40,7 @@ export function validateSnapshot(s){
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("transcriptWindow" in s.capabilities?{transcriptWindow:s.capabilities.transcriptWindow}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelListing" in s.capabilities?{modelListing:s.capabilities.modelListing}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelDiscovery" in s.capabilities?{modelDiscovery:s.capabilities.modelDiscovery}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("projectReadOnly" in s.capabilities?{projectReadOnly:s.capabilities.projectReadOnly}:{}),...("projectMetadata" in s.capabilities?{projectMetadata:s.capabilities.projectMetadata}:{}),...("projectOwnedArea" in s.capabilities?{projectOwnedArea:s.capabilities.projectOwnedArea}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("pluginManagement" in s.capabilities?{pluginManagement:s.capabilities.pluginManagement}:{}),...("nativeLsp" in s.capabilities?{nativeLsp:s.capabilities.nativeLsp}:{}),...("teamExecutionWave" in s.capabilities?{teamExecutionWave:s.capabilities.teamExecutionWave}:{}),...("teamWaveMutationBlocked" in s.capabilities?{teamWaveMutationBlocked:s.capabilities.teamWaveMutationBlocked}:{}),...Object.fromEntries(["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"].filter(key=>key in s.capabilities).map(key=>[key,s.capabilities[key]])),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("transcriptWindow" in s.capabilities?{transcriptWindow:s.capabilities.transcriptWindow}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("piSession" in s.capabilities?{piSession:s.capabilities.piSession}:{}),...("modelListing" in s.capabilities?{modelListing:s.capabilities.modelListing}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelDiscovery" in s.capabilities?{modelDiscovery:s.capabilities.modelDiscovery}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("projectReadOnly" in s.capabilities?{projectReadOnly:s.capabilities.projectReadOnly}:{}),...("projectMetadata" in s.capabilities?{projectMetadata:s.capabilities.projectMetadata}:{}),...("projectOwnedArea" in s.capabilities?{projectOwnedArea:s.capabilities.projectOwnedArea}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("pluginManagement" in s.capabilities?{pluginManagement:s.capabilities.pluginManagement}:{}),...("nativeLsp" in s.capabilities?{nativeLsp:s.capabilities.nativeLsp}:{}),...("teamExecutionWave" in s.capabilities?{teamExecutionWave:s.capabilities.teamExecutionWave}:{}),...("teamWaveMutationBlocked" in s.capabilities?{teamWaveMutationBlocked:s.capabilities.teamWaveMutationBlocked}:{}),...Object.fromEntries(["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"].filter(key=>key in s.capabilities).map(key=>[key,s.capabilities[key]])),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
 }
 export const waveMutationBlocked=s=>s?.capabilities?.teamWaveMutationBlocked===true;
 export const projectInitialMode=s=>s?.capabilities?.storageCompatibleV7ProjectInitial===true;
@@ -804,6 +806,26 @@ export function createBridge(host){
   }
   return {
     snapshot,
+    async piSession(s,link,action,expected=null,text=null){
+      const hex=x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x);
+      const address=typeof link==="string"&&/^http:\/\/127\.0\.0\.1:([1-9][0-9]{3,4})\/#([a-f0-9]{64})$/.exec(link);
+      if(validateSnapshot(s).capabilities.piSession!==true || !address || +address[1]<1024 || +address[1]>65535 ||
+         !["read","send","stop"].includes(action) || (action==="read"?expected!==null:!hex(expected)) ||
+         (action==="send"?typeof text!=="string"||!text.trim()||text.length>4000:text!==null))invalid();
+      const r=await invoke("pi_session_request",{link,action,expected,text});
+      if(action!=="read"){
+        if(!record(r)||r.accepted!==true)invalid();
+        return {accepted:true};
+      }
+      const short=x=>typeof x==="string"&&x.length<=160;
+      if(!record(r)||!hex(r.revision)||!short(r.provider)||!short(r.model)||typeof r.busy!=="boolean"||
+         typeof r.pending!=="boolean"||!Array.isArray(r.tools)||r.tools.length>1024||!r.tools.every(short)||
+         typeof r.partial!=="string"||r.partial.length>16000||!Array.isArray(r.rows)||r.rows.length>120||
+         r.rows.some(row=>!record(row)||typeof row.label!=="string"||row.label.length>200||typeof row.text!=="string")||
+         r.rows.reduce((n,row)=>n+row.text.length,0)>64001)invalid();
+      const {revision,provider,model,busy,pending,tools,partial}=r;
+      return {revision,provider,model,busy,pending,tools,partial,rows:r.rows.map(({label,text})=>({label,text}))};
+    },
     async teamCatalogSetup(s){
       s=validateSnapshot(s);if(s.capabilities.teamSetup!==true)teamError();
       return validateTeamSetup(await invoke("get_team_catalog_setup",{}),s);

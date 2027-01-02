@@ -450,6 +450,11 @@
           </dl>
           <p class="section-hint" id="note-key-status" role="status"></p>
         </section>
+        <section class="settings-card" id="pi-card" data-settings-group="providers" hidden>
+          <h2>本机 pi 会话</h2>
+          <p class="section-hint">在加载 Pixh 扩展的 pi 终端输入 /pixh，复制私密链接。发送和停止操作需要终端确认。</p>
+          <button type="button" id="pi-open">连接本机 pi</button>
+        </section>
         <div id="provider-card" class="settings-card" data-settings-group="providers">
           <h2>模型连接</h2>
           <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>
@@ -657,6 +662,22 @@
       </section>
     </main>
   </div>
+  <dialog id="pi-dialog" aria-labelledby="pi-title">
+    <div class="preview-title"><h2 id="pi-title">本机 pi</h2><button id="pi-close" type="button">断开并关闭</button></div>
+    <form id="pi-connect">
+      <label for="pi-link">本机 pi 私密链接</label>
+      <input id="pi-link" type="password" autocomplete="off" maxlength="96" required autofocus>
+      <button type="submit" class="primary">连接</button>
+    </form>
+    <p id="pi-status" role="status"></p>
+    <details id="pi-tools" hidden><summary>当前可用工具</summary><p id="pi-tool-list"></p></details>
+    <div id="pi-log" role="region" tabindex="0" aria-label="pi 当前分支"></div>
+    <form id="pi-compose" hidden>
+      <textarea id="pi-text" rows="3" maxlength="4000" aria-label="发送给 pi" placeholder="向 pi 提问，Ctrl / ⌘ + Enter 发送"></textarea>
+      <button type="button" id="pi-stop" disabled>停止生成</button>
+      <button type="submit" class="primary" id="pi-send" disabled>发送给 pi</button>
+    </form>
+  </dialog>
   <dialog id="command-palette" aria-labelledby="command-title">
     <div class="command-header">
       <h2 id="command-title">快速导航</h2>

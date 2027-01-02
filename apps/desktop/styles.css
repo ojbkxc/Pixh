@@ -1696,3 +1696,22 @@ details[open] summary svg { transform: rotate(180deg); }
 
 #native-lsp-hover-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; padding: 12px; border: 1px solid var(--separator); border-radius: 10px; }
 #native-lsp-line,#native-lsp-character { max-width: 100%; }
+
+#pi-dialog {
+  width: min(740px,94vw); max-height: 90dvh; padding: clamp(14px,3vw,24px);
+  color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  border-radius: 20px; overflow-wrap: anywhere;
+}
+#pi-dialog[open] {display:flex; flex-direction:column; gap:12px}
+#pi-dialog::backdrop {background:#0006}
+#pi-dialog h2, #pi-dialog p {margin:0}
+#pi-dialog h2 {font-size:1.1rem}
+#pi-close {flex:none}
+#pi-dialog input, #pi-dialog textarea {width:100%; margin:8px 0; padding:10px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:10px}
+#pi-log {overflow:auto; overscroll-behavior:contain}
+#pi-log:not(:empty) {min-height:80px; height:42dvh}
+#pi-log article {padding:10px; border-bottom:1px solid var(--separator)}
+#pi-log p {white-space:pre-wrap; line-height:1.6}
+#pi-status, #pi-tools, #pi-log strong {font-size:.84rem; color:var(--muted)}
+#pi-tools {overflow:auto; max-height:18dvh}
+#pi-send {float:right}
