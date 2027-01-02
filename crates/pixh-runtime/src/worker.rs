@@ -33,8 +33,25 @@ use pixh_provider::transport::Cancellation;
 #[cfg(feature = "native-team-execution-product")]
 use pixh_store::{TeamExecutionReadback, TeamSettlement};
 
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+use crate::project_evidence::initial_fixture::{
+    self, ActiveInitialFixture, FixtureRunReadback, FixtureSocket, ProjectInitialFixtureReadback,
+};
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-continuation-e2e-rehearsal"
+))]
+use pixh_provider::registry::project_evidence::owned_continuation_fixture::OwnedContinuationLoopbackFixture;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+use pixh_provider::registry::project_evidence::owned_loopback_fixture::OwnedInitialLoopbackFixture;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+use pixh_store::PrivateProjectFixtureSetup;
+
 const MAILBOX: usize = 16;
 const ACK_WAIT: Duration = Duration::from_secs(30);
+// Private synthetic fixture only; an enqueued reply is not an admission ACK.
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+const PROJECT_INITIAL_ACK_WAIT: Duration = Duration::from_secs(5);
 const CONSENT_TTL: Duration = Duration::from_secs(90);
 // First isolated native worker contract. Later product activation must
 // explicitly review longer wall limits and shutdown policy.
@@ -173,6 +190,117 @@ impl TeamRunTicket {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+pub struct ProjectInitialFixtureRunTicket {
+    pub key: RunKey,
+    pub revision: u64,
+    completion: sync::Receiver<Result<FixtureRunReadback, RuntimeError>>,
+    acknowledgement: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    local_review: Option<sync::Receiver<initial_fixture::ProjectFixtureLocalReview>>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    disclosure_review: Option<sync::Receiver<initial_fixture::ProjectFixtureDisclosureReview>>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    disclosure_arm: Option<sync::Receiver<initial_fixture::ProjectFixtureDisclosureArmNotice>>,
+}
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+impl ProjectInitialFixtureRunTicket {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    pub fn local_review(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<initial_fixture::ProjectFixtureLocalReview, WorkerError> {
+        self.local_review
+            .take()
+            .ok_or(WorkerError::Inactive)?
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub fn disclosure_review(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<initial_fixture::ProjectFixtureDisclosureReview, WorkerError> {
+        self.disclosure_review
+            .take()
+            .ok_or(WorkerError::Inactive)?
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub fn disclosure_arm(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<initial_fixture::ProjectFixtureDisclosureArmNotice, WorkerError> {
+        self.disclosure_arm
+            .take()
+            .ok_or(WorkerError::Inactive)?
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+    // Only the trusted handle, after actually receiving the private ticket,
+    // may signal the worker to poll the one-shot provider future.
+    fn acknowledge(mut self) -> Result<Self, WorkerError> {
+        self.acknowledgement
+            .take()
+            .ok_or(WorkerError::OutcomeUnknown)?
+            .send(())
+            .map_err(|_| WorkerError::OutcomeUnknown)?;
+        Ok(self)
+    }
+    pub fn wait(self, timeout: Duration) -> Result<ProjectInitialFixtureReadback, WorkerError> {
+        let read = self
+            .completion
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)?
+            .map_err(WorkerError::Runtime)?;
+        match read {
+            FixtureRunReadback::Initial(read) => Ok(read),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-continuation-e2e-rehearsal"
+            ))]
+            FixtureRunReadback::Continuation(_) => Err(WorkerError::Inactive),
+        }
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub fn wait_continuation(
+        self,
+        timeout: Duration,
+    ) -> Result<initial_fixture::ProjectContinuationFixtureReadback, WorkerError> {
+        let read = self
+            .completion
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)?
+            .map_err(WorkerError::Runtime)?;
+        match read {
+            FixtureRunReadback::Continuation(read) => Ok(read),
+            FixtureRunReadback::Initial(_) => Err(WorkerError::Inactive),
+        }
+    }
+}
+
 struct PendingConsent {
     slot: Arc<()>,
     deadline: tokio::time::Instant,
@@ -245,6 +373,26 @@ enum Message {
     TeamApprove(ConsentIdentity, Reply<TeamRunTicket>),
     #[cfg(feature = "native-team-execution-product")]
     TeamDismiss(ConsentIdentity, Reply<()>),
+    #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+    ProjectInitialFixture(
+        Box<FixtureSocket>,
+        PrivateProjectFixtureSetup,
+        u64,
+        Reply<ProjectInitialFixtureRunTicket>,
+    ),
+}
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+fn reject_initial_fixture(
+    fixture: FixtureSocket,
+    reply: Reply<ProjectInitialFixtureRunTicket>,
+    error: WorkerError,
+) {
+    let actual = if fixture.untouched().is_ok() {
+        error
+    } else {
+        WorkerError::OutcomeUnknown
+    };
+    let _ = reply.send(Err(actual));
 }
 impl Message {
     fn closed(self) {
@@ -275,6 +423,10 @@ impl Message {
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamDismiss(_, reply) => {
                 let _ = reply.send(Err(WorkerError::Closed));
+            }
+            #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+            Self::ProjectInitialFixture(fixture, _, _, reply) => {
+                reject_initial_fixture(*fixture, reply, WorkerError::Closed)
             }
         }
     }
@@ -388,6 +540,69 @@ impl NativeRuntimeHandle {
     #[cfg(feature = "native-team-execution-product")]
     pub fn dismiss_team_consent(&self, prompt: NativeTeamConsentPrompt) -> Result<(), WorkerError> {
         self.call(|reply| Message::TeamDismiss(prompt.identity, reply))
+    }
+    #[cfg(all(
+        test,
+        target_os = "linux",
+        feature = "native-project-initial-e2e-rehearsal"
+    ))]
+    pub(crate) fn project_initial_fixture_reply_for_test(
+        &self,
+        fixture: OwnedInitialLoopbackFixture,
+        setup: PrivateProjectFixtureSetup,
+        revision: u64,
+    ) -> Result<sync::Receiver<Result<ProjectInitialFixtureRunTicket, WorkerError>>, WorkerError>
+    {
+        let (tx, rx) = sync::sync_channel(1);
+        self.sender
+            .try_send(Message::ProjectInitialFixture(
+                Box::new(FixtureSocket::Initial(fixture)),
+                setup,
+                revision,
+                tx,
+            ))
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => WorkerError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => WorkerError::Closed,
+            })?;
+        Ok(rx)
+    }
+    #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+    pub(crate) fn project_initial_fixture(
+        &self,
+        fixture: OwnedInitialLoopbackFixture,
+        setup: PrivateProjectFixtureSetup,
+        revision: u64,
+    ) -> Result<ProjectInitialFixtureRunTicket, WorkerError> {
+        self.call(|reply| {
+            Message::ProjectInitialFixture(
+                Box::new(FixtureSocket::Initial(fixture)),
+                setup,
+                revision,
+                reply,
+            )
+        })?
+        .acknowledge()
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub(crate) fn project_continuation_fixture(
+        &self,
+        fixture: OwnedContinuationLoopbackFixture,
+        setup: PrivateProjectFixtureSetup,
+        revision: u64,
+    ) -> Result<ProjectInitialFixtureRunTicket, WorkerError> {
+        self.call(|reply| {
+            Message::ProjectInitialFixture(
+                Box::new(FixtureSocket::Continuation(fixture)),
+                setup,
+                revision,
+                reply,
+            )
+        })?
+        .acknowledge()
     }
     pub fn profiles(&self) -> Result<Vec<ProfileSummary>, WorkerError> {
         self.call(Message::Profiles)
@@ -671,6 +886,52 @@ async fn run_worker(
         #[cfg(not(feature = "native-team-execution-product"))]
         let team_busy = false;
         let (run, user, reply) = match message {
+            #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+            Message::ProjectInitialFixture(fixture, setup, revision, reply) => {
+                if pending.is_some() || team_busy {
+                    reject_initial_fixture(*fixture, reply, WorkerError::Busy);
+                    continue;
+                }
+                if *stop.borrow() {
+                    reject_initial_fixture(*fixture, reply, WorkerError::Closed);
+                    break;
+                }
+                let authority = match generation.persisted_team().and_then(|g| {
+                    g.project_authority
+                        .as_ref()
+                        .ok_or(WorkerError::RuntimeDisabled)
+                }) {
+                    Ok(authority) => authority,
+                    Err(error) => {
+                        reject_initial_fixture(*fixture, reply, error);
+                        continue;
+                    }
+                };
+                let run = match initial_fixture::admit(
+                    &actor, &registry, authority, setup, revision, *fixture,
+                ) {
+                    Ok(run) => run,
+                    Err(error) => {
+                        let _ = reply.send(Err(WorkerError::Runtime(error)));
+                        continue;
+                    }
+                };
+                if execute_project_initial_fixture_owned(
+                    &actor,
+                    &registry,
+                    authority,
+                    &transport,
+                    &mut receiver,
+                    &mut stop,
+                    run,
+                    reply,
+                )
+                .await
+                {
+                    break;
+                }
+                continue;
+            }
             #[cfg(feature = "native-team-execution-product")]
             Message::TeamPreview(request, reply) => {
                 if pending.is_some() || team_busy {
@@ -984,6 +1245,8 @@ async fn run_worker(
                         Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         #[cfg(feature = "native-team-execution-product")]
                         Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                        #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+                        Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),
                         Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(&actor).map(|_| registry.list()));}
                         Some(Message::Cancel(target,revision,reply))=>{
                             let result=if target==key{
@@ -1088,6 +1351,8 @@ async fn execute_team_owned(
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+                    Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),
                     Some(Message::Profiles(reply))=>{let _=reply.send(generation.verify_current(actor).map(|_|registry.list()));}
                     Some(Message::Cancel(key,revision,reply))=>{
                         let result=if key==target.key{
@@ -1116,6 +1381,153 @@ async fn execute_team_owned(
             }
         }
     };
+    let _ = completion_tx.send(result);
+    closing
+}
+
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+#[allow(clippy::too_many_arguments)]
+async fn execute_project_initial_fixture_owned(
+    actor: &CatalogActor,
+    registry: &ProviderRegistry,
+    authority: &crate::project_evidence::ProjectProviderAuthority,
+    transport: &Transport,
+    receiver: &mut mpsc::Receiver<Message>,
+    stop: &mut watch::Receiver<bool>,
+    run: ActiveInitialFixture,
+    reply: Reply<ProjectInitialFixtureRunTicket>,
+) -> bool {
+    let (completion_tx, completion) = sync::sync_channel(1);
+    let (acknowledgement, acknowledged) = tokio::sync::oneshot::channel();
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    let (local_review_tx, local_review) = if run.local_read_rehearsal() {
+        let (tx, rx) = sync::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    let (disclosure_channels, disclosure_review, disclosure_arm) = if run.continuation_rehearsal() {
+        let (review_tx, review_rx) = sync::sync_channel(1);
+        let (arm_tx, arm_rx) = sync::sync_channel(1);
+        (
+            Some(initial_fixture::DisclosureChannels { review_tx, arm_tx }),
+            Some(review_rx),
+            Some(arm_rx),
+        )
+    } else {
+        (None, None, None)
+    };
+    let ticket = ProjectInitialFixtureRunTicket {
+        key: run.key(),
+        revision: run.revision(),
+        completion,
+        acknowledgement: Some(acknowledgement),
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-local-read-e2e-rehearsal"
+        ))]
+        local_review,
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        disclosure_review,
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        disclosure_arm,
+    };
+    // The buffered reply is not proof of receipt. Only positive one-shot
+    // ACK from the trusted handle authorizes the first poll. Timeout/drop
+    // and shutdown always retire the owned preparation without a POST.
+    if reply.send(Ok(ticket)).is_err() {
+        let _ = run.abandon(actor);
+        return *stop.borrow();
+    }
+    let (accepted, closing) = if *stop.borrow() {
+        (false, true)
+    } else {
+        tokio::select! {
+            biased;
+            _=stop.changed()=>(false,true),
+            _=tokio::time::sleep(PROJECT_INITIAL_ACK_WAIT)=>(false,false),
+            received=acknowledged=>(received.is_ok(),false),
+        }
+    };
+    if !accepted || closing || *stop.borrow() {
+        let _ = completion_tx.send(run.abandon(actor));
+        return closing || *stop.borrow();
+    }
+    let cancellation = Cancellation::new();
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    let execution = run.execute(
+        actor,
+        registry,
+        authority,
+        transport,
+        &cancellation,
+        initial_fixture::FixtureReviewChannels {
+            local_review: local_review_tx,
+            disclosure_channels,
+        },
+    );
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal",
+        not(feature = "native-project-continuation-e2e-rehearsal")
+    ))]
+    let execution = run.execute(
+        actor,
+        registry,
+        authority,
+        transport,
+        &cancellation,
+        initial_fixture::FixtureReviewChannels {
+            local_review: local_review_tx,
+        },
+    );
+    #[cfg(not(feature = "native-project-local-read-e2e-rehearsal"))]
+    let execution = run.execute(actor, registry, authority, transport, &cancellation);
+    tokio::pin!(execution);
+    let mut closing = false;
+    let result = loop {
+        tokio::select! {
+            biased;
+            _=stop.changed(), if !closing=>{
+                closing=true;
+                close_queue(receiver);
+                cancellation.cancel();
+            }
+            result=&mut execution=>break result,
+            message=receiver.recv(),if !closing=>{
+                match message{
+                    Some(Message::Start(_,reply)|Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                    Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
+                    Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),
+                    Some(Message::Profiles(reply))=>{let _=reply.send(authority.verify_current(actor,registry).map(|_|registry.list()).map_err(WorkerError::Runtime));}
+                    Some(Message::Cancel(_,_,reply))=>{let _=reply.send(Err(WorkerError::Inactive));}
+                    None=>{closing=true;cancellation.cancel();}
+                }
+            }
+        }
+    };
+    // The transport future and its owned server have returned before any
+    // opaque local-stop proof is handed to the actor. No background POST.
     let _ = completion_tx.send(result);
     closing
 }

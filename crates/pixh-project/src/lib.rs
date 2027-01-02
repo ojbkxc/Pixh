@@ -8,12 +8,19 @@ use std::path::Path;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::ProtectedRootPolicy;
+#[cfg(all(target_os = "linux", feature = "private-linux-project-read-fixture"))]
+pub use linux::owned_read_fixture::{FIXTURE_PROJECT_TEXT, OwnedProjectReadFixture};
+#[cfg(all(test, target_os = "macos", feature = "private-macos-project-rehearsal"))]
+mod darwin_rehearsal;
 
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 16;
 pub const MAX_PATH_BYTES: usize = 2048;
 pub const MAX_LIST_ENTRIES: usize = 256;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", feature = "private-macos-project-rehearsal")
+))]
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
 
@@ -290,6 +297,24 @@ impl ProjectGrant {
             let _ = (selected, request, components);
             Err(Error::UnsupportedPlatform)
         }
+    }
+
+    /// Strictly narrower native read using the same existing grant and
+    /// full root/path revalidation. Not a tool admission or permission;
+    /// the future native owner must independently prove the committed
+    /// one-shot admission before invoking this bounded kernel operation.
+    #[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+    pub fn read_text_bounded(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+        components: &[String],
+        max_bytes: usize,
+    ) -> Result<TextFile, Error> {
+        self.binding.check(selected, request)?;
+        self.root.live_protected_identity()?;
+        validate_relative(components, false)?;
+        self.root.read_text_bounded(components, max_bytes)
     }
 
     pub fn read_text(

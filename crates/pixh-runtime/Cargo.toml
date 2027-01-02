@@ -8,6 +8,10 @@ license.workspace = true
 
 [features]
 native-project-tool-evidence = ["native-team-execution-product", "pixh-provider/project-tool-response"]
+# Explicit same owned synthetic Linux fixture; not a native product feature.
+native-project-initial-e2e-rehearsal = ["native-project-tool-evidence", "pixh-store/project-initial-e2e-rehearsal", "pixh-provider/project-initial-e2e-rehearsal"]
+native-project-local-read-e2e-rehearsal = ["native-project-initial-e2e-rehearsal", "pixh-store/project-local-read-e2e-rehearsal"]
+native-project-continuation-e2e-rehearsal = ["native-project-local-read-e2e-rehearsal", "pixh-store/project-continuation-e2e-rehearsal", "pixh-provider/project-continuation-e2e-rehearsal"]
 native-team-execution-product = ["native-team-execution-rehearsal", "native-profile-activation", "pixh-store/team-execution-product"]
 native-team-execution-rehearsal = ["native-worker", "pixh-store/team-execution-rehearsal"]
 native-worker = ["dep:tokio"]

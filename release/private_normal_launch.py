@@ -127,12 +127,15 @@ def launch_once(native, platform, work, env, expected_title, *, before_close=Non
     launch_started=time.time_ns() if before_close is not None else None
     proc=subprocess.Popen([str(native)],cwd=work,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     observation=None
+    browser=None
     try:
         if before_close is not None:
             launch_returned=time.time_ns()
             observation=before_close(proc,(launch_started,launch_returned))
             require(proc.poll() is None,"normal-macos-preflight-process-exit")
         if platform=="windows-x64":
+            from windows_webview_process_wait import capture_owned_browser
+            browser=capture_owned_browser(proc,native,work)
             script=work/"close-window.ps1"
             script.write_text(WINDOWS_CLOSE,encoding="utf-8")
             result=subprocess.run(["pwsh","-NoProfile","-NonInteractive","-File",str(script),str(proc.pid),expected_title],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
@@ -145,12 +148,18 @@ def launch_once(native, platform, work, env, expected_title, *, before_close=Non
         else:
             linux_close(proc.pid,expected_title)
         require(proc.wait(timeout=20)==0,"normal-exit-not-success")
+        if browser is not None:
+            browser.wait_natural_exit()
         return observation
     finally:
         # Failure path only: reap the exact child, never kill by global name.
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+        finally:
+            if browser is not None:
+                browser.close()
 
 def cleanup_identity(root, platform):
     meta=root.lstat()

@@ -11,6 +11,14 @@ team-execution-product = ["team-execution-rehearsal", "provider-profile-metadata
 team-execution-rehearsal = []
 tool-execution-rehearsal = ["team-execution-rehearsal", "dep:pixh-tool-broker"]
 project-tool-product = ["team-execution-product", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol"]
+# Only cfg(test) actor issuance; still no non-test v7 open or transport.
+project-initial-arm-rehearsal = ["project-tool-product", "pixh-provider/persisted-activation"]
+# Linux-only, store-owned disposable fixture; ordinary v7 startup remains refused.
+project-initial-e2e-rehearsal = ["project-initial-arm-rehearsal", "pixh-provider/project-initial-e2e-rehearsal"]
+project-local-read-e2e-rehearsal = ["project-initial-e2e-rehearsal", "dep:pixh-project", "pixh-project/private-linux-project-read-fixture"]
+project-continuation-e2e-rehearsal = ["project-local-read-e2e-rehearsal", "pixh-provider/project-continuation-e2e-rehearsal"]
+project-storage-readonly-support = ["project-tool-product"]
+project-storage-migration = ["project-storage-readonly-support"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]
@@ -18,6 +26,7 @@ pixh-core = { path = "../pixh-core" }
 pixh-tool-broker = { path = "../pixh-tool-broker", optional = true }
 pixh-team = { path = "../pixh-team" }
 pixh-host = { path = "../pixh-host" }
+pixh-project = { path = "../pixh-project", optional = true }
 pixh-provider = { path = "../pixh-provider", optional = true }
 url = { version = "=2.5.9", optional = true }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }

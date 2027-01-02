@@ -75,6 +75,14 @@ const source=readFileSync(new URL("./app.mjs",import.meta.url),"utf8");
 function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);assert.ok(a>=0&&b>a);return source.slice(a,b)}
 function fakeDOM(){
   const nodes=new Map();
+  // The three real sibling nodes in the team view; emulate only actual
+  // DOM order changes used by placeSetup, not CSS or viewport visibility.
+  const teamOrder=["runs-heading","native-teams","team-setup"];
+  function moveSibling(anchor,node,offset){
+    const from=teamOrder.indexOf(node.id);assert.ok(from>=0);
+    teamOrder.splice(from,1);const to=teamOrder.indexOf(anchor.id);assert.ok(to>=0);
+    teamOrder.splice(to+offset,0,node.id);
+  }
   let activeElement=null;
   function make(tag="div",text=""){
     let id="";
@@ -82,6 +90,8 @@ function fakeDOM(){
       append(...items){this.children.push(...items)},replaceChildren(){this.children=[]},
       contains(other){return !!other&&(other===this||this.children.some(c=>c.contains?.(other)))},
       setAttribute(){},focus(){activeElement=this},matches(q){return q===":disabled"&&this.disabled},
+      get nextElementSibling(){const i=teamOrder.indexOf(id);return i>=0?nodes.get(teamOrder[i+1])??null:null},
+      before(node){moveSibling(this,node,0)},after(node){moveSibling(this,node,1)},
       querySelector(q){const matches=node=>q.split(",").includes(node.tag);const stack=[...this.children];while(stack.length){const x=stack.shift();if(matches(x))return x;stack.push(...x.children)}return null}};
     Object.defineProperty(n,"id",{get:()=>id,set:v=>{id=v;nodes.set(v,n)}});
     return n;
@@ -141,14 +151,17 @@ test("actual native team setup renderer requires explicit read then enable; deni
   for(const scenario of ["success","denied","lost-setup"]){
     const w=workbench(scenario),button=w.dom.get("team-setup-enable");
     assert.equal(w.dom.get("team-setup").hidden,false);assert.equal(button.hidden,true);
+    assert.equal(w.dom.get("team-setup").nextElementSibling.id,"runs-heading");
     await w.enable();assert.deepEqual(w.counts(),[0,0]);
     await w.setupRead();assert.equal(button.hidden,false);assert.equal(button.disabled,false);
     await w.enable();assert.deepEqual(w.counts(),[1,0]);
     if(scenario==="success"){
       assert.equal(button.hidden,true);assert.match(w.dom.get("team-setup-status").textContent,/已启用/);
       assert.equal(w.dom.get("team-catalog").hidden,false);
+      assert.equal(w.dom.get("native-teams").nextElementSibling.id,"team-setup");
     }else if(scenario==="denied"){
       assert.equal(button.hidden,false);assert.match(w.dom.get("team-setup-status").textContent,/未批准/);
+      assert.equal(w.dom.get("team-setup").nextElementSibling.id,"runs-heading");
     }else{
       await w.setupRead();assert.equal(button.disabled,true);
       assert.match(w.dom.get("team-setup-status").textContent,/重启应用/);
@@ -157,6 +170,7 @@ test("actual native team setup renderer requires explicit read then enable; deni
   }
   const legacy=workbench("success",{...base,capabilities:{runtime:false,teams:true}});
   assert.equal(legacy.dom.get("team-setup").hidden,true);
+  assert.equal(legacy.dom.get("native-teams").nextElementSibling.id,"team-setup");
   await legacy.setupRead();await legacy.enable();assert.deepEqual(legacy.calls,[]);
 });
 

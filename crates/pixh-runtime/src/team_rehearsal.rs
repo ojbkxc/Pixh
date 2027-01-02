@@ -3,7 +3,7 @@
 //! The trusted fixture explicitly consumes its actual provider challenge.
 //! This is not an OS consent adapter or production agent authority.
 use crate::{RuntimeError, execution_binding};
-use pixh_core::{Intent, Review, RunPhase};
+use pixh_core::{Intent, RunPhase};
 use pixh_provider::{
     profile::CredentialStatus,
     registry::{ProfileVersion, ProviderRegistry, execution::DispatchConsentChallenge},
@@ -11,17 +11,12 @@ use pixh_provider::{
 };
 use pixh_store::{
     CatalogActor, Disposition, ModelEndReason, ModelSelection, TeamArmRecord, TeamExecutionBinding,
-    TeamExecutionReadback, TeamFencedTarget, TeamSettlement, TeamTaskExpectation,
-    team_domain::{MemberKind, Scope, Status, TaskId, TaskKind},
-    team_request_context_digest,
+    TeamExecutionReadback, TeamFencedTarget, TeamSettlement,
+    team_domain::{Scope, TaskId},
 };
 use serde_json::json;
 
-pub(crate) struct Context {
-    pub(crate) task: TeamTaskExpectation,
-    pub(crate) text: String,
-    pub(crate) digest: [u8; 32],
-}
+pub(crate) use pixh_store::TeamRequestContext as Context;
 
 pub(crate) fn context(
     actor: &CatalogActor,
@@ -30,71 +25,13 @@ pub(crate) fn context(
     revision: u64,
 ) -> Result<Context, RuntimeError> {
     let snapshot = actor.read_team(scope, revision)?;
-    if snapshot.scope != scope || snapshot.revision != revision {
-        return Err(RuntimeError::BindingMismatch);
-    }
-    let row = snapshot
-        .tasks
-        .iter()
-        .find(|row| row.task.id == task_id)
-        .ok_or(RuntimeError::BindingMismatch)?;
-    let task = &row.task;
-    if task.kind != TaskKind::PlannedExecution {
-        return Err(RuntimeError::BindingMismatch);
-    }
-    let member = snapshot
-        .members
-        .iter()
-        .find(|m| Some(m.id) == task.assignee && m.kind == MemberKind::AgentSeat)
-        .ok_or(RuntimeError::BindingMismatch)?;
-    let expectation = TeamTaskExpectation {
-        scope,
-        task: task.id,
-        task_revision: task.modified_revision,
-        assignment_revision: task.assignment_revision,
-        dependency_revision: task.dependency_revision,
-        member: member.id,
-        member_revision: member.config_revision,
-    };
-    let mut dependencies = Vec::new();
-    for id in &task.dependencies {
-        let dependency = snapshot
-            .tasks
-            .iter()
-            .find(|r| r.task.id == *id)
-            .ok_or(RuntimeError::BindingMismatch)?;
-        if dependency.status == Status::ManualCompleted {
-            dependencies.push(json!({"taskId":id.get().to_string(),"manualCompleted":true}));
-            continue;
-        }
-        let result = actor
-            .team_execution_read_fixture(scope, revision, *id)?
-            .ok_or(RuntimeError::BindingMismatch)?;
-        let body = result.result.ok_or(RuntimeError::BindingMismatch)?;
-        if result.revision != revision
-            || result.run.phase != RunPhase::Closed
-            || result.run.result_id != Some(body.id)
-            || result.run.cancel_requested
-            || !matches!(result.run.review, Review::Accepted(_))
-            || result.termination.is_some()
-        {
-            return Err(RuntimeError::BindingMismatch);
-        }
-        dependencies.push(json!({"taskId":id.get().to_string(),"resultId":body.id.get().to_string(),"acceptedResult":body.body}));
-    }
-    let text = serde_json::to_string(
-        &json!({"taskTitle":task.title,"taskDescription":task.description,
-        "memberRole":member.role_label,"dependencies":dependencies}),
-    )
-    .map_err(|_| RuntimeError::ContextBound)?;
-    if text.len() > 1024 * 1024 {
-        return Err(RuntimeError::ContextBound);
-    }
-    let digest = team_request_context_digest(&expectation, &text);
-    Ok(Context {
-        task: expectation,
-        text,
-        digest,
+    pixh_store::team_request_context(&snapshot, scope, task_id, revision, |id| {
+        actor.team_execution_read_fixture(scope, revision, id)
+    })
+    .map_err(|error| match error {
+        pixh_store::StoreError::InvalidInput => RuntimeError::BindingMismatch,
+        pixh_store::StoreError::Bound => RuntimeError::ContextBound,
+        other => other.into(),
     })
 }
 

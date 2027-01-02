@@ -86,7 +86,10 @@ impl RequestRecord {
             body,
         })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn from_call(header: Header, parsed: &ParsedCall) -> Result<Self, StoreError> {
         let bytes = serde_json::to_vec(&CallBody {
             id: parsed.id().to_owned(),
@@ -126,7 +129,10 @@ impl ResultRecord {
         }
         Ok(Self { result, bytes })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-local-read-e2e-rehearsal")
+    ))]
     pub(super) fn from_output(
         header: Header,
         admission_sha256: [u8; 32],
@@ -165,7 +171,10 @@ impl FinishRecord {
         }
         Ok(Self { finish, text })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-continuation-e2e-rehearsal")
+    ))]
     pub(super) fn from_text(
         header: Header,
         disclosure_sha256: [u8; 32],

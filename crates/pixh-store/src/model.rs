@@ -269,10 +269,15 @@ pub(super) fn readback_for_user(
     if state.revision != expected {
         return Err(StoreError::RevisionConflict);
     }
+    // One exact canonical decimal ID per poll, rather than allocating it
+    // for every retained user row. Latest-send status usually finds the
+    // source at the tail; historical reconciliation still scans as needed.
+    let user_id = user.get().to_string();
     if !desk
         .transcript
         .iter()
-        .any(|entry| entry.role == "user" && entry.id == user.get().to_string())
+        .rev()
+        .any(|entry| entry.role == "user" && entry.id == user_id)
     {
         return Err(StoreError::InvalidInput);
     }

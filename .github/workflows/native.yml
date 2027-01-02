@@ -135,6 +135,29 @@ jobs:
           cargo test --locked -p pixh-project --features live-grant-observation --all-targets
           cargo clippy --locked -p pixh-desktop --features native-project-live-grant-observation,tauri/custom-protocol --all-targets -- -D warnings
           cargo test --locked -p pixh-desktop --features native-project-live-grant-observation,tauri/custom-protocol --all-targets
+          cargo clippy --locked -p pixh-desktop --features native-project-local-tool-boundary,tauri/custom-protocol --all-targets -- -D warnings
+          cargo test --locked -p pixh-desktop --features native-project-local-tool-boundary,tauri/custom-protocol --all-targets
+      - name: Verify inactive Linux native storage migration bridge
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux || exit 1
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051' || exit 1
+          export TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.team-execution-product-overlay.json)"
+          cargo clippy --locked -p pixh-desktop --features native-project-storage-migration,tauri/custom-protocol --all-targets -- -D warnings
+          cargo test --locked -p pixh-desktop --features native-project-storage-migration,tauri/custom-protocol --all-targets
+      - name: Verify private Mac own-app Quit menu without publication
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051' && github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = macOS || exit 1
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051' || exit 1
+          export TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.macos-quit-rehearsal-overlay.json)"
+          cargo clippy --locked -p pixh-desktop --features native-macos-quit-rehearsal,tauri/custom-protocol --bin pixh-macos-quit-rehearsal -- -D warnings
+          cargo build --locked -p pixh-desktop --features native-macos-quit-rehearsal,tauri/custom-protocol --bin pixh-macos-quit-rehearsal
+          python release/macos_quit_rehearsal.py
       - name: Compile and test exact native model product
         shell: bash
         env:

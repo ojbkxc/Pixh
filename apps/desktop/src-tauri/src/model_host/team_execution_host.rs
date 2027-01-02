@@ -150,6 +150,7 @@ impl ModelHost {
         if setup(actor)? != before {
             return Err(REFUSED);
         }
+        self.require_open()?;
         let after = match actor.enable_team_execution(expected) {
             Ok(after) => after,
             Err(error) => {
@@ -226,6 +227,7 @@ impl ModelHost {
         {
             return Err(REFUSED);
         }
+        self.require_open()?;
         let (receipt, binding) = match actor.bind_team_member_profile(preview) {
             Ok(value) => value,
             Err(error) => {
@@ -470,7 +472,8 @@ impl ModelHost {
         };
         let prompt = handle.preview_team_consent(request).map_err(|_| REFUSED)?;
         let text = ConsentText::team_task_send(prompt.display(), policy).ok_or(REFUSED);
-        let decision = text.and_then(|text| self.decision(window, text));
+        let decision =
+            self.affirmative_while_open(text.and_then(|text| self.decision(window, text)));
         if !matches!(decision, Ok(true)) {
             handle.dismiss_team_consent(prompt).map_err(|_| UNKNOWN)?;
             return decision
@@ -600,6 +603,7 @@ impl ModelHost {
         if !self.decision(window, text)? {
             return Ok(json!({"status":"denied","revision":payload.expected_revision}));
         }
+        self.require_open()?;
         let receipt = match actor.review_team_execution(
             scope,
             payload.expected_revision,
@@ -669,6 +673,7 @@ impl ModelHost {
         if !self.decision(window, text)? {
             return Ok(json!({"status":"denied","revision":payload.expected_revision}));
         }
+        self.require_open()?;
         let receipt = match actor.reconcile_prior_team(scope, payload.expected_revision, task, key)
         {
             Ok(receipt) => receipt,

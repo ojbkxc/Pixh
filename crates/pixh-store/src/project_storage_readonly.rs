@@ -1,0 +1,394 @@
+//! Explicit Linux v5/v7 read-only support. The caller transfers the
+//! already exclusively leased HostProfile. No database creation, recovery
+//! journal deletion, migration, provider metadata, execution or new writer.
+//! This is not an adversarial same-UID filesystem sandbox.
+use super::*;
+use std::{os::unix::fs::MetadataExt, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    uid: u32,
+    mode: u32,
+    links: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+impl Stamp {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            uid: meta.uid(),
+            mode: meta.mode(),
+            links: meta.nlink(),
+            bytes: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+struct HeldNode {
+    path: PathBuf,
+    handle: fs::File,
+    stamp: Stamp,
+    directory: bool,
+}
+impl HeldNode {
+    fn stamp(path: &Path, directory: bool) -> Result<Stamp, StoreError> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink()
+            || meta.mode() & 0o077 != 0
+            || if directory {
+                !meta.is_dir()
+            } else {
+                !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_DB_BYTES
+            }
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        Ok(Stamp::from(&meta))
+    }
+    fn open(path: PathBuf, directory: bool) -> Result<Self, StoreError> {
+        let stamp = Self::stamp(&path, directory)?;
+        let handle = fs::File::open(&path)?;
+        let node = Self {
+            path,
+            handle,
+            stamp,
+            directory,
+        };
+        node.verify()?;
+        Ok(node)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    fn verify_identity(&self) -> Result<(), StoreError> {
+        let stable = |stamp: Stamp| {
+            (
+                stamp.device,
+                stamp.inode,
+                stamp.uid,
+                stamp.mode,
+                stamp.links,
+            )
+        };
+        if stable(Self::stamp(&self.path, self.directory)?) != stable(self.stamp)
+            || stable(Stamp::from(&self.handle.metadata()?)) != stable(self.stamp)
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        Ok(())
+    }
+    fn verify(&self) -> Result<(), StoreError> {
+        if Self::stamp(&self.path, self.directory)? != self.stamp
+            || Stamp::from(&self.handle.metadata()?) != self.stamp
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+/// Preview-time held catalog identity and exact preimage. The normal actor
+/// retains its original lease. No backup is created or opened by preview.
+pub(super) struct ProjectStorageMigrationCustody {
+    root: HeldNode,
+    database: HeldNode,
+    source_sha256: [u8; 32],
+}
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+impl ProjectStorageMigrationCustody {
+    pub(super) fn capture(profile: &HostProfile) -> Result<Self, StoreError> {
+        reject_legacy(profile.root())?;
+        let root = HeldNode::open(profile.root().to_owned(), true)?;
+        let database = HeldNode::open(profile.root().join(DB), false)?;
+        if root.stamp.uid != database.stamp.uid || root.stamp.device != database.stamp.device {
+            return Err(StoreError::UnsafeStore);
+        }
+        no_backup_sidecars(&database.path)?;
+        let source_sha256 = Sha256::digest(private_database_bytes(&database.path)?).into();
+        let custody = Self {
+            root,
+            database,
+            source_sha256,
+        };
+        custody.verify_precommit(profile)?;
+        Ok(custody)
+    }
+    pub(super) fn verify_precommit(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
+            return Err(StoreError::UnsafeStore);
+        }
+        reject_legacy(profile.root())?;
+        self.root.verify()?;
+        self.database.verify()?;
+        no_backup_sidecars(&self.database.path)?;
+        if <[u8; 32]>::from(Sha256::digest(private_database_bytes(&self.database.path)?))
+            != self.source_sha256
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        self.root.verify()?;
+        self.database.verify()
+    }
+    /// The schema pragma and exclusively created backup may legitimately
+    /// change timestamps. Require the same held root/DB identities, exact
+    /// prior byte digest in the actual backup, and verified old prefix.
+    pub(super) fn verify_committed(
+        &self,
+        profile: &HostProfile,
+        active: &Connection,
+        head: Head,
+    ) -> Result<(), StoreError> {
+        if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
+            return Err(StoreError::UnsafeStore);
+        }
+        self.root.verify_identity()?;
+        self.database.verify_identity()?;
+        no_backup_sidecars(&self.database.path)?;
+        let predecessor = HeldNode::open(self.root.path.join(PRE_PROJECT_TOOL_V5_BACKUP), false)?;
+        if predecessor.stamp.uid != self.root.stamp.uid
+            || predecessor.stamp.device != self.root.stamp.device
+            || predecessor.stamp.inode == self.database.stamp.inode
+            || <[u8; 32]>::from(Sha256::digest(private_database_bytes(&predecessor.path)?))
+                != self.source_sha256
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        verify_predecessor(active, head, &predecessor)?;
+        predecessor.verify()?;
+        self.root.verify_identity()?;
+        self.database.verify_identity()?;
+        no_backup_sidecars(&self.database.path)
+    }
+}
+
+/// Ordinary explicitly read-only profile custody, distinct from all private
+/// synthetic project fixture modes. Nothing here mints a durable grant.
+pub(super) struct ProjectStorageReadOnlyCustody {
+    root: HeldNode,
+    database: HeldNode,
+    predecessor: Option<HeldNode>,
+    version: i64,
+}
+impl ProjectStorageReadOnlyCustody {
+    pub(super) fn verify_nodes(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        if profile.root() != self.root.path || self.database.path != self.root.path.join(DB) {
+            return Err(StoreError::UnsafeStore);
+        }
+        reject_legacy(profile.root())?;
+        self.root.verify()?;
+        self.database.verify()?;
+        // This slice is read-only. It never attempts hot rollback recovery
+        // and never removes any existing journal, WAL or shared memory.
+        no_backup_sidecars(&self.database.path)?;
+        if self.database.stamp.uid != self.root.stamp.uid
+            || self.database.stamp.device != self.root.stamp.device
+        {
+            return Err(StoreError::UnsafeStore);
+        }
+        match (&self.predecessor, self.version) {
+            (None, TEAM_QUEUE_VERSION) => {}
+            (Some(old), PRODUCT_TOOL_VERSION) => {
+                if old.path != self.root.path.join(PRE_PROJECT_TOOL_V5_BACKUP)
+                    || old.stamp.uid != self.root.stamp.uid
+                    || old.stamp.device != self.root.stamp.device
+                    || old.stamp.inode == self.database.stamp.inode
+                {
+                    return Err(StoreError::UnsafeStore);
+                }
+                old.verify()?;
+                no_backup_sidecars(&old.path)?;
+            }
+            _ => return Err(StoreError::UnsupportedSchema),
+        }
+        Ok(())
+    }
+
+    /// Recheck the actual held profile, immutable active file and predecessor
+    /// after a readback. The existing actor's cached state must still be
+    /// exactly the current reconstructed state and head.
+    pub(super) fn verify(
+        &self,
+        profile: &HostProfile,
+        connection: &Connection,
+        state: &Catalog,
+        head: Head,
+    ) -> Result<(), StoreError> {
+        self.verify_nodes(profile)?;
+        validate_connection(connection, self.version)?;
+        let actual = reconstruct(connection)?;
+        if actual.0 != *state || actual.1 != head {
+            return Err(StoreError::CorruptState);
+        }
+        if let Some(predecessor) = &self.predecessor {
+            verify_predecessor(connection, head, predecessor)?;
+        }
+        self.verify_nodes(profile)
+    }
+    pub(super) fn version(&self) -> i64 {
+        self.version
+    }
+    pub(super) fn predecessor_verified(&self) -> bool {
+        self.predecessor.is_some()
+    }
+}
+
+/// The helper retains the original exclusive HostProfile and owns only a
+/// read-only SQLite handle. The eventual CatalogActor may move these parts
+/// into its own storage, retaining custody and a central read-only gate.
+pub(super) struct VerifiedReadOnlyProjectStorage {
+    pub(super) profile: HostProfile,
+    pub(super) conn: Connection,
+    pub(super) state: Catalog,
+    pub(super) head: Head,
+    pub(super) custody: ProjectStorageReadOnlyCustody,
+}
+
+fn open_connection(path: &Path) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_millis(500))?;
+    // These are per-connection settings, never a storage schema migration.
+    conn.pragma_update(None, "trusted_schema", "OFF")?;
+    conn.pragma_update(None, "query_only", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
+}
+fn validate_connection(conn: &Connection, version: i64) -> Result<(), StoreError> {
+    if !conn.is_readonly(rusqlite::DatabaseName::Main)?
+        || conn.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))? != 1
+        || conn.query_row("PRAGMA trusted_schema", [], |r| r.get::<_, i64>(0))? != 0
+        || conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 1
+        || conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))? != 2
+    {
+        return Err(StoreError::UnsafeStore);
+    }
+    let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if app != APP_ID
+        || schema_version(conn)? != version
+        || !matches!(version, TEAM_QUEUE_VERSION | PRODUCT_TOOL_VERSION)
+    {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(StoreError::UnsupportedSchema);
+    }
+    let page = unsigned(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)?;
+    let pages = unsigned(conn.query_row("PRAGMA page_count", [], |r| r.get(0))?)?;
+    if !(512..=65536).contains(&page) || !page.is_power_of_two() || pages > MAX_DB_BYTES / page {
+        return Err(StoreError::Bound);
+    }
+    verify_schema(conn, version)?;
+    check_health(conn)
+}
+
+/// Exact old v5 journal rows and associated body bytes must be the prefix
+/// of the current verified v7 history. The backup itself must be a valid,
+/// idle selected v5 catalog, as required by actual migration. This is a
+/// compatibility/corruption check, NOT proof of past human consent.
+fn verify_predecessor(
+    active: &Connection,
+    active_head: Head,
+    predecessor: &HeldNode,
+) -> Result<(), StoreError> {
+    predecessor.verify()?;
+    no_backup_sidecars(&predecessor.path)?;
+    let old = open_connection(&predecessor.path)?;
+    validate_connection(&old, TEAM_QUEUE_VERSION)?;
+    let (old_state, old_head) = reconstruct(&old)?;
+    if old_head.entries == 0
+        || old_head.entries > active_head.entries
+        || old_head.revision > active_head.revision
+        || old_state.selected.is_none()
+        || old_state.desks.values().any(|desk| {
+            desk.workspace
+                .list()
+                .any(|run| run.phase != RunPhase::Closed)
+        })
+    {
+        return Err(StoreError::CorruptState);
+    }
+    // Separate bounded read-only connections, no ATTACH or arbitrary SQL.
+    // Compare exact typed cells, including the original body bytes. Both
+    // schemas and all references/counts/hash chains were reconstructed.
+    const OLD_ROWS: &str = "SELECT j.seq,j.request_id,j.prior_revision,j.committed_revision,j.changed,j.payload,j.digest,b.body FROM request_journal j LEFT JOIN transcript_body b ON b.request_id=j.request_id ORDER BY j.seq";
+    const CURRENT_PREFIX: &str = "SELECT j.seq,j.request_id,j.prior_revision,j.committed_revision,j.changed,j.payload,j.digest,b.body FROM request_journal j LEFT JOIN transcript_body b ON b.request_id=j.request_id WHERE j.seq<=?1 ORDER BY j.seq";
+    let mut old_query = old.prepare(OLD_ROWS)?;
+    let mut current_query = active.prepare(CURRENT_PREFIX)?;
+    let mut old_rows = old_query.query([])?;
+    let mut current_rows =
+        current_query.query([i64::try_from(old_head.entries).map_err(|_| StoreError::Bound)?])?;
+    let mut matched = 0u64;
+    while let Some(left) = old_rows.next()? {
+        let right = current_rows.next()?.ok_or(StoreError::CorruptState)?;
+        for column in 0..8 {
+            if left.get::<_, rusqlite::types::Value>(column)?
+                != right.get::<_, rusqlite::types::Value>(column)?
+            {
+                return Err(StoreError::CorruptState);
+            }
+        }
+        matched = matched
+            .checked_add(1)
+            .filter(|n| *n <= MAX_ENTRIES)
+            .ok_or(StoreError::Bound)?;
+    }
+    if matched != old_head.entries || current_rows.next()?.is_some() {
+        return Err(StoreError::CorruptState);
+    }
+    drop(old_rows);
+    drop(current_rows);
+    drop(old_query);
+    drop(current_query);
+    drop(old);
+    predecessor.verify()?;
+    no_backup_sidecars(&predecessor.path)
+}
+
+impl VerifiedReadOnlyProjectStorage {
+    /// Explicit already-existing v5/v7 read-only support. Unlike ordinary
+    /// open this never calls ensure_db or setup and cannot create a catalog.
+    pub(super) fn open(profile: HostProfile) -> Result<Self, StoreError> {
+        let path = profile.root().to_owned();
+        reject_legacy(&path)?;
+        let root = HeldNode::open(path.clone(), true)?;
+        let database = HeldNode::open(path.join(DB), false)?;
+        no_backup_sidecars(&database.path)?;
+        let conn = open_connection(&database.path)?;
+        let version = schema_version(&conn)?;
+        validate_connection(&conn, version)?;
+        let (state, head) = reconstruct(&conn)?;
+        let predecessor = if version == PRODUCT_TOOL_VERSION {
+            Some(HeldNode::open(
+                path.join(PRE_PROJECT_TOOL_V5_BACKUP),
+                false,
+            )?)
+        } else {
+            None
+        };
+        let custody = ProjectStorageReadOnlyCustody {
+            root,
+            database,
+            predecessor,
+            version,
+        };
+        custody.verify(&profile, &conn, &state, head)?;
+        Ok(Self {
+            profile,
+            conn,
+            state,
+            head,
+            custody,
+        })
+    }
+}

@@ -1,0 +1,7 @@
+{
+  "identifier": "pixh-macos-quit-rehearsal",
+  "description": "Private own-app menu rehearsal; no renderer permissions or IPC.",
+  "local": false,
+  "windows": ["main"],
+  "permissions": []
+}

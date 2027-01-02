@@ -480,6 +480,7 @@ pub struct ProviderCatalog<'a> {
 impl<'a> ProviderCatalog<'a> {
     pub(super) fn open(owner: &'a mut CatalogStore) -> Result<Self, StoreError> {
         owner.available()?;
+        owner.write_mode()?;
         let floor = history_floor(&owner.state)?;
         let root = owner.profile.root();
         let present = check_paths(root)?;
@@ -544,6 +545,7 @@ impl<'a> ProviderCatalog<'a> {
         })
     }
     fn current(&mut self) -> Result<State, StoreError> {
+        self.owner.write_mode()?;
         if self.poisoned {
             return Err(StoreError::Unavailable);
         }
@@ -613,6 +615,9 @@ impl<'a> ProviderCatalog<'a> {
     /// No automatic migration. Native owner must review this exact, scoped
     /// v1 state; this adapter keeps its exclusive CatalogStore lease.
     pub fn protocol_migration_plan(&mut self) -> Result<ProtocolMigrationPlan, StoreError> {
+        if self.owner.write_mode()?.initial_fixture() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         history_floor(&self.owner.state)?;
         let state = self.current()?;
         if state.schema != MetadataSchema::V1 {
@@ -632,6 +637,9 @@ impl<'a> ProviderCatalog<'a> {
         &mut self,
         plan: ProtocolMigrationPlan,
     ) -> Result<ProtocolMigrationReceipt, StoreError> {
+        if self.owner.write_mode()?.initial_fixture() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if !Arc::ptr_eq(&plan.authority, &self.migration_authority) {
             return Err(StoreError::Unauthorized);
         }
@@ -713,6 +721,7 @@ impl<'a> ProviderCatalog<'a> {
         version: ProviderVersion,
     ) -> Result<ApprovedProviderMetadata, StoreError> {
         owner.available()?;
+        owner.write_mode()?;
         let root = owner.profile.root();
         if !check_paths(root)? {
             return Err(StoreError::Unavailable);
@@ -798,6 +807,15 @@ impl<'a> ProviderCatalog<'a> {
         destination: String,
         model: String,
     ) -> Result<ProviderCommit, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+        if let Some(custody) = self.owner.initial_fixture.as_ref() {
+            custody.check(self.owner.profile.root())?;
+            if expected!=0 || protocol!=ProviderProtocol::OpenAiChatCompletions || credential_policy!=legacy_policy(ProfileMode::Anonymous)
+                || destination!=custody.destination()
+                || model!=pixh_provider::registry::project_evidence::owned_loopback_fixture::FIXTURE_MODEL {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+        }
         let mut state = self.current()?;
         if state.revision != expected {
             return Err(StoreError::RevisionConflict);
@@ -851,6 +869,13 @@ impl<'a> ProviderCatalog<'a> {
         version: ProviderVersion,
         next: ProfileState,
     ) -> Result<ProviderCommit, StoreError> {
+        if self.owner.write_mode()?.initial_fixture()
+            && (expected != 1
+                || version != (ProviderVersion { id: 1, revision: 1 })
+                || next != ProfileState::Enabled)
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         let mut state = self.current()?;
         if state.revision != expected {
             return Err(StoreError::RevisionConflict);
@@ -894,6 +919,11 @@ impl<'a> ProviderCatalog<'a> {
         expected: u64,
         version: ProviderVersion,
     ) -> Result<ProviderCommit, StoreError> {
+        if self.owner.write_mode()?.initial_fixture()
+            && (expected != 2 || version != (ProviderVersion { id: 1, revision: 2 }))
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         let mut state = self.current()?;
         if state.revision != expected {
             return Err(StoreError::RevisionConflict);

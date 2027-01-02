@@ -656,6 +656,7 @@ input, select, textarea {
 .task p { margin-top: 4px; }
 .settings-card { padding: 24px 0; border-top: 1px solid var(--separator); }
 .settings-card.appearance { border: 0; padding-top: 0; }
+#team-setup:first-child { border-top: 0; padding-top: 0; }
 .appearance {
   display: grid;
   grid-template-columns: auto minmax(120px, 180px);

@@ -732,6 +732,88 @@ impl TeamRunBindings {
     }
 }
 
+/// Pure canonical context construction shared by the native runtime and
+/// actor. The precise snapshot/lookup must be obtained from the same actor
+/// at the pinned global revision. No dispatch, consent, or provider effect.
+pub struct TeamRequestContext {
+    pub task: TaskExpectation,
+    pub text: String,
+    pub digest: [u8; 32],
+}
+
+pub fn team_request_context(
+    snapshot: &pixh_team::Snapshot,
+    scope: Scope,
+    task_id: TaskId,
+    revision: u64,
+    mut lookup: impl FnMut(TaskId) -> Result<Option<ExecutionReadback>, StoreError>,
+) -> Result<TeamRequestContext, StoreError> {
+    use serde_json::json;
+    if snapshot.scope != scope || snapshot.revision != revision {
+        return Err(StoreError::InvalidInput);
+    }
+    let task = &snapshot
+        .tasks
+        .iter()
+        .find(|row| row.task.id == task_id)
+        .ok_or(StoreError::InvalidInput)?
+        .task;
+    if task.kind != TaskKind::PlannedExecution {
+        return Err(StoreError::InvalidInput);
+    }
+    let member = snapshot
+        .members
+        .iter()
+        .find(|m| Some(m.id) == task.assignee && m.kind == MemberKind::AgentSeat)
+        .ok_or(StoreError::InvalidInput)?;
+    let expectation = TaskExpectation {
+        scope,
+        task: task.id,
+        task_revision: task.modified_revision,
+        assignment_revision: task.assignment_revision,
+        dependency_revision: task.dependency_revision,
+        member: member.id,
+        member_revision: member.config_revision,
+    };
+    let mut dependencies = Vec::new();
+    for id in &task.dependencies {
+        let dependency = snapshot
+            .tasks
+            .iter()
+            .find(|r| r.task.id == *id)
+            .ok_or(StoreError::InvalidInput)?;
+        if dependency.status == Status::ManualCompleted {
+            dependencies.push(json!({"taskId":id.get().to_string(),"manualCompleted":true}));
+            continue;
+        }
+        let result = lookup(*id)?.ok_or(StoreError::InvalidInput)?;
+        let body = result.result.ok_or(StoreError::InvalidInput)?;
+        if result.revision != revision
+            || result.binding.task.scope != scope
+            || result.binding.task.task != *id
+            || result.run.key != result.binding.key
+            || result.run.phase != RunPhase::Closed
+            || result.run.result_id != Some(body.id)
+            || result.run.cancel_requested
+            || !matches!(result.run.review, Review::Accepted(_))
+            || result.termination.is_some()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        dependencies.push(json!({"taskId":id.get().to_string(),"resultId":body.id.get().to_string(),"acceptedResult":body.body}));
+    }
+    let text=serde_json::to_string(&json!({"taskTitle":task.title,"taskDescription":task.description,"memberRole":member.role_label,"dependencies":dependencies})).map_err(|_|StoreError::Bound)?;
+    if text.len() > 1024 * 1024 {
+        return Err(StoreError::Bound);
+    }
+    let digest = request_context_digest(&expectation, &text);
+    Ok(TeamRequestContext {
+        task: expectation,
+        text,
+        digest,
+    })
+}
+
 /// Domain-separated digest of exact task routing facts and UTF-8 context.
 /// Caller constructs context only from pinned actor readback in the private
 /// native rehearsal; a digest is not authorization.

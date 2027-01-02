@@ -25,6 +25,7 @@ PRODUCT = "Compile and test Linux project candidate without activation or publis
 PRODUCT_FEATURES = "native-project-product,tauri/custom-protocol"
 OBSERVATION = "Verify private Linux live project grant observation without activation"
 OBSERVATION_FEATURES = "native-project-live-grant-observation,tauri/custom-protocol"
+LOCAL_BOUNDARY_FEATURES = "native-project-local-tool-boundary,tauri/custom-protocol"
 BASH = shutil.which("bash") if os.name != "nt" else None
 
 
@@ -76,6 +77,12 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
         self.assertNotIn(
             "native-project-live-grant-observation", cargo["features"].get("default", [])
         )
+        self.assertEqual(
+            cargo["features"]["native-project-local-tool-boundary"],
+            ["native-project-live-grant-observation", "dep:pixh-tool-broker",
+             "pixh-tool-broker/project-tool-protocol", "pixh-provider/project-tool-response"],
+        )
+        self.assertNotIn("native-project-local-tool-boundary", cargo["features"].get("default", []))
         self.assertEqual(
             [target for target in cargo["test"] if target["name"] == "native_project_grant"],
             [{
@@ -129,6 +136,10 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
                  OBSERVATION_FEATURES, "--all-targets", "--", "-D", "warnings"],
                 ["test", "--locked", "-p", "pixh-desktop", "--features",
                  OBSERVATION_FEATURES, "--all-targets"],
+                ["clippy", "--locked", "-p", "pixh-desktop", "--features",
+                 LOCAL_BOUNDARY_FEATURES, "--all-targets", "--", "-D", "warnings"],
+                ["test", "--locked", "-p", "pixh-desktop", "--features",
+                 LOCAL_BOUNDARY_FEATURES, "--all-targets"],
             ],
             PRODUCT: [
                 ["clippy", "--locked", "-p", "pixh-desktop", "--features",

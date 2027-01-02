@@ -22,10 +22,18 @@ name = "pixh-team-catalog-smoke"
 path = "src/bin/team-catalog-smoke.rs"
 required-features = ["native-team-webview-smoke"]
 
+[[bin]]
+name = "pixh-macos-quit-rehearsal"
+path = "src/bin/macos-quit-rehearsal.rs"
+required-features = ["native-macos-quit-rehearsal"]
+
 [features]
+native-macos-quit-rehearsal = ["native-model-runtime", "objc2-app-kit/NSMenu", "objc2-app-kit/NSMenuItem", "objc2-app-kit/NSEvent"]
 native-project-product = ["native-team-execution-product", "dep:pixh-project"]
 native-project-live-grant-observation = ["native-project-product", "pixh-project/live-grant-observation"]
+native-project-local-tool-boundary = ["native-project-live-grant-observation", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol", "pixh-provider/project-tool-response"]
 native-project-grant-rehearsal = ["dep:pixh-project"]
+native-project-storage-migration = ["native-team-execution-product", "pixh-store/project-storage-migration"]
 native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
 native-smoke = []
 native-transcript-smoke = ["native-smoke"]
@@ -48,6 +56,7 @@ required-features = ["native-team-catalog-smoke"]
 
 [dependencies]
 pixh-project = { path = "../../../crates/pixh-project", optional = true }
+pixh-tool-broker = { path = "../../../crates/pixh-tool-broker", optional = true }
 pixh-host = { path = "../../../crates/pixh-host" }
 pixh-core = { path = "../../../crates/pixh-core" }
 pixh-store = { path = "../../../crates/pixh-store" }

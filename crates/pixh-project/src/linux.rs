@@ -17,6 +17,14 @@ use std::{
     ptr::NonNull,
 };
 
+#[cfg(all(test, feature = "live-grant-observation"))]
+std::thread_local! {
+    static DATA_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "private-linux-project-read-fixture")]
+pub(super) mod owned_read_fixture;
+
 const NO_XDEV: u64 = 0x01;
 const NO_MAGICLINKS: u64 = 0x02;
 const NO_SYMLINKS: u64 = 0x04;
@@ -607,6 +615,29 @@ impl Root {
     }
 
     pub(super) fn read_text(&self, components: &[String]) -> Result<TextFile, Error> {
+        self.read_text_bounded(components, MAX_TEXT_BYTES)
+    }
+
+    pub(super) fn read_text_bounded(
+        &self,
+        components: &[String],
+        max_bytes: usize,
+    ) -> Result<TextFile, Error> {
+        self.read_text_bounded_with_identity(components, max_bytes, None)
+    }
+
+    // Private fixture callers can also require the exact original
+    // synthetic regular file stamp at the actual data-open boundary.
+    // Ordinary reads keep their existing path/root policy and cap.
+    fn read_text_bounded_with_identity(
+        &self,
+        components: &[String],
+        max_bytes: usize,
+        expected_fixture: Option<Stamp>,
+    ) -> Result<TextFile, Error> {
+        if max_bytes == 0 || max_bytes > MAX_TEXT_BYTES {
+            return Err(Error::TooLarge);
+        }
         self.check_root()?;
         let relative = relative_name(components)?;
         let target = self.path_handle(&relative)?;
@@ -620,23 +651,28 @@ impl Root {
         if target_meta.nlink() != 1 {
             return Err(Error::UnsafePath);
         }
-        if target_meta.len() > MAX_TEXT_BYTES as u64 {
+        if target_meta.len() > max_bytes as u64 {
             return Err(Error::TooLarge);
         }
         let stamp = Stamp::from(&target_meta);
+        if expected_fixture.is_some_and(|expected| expected != stamp) {
+            return Err(Error::Changed);
+        }
         // Read exactly the O_PATH-verified regular inode, not a mutable path.
         // /proc/self/fd is a kernel magiclink for this retained own descriptor;
         // no project/renderer string enters this trusted reopening path.
+        #[cfg(all(test, feature = "live-grant-observation"))]
+        DATA_OPEN_ATTEMPTS.with(|n| n.set(n.get() + 1));
         let file = reopen_regular(&target)?;
         if Stamp::from(&metadata(&file)?) != stamp {
             return Err(Error::Changed);
         }
         let mut bytes = Vec::with_capacity(stamp.len as usize);
         (&file)
-            .take(MAX_TEXT_BYTES as u64 + 1)
+            .take(max_bytes as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(classify)?;
-        if bytes.len() > MAX_TEXT_BYTES {
+        if bytes.len() > max_bytes {
             return Err(Error::TooLarge);
         }
         if bytes.len() as u64 != stamp.len
@@ -947,6 +983,34 @@ mod tests {
             ),
             Err(Error::ScopeMismatch)
         ));
+        fs::write(project.join("small.txt"), "fixture").unwrap();
+        fs::write(project.join("oversize.txt"), vec![b'x'; 65537]).unwrap();
+        let previous = DATA_OPEN_ATTEMPTS.with(|n| n.get());
+        assert_eq!(
+            grant.read_text_bounded(current, request, &["small.txt".into()], 65536,),
+            Err(Error::ScopeMismatch)
+        );
+        assert_eq!(
+            grant.read_text_bounded(current, current_request, &["oversize.txt".into()], 65536,),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(DATA_OPEN_ATTEMPTS.with(|n| n.get()), previous);
+        assert_eq!(
+            grant
+                .read_text_bounded(current, current_request, &["small.txt".into()], 65536,)
+                .unwrap(),
+            TextFile {
+                bytes: 7,
+                text: "fixture".into()
+            }
+        );
+        assert_eq!(DATA_OPEN_ATTEMPTS.with(|n| n.get()), previous + 1);
+        let entries = grant.list(current, current_request, &[]).unwrap();
+        assert_eq!(entries.entries.len(), 2);
+        assert_eq!(entries.entries[0].name, "oversize.txt");
+        assert_eq!(entries.entries[1].name, "small.txt");
+        fs::remove_file(project.join("small.txt")).unwrap();
+        fs::remove_file(project.join("oversize.txt")).unwrap();
         let unprotected = ProjectGrant::from_native_selection(9, acquired, &project).unwrap();
         assert!(matches!(
             unprotected.observe_live_protected_scope(acquired, request),
@@ -973,6 +1037,16 @@ mod tests {
             digest
         );
         assert_eq!(grant.revalidate_native_candidate(), Err(Error::Changed));
+        // The stale root cannot even open a regular data descriptor.
+        fs::write(moved.join("small.txt"), "fixture").unwrap();
+        fs::write(project.join("small.txt"), "replacement").unwrap();
+        let previous = DATA_OPEN_ATTEMPTS.with(|n| n.get());
+        assert_eq!(
+            grant.read_text_bounded(current, current_request, &["small.txt".into()], 65536),
+            Err(Error::Changed)
+        );
+        assert_eq!(DATA_OPEN_ATTEMPTS.with(|n| n.get()), previous);
+        fs::remove_file(moved.join("small.txt")).unwrap();
         fs::remove_dir(&moved).unwrap();
         assert!(matches!(
             grant.observe_live_protected_scope(current, current_request),

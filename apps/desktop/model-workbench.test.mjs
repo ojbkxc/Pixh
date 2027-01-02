@@ -116,22 +116,23 @@ function fakeNodes(){
 function modelWorkbench(scenario,windowed=false){
   const restarted=scenario.startsWith("restart"),runtimeBase=restarted?stopped:snap,metadata=restarted?{...disabled,transcriptBody:true}:ready;
   const runtimeSnapshot=revision=>{const s=runtimeBase(revision);return windowed?{...s,capabilities:{...s.capabilities,transcriptWindow:true}}:s};
-  let revision=restarted?4:2,rows=restarted?[user]:[],run=restarted?status:null,appendCount=0,sendCount=0,cancelCount=0,unavailable=false;
+  let revision=restarted?4:2,rows=restarted?[user]:[],run=restarted?status:null,appendCount=0,sendCount=0,cancelCount=0,unavailable=false,wrongReadback=false;
   const calls=[],nodes=fakeNodes(),notices=[];
+  const projectedRows=()=>rows.map((row,i)=>({...row,...(wrongReadback&&i===rows.length-1?{text:"Synthetic mismatched readback"}:{})}));
   const bridge=createBridge({invoke:async(command,payload)=>{
     calls.push([command,payload]);
     if(command==="get_snapshot")return runtimeSnapshot(revision);
     if(command==="get_provider_profiles")return metadata;
     if(command==="read_transcript"){
       assert.equal(payload.expectedRevision,revision);
-      const entries=rows.filter(e=>e.revision>payload.afterRevision).slice(0,payload.limit);
+      const entries=projectedRows().filter(e=>e.revision>payload.afterRevision).slice(0,payload.limit);
       return {workspaceId:"1",workspaceEpoch:"7",revision,entries,nextAfterRevision:null};
     }
     if(command==="read_transcript_window"){
       assert.equal(windowed,true);assert.equal(payload.expectedRevision,revision);
       assert.equal(payload.beforeRevision,null);assert.equal(payload.limit,100);
       const tail=rows.at(-1);
-      return {workspaceId:"1",workspaceEpoch:"7",revision,entries:rows.map(row=>({...row})),
+      return {workspaceId:"1",workspaceEpoch:"7",revision,entries:projectedRows(),
         previousBeforeRevision:null,tail:tail?{id:tail.id,revision:tail.revision}:null,priorUserRefs:[]};
     }
     if(command==="append_user_message"){
@@ -146,16 +147,18 @@ function modelWorkbench(scenario,windowed=false){
       assert.equal("text" in payload,false);sendCount++;
       if(scenario==="unknown")throw Error("synthetic lost admission ACK");
       if(scenario==="denied")return {status:"denied"};
-      revision++;run={...status,revision};return {status:"admitted",runId:"1",userMessageId:"3",revision};
+      revision++;run={...status,revision,runId:String(sendCount),userMessageId:payload.userMessageId};
+      return {status:"admitted",runId:run.runId,userMessageId:run.userMessageId,revision};
     }
     if(command==="read_model_run_status"){
-      assert.equal(payload.expectedRevision,revision);assert.equal(payload.userMessageId,"3");
+      assert.equal(payload.expectedRevision,revision);assert.ok(rows.some(row=>row.id===payload.userMessageId&&row.role==="user"));
       if(scenario==="restart-unavailable"||unavailable)throw Error("synthetic unavailable readback");
-      if(scenario==="stream"&&run?.phase==="dispatch-uncertain"&&!run.cancelRequested)return {...run,revision,preview:"<partial> 你好"};
-      return run?{...run,revision}:null;
+      if(run?.userMessageId!==payload.userMessageId)return null;
+      if(scenario==="stream"&&run.phase==="dispatch-uncertain"&&!run.cancelRequested)return {...run,revision,preview:"<partial> 你好"};
+      return {...run,revision};
     }
     if(command==="cancel_model_run"){
-      assert.equal(payload.runId,"1");assert.equal(payload.expectedRevision,revision);
+      assert.equal(payload.runId,run.runId);assert.equal(payload.expectedRevision,revision);
       cancelCount++;revision++;run={...run,cancelRequested:true,revision};return {status:"requested",revision};
     }
     throw Error("unexpected command");
@@ -171,9 +174,10 @@ function modelWorkbench(scenario,windowed=false){
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createTranscriptView(){","/** Separate durable catalog UI.")+
     "\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
-  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},
-    async draftAndSend(){await nodes.get("transcript-refresh").onclick();nodes.get("transcript-input").value="Synthetic user";nodes.get("transcript-input").oninput();await nodes.get("model-send").onclick()},
-    finish(){revision++;rows.push({id:String(revision),revision,role:"assistant",replyTo:"3",text:longBody});run={...run,revision,phase:"closed",resultMessageId:String(revision)}},
+  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},mismatchReadback(value){wrongReadback=value},
+    async submit(text,toModel){nodes.get("transcript-input").value=text;nodes.get("transcript-input").oninput();return toModel?nodes.get("model-send").onclick():nodes.get("transcript-form").onsubmit({preventDefault(){}})},
+    async draftAndSend(){await nodes.get("transcript-refresh").onclick();await this.submit("Synthetic user",true)},
+    finish(){revision++;rows.push({id:String(revision),revision,role:"assistant",replyTo:run.userMessageId,text:longBody});run={...run,revision,phase:"closed",resultMessageId:String(revision)}},
     finishCancelled(){revision++;run={...run,revision,phase:"closed",termination:"remote-outcome-unknown",resultMessageId:null}}
   };
 }
@@ -914,4 +918,59 @@ test("temporary model text stays outside both legacy and windowed transcript and
     {preview:"中".repeat(90000)},{preview:"a\0b"},{preview:"\ud800"},{preview:1},{workspaceEpoch:"8"},{revision:3},
     {extra:"fixture"}])assert.throws(()=>validateModelStatus({...status,preview:"partial",...bad},snap(4),"3"));
   assert.throws(()=>validateModelStatus({...status,preview:"partial"},stopped(4),"3"));
+});
+
+test("verified save-only record retires prior terminal model status without altering history or dispatching",async()=>{
+  for(const windowed of [false,true])for(const outcome of ["success","denied","cancel"]){
+    const w=modelWorkbench(outcome,windowed);
+    await w.draftAndSend();
+    if(outcome==="success"){w.finish();await w.nodes.get("model-check").onclick()}
+    if(outcome==="cancel"){
+      await w.nodes.get("model-check").onclick();await w.nodes.get("model-cancel").onclick();
+      w.finishCancelled();await w.nodes.get("model-check").onclick();
+    }
+    const previous=w.nodes.get("model-status").textContent;
+    assert.match(previous,outcome==="success"?/已核验原生模型回复/:outcome==="denied"?/未批准发送/:/远端结果不确定/);
+    const before=w.nodes.get("transcript-entries").children.map(row=>row.textContent);
+    assert.equal(before.length,outcome==="success"?2:1);
+    await w.submit("Second note only",false);
+    const after=w.nodes.get("transcript-entries").children.map(row=>row.textContent);
+    assert.deepEqual(after,[...before,"Second note only"]);
+    assert.match(w.nodes.get("model-status").textContent,/当前模型：fixture-model/);
+    assert.notEqual(w.nodes.get("model-status").textContent,previous);
+    assert.deepEqual(w.counts(),[2,1,outcome==="cancel"?1:0]);
+    await w.nodes.get("transcript-refresh").onclick();
+    assert.match(w.nodes.get("model-status").textContent,/当前模型：fixture-model/);
+    assert.deepEqual(w.counts(),[2,1,outcome==="cancel"?1:0]);
+  }
+});
+
+test("new deliberate send replaces terminal presentation exactly once, while in-flight or unverified save remains guarded",async()=>{
+  for(const windowed of [false,true]){
+    const w=modelWorkbench("success",windowed);
+    await w.draftAndSend();
+    // The first admitted run cannot be replaced even by a save-only click.
+    await w.submit("Unadmitted note",false);assert.deepEqual(w.counts(),[1,1,0]);
+    w.finish();await w.nodes.get("model-check").onclick();
+    await w.submit("Second actual model message",true);
+    assert.deepEqual(w.counts(),[2,2,0]);
+    assert.match(w.nodes.get("model-status").textContent,/等待真实回复/);
+    const requests=w.calls.filter(([c])=>c==="send_model_message").map(([,p])=>p.userMessageId);
+    assert.deepEqual(requests,["3","6"]);
+    w.finish();await w.nodes.get("model-check").onclick();
+    assert.equal(w.nodes.get("model-status").textContent,"已核验原生模型回复。");
+    assert.equal(w.nodes.get("transcript-entries").children.length,4);
+    w.mismatchReadback(true);await w.submit("Third record, readback initially wrong",false);
+    assert.equal(w.scope.bridgeUncertain,true);
+    assert.match(w.nodes.get("transcript-status").textContent,/尚待核验/);
+    assert.equal(w.nodes.get("model-send").disabled,true);
+    assert.equal(w.nodes.get("transcript-save").disabled,true);
+    assert.equal(w.nodes.get("model-status").textContent,"已核验原生模型回复。");
+    await w.submit("Never resend",true);assert.deepEqual(w.counts(),[3,2,0]);
+    w.mismatchReadback(false);await w.nodes.get("transcript-refresh").onclick();
+    assert.equal(w.scope.bridgeUncertain,false);
+    assert.match(w.nodes.get("model-status").textContent,/当前模型：fixture-model/);
+    assert.equal(w.nodes.get("transcript-entries").children.length,5);
+    assert.deepEqual(w.counts(),[3,2,0]);
+  }
 });

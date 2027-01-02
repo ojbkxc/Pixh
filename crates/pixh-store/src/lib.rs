@@ -39,8 +39,20 @@ enum OpenMode {
     TeamQueue,
     #[cfg(feature = "tool-execution-rehearsal")]
     ToolFixture,
-    #[cfg(all(test, feature = "project-tool-product"))]
+    #[cfg(any(
+        all(test, feature = "project-tool-product"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-migration")
+    ))]
     ProjectToolProduct,
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    ProjectStorageReadonly,
+}
+#[derive(Clone, Copy)]
+enum SchemaMigrationAuthority {
+    Existing,
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    ExplicitV5Project,
 }
 fn has_team_schema(version: i64) -> bool {
     #[cfg(feature = "project-tool-product")]
@@ -481,7 +493,11 @@ fn stage_tool_fixture_migration(tx: &Transaction<'_>) -> Result<(), StoreError> 
     }
     Ok(())
 }
-#[cfg(all(test, feature = "project-tool-product"))]
+#[cfg(any(
+    all(test, feature = "project-tool-product"),
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+    all(target_os = "linux", feature = "project-storage-migration")
+))]
 fn stage_project_tool_product_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
     if schema_version(tx)? != TEAM_QUEUE_VERSION {
         return Err(StoreError::MigrationRequired);
@@ -498,7 +514,15 @@ fn stage_project_tool_product_migration(tx: &Transaction<'_>) -> Result<(), Stor
     Ok(())
 }
 fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
-    #[cfg(all(test, feature = "project-tool-product"))]
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    if mode == OpenMode::ProjectStorageReadonly {
+        return Err(StoreError::InvalidInput);
+    }
+    #[cfg(any(
+        all(test, feature = "project-tool-product"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-migration")
+    ))]
     if mode == OpenMode::ProjectToolProduct {
         return Err(StoreError::InvalidInput);
     }
@@ -576,8 +600,14 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                 OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
                 #[cfg(feature = "tool-execution-rehearsal")]
                 OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
-                #[cfg(all(test, feature = "project-tool-product"))]
+                #[cfg(any(
+                    all(test, feature = "project-tool-product"),
+                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                    all(target_os = "linux", feature = "project-storage-migration")
+                ))]
                 OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
+                #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+                OpenMode::ProjectStorageReadonly => return Err(StoreError::InvalidInput),
             },
         )?;
         tx.commit()?;
@@ -1372,6 +1402,213 @@ fn next_request(tx: &Transaction<'_>) -> Result<RequestId, StoreError> {
     let high = old.as_deref().map(positive).transpose()?.unwrap_or(0);
     RequestId::new(high.checked_add(1).ok_or(StoreError::Bound)?).ok_or(StoreError::Bound)
 }
+#[derive(Clone, Copy)]
+enum CatalogWriteMode {
+    Ordinary,
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    InitialFixture,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    LocalReadFixture,
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    ContinuationFixture,
+}
+impl CatalogWriteMode {
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    fn local_read_fixture(self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+        if self.continuation_fixture() {
+            return true;
+        }
+        matches!(self, Self::LocalReadFixture)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    fn continuation_fixture(self) -> bool {
+        matches!(self, Self::ContinuationFixture)
+    }
+    fn initial_fixture(self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+        if self.local_read_fixture() {
+            return true;
+        }
+        #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+        if matches!(self, Self::InitialFixture) {
+            return true;
+        }
+        false
+    }
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    fn restrict_fixture(
+        self,
+        state: &Catalog,
+        version: i64,
+        requested: Option<RequestId>,
+        local_only: bool,
+        record: &Record,
+    ) -> Result<(), StoreError> {
+        if !self.initial_fixture() {
+            return Ok(());
+        }
+        if requested.is_some() || !local_only {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        // The owned fixture bootstraps exactly one synthetic workspace and
+        // task. Ordinary model/team dispatch, generic core commands, extra
+        // transcripts, review, local IO and continuation are not admitted.
+        use pixh_provider::registry::project_evidence::owned_loopback_fixture::{
+            FIXTURE_MEMBER_ROLE, FIXTURE_MODEL, FIXTURE_TASK_DESCRIPTION, FIXTURE_TASK_TITLE,
+        };
+        use pixh_team::{Command as T, MemberId, MemberKind, Scope, TaskId, TaskKind};
+        let scope = Scope {
+            workspace: WorkspaceId::new(1).expect("fixture workspace"),
+            epoch: WorkspaceEpoch::new(1).expect("fixture epoch"),
+        };
+        let member = MemberId::new(3).expect("fixture member");
+        let task = TaskId::new(4).expect("fixture task");
+        let allowed = match record {
+            Record::Create {
+                workspace,
+                epoch,
+                capacity,
+                title,
+            } => {
+                version == VERSION
+                    && state.revision == 0
+                    && *workspace == scope.workspace
+                    && *epoch == scope.epoch
+                    && *capacity == 2
+                    && title == "Fixture desk"
+            }
+            Record::Select(Some(workspace)) => {
+                version == VERSION && state.revision == 1 && workspace.get() == 1
+            }
+            Record::Team(write) if version == PRODUCT_TOOL_VERSION => {
+                let fixed = match state.revision {
+                    2 => T::CreateMember {
+                        id: member,
+                        kind: MemberKind::AgentSeat,
+                        name: "Fixture seat".into(),
+                        role_label: FIXTURE_MEMBER_ROLE.into(),
+                    },
+                    3 => T::CreateTask {
+                        id: task,
+                        kind: TaskKind::PlannedExecution,
+                        title: FIXTURE_TASK_TITLE.into(),
+                        description: FIXTURE_TASK_DESCRIPTION.into(),
+                        dependencies: vec![],
+                    },
+                    4 => T::Assign {
+                        task,
+                        expected_assignment_revision: 4,
+                        member: Some(member),
+                    },
+                    _ => return Err(StoreError::CapabilitiesDisabled),
+                };
+                *write == team::TeamWrite::new(scope, fixed)?
+            }
+            Record::TeamMemberProfile(write) => {
+                version == PRODUCT_TOOL_VERSION
+                    && state.revision == 5
+                    && write.expected_binding_revision.is_none()
+                    && write.binding
+                        == team_member_profile::TeamMemberProfileBinding {
+                            scope,
+                            member,
+                            member_revision: 3,
+                            binding_revision: 6,
+                            provider_catalog_revision: 3,
+                            profile: ProviderVersion { id: 1, revision: 3 },
+                            model: FIXTURE_MODEL.into(),
+                        }
+            }
+            Record::ProjectTeamQueue(write) => {
+                version == PRODUCT_TOOL_VERSION
+                    && state.revision == 6
+                    && write.queue.binding.task.scope == scope
+                    && write.queue.binding.task.task == task
+                    && write.queue.binding.task.member == member
+                    && write.mode.member_binding_revision == 6
+                    && write.queue.binding.selection.profile_id == 1
+                    && write.queue.binding.selection.profile_revision == 3
+                    && write.queue.binding.selection.model == FIXTURE_MODEL
+            }
+            Record::ProjectStep(
+                project_steps::Write::Arm(_) | project_steps::Write::Requested(_),
+            ) => version == PRODUCT_TOOL_VERSION,
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::Admit(_)) => {
+                self.local_read_fixture() && version == PRODUCT_TOOL_VERSION && state.revision == 9
+            }
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::LocalResult(_)) => {
+                self.local_read_fixture() && version == PRODUCT_TOOL_VERSION && state.revision == 10
+            }
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::DisclosureArm(_)) => {
+                self.continuation_fixture()
+                    && version == PRODUCT_TOOL_VERSION
+                    && state.revision == 11
+            }
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::Finish(_)) => {
+                self.continuation_fixture()
+                    && version == PRODUCT_TOOL_VERSION
+                    && state.revision == 12
+            }
+            Record::ProjectStep(project_steps::Write::Close(c)) => {
+                #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+                if self.continuation_fixture()
+                    && version == PRODUCT_TOOL_VERSION
+                    && state.revision == 12
+                {
+                    use pixh_tool_broker::project_protocol::CloseReason::*;
+                    return if matches!(
+                        c.reason,
+                        ContinuationNotAttempted | ContinuationOutcomeUnknown
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(StoreError::CapabilitiesDisabled)
+                    };
+                }
+                #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+                if self.local_read_fixture() && version == PRODUCT_TOOL_VERSION {
+                    use pixh_tool_broker::project_protocol::CloseReason::*;
+                    return if matches!(
+                        (state.revision, c.reason),
+                        (9, DeniedBeforeAdmission)
+                            | (10, LocalNotAttempted | LocalOutcomeUnknown)
+                            | (11, DisclosureDenied)
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(StoreError::CapabilitiesDisabled)
+                    };
+                }
+                version == PRODUCT_TOOL_VERSION
+                    && c.reason
+                        == pixh_tool_broker::project_protocol::CloseReason::DeniedBeforeAdmission
+            }
+            Record::ProjectPrior(
+                project_prior::Write::CancelQueue(_)
+                | project_prior::Write::CancelArmed(_)
+                | project_prior::Write::ObservedStop(_),
+            ) => version == PRODUCT_TOOL_VERSION,
+            _ => false,
+        };
+        if !allowed {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CatalogWritePolicy {
+    mode: CatalogWriteMode,
+    local_only: bool,
+}
+
+#[cfg(test)]
 fn plan_tx(
     tx: &Transaction<'_>,
     state: &Catalog,
@@ -1380,6 +1617,29 @@ fn plan_tx(
     expected: u64,
     build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
     local_only: bool,
+) -> Result<Plan, StoreError> {
+    plan_tx_with_policy(
+        tx,
+        state,
+        head,
+        requested,
+        expected,
+        build,
+        CatalogWritePolicy {
+            mode: CatalogWriteMode::Ordinary,
+            local_only,
+        },
+    )
+}
+
+fn plan_tx_with_policy(
+    tx: &Transaction<'_>,
+    state: &Catalog,
+    head: Head,
+    requested: Option<RequestId>,
+    expected: u64,
+    build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
+    policy: CatalogWritePolicy,
 ) -> Result<Plan, StoreError> {
     if metadata(tx)? != head || state.revision != head.revision {
         return Err(StoreError::CorruptState);
@@ -1401,6 +1661,10 @@ fn plan_tx(
     let record = build(state)?;
     let body = record.body_bytes();
     let version = schema_version(tx)?;
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    policy
+        .mode
+        .restrict_fixture(state, version, requested, policy.local_only, &record)?;
     if (record.requires_body_schema() && !has_body_schema(version))
         || (matches!(record, Record::Team(_)) && !has_team_schema(version))
     {
@@ -1419,10 +1683,43 @@ fn plan_tx(
     if matches!(
         record,
         Record::ProjectTeamQueue(_) | Record::ProjectStep(_) | Record::ProjectPrior(_)
-    ) && (version != PRODUCT_TOOL_VERSION || !cfg!(test))
+    ) && (version != PRODUCT_TOOL_VERSION || !(cfg!(test) || policy.mode.initial_fixture()))
     {
         return Err(StoreError::MigrationRequired);
     }
+    #[cfg(any(
+        all(test, feature = "project-tool-product"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
+    let ordinary_v7_record = version == PRODUCT_TOOL_VERSION
+        && (cfg!(test) || policy.mode.initial_fixture())
+        && match &record {
+            Record::TeamQueue(_) | Record::TeamMemberProfile(_) => true,
+            Record::TeamQueueCancel { key, .. } => !state
+                .desks
+                .get(&key.workspace)
+                .is_some_and(|desk| desk.project_runs.contains_key(&key.run)),
+            Record::TeamArm(arm) => !state
+                .desks
+                .get(&arm.key.workspace)
+                .is_some_and(|desk| desk.project_runs.contains_key(&arm.key.run)),
+            Record::TeamSettlement(settlement) => {
+                let key = settlement.target().key;
+                !state
+                    .desks
+                    .get(&key.workspace)
+                    .is_some_and(|desk| desk.project_runs.contains_key(&key.run))
+            }
+            _ => false,
+        };
+    #[cfg(all(
+        any(test, feature = "team-execution-rehearsal"),
+        not(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        ))
+    ))]
+    let ordinary_v7_record = false;
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if matches!(
         record,
@@ -1432,11 +1729,15 @@ fn plan_tx(
             | Record::TeamSettlement(_)
     ) && version != TEAM_QUEUE_VERSION
         && !project_queue_cancel
+        && !ordinary_v7_record
     {
         return Err(StoreError::MigrationRequired);
     }
     #[cfg(feature = "team-execution-product")]
-    if matches!(record, Record::TeamMemberProfile(_)) && version != TEAM_QUEUE_VERSION {
+    if matches!(record, Record::TeamMemberProfile(_))
+        && version != TEAM_QUEUE_VERSION
+        && !ordinary_v7_record
+    {
         return Err(StoreError::MigrationRequired);
     }
     #[cfg(feature = "tool-execution-rehearsal")]
@@ -1492,7 +1793,9 @@ fn plan_tx(
         return Err(StoreError::Bound);
     }
     let p = state.propose(id, &record)?;
-    if local_only && (p.intent.is_some() || (!p.changed && !matches!(record, Record::Team(_)))) {
+    if (policy.local_only || policy.mode.initial_fixture())
+        && (p.intent.is_some() || (!p.changed && !matches!(record, Record::Team(_))))
+    {
         return Err(StoreError::CorruptState);
     }
     let revision = p.next.revision;
@@ -1552,12 +1855,12 @@ fn transact(
     requested: Option<RequestId>,
     expected: u64,
     build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
-    local_only: bool,
+    policy: CatalogWritePolicy,
 ) -> Result<Plan, Fault> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(Fault::poison)?;
-    match plan_tx(&tx, state, head, requested, expected, build, local_only) {
+    match plan_tx_with_policy(&tx, state, head, requested, expected, build, policy) {
         Ok(Plan::Duplicate(r)) => {
             tx.rollback().map_err(Fault::poison)?;
             Ok(Plan::Duplicate(r))
@@ -1583,7 +1886,11 @@ const PRE_TEAM_QUEUE_V4_BACKUP: &str = "catalog-v4.pre-team-queue-backup.sqlite3
 const PRE_TOOL_FIXTURE_V4_BACKUP: &str = "catalog-v4.pre-tool-fixture-backup.sqlite3";
 #[cfg(feature = "tool-execution-rehearsal")]
 const PRE_TOOL_FIXTURE_V5_BACKUP: &str = "catalog-v5.pre-tool-fixture-backup.sqlite3";
-#[cfg(all(test, feature = "project-tool-product"))]
+#[cfg(any(
+    all(test, feature = "project-tool-product"),
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+    all(target_os = "linux", feature = "project-storage-readonly-support")
+))]
 const PRE_PROJECT_TOOL_V5_BACKUP: &str = "catalog-v5.pre-project-tool-product-backup.sqlite3";
 
 fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
@@ -1754,12 +2061,28 @@ fn verified_schema_backup(
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+mod project_storage_readonly;
+#[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+pub use service::ProjectStorageReadback;
+#[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+pub use service::{
+    ProjectStorageMigrationApproval, ProjectStorageMigrationPreview,
+    ProjectStorageMigrationReceipt, ProjectStorageMigrationView,
+};
+
 struct CatalogStore {
     conn: Connection,
     state: Catalog,
     head: Head,
     poisoned: bool,
     profile: HostProfile,
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    initial_fixture: Option<std::sync::Arc<project_fixture_custody::FixtureCustody>>,
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    project_storage_readonly: Option<project_storage_readonly::ProjectStorageReadOnlyCustody>,
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    project_migration_sealed: bool,
 }
 impl CatalogStore {
     fn open(profile: HostProfile) -> Result<Self, StoreError> {
@@ -1792,14 +2115,73 @@ impl CatalogStore {
             head,
             poisoned: false,
             profile,
+            #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+            initial_fixture: None,
+            #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+            project_storage_readonly: None,
+            #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+            project_migration_sealed: false,
         })
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+    fn open_project_storage_readonly(profile: HostProfile) -> Result<Self, StoreError> {
+        let project_storage_readonly::VerifiedReadOnlyProjectStorage {
+            profile,
+            conn,
+            state,
+            head,
+            custody,
+        } = project_storage_readonly::VerifiedReadOnlyProjectStorage::open(profile)?;
+        Ok(Self {
+            profile,
+            conn,
+            state,
+            head,
+            poisoned: false,
+            #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+            initial_fixture: None,
+            project_storage_readonly: Some(custody),
+            #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+            project_migration_sealed: false,
+        })
+    }
+    fn write_mode(&self) -> Result<CatalogWriteMode, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if self.project_migration_sealed {
+            return Err(StoreError::MigrationRequired);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.project_storage_readonly.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+        if let Some(custody) = self.initial_fixture.as_ref() {
+            custody.check(self.profile.root())?;
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            if custody.continuation() {
+                return Ok(CatalogWriteMode::ContinuationFixture);
+            }
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            if custody.local_read() {
+                return Ok(CatalogWriteMode::LocalReadFixture);
+            }
+            return Ok(CatalogWriteMode::InitialFixture);
+        }
+        Ok(CatalogWriteMode::Ordinary)
     }
     fn available(&self) -> Result<(), StoreError> {
         if self.poisoned {
-            Err(StoreError::Unavailable)
-        } else {
-            Ok(())
+            return Err(StoreError::Unavailable);
         }
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if self.project_migration_sealed {
+            return Err(StoreError::MigrationRequired);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if let Some(custody) = self.project_storage_readonly.as_ref() {
+            custody.verify_nodes(&self.profile)?;
+        }
+        Ok(())
     }
     fn execute(
         &mut self,
@@ -1809,6 +2191,10 @@ impl CatalogStore {
         local_only: bool,
     ) -> Result<CommitReceipt, StoreError> {
         self.available()?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.project_storage_readonly.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if let Err(e) = reject_legacy(self.profile.root())
             .and_then(|_| check_file(&self.profile.root().join(DB), false))
             .and_then(|_| check_sidecars(self.profile.root()))
@@ -1816,6 +2202,13 @@ impl CatalogStore {
             self.poisoned = true;
             return Err(e);
         }
+        let mode = match self.write_mode() {
+            Ok(mode) => mode,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
         match transact(
             &mut self.conn,
             &self.state,
@@ -1823,7 +2216,7 @@ impl CatalogStore {
             requested,
             expected,
             build,
-            local_only,
+            CatalogWritePolicy { mode, local_only },
         ) {
             Ok(Plan::Duplicate(r)) => Ok(r),
             Ok(Plan::New(p)) => {
@@ -1849,6 +2242,116 @@ impl CatalogStore {
         self.enable_catalog_schema(expected, OpenMode::Team)
     }
     fn enable_catalog_schema(&mut self, expected: u64, target: OpenMode) -> Result<(), StoreError> {
+        self.enable_catalog_schema_authorized(expected, target, SchemaMigrationAuthority::Existing)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+    fn migrate_project_storage_authorized(
+        &mut self,
+        expected: u64,
+        expected_head: Head,
+        custody: &project_storage_readonly::ProjectStorageMigrationCustody,
+    ) -> Result<(), StoreError> {
+        self.available()?;
+        if !matches!(self.write_mode()?, CatalogWriteMode::Ordinary)
+            || schema_version(&self.conn)? != TEAM_QUEUE_VERSION
+            || self.head != expected_head
+            || self.state.revision != expected
+            || expected_head.revision != expected
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        if let Err(error) = custody.verify_precommit(&self.profile) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        let result = self.enable_catalog_schema_authorized(
+            expected,
+            OpenMode::ProjectToolProduct,
+            SchemaMigrationAuthority::ExplicitV5Project,
+        );
+        if let Err(error) = result {
+            if !matches!(schema_version(&self.conn), Ok(TEAM_QUEUE_VERSION)) {
+                self.project_migration_sealed = true;
+                self.poisoned = true;
+                return Err(StoreError::OutcomeUnknown);
+            }
+            if self.poisoned {
+                self.project_migration_sealed = true;
+            }
+            return Err(error);
+        }
+        // No further command may use the transitioned writable connection.
+        // The explicit caller must join this actor and reopen read-only.
+        self.project_migration_sealed = true;
+        let verified = (|| {
+            if schema_version(&self.conn)? != PRODUCT_TOOL_VERSION
+                || self.head != expected_head
+                || self.state.revision != expected
+            {
+                return Err(StoreError::CorruptState);
+            }
+            custody.verify_committed(&self.profile, &self.conn, self.head)
+        })();
+        if verified.is_err() {
+            self.poisoned = true;
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(())
+    }
+    fn enable_catalog_schema_authorized(
+        &mut self,
+        expected: u64,
+        target: OpenMode,
+        authority: SchemaMigrationAuthority,
+    ) -> Result<(), StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        let explicit_project = matches!(authority, SchemaMigrationAuthority::ExplicitV5Project);
+        #[cfg(not(all(target_os = "linux", feature = "project-storage-migration")))]
+        let explicit_project = false;
+        let _ = (authority, explicit_project);
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if self.project_migration_sealed {
+            return Err(StoreError::MigrationRequired);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+        if self.project_storage_readonly.is_some() || target == OpenMode::ProjectStorageReadonly {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+            all(target_os = "linux", feature = "project-storage-migration")
+        ))]
+        if target == OpenMode::ProjectToolProduct
+            && !cfg!(test)
+            && !self.write_mode()?.initial_fixture()
+            && !explicit_project
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+        if explicit_project
+            && (target != OpenMode::ProjectToolProduct
+                || !matches!(self.write_mode()?, CatalogWriteMode::Ordinary)
+                || schema_version(&self.conn)? != TEAM_QUEUE_VERSION)
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+        {
+            let mode = self.write_mode()?;
+            if mode.initial_fixture()
+                && !matches!(
+                    (schema_version(&self.conn)?, target),
+                    (VERSION, OpenMode::Team)
+                        | (TEAM_VERSION, OpenMode::TeamQueue)
+                        | (TEAM_QUEUE_VERSION, OpenMode::ProjectToolProduct)
+                        | (PRODUCT_TOOL_VERSION, OpenMode::Body | OpenMode::Team)
+                )
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+        }
         let target_version = match target {
             OpenMode::Body => BODY_VERSION,
             OpenMode::Team => TEAM_VERSION,
@@ -1856,9 +2359,15 @@ impl CatalogStore {
             OpenMode::TeamQueue => TEAM_QUEUE_VERSION,
             #[cfg(feature = "tool-execution-rehearsal")]
             OpenMode::ToolFixture => TOOL_FIXTURE_VERSION,
-            #[cfg(all(test, feature = "project-tool-product"))]
+            #[cfg(any(
+                all(test, feature = "project-tool-product"),
+                all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                all(target_os = "linux", feature = "project-storage-migration")
+            ))]
             OpenMode::ProjectToolProduct => PRODUCT_TOOL_VERSION,
             OpenMode::Ordinary => return Err(StoreError::InvalidInput),
+            #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
+            OpenMode::ProjectStorageReadonly => return Err(StoreError::InvalidInput),
         };
         self.available()?;
         if self.head.revision != expected || self.state.revision != expected {
@@ -1883,6 +2392,10 @@ impl CatalogStore {
                 .map_err(Fault::poison)?;
             let staged = (|| -> Result<bool, StoreError> {
                 let version = schema_version(&tx)?;
+                #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+                if explicit_project && version != TEAM_QUEUE_VERSION {
+                    return Err(StoreError::UnsupportedSchema);
+                }
                 verify_schema(&tx, version)?;
                 check_health(&tx)?;
                 let (before, head) = reconstruct(&tx)?;
@@ -1905,7 +2418,11 @@ impl CatalogStore {
                     (OpenMode::ToolFixture, TEAM_VERSION) => PRE_TOOL_FIXTURE_V4_BACKUP,
                     #[cfg(feature = "tool-execution-rehearsal")]
                     (OpenMode::ToolFixture, TEAM_QUEUE_VERSION) => PRE_TOOL_FIXTURE_V5_BACKUP,
-                    #[cfg(all(test, feature = "project-tool-product"))]
+                    #[cfg(any(
+                        all(test, feature = "project-tool-product"),
+                        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                        all(target_os = "linux", feature = "project-storage-migration")
+                    ))]
                     (OpenMode::ProjectToolProduct, TEAM_QUEUE_VERSION) => {
                         PRE_PROJECT_TOOL_V5_BACKUP
                     }
@@ -1926,7 +2443,11 @@ impl CatalogStore {
                 if target == OpenMode::ToolFixture {
                     stage_tool_fixture_migration(&tx)?;
                 }
-                #[cfg(all(test, feature = "project-tool-product"))]
+                #[cfg(any(
+                    all(test, feature = "project-tool-product"),
+                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+                    all(target_os = "linux", feature = "project-storage-migration")
+                ))]
                 if target == OpenMode::ProjectToolProduct {
                     stage_project_tool_product_migration(&tx)?;
                 }
@@ -8307,6 +8828,292 @@ mod tests {
 
     #[cfg(feature = "project-tool-product")]
     #[test]
+    fn private_v7_startup_cohorts_are_disjoint_and_close_without_replay() {
+        use pixh_team::{Command as T, TaskKind};
+        use project_prior::PriorStage;
+        for ordinary_armed in [false, true] {
+            let scratch = Scratch::new();
+            let (mut store, closed, mut project) = private_project_queue_fixture(&scratch);
+            let scope = project.queue.binding.task.scope;
+            let mut rev = store.state.revision;
+            // Prepare both assigned tasks before either has a retained open run.
+            let ordinary_task = pixh_team::TaskId::new(rev + 1).unwrap();
+            let created = store
+                .execute(
+                    None,
+                    rev,
+                    |state| {
+                        team::local_record(
+                            state,
+                            scope,
+                            TeamAction::CreateTask {
+                                kind: TaskKind::PlannedExecution,
+                                title: "Ordinary retained fixture".into(),
+                                description: "No effect".into(),
+                                dependencies: vec![],
+                            },
+                        )
+                    },
+                    true,
+                )
+                .unwrap();
+            rev = created.revision;
+            let assigned = store
+                .execute(
+                    None,
+                    rev,
+                    |state| {
+                        team::local_record(
+                            state,
+                            scope,
+                            TeamAction::Change(T::Assign {
+                                task: ordinary_task,
+                                expected_assignment_revision: rev,
+                                member: Some(closed.task.member),
+                            }),
+                        )
+                    },
+                    true,
+                )
+                .unwrap();
+            rev = assigned.revision;
+            store
+                .enable_catalog_schema(rev, OpenMode::ProjectToolProduct)
+                .unwrap();
+            let Record::TeamQueue(rebased) = store
+                .state
+                .team_queue_record(
+                    rev,
+                    project.queue.binding.task.clone(),
+                    project.queue.binding.selection.clone(),
+                    project.queue.binding.request_sha256,
+                )
+                .unwrap()
+            else {
+                panic!("project queue");
+            };
+            project.queue = rebased;
+            let project_binding = project.queue.binding.clone();
+            let queued = store
+                .execute(
+                    None,
+                    rev,
+                    |_| Ok(Record::ProjectTeamQueue(project.clone())),
+                    true,
+                )
+                .unwrap();
+            assert!(queued.intent.is_none());
+            rev = queued.revision;
+            let snapshot = team::read(&store.state, scope, rev).unwrap();
+            let task = &snapshot
+                .tasks
+                .iter()
+                .find(|row| row.task.id == ordinary_task)
+                .unwrap()
+                .task;
+            let record = store
+                .state
+                .team_queue_record(
+                    rev,
+                    team_dispatch::TaskExpectation {
+                        scope,
+                        task: ordinary_task,
+                        task_revision: task.modified_revision,
+                        assignment_revision: task.assignment_revision,
+                        dependency_revision: task.dependency_revision,
+                        member: closed.task.member,
+                        member_revision: closed.task.member_revision,
+                    },
+                    closed.selection.clone(),
+                    [6; 32],
+                )
+                .unwrap();
+            let Record::TeamQueue(ref ordinary_queue) = record else {
+                panic!("ordinary queue");
+            };
+            let ordinary = ordinary_queue.binding.clone();
+            let queued = store.execute(None, rev, |_| Ok(record), true).unwrap();
+            assert!(queued.intent.is_none());
+            rev = queued.revision;
+            let armed_binding = if ordinary_armed {
+                &ordinary
+            } else {
+                &project_binding
+            };
+            let arm = team_dispatch::ArmRecord {
+                key: armed_binding.key,
+                task: armed_binding.task.task,
+                approval_revision: rev,
+                workspace_revision: store.state.desks[&scope.workspace].workspace.revision(),
+                selection_sha256: armed_binding.selection.digest(),
+                request_sha256: armed_binding.request_sha256,
+            };
+            let receipt = if ordinary_armed {
+                // Historical fixture only; no worker exists and the launch
+                // intent is never consumed or dispatched.
+                let r = store
+                    .execute(None, rev, |_| Ok(Record::TeamArm(arm)), false)
+                    .unwrap();
+                assert!(matches!(r.intent, Some(Intent::Launch { .. })));
+                r
+            } else {
+                let r = store
+                    .execute(
+                        None,
+                        rev,
+                        |_| {
+                            Ok(Record::ProjectStep(project_steps::Write::Arm(
+                                project_steps::ArmRecord {
+                                    arm,
+                                    mode: project.mode,
+                                },
+                            )))
+                        },
+                        true,
+                    )
+                    .unwrap();
+                assert!(r.intent.is_none());
+                r
+            };
+            rev = receipt.revision;
+            drop(store);
+            let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            assert!(actor.prior_team_candidates(scope, rev).is_err()); // legacy exact5
+            let ordinary_prior = actor
+                .prior_ordinary_v7_candidates_fixture(scope, rev)
+                .unwrap();
+            assert_eq!(ordinary_prior.len(), 1);
+            assert_eq!(ordinary_prior[0].binding, ordinary);
+            let project_prior = actor.prior_project_candidates_fixture(scope, rev).unwrap();
+            assert_eq!(project_prior.len(), 1);
+            assert_eq!(project_prior[0].key, project_binding.key);
+            assert_eq!(
+                project_prior[0].stage,
+                if ordinary_armed {
+                    PriorStage::Queued
+                } else {
+                    PriorStage::ArmedEmpty
+                }
+            );
+            assert!(
+                actor
+                    .prior_ordinary_v7_candidates_fixture(scope, rev - 1)
+                    .is_err()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_ordinary_v7_fixture(
+                        scope,
+                        rev,
+                        project_binding.task.task,
+                        project_binding.key
+                    )
+                    .is_err()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_project_fixture(scope, rev, ordinary.task.task, ordinary.key)
+                    .is_err()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_ordinary_v7_fixture(scope, rev, closed.task.task, closed.key)
+                    .is_err()
+            );
+            let done = actor
+                .reconcile_prior_ordinary_v7_fixture(scope, rev, ordinary.task.task, ordinary.key)
+                .unwrap();
+            assert_eq!(done.revision, rev + 1);
+            assert!(done.intent.is_none());
+            assert!(
+                actor
+                    .prior_ordinary_v7_candidates_fixture(scope, done.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_project_fixture(
+                        scope,
+                        rev,
+                        project_binding.task.task,
+                        project_binding.key
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                actor
+                    .prior_project_candidates_fixture(scope, done.revision)
+                    .unwrap()[0]
+                    .key,
+                project_binding.key
+            );
+            let finished = actor
+                .reconcile_prior_project_fixture(
+                    scope,
+                    done.revision,
+                    project_binding.task.task,
+                    project_binding.key,
+                )
+                .unwrap();
+            assert_eq!(finished.revision, done.revision + 1);
+            assert!(finished.intent.is_none());
+            assert!(
+                actor
+                    .prior_project_candidates_fixture(scope, finished.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(!actor.model_runtime_setup_state().unwrap().runtime_enabled);
+            assert!(!actor.team_catalog_setup_state().unwrap().team_enabled);
+            actor.shutdown().unwrap();
+            let store = scratch.store();
+            let desk = &store.state.desks[&scope.workspace];
+            let read = desk
+                .team_runs
+                .read_execution(&desk.workspace, finished.revision, ordinary.task.task)
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.run.phase, RunPhase::Closed);
+            assert!(read.result.is_none() && read.run.result_id.is_none());
+            assert_eq!(
+                read.termination,
+                if ordinary_armed {
+                    Some(ModelEndReason::RemoteOutcomeUnknown)
+                } else {
+                    None
+                }
+            );
+            assert!(!desk.project_runs.contains_key(&ordinary.key.run));
+            assert_eq!(
+                desk.workspace.get(project_binding.key).unwrap().phase,
+                RunPhase::Closed
+            );
+            assert_eq!(
+                desk.workspace.get(closed.key).unwrap().phase,
+                RunPhase::Closed
+            );
+            drop(store);
+            let reopened =
+                CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            assert!(
+                reopened
+                    .prior_ordinary_v7_candidates_fixture(scope, finished.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                reopened
+                    .prior_project_candidates_fixture(scope, finished.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            reopened.shutdown().unwrap();
+        }
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
     fn private_project_stop_observations_are_atomic_scoped_latches_and_recover() {
         use pixh_tool_broker::project_protocol::{CloseReason, Terminal};
         use project_prior::{Observation, PriorStage};
@@ -9594,6 +10401,24 @@ mod tests {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+mod project_fixture_custody;
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub use service::{
+    ConsumedProjectDisclosureFixture, FreshProjectDisclosureArm, ProjectContinuationFixtureOutcome,
+    ProjectContinuationLocalStep, ProjectContinuationTerminal, ProjectDisclosureFixtureChallenge,
+    ProjectDisclosureFixtureDecision, ProjectDisclosureFixtureStep, ProjectDisclosureFixtureTicket,
+};
+#[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+pub use service::{
+    ConsumedProjectInitialArm, FreshProjectInitialArm, PrivateProjectFixtureRuntimeLease,
+    PrivateProjectFixtureSetup, PrivateProjectInitialFixture, ProjectInitialFixtureOutcome,
+    ProjectInitialFixtureTicket,
+};
+#[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+pub use service::{
+    ProjectLocalFixtureChallenge, ProjectLocalFixtureDecision, ProjectLocalReadOutcome,
+};
 #[cfg(feature = "project-tool-product")]
 mod project_prior;
 #[cfg(feature = "project-tool-product")]
@@ -9608,8 +10433,8 @@ mod tool_fixture;
 pub use team_dispatch::{
     ArmRecord as TeamArmRecord, Binding as TeamExecutionBinding,
     ExecutionReadback as TeamExecutionReadback, FencedTarget as TeamFencedTarget,
-    Settlement as TeamSettlement, TaskExpectation as TeamTaskExpectation, TeamResult,
-    request_context_digest as team_request_context_digest,
+    Settlement as TeamSettlement, TaskExpectation as TeamTaskExpectation, TeamRequestContext,
+    TeamResult, request_context_digest as team_request_context_digest, team_request_context,
 };
 
 #[cfg(feature = "team-execution-product")]
