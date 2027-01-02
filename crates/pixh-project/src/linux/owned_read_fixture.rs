@@ -239,6 +239,7 @@ pub struct OwnedProjectReadFixture {
     grant_id: u64,
     acquired: CurrentWorkspace,
     attempted: bool,
+    completed_revision: Option<u64>,
 }
 
 impl OwnedProjectReadFixture {
@@ -284,6 +285,7 @@ impl OwnedProjectReadFixture {
             grant_id,
             acquired,
             attempted: false,
+            completed_revision: None,
         })
     }
 
@@ -355,7 +357,55 @@ impl OwnedProjectReadFixture {
         {
             return Err(Error::Changed);
         }
+        self.completed_revision = Some(current.revision);
         Ok(result)
+    }
+
+    /// Reobserve the original successfully read fixture at an independently
+    /// supplied current actor scope. This verifies metadata only: no second
+    /// data open, no bytes returned, no permission or disclosure token.
+    pub fn verify_completed_read(
+        &self,
+        current: CurrentWorkspace,
+        grant_id: u64,
+        acquired_revision: u64,
+        scope_sha256: [u8; 32],
+    ) -> Result<(), Error> {
+        let completed = self.completed_revision.ok_or(Error::Unavailable)?;
+        if current.revision < completed {
+            return Err(Error::ScopeMismatch);
+        }
+        let matches = |observed: &LiveGrantObservation<'_>| {
+            observed.grant_id() == grant_id
+                && observed.acquired_revision() == acquired_revision
+                && observed.scope_sha256() == scope_sha256
+                && observed.current_scope() == current
+        };
+        if !matches(&self.observe(current)?) {
+            return Err(Error::ScopeMismatch);
+        }
+        self.scratch.verify_entries()?;
+        let file = self.scratch.created.last().ok_or(Error::Changed)?;
+        if file.directory {
+            return Err(Error::Changed);
+        }
+        // Check the original full post-create stamp, not just inode identity.
+        // The latter would miss modifications in place after the first read.
+        // Both descriptors here are metadata-only checks of already owned
+        // file identity and its current exact name under the held parent.
+        let held = Stamp::from(&metadata(&file.child)?);
+        let candidate = open_relative(&file.parent, &file.name, PATH_FLAGS, CHILD_RESOLVE)?;
+        if held != file.child_id
+            || Stamp::from(&metadata(&candidate)?) != file.child_id
+            || Stamp::from(&metadata(&file.child)?) != file.child_id
+        {
+            return Err(Error::Changed);
+        }
+        self.scratch.verify_entries()?;
+        if !matches(&self.observe(current)?) {
+            return Err(Error::Changed);
+        }
+        Ok(())
     }
 
     /// Explicit actual cleanup proof, no recursive deletion and no retry
@@ -416,6 +466,20 @@ mod tests {
             }
         );
         assert_eq!(open_attempts(), before + 1);
+        for revision in [14, 15, 16] {
+            fixture
+                .verify_completed_read(
+                    CurrentWorkspace {
+                        revision,
+                        ..scope()
+                    },
+                    fact.0,
+                    fact.1,
+                    fact.2,
+                )
+                .unwrap();
+            assert_eq!(open_attempts(), before + 1);
+        }
         assert_eq!(
             fixture.read_once(current, fact.0, fact.1, fact.2),
             Err(Error::Unavailable)
@@ -461,6 +525,120 @@ mod tests {
                 Err(Error::Unavailable)
             );
             assert_eq!(open_attempts(), before);
+            assert_eq!(
+                fixture.verify_completed_read(current, id, acquired, digest),
+                Err(Error::Unavailable)
+            );
+            assert_eq!(open_attempts(), before);
+            fixture.finish().unwrap();
+            assert!(!scratch.exists());
+        }
+    }
+
+    #[test]
+    fn completed_read_recheck_refuses_stale_facts_and_modified_file_without_reread() {
+        let mut fixture = OwnedProjectReadFixture::new(scope()).unwrap();
+        let scratch = fixture.scratch.path.clone();
+        let file = scratch.join("home/user/projects/work/docs/fixture.txt");
+        let current = CurrentWorkspace {
+            revision: 14,
+            ..scope()
+        };
+        let later = CurrentWorkspace {
+            revision: 16,
+            ..scope()
+        };
+        let (id, acquired, digest) = facts(&fixture, current);
+        let before = open_attempts();
+        assert_eq!(
+            fixture.verify_completed_read(current, id, acquired, digest),
+            Err(Error::Unavailable)
+        );
+        fixture.read_once(current, id, acquired, digest).unwrap();
+        assert_eq!(open_attempts(), before + 1);
+        for (wrong_scope, wrong_id, wrong_revision, wrong_digest) in [
+            (scope(), id, acquired, digest),
+            (later, id ^ 1, acquired, digest),
+            (later, id, acquired + 1, digest),
+            (later, id, acquired, [0; 32]),
+            (
+                CurrentWorkspace {
+                    workspace_epoch: 8,
+                    ..later
+                },
+                id,
+                acquired,
+                digest,
+            ),
+        ] {
+            assert!(matches!(
+                fixture.verify_completed_read(wrong_scope, wrong_id, wrong_revision, wrong_digest),
+                Err(Error::ScopeMismatch | Error::InvalidScope)
+            ));
+        }
+        fixture
+            .verify_completed_read(later, id, acquired, digest)
+            .unwrap();
+        // Change in place: same inode, mode and length, different bytes.
+        fs::write(&file, vec![b'x'; FIXTURE_PROJECT_TEXT.len()]).unwrap();
+        assert_eq!(
+            fixture.verify_completed_read(later, id, acquired, digest),
+            Err(Error::Changed)
+        );
+        assert_eq!(
+            fixture.read_once(later, id, acquired, digest),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(open_attempts(), before + 1);
+        fixture.finish().unwrap();
+        assert!(!scratch.exists());
+    }
+
+    #[test]
+    fn completed_read_recheck_refuses_moved_root_and_same_text_new_inode() {
+        for moved_root in [true, false] {
+            let mut fixture = OwnedProjectReadFixture::new(scope()).unwrap();
+            let scratch = fixture.scratch.path.clone();
+            let work = scratch.join("home/user/projects/work");
+            let file = work.join("docs/fixture.txt");
+            let current = CurrentWorkspace {
+                revision: 14,
+                ..scope()
+            };
+            let later = CurrentWorkspace {
+                revision: 16,
+                ..scope()
+            };
+            let (id, acquired, digest) = facts(&fixture, current);
+            let before = open_attempts();
+            fixture.read_once(current, id, acquired, digest).unwrap();
+            let saved = if moved_root {
+                let saved = work.with_file_name("moved");
+                fs::rename(&work, &saved).unwrap();
+                fs::create_dir(&work).unwrap();
+                fs::create_dir(work.join("docs")).unwrap();
+                fs::write(&file, FIXTURE_PROJECT_TEXT).unwrap();
+                saved
+            } else {
+                let saved = file.with_file_name("fixture.saved");
+                fs::rename(&file, &saved).unwrap();
+                fs::write(&file, FIXTURE_PROJECT_TEXT).unwrap();
+                saved
+            };
+            assert!(
+                fixture
+                    .verify_completed_read(later, id, acquired, digest)
+                    .is_err()
+            );
+            assert_eq!(open_attempts(), before + 1);
+            fs::remove_file(&file).unwrap();
+            if moved_root {
+                fs::remove_dir(work.join("docs")).unwrap();
+                fs::remove_dir(&work).unwrap();
+                fs::rename(saved, &work).unwrap();
+            } else {
+                fs::rename(saved, &file).unwrap();
+            }
             fixture.finish().unwrap();
             assert!(!scratch.exists());
         }

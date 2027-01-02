@@ -1391,11 +1391,21 @@ enum CatalogWriteMode {
     InitialFixture,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
     LocalReadFixture,
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    ContinuationFixture,
 }
 impl CatalogWriteMode {
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
     fn local_read_fixture(self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+        if self.continuation_fixture() {
+            return true;
+        }
         matches!(self, Self::LocalReadFixture)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    fn continuation_fixture(self) -> bool {
+        matches!(self, Self::ContinuationFixture)
     }
     fn initial_fixture(self) -> bool {
         #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
@@ -1514,7 +1524,34 @@ impl CatalogWriteMode {
             Record::ProjectStep(project_steps::Write::LocalResult(_)) => {
                 self.local_read_fixture() && version == PRODUCT_TOOL_VERSION && state.revision == 10
             }
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::DisclosureArm(_)) => {
+                self.continuation_fixture()
+                    && version == PRODUCT_TOOL_VERSION
+                    && state.revision == 11
+            }
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::Finish(_)) => {
+                self.continuation_fixture()
+                    && version == PRODUCT_TOOL_VERSION
+                    && state.revision == 12
+            }
             Record::ProjectStep(project_steps::Write::Close(c)) => {
+                #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+                if self.continuation_fixture()
+                    && version == PRODUCT_TOOL_VERSION
+                    && state.revision == 12
+                {
+                    use pixh_tool_broker::project_protocol::CloseReason::*;
+                    return if matches!(
+                        c.reason,
+                        ContinuationNotAttempted | ContinuationOutcomeUnknown
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(StoreError::CapabilitiesDisabled)
+                    };
+                }
                 #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
                 if self.local_read_fixture() && version == PRODUCT_TOOL_VERSION {
                     use pixh_tool_broker::project_protocol::CloseReason::*;
@@ -2053,6 +2090,10 @@ impl CatalogStore {
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         if let Some(custody) = self.initial_fixture.as_ref() {
             custody.check(self.profile.root())?;
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            if custody.continuation() {
+                return Ok(CatalogWriteMode::ContinuationFixture);
+            }
             #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
             if custody.local_read() {
                 return Ok(CatalogWriteMode::LocalReadFixture);
@@ -10183,6 +10224,12 @@ mod tests {
 
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 mod project_fixture_custody;
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub use service::{
+    ConsumedProjectDisclosureFixture, FreshProjectDisclosureArm, ProjectContinuationFixtureOutcome,
+    ProjectContinuationLocalStep, ProjectContinuationTerminal, ProjectDisclosureFixtureChallenge,
+    ProjectDisclosureFixtureDecision, ProjectDisclosureFixtureStep, ProjectDisclosureFixtureTicket,
+};
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 pub use service::{
     ConsumedProjectInitialArm, FreshProjectInitialArm, PrivateProjectFixtureRuntimeLease,

@@ -84,6 +84,10 @@ enum ConsentKind {
     TeamPriorClose,
     #[cfg(all(feature = "native-project-product", target_os = "linux"))]
     ProjectReadOnly,
+    #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+    ProjectToolLocal,
+    #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+    ProjectToolDisclosure,
 }
 
 pub(crate) struct ConsentText(String, ConsentKind);
@@ -117,6 +121,10 @@ impl ConsentKind {
             Self::TeamPriorClose => "Pixh - End prior local team task",
             #[cfg(all(feature = "native-project-product", target_os = "linux"))]
             Self::ProjectReadOnly => "Pixh - Allow local project reading",
+            #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+            Self::ProjectToolLocal => "Pixh - Confirm one local project operation",
+            #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+            Self::ProjectToolDisclosure => "Pixh - Confirm project data disclosure",
         }
     }
     #[cfg(not(windows))]
@@ -149,6 +157,10 @@ impl ConsentKind {
             Self::TeamPriorClose => "End local task",
             #[cfg(all(feature = "native-project-product", target_os = "linux"))]
             Self::ProjectReadOnly => "Allow read-only access",
+            #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+            Self::ProjectToolLocal => "Read locally once",
+            #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+            Self::ProjectToolDisclosure => "Send shown project result once",
         }
     }
 }
@@ -249,6 +261,11 @@ fn destination_policy_allows(
     }
 }
 const LOCAL_TRANSPORT_NOTICE: &str = "Local service on this computer. HTTP is not encrypted. No API key is sent. The local service could forward data elsewhere.";
+
+#[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
+#[allow(dead_code)]
+#[path = "project_tool_presentation.rs"]
+pub(crate) mod project_tool_presentation;
 
 impl ConsentText {
     /// Pure confirmation text for an eventual explicit catalog-wide v5→v7

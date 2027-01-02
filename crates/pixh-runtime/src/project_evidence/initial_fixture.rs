@@ -21,6 +21,123 @@ use pixh_store::{
     ProjectInitialFixtureOutcome, TeamMemberProfileRequest, purge::PurgeSettings,
 };
 use std::sync::{Arc, RwLock};
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-continuation-e2e-rehearsal"
+))]
+#[path = "continuation_fixture.rs"]
+mod continuation_fixture;
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-continuation-e2e-rehearsal"
+))]
+pub(crate) use continuation_fixture::DisclosureChannels;
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-continuation-e2e-rehearsal"
+))]
+pub use continuation_fixture::{
+    ProjectContinuationFixtureReadback, ProjectFixtureDisclosureArmNotice,
+    ProjectFixtureDisclosureReview,
+};
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-continuation-e2e-rehearsal"
+))]
+use pixh_provider::registry::project_evidence::owned_continuation_fixture::{
+    OwnedContinuationLoopbackFixture, OwnedContinuationPhase,
+};
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-local-read-e2e-rehearsal"
+))]
+pub(crate) struct FixtureReviewChannels {
+    pub(crate) local_review: Option<std::sync::mpsc::SyncSender<ProjectFixtureLocalReview>>,
+    #[cfg(feature = "native-project-continuation-e2e-rehearsal")]
+    pub(crate) disclosure_channels: Option<DisclosureChannels>,
+}
+
+pub(crate) enum FixtureSocket {
+    Initial(OwnedInitialLoopbackFixture),
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    Continuation(OwnedContinuationLoopbackFixture),
+}
+impl FixtureSocket {
+    fn destination(&self) -> &str {
+        match self {
+            Self::Initial(f) => f.destination(),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-continuation-e2e-rehearsal"
+            ))]
+            Self::Continuation(f) => f.destination(),
+        }
+    }
+    pub(crate) fn untouched(self) -> Result<(), pixh_provider::registry::project_evidence::Error> {
+        match self {
+            Self::Initial(f) => f.untouched(),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-continuation-e2e-rehearsal"
+            ))]
+            Self::Continuation(f) => f.untouched(),
+        }
+    }
+    fn continuation(&self) -> bool {
+        match self {
+            Self::Initial(_) => false,
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-continuation-e2e-rehearsal"
+            ))]
+            Self::Continuation(_) => true,
+        }
+    }
+    fn stop_without_dispatch(self, preparation: VerifiedInitialPreparation) -> (Result<(),pixh_provider::registry::project_evidence::Error>,pixh_provider::registry::project_evidence::owned_loopback_fixture::InitialFixtureStopEvidence){
+        match self {
+            Self::Initial(f) => f.stop_without_dispatch(preparation),
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-continuation-e2e-rehearsal"
+            ))]
+            Self::Continuation(f) => f.stop_without_dispatch(preparation),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FixtureRunReadback {
+    Initial(ProjectInitialFixtureReadback),
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    Continuation(ProjectContinuationFixtureReadback),
+}
+fn wrap_initial(
+    continuation: bool,
+    outcome: ProjectInitialFixtureOutcome,
+    posts: Option<u8>,
+) -> FixtureRunReadback {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    if continuation {
+        return FixtureRunReadback::Continuation(ProjectContinuationFixtureReadback {
+            outcome: pixh_store::ProjectContinuationFixtureOutcome::BeforeDisclosure(outcome),
+            verified_posts: posts,
+        });
+    }
+    let _ = continuation;
+    FixtureRunReadback::Initial(ProjectInitialFixtureReadback {
+        outcome,
+        verified_posts: posts,
+    })
+}
 
 /// Existing real persisted native worker. The fixture lease can only come
 /// from the store-owned disposable scratch and does not expose credentials.
@@ -102,6 +219,16 @@ impl PrivateInitialFixtureWorker {
         fixture: OwnedInitialLoopbackFixture,
         expected_revision: u64,
     ) -> Result<ProjectInitialFixtureRunTicket, WorkerError> {
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        if self.setup.continuation_rehearsal {
+            fixture
+                .untouched()
+                .map_err(|_| WorkerError::OutcomeUnknown)?;
+            return Err(WorkerError::Inactive);
+        }
         if self.started {
             fixture
                 .untouched()
@@ -114,6 +241,28 @@ impl PrivateInitialFixtureWorker {
             .ok_or(WorkerError::Closed)?
             .handle()
             .project_initial_fixture(fixture, self.setup, expected_revision)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub fn run_continuation(
+        &mut self,
+        fixture: OwnedContinuationLoopbackFixture,
+        expected_revision: u64,
+    ) -> Result<ProjectInitialFixtureRunTicket, WorkerError> {
+        if self.started || !self.setup.continuation_rehearsal {
+            fixture
+                .untouched()
+                .map_err(|_| WorkerError::OutcomeUnknown)?;
+            return Err(WorkerError::Inactive);
+        }
+        self.started = true;
+        self.worker
+            .as_ref()
+            .ok_or(WorkerError::Closed)?
+            .handle()
+            .project_continuation_fixture(fixture, self.setup, expected_revision)
     }
     pub fn shutdown(mut self) -> Result<(), WorkerError> {
         self.worker.take().ok_or(WorkerError::Closed)?.shutdown()
@@ -146,6 +295,11 @@ pub struct ProjectFixtureLocalReview {
     pub revision: u64,
     pub call_sha256: [u8; 32],
     reply: tokio::sync::oneshot::Sender<bool>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    continuation: bool,
 }
 #[cfg(all(
     target_os = "linux",
@@ -153,6 +307,25 @@ pub struct ProjectFixtureLocalReview {
 ))]
 impl ProjectFixtureLocalReview {
     pub fn approve_fixture_read_and_deny_disclosure(self) -> Result<(), WorkerError> {
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        if self.continuation {
+            return Err(WorkerError::Inactive);
+        }
+        self.reply
+            .send(true)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub fn approve_fixture_read_only(self) -> Result<(), WorkerError> {
+        if !self.continuation {
+            return Err(WorkerError::Inactive);
+        }
         self.reply
             .send(true)
             .map_err(|_| WorkerError::OutcomeUnknown)
@@ -165,7 +338,7 @@ impl ProjectFixtureLocalReview {
 }
 
 pub(crate) struct ActiveInitialFixture {
-    fixture: OwnedInitialLoopbackFixture,
+    fixture: FixtureSocket,
     consumed: ConsumedProjectInitialArm,
     historical: InitialProjectRequest,
     expected: InitialBinding,
@@ -183,26 +356,28 @@ impl ActiveInitialFixture {
     pub(crate) fn local_read_rehearsal(&self) -> bool {
         self.local_read_rehearsal
     }
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-continuation-e2e-rehearsal"
+    ))]
+    pub(crate) fn continuation_rehearsal(&self) -> bool {
+        self.fixture.continuation()
+    }
     pub(crate) fn key(&self) -> RunKey {
         self.consumed.key()
     }
     pub(crate) fn revision(&self) -> u64 {
         self.consumed.revision()
     }
-    pub(crate) fn abandon(
-        self,
-        actor: &CatalogActor,
-    ) -> Result<ProjectInitialFixtureReadback, RuntimeError> {
+    pub(crate) fn abandon(self, actor: &CatalogActor) -> Result<FixtureRunReadback, RuntimeError> {
+        let continuation = self.fixture.continuation();
         let (ticket, preparation) = self.consumed.into_dispatch();
         let (untouched, stop) = self.fixture.stop_without_dispatch(preparation);
         let outcome = actor.abort_project_initial_fixture(ticket, stop)?;
         if untouched.is_err() {
             return Err(RuntimeError::UnconfirmedCompletion);
         }
-        Ok(ProjectInitialFixtureReadback {
-            outcome,
-            verified_posts: None,
-        })
+        Ok(wrap_initial(continuation, outcome, None))
     }
 
     pub(crate) async fn execute(
@@ -216,8 +391,19 @@ impl ActiveInitialFixture {
             target_os = "linux",
             feature = "native-project-local-read-e2e-rehearsal"
         ))]
-        local_review: Option<std::sync::mpsc::SyncSender<ProjectFixtureLocalReview>>,
-    ) -> Result<ProjectInitialFixtureReadback, RuntimeError> {
+        review_channels: FixtureReviewChannels,
+    ) -> Result<FixtureRunReadback, RuntimeError> {
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-local-read-e2e-rehearsal"
+        ))]
+        let local_review = review_channels.local_review;
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        let disclosure_channels = review_channels.disclosure_channels;
+        let continuation = self.fixture.continuation();
         let (ticket, preparation) = self.consumed.into_dispatch();
         let before = (|| {
             authority.verify_current(actor, registry)?;
@@ -248,24 +434,51 @@ impl ActiveInitialFixture {
                 if untouched.is_err() {
                     return Err(RuntimeError::UnconfirmedCompletion);
                 }
-                return Ok(ProjectInitialFixtureReadback {
-                    outcome,
-                    verified_posts: None,
-                });
+                return Ok(wrap_initial(continuation, outcome, None));
             }
         };
         let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
-        let (result, stop) = self
-            .fixture
-            .execute_once_observed(
-                registry,
-                &authority.provider,
-                &required,
-                preparation,
-                transport,
-                cancellation,
-            )
-            .await;
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        let mut continuation_phase: Option<OwnedContinuationPhase> = None;
+        let (result, stop) = match self.fixture {
+            FixtureSocket::Initial(fixture) => {
+                fixture
+                    .execute_once_observed(
+                        registry,
+                        &authority.provider,
+                        &required,
+                        preparation,
+                        transport,
+                        cancellation,
+                    )
+                    .await
+            }
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-continuation-e2e-rehearsal"
+            ))]
+            FixtureSocket::Continuation(fixture) => {
+                let (result, stop) = fixture
+                    .execute_initial_observed(
+                        registry,
+                        &authority.provider,
+                        &required,
+                        preparation,
+                        transport,
+                        cancellation,
+                    )
+                    .await;
+                let result = result.map(|receipt| {
+                    let (phase, evidence) = receipt.into_parts();
+                    continuation_phase = Some(phase);
+                    evidence
+                });
+                (result, stop)
+            }
+        };
         match result {
             Ok(receipt)
                 if receipt.post_count() == 1
@@ -293,6 +506,11 @@ impl ActiveInitialFixture {
                                 revision: challenge.revision(),
                                 call_sha256: challenge.call_sha256(),
                                 reply,
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "native-project-continuation-e2e-rehearsal"
+                                ))]
+                                continuation,
                             };
                             let delivered = local_review.is_some_and(|tx| tx.send(review).is_ok());
                             let allowed = if delivered && !cancellation.is_cancelled() {
@@ -318,16 +536,34 @@ impl ActiveInitialFixture {
                             } else {
                                 challenge.deny_fixture_read()
                             };
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "native-project-continuation-e2e-rehearsal"
+                            ))]
+                            if continuation {
+                                let phase = continuation_phase
+                                    .take()
+                                    .ok_or(RuntimeError::BindingMismatch)?;
+                                return continuation_fixture::run_after_local_decision(
+                                    actor,
+                                    registry,
+                                    authority,
+                                    transport,
+                                    cancellation,
+                                    phase,
+                                    decision,
+                                    disclosure_channels,
+                                )
+                                .await
+                                .map(FixtureRunReadback::Continuation);
+                            }
                             actor.decide_project_local_fixture(decision, cancellation.clone())?
                         } else {
                             actor.finish_project_initial_fixture(ticket, evidence)?
                         };
                         #[cfg(not(feature = "native-project-local-read-e2e-rehearsal"))]
                         let outcome = actor.finish_project_initial_fixture(ticket, evidence)?;
-                        Ok(ProjectInitialFixtureReadback {
-                            outcome,
-                            verified_posts: Some(1),
-                        })
+                        Ok(wrap_initial(continuation, outcome, Some(1)))
                     }
                     Err(_) => {
                         let _ = actor.abort_project_initial_fixture(ticket, stop)?;
@@ -339,10 +575,7 @@ impl ActiveInitialFixture {
                 // Actual local transport returned; remote outcome remains
                 // unknown. No retry, even if failure appears before send.
                 let outcome = actor.abort_project_initial_fixture(ticket, stop)?;
-                Ok(ProjectInitialFixtureReadback {
-                    outcome,
-                    verified_posts: None,
-                })
+                Ok(wrap_initial(continuation, outcome, None))
             }
         }
     }
@@ -357,9 +590,16 @@ pub(crate) fn admit(
     authority: &ProjectProviderAuthority,
     setup: PrivateProjectFixtureSetup,
     expected_revision: u64,
-    fixture: OwnedInitialLoopbackFixture,
+    fixture: FixtureSocket,
 ) -> Result<ActiveInitialFixture, RuntimeError> {
     let result = (|| {
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-continuation-e2e-rehearsal"
+        ))]
+        if setup.continuation_rehearsal != fixture.continuation() {
+            return Err(RuntimeError::BindingMismatch);
+        }
         if setup.revision.checked_add(1) != Some(expected_revision)
             || setup.profile.id != authority.version.id
             || setup.profile.revision.checked_add(1) != Some(authority.version.revision)

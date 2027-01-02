@@ -171,7 +171,10 @@ impl FinishRecord {
         }
         Ok(Self { finish, text })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-continuation-e2e-rehearsal")
+    ))]
     pub(super) fn from_text(
         header: Header,
         disclosure_sha256: [u8; 32],

@@ -7,6 +7,8 @@ use crate::project_tool::{
     ContinuationPreparation, Error as PreparationError, InitialProjectRequest, ParsedCall,
 };
 use std::sync::Arc;
+#[cfg(all(feature = "project-continuation-e2e-rehearsal", target_os = "linux"))]
+pub mod owned_continuation_fixture;
 #[cfg(all(feature = "project-initial-e2e-rehearsal", target_os = "linux"))]
 pub mod owned_loopback_fixture;
 #[cfg(feature = "persisted-activation")]

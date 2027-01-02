@@ -498,6 +498,35 @@ impl ProviderRegistry {
             .await
     }
 
+    // Only the private provider continuation rehearsal owns a verified
+    // immutable synthetic fixture body here. The trusted v7 actor/runtime
+    // must separately prove fresh admission and acknowledgement.
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    pub(super) async fn execute_project_fixture_continuation(
+        &self,
+        dispatch: super::project_evidence::owned_continuation_fixture::FixtureContinuationDispatch,
+        transport: &Transport,
+        cancellation: &Cancellation,
+    ) -> Result<CompletionEvidence, ExecutionFailure> {
+        let (binding, body) = dispatch.into_payload();
+        if body.sha256() != binding.request_sha256 {
+            return Err(ExecutionFailure::before(ExecutionErrorKind::InvalidRequest));
+        }
+        self.execute(
+            PreparedExecution {
+                incarnation: Arc::clone(&self.incarnation),
+                scope: binding.profile,
+                model: binding.model,
+                context_sha256: binding.context_sha256,
+                request_sha256: binding.request_sha256,
+                body,
+            },
+            transport,
+            cancellation,
+        )
+        .await
+    }
+
     async fn stream_prepared_text(
         &self,
         approval: Approval,

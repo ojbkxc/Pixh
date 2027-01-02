@@ -22,6 +22,8 @@ pub struct PrivateProjectFixtureSetup {
     pub provider_catalog_revision: u64,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
     pub local_read_rehearsal: bool,
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    pub continuation_rehearsal: bool,
 }
 
 pub struct PrivateProjectInitialFixture {
@@ -138,6 +140,13 @@ impl PrivateProjectInitialFixture {
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
     pub fn new_local_read(endpoint: &OwnedInitialLoopbackFixture) -> Result<Self, StoreError> {
         let (custody, profile) = FixtureCustody::create_local_read(endpoint.destination())?;
+        Self::with_custody(custody, profile)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    pub fn new_continuation(
+        endpoint: &pixh_provider::registry::project_evidence::owned_continuation_fixture::OwnedContinuationLoopbackFixture,
+    ) -> Result<Self, StoreError> {
+        let (custody, profile) = FixtureCustody::create_continuation(endpoint.destination())?;
         Self::with_custody(custody, profile)
     }
     fn with_custody(
@@ -286,6 +295,8 @@ impl PrivateProjectInitialFixture {
             provider_catalog_revision: enabled.catalog_revision,
             #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
             local_read_rehearsal: self.custody.local_read(),
+            #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+            continuation_rehearsal: self.custody.continuation(),
         })
     }
     pub fn setup(&self) -> Result<PrivateProjectFixtureSetup, StoreError> {
@@ -309,6 +320,65 @@ impl PrivateProjectInitialFixture {
         self.actor()?
             .verify_project_initial_fixture_outcome(outcome)
     }
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    pub fn read_continuation_closed(
+        &self,
+    ) -> Result<super::ProjectContinuationFixtureOutcome, StoreError> {
+        self.actor()?.read_continuation_fixture_outcome()
+    }
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    pub fn verify_continuation_closed(
+        &self,
+        outcome: super::ProjectContinuationFixtureOutcome,
+    ) -> Result<(), StoreError> {
+        self.actor()?.verify_continuation_fixture_outcome(outcome)
+    }
+    /// Final private Stage B acceptance: actual independent read-only
+    /// reopen of the exact same SQLite file after the writer joins.
+    /// An unresolved or nonterminal fixture never produces this proof.
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    pub fn finish_continuation_verified(
+        &mut self,
+        expected: super::ProjectContinuationFixtureOutcome,
+    ) -> Result<(), StoreError> {
+        use super::ProjectContinuationFixtureOutcome;
+        if self.cleanup_attempted
+            || !self.custody.continuation()
+            || self
+                .actor
+                .as_ref()
+                .is_none_or(|actor| Arc::strong_count(actor) != 1)
+        {
+            return Err(StoreError::Unavailable);
+        }
+        // Verify exact result/terminal body/revision/fence against the
+        // current sole writer before independently retaining its chain.
+        self.verify_continuation_closed(expected)?;
+        let (revision, tag) = match expected {
+            ProjectContinuationFixtureOutcome::BeforeDisclosure(outcome) => {
+                (outcome.closed_revision, 29)
+            }
+            ProjectContinuationFixtureOutcome::AfterDisclosure(outcome) => (
+                outcome.closed_revision,
+                if outcome.final_body.is_some() { 28 } else { 29 },
+            ),
+        };
+        let proof = self.custody.capture_terminal_reopen(revision, tag)?;
+        let actor = self.actor.take().ok_or(StoreError::Unavailable)?;
+        let actor = match Arc::try_unwrap(actor) {
+            Ok(actor) => actor,
+            Err(actor) => {
+                self.actor = Some(actor);
+                return Err(StoreError::Unavailable);
+            }
+        };
+        // No later cleanup attempt after any join/reopen uncertainty.
+        self.cleanup_attempted = true;
+        actor.shutdown()?;
+        self.custody.verify_terminal_reopen(proof)?;
+        self.custody.cleanup(true)
+    }
+
     /// Issued once before provider activation. No ordinary actor getter or
     /// caller-selected storage; wrapper retains its join/cleanup reference.
     pub fn take_runtime_lease(&mut self) -> Result<PrivateProjectFixtureRuntimeLease, StoreError> {
@@ -376,6 +446,25 @@ mod tests {
     use pixh_provider::{
         profile::AuthenticationMode, project_tool::InitialProjectRequest, transport::Endpoint,
     };
+
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    #[test]
+    fn continuation_reopen_refuses_nonterminal_and_wrong_tag_without_writing() {
+        let listener = pixh_provider::registry::project_evidence::owned_continuation_fixture::OwnedContinuationLoopbackFixture::bind().unwrap();
+        let mut fixture = PrivateProjectInitialFixture::new_continuation(&listener).unwrap();
+        let revision = fixture.current_revision().unwrap();
+        for tag in [28, 29, 27] {
+            assert!(
+                fixture
+                    .custody
+                    .capture_terminal_reopen(revision, tag)
+                    .is_err()
+            );
+            assert_eq!(fixture.current_revision().unwrap(), revision);
+        }
+        listener.untouched().unwrap();
+        fixture.finish().unwrap();
+    }
 
     #[test]
     fn owned_scratch_restricts_every_bootstrap_and_provider_write() {

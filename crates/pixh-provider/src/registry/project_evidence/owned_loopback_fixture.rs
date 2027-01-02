@@ -26,7 +26,7 @@ const CONTENT_TYPE: &str = "text/event-stream";
 /// Only this exact owned synthetic context can be sent by the fixture.
 /// The store must independently recompute the actual durable task scope
 /// and context digest; this function cannot grant actor admission.
-fn fixture_request(context: [u8; 32]) -> Result<InitialProjectRequest, Error> {
+pub(super) fn fixture_request(context: [u8; 32]) -> Result<InitialProjectRequest, Error> {
     let text = serde_json::to_string(&json!({"taskTitle":FIXTURE_TASK_TITLE,
         "taskDescription":FIXTURE_TASK_DESCRIPTION,"memberRole":FIXTURE_MEMBER_ROLE,
         "dependencies":[]}))
@@ -99,7 +99,7 @@ impl InitialLoopbackFixtureEvidence {
 /// Move-only evidence that the exact fixture preparation has no remaining
 /// local dispatch owner. No remote no-effect, stop, or refund assertion.
 pub struct InitialFixtureStopEvidence {
-    witness: InitialPreparationWitness,
+    pub(super) witness: InitialPreparationWitness,
 }
 impl InitialFixtureStopEvidence {
     pub fn matches_preparation(&self, retained: &InitialPreparationWitness) -> bool {
@@ -203,6 +203,29 @@ impl OwnedInitialLoopbackFixture {
         transport: &Transport,
         cancellation: &Cancellation,
     ) -> Result<InitialLoopbackFixtureEvidence, Error> {
+        self.execute_phase(
+            registry,
+            authority,
+            required,
+            preparation,
+            transport,
+            cancellation,
+        )
+        .await
+        .map(|(evidence, _listener)| evidence)
+    }
+
+    // Return the original owned descriptor only after actual joined phase
+    // and exact one-POST verification. The ordinary one-shot wrapper drops it.
+    pub(super) async fn execute_phase(
+        self,
+        registry: &ProviderRegistry,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+        preparation: VerifiedInitialPreparation,
+        transport: &Transport,
+        cancellation: &Cancellation,
+    ) -> Result<(InitialLoopbackFixtureEvidence, TcpListener), Error> {
         if required.canonical_destination != self.destination
             || required.transport != ProfileSetupTransport::LocalLoopbackAnonymous
             || required.authentication != AuthenticationMode::Anonymous
@@ -258,28 +281,31 @@ impl OwnedInitialLoopbackFixture {
                 cancellation,
             )
             .await;
-        let posts = server.finish()?;
+        let (posts, listener) = server.finish()?;
         let evidence = result?;
         if posts != 1 || evidence.binding().request_sha256 != request_sha256 {
             return Err(failed(Delivery::MayHaveReachedProvider));
         }
         self.observation.store(2, Ordering::Release);
-        Ok(InitialLoopbackFixtureEvidence {
-            evidence,
-            request_sha256,
-            posts,
-        })
+        Ok((
+            InitialLoopbackFixtureEvidence {
+                evidence,
+                request_sha256,
+                posts,
+            },
+            listener,
+        ))
     }
 }
 
 // Even cancellation/drop of the async caller must retire the owned server;
 // accept/read/write deadlines bound the synchronous join.
-struct ServerOwner {
+pub(super) struct ServerOwner {
     done: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<Result<u8, ()>>>,
+    thread: Option<thread::JoinHandle<Result<(u8, TcpListener), ()>>>,
 }
 impl ServerOwner {
-    fn finish(mut self) -> Result<u8, Error> {
+    pub(super) fn finish(mut self) -> Result<(u8, TcpListener), Error> {
         self.done.store(true, Ordering::Release);
         self.thread
             .take()
@@ -400,7 +426,49 @@ fn write_before_deadline(
     Ok(())
 }
 
-fn serve_once(listener: TcpListener, expected: &[u8], done: &AtomicBool) -> Result<u8, ()> {
+fn serve_once(
+    listener: TcpListener,
+    expected: &[u8],
+    done: &AtomicBool,
+) -> Result<(u8, TcpListener), ()> {
+    let posts = serve_phase(&listener, expected, &fixture_response(), 3, done)?;
+    Ok((posts, listener))
+}
+
+#[cfg(feature = "project-continuation-e2e-rehearsal")]
+pub(super) fn start_continuation_fixture_server(
+    listener: TcpListener,
+    expected: Vec<u8>,
+    response: Vec<u8>,
+) -> Result<ServerOwner, Error> {
+    let done = Arc::new(AtomicBool::new(false));
+    let server_done = Arc::clone(&done);
+    let thread = thread::Builder::new()
+        .name("pixh-private-continuation-loopback".into())
+        .spawn(move || {
+            let posts = serve_phase(
+                &listener,
+                &expected,
+                &response,
+                response.len().max(1),
+                &server_done,
+            )?;
+            Ok((posts, listener))
+        })
+        .map_err(|_| failed(Delivery::NotAttempted))?;
+    Ok(ServerOwner {
+        done,
+        thread: Some(thread),
+    })
+}
+
+fn serve_phase(
+    listener: &TcpListener,
+    expected: &[u8],
+    body: &[u8],
+    fragment_bytes: usize,
+    done: &AtomicBool,
+) -> Result<u8, ()> {
     let deadline = Instant::now() + WAIT;
     let mut socket = loop {
         match listener.accept() {
@@ -419,13 +487,12 @@ fn serve_once(listener: TcpListener, expected: &[u8], done: &AtomicBool) -> Resu
         }
     };
     read_exact_request(&mut socket, expected, deadline)?;
-    let body = fixture_response();
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     write_before_deadline(&mut socket, header.as_bytes(), deadline)?;
-    for chunk in body.chunks(3) {
+    for chunk in body.chunks(fragment_bytes) {
         write_before_deadline(&mut socket, chunk, deadline)?;
     }
     drop(socket);

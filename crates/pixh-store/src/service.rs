@@ -21,6 +21,12 @@ mod project_initial_fixture;
 mod project_migration;
 #[cfg(all(test, feature = "project-tool-product"))]
 mod project_ordinary_compat;
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub use project_initial_actor::{
+    ConsumedProjectDisclosureFixture, FreshProjectDisclosureArm, ProjectContinuationFixtureOutcome,
+    ProjectContinuationLocalStep, ProjectContinuationTerminal, ProjectDisclosureFixtureChallenge,
+    ProjectDisclosureFixtureDecision, ProjectDisclosureFixtureStep, ProjectDisclosureFixtureTicket,
+};
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 pub use project_initial_actor::{
     ConsumedProjectInitialArm, FreshProjectInitialArm, ProjectInitialFixtureOutcome,
@@ -226,6 +232,8 @@ pub struct HostService {
     live_project_local_fixture: Option<project_initial_actor::LiveProjectLocalFixture>,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
     local_fixture_root: Option<pixh_project::OwnedProjectReadFixture>,
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    live_project_disclosure_fixture: Option<project_initial_actor::LiveProjectDisclosureFixture>,
     #[cfg(feature = "tool-execution-rehearsal")]
     prior_tool_fixtures: BTreeMap<RunKey, tool_fixture::Binding>,
     /// Only admissions reconstructed at ordinary startup with runtime off.
@@ -389,6 +397,8 @@ impl HostService {
                 live_project_local_fixture: None,
                 #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
                 local_fixture_root: None,
+                #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+                live_project_disclosure_fixture: None,
                 #[cfg(feature = "tool-execution-rehearsal")]
                 prior_tool_fixtures,
                 #[cfg(feature = "provider-profile-metadata")]
@@ -2293,6 +2303,8 @@ enum Message {
         pixh_provider::transport::Cancellation,
         SyncSender<Result<ProjectInitialFixtureOutcome,StoreError>>,
     ),
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    ContinuationFixture(Box<project_initial_actor::ContinuationFixtureMessage>),
     #[cfg(all(test, feature = "project-tool-product"))]
     PriorProjectCandidates(
         pixh_team::Scope,
@@ -2687,6 +2699,13 @@ impl CatalogActor {
                                         *decision,
                                         cancellation,
                                     ));
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-continuation-e2e-rehearsal"
+                                ))]
+                                Message::ContinuationFixture(message) => {
+                                    message.handle(&mut service, &auth)
                                 }
                                 #[cfg(all(test, feature = "project-tool-product"))]
                                 Message::PriorProjectCandidates(scope, expected, reply) => {

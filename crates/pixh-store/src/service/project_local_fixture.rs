@@ -8,11 +8,33 @@ use pixh_tool_broker::project_protocol::{
     Admission, BodyRef, Close, CloseReason, Header, OutputBody, Terminal,
 };
 
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+#[path = "project_continuation_fixture.rs"]
+mod project_continuation_fixture;
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub use project_continuation_fixture::{
+    ConsumedProjectDisclosureFixture, FreshProjectDisclosureArm, ProjectContinuationFixtureOutcome,
+    ProjectContinuationLocalStep, ProjectContinuationTerminal, ProjectDisclosureFixtureChallenge,
+    ProjectDisclosureFixtureDecision, ProjectDisclosureFixtureStep, ProjectDisclosureFixtureTicket,
+};
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub(in crate::service) use project_continuation_fixture::{
+    ContinuationFixtureMessage, LiveProjectDisclosureFixture,
+};
+
 pub(in crate::service) struct LiveProjectLocalFixture {
     initial: LiveProjectInitialFixture,
     slot: Arc<()>,
     requested_revision: u64,
     call_sha256: [u8; 32],
+    #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+    continuation_initial: Option<VerifiedInitialToolRequest>,
+}
+struct PreparedLocalFixture {
+    live: LiveProjectLocalFixture,
+    revision: u64,
+    local: Option<ProjectLocalReadOutcome>,
+    reason: CloseReason,
 }
 
 /// Actual same-actor Requested readback. Move-only and fixture-only.
@@ -230,6 +252,12 @@ impl HostService {
                 slot,
                 requested_revision: receipt.revision,
                 call_sha256,
+                #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+                continuation_initial: if self.store.write_mode()?.continuation_fixture() {
+                    Some(evidence)
+                } else {
+                    None
+                },
             };
             self.exact_local_stage(&live, receipt.revision, Stage::Requested)?;
             // Same protected live root, not authority from the recorded grant.
@@ -259,6 +287,24 @@ impl HostService {
         decision: ProjectLocalFixtureDecision,
         cancellation: Cancellation,
     ) -> Result<ProjectInitialFixtureOutcome, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+        if self.store.write_mode()?.continuation_fixture() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let (live, allow) = self.take_local_fixture_decision(auth, decision)?;
+        let result = self
+            .perform_local_fixture(live, allow, &cancellation)
+            .and_then(|prepared| self.close_local_fixture(prepared));
+        result.map_err(|_| {
+            self.store.poisoned = true;
+            StoreError::OutcomeUnknown
+        })
+    }
+    fn take_local_fixture_decision(
+        &mut self,
+        auth: &HostAuthority,
+        decision: ProjectLocalFixtureDecision,
+    ) -> Result<(LiveProjectLocalFixture, bool), StoreError> {
         self.verify_authority(auth)?;
         if !self.store.write_mode()?.local_read_fixture() {
             return Err(StoreError::CapabilitiesDisabled);
@@ -280,19 +326,15 @@ impl HostService {
             .live_project_local_fixture
             .take()
             .ok_or(StoreError::CorruptState)?;
-        let result = self.commit_local_fixture(live, decision.allow, &cancellation);
-        result.map_err(|_| {
-            self.store.poisoned = true;
-            StoreError::OutcomeUnknown
-        })
+        Ok((live, decision.allow))
     }
 
-    fn commit_local_fixture(
+    fn perform_local_fixture(
         &mut self,
         live: LiveProjectLocalFixture,
         allowed: bool,
         cancellation: &Cancellation,
-    ) -> Result<ProjectInitialFixtureOutcome, StoreError> {
+    ) -> Result<PreparedLocalFixture, StoreError> {
         let mut revision = live.requested_revision;
         self.exact_local_stage(&live, revision, Stage::Requested)?;
         let turn = project_steps::historical_turn(
@@ -397,8 +439,8 @@ impl HostService {
                     result.result_revision = Some(revision);
                     result.result_request = Some(receipt.request_id);
                     result.output = Some(body);
-                    // Stage A has no disclosure approval. Explicitly refuse
-                    // disclosure after the real result, never mint tag27.
+                    // Default to denial. Only the separate Stage B challenge
+                    // can retain this real local result for later disclosure.
                     result.reason = CloseReason::DisclosureDenied;
                 }
             }
@@ -406,6 +448,28 @@ impl HostService {
             local = Some(result);
             reason
         };
+        Ok(PreparedLocalFixture {
+            live,
+            revision,
+            local,
+            reason,
+        })
+    }
+    fn close_local_fixture(
+        &mut self,
+        prepared: PreparedLocalFixture,
+    ) -> Result<ProjectInitialFixtureOutcome, StoreError> {
+        let PreparedLocalFixture {
+            live,
+            revision,
+            local,
+            reason,
+        } = prepared;
+        let turn = project_steps::historical_turn(
+            &live.initial.binding,
+            live.initial.fence,
+            live.initial.mode,
+        );
         self.finish_local_fixture_root()?;
         let receipt = self.store.execute(
             None,

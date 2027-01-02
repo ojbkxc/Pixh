@@ -11,6 +11,8 @@ persisted-activation = []
 project-tool-response = ["dep:serde"]
 # Explicit Linux-only owned synthetic listener; no default/native product dispatch.
 project-initial-e2e-rehearsal = ["project-tool-response", "persisted-activation"]
+# Private synthetic two-phase owner; no non-test continuation dispatch until actor gate.
+project-continuation-e2e-rehearsal = ["project-initial-e2e-rehearsal"]
 
 [dependencies]
 serde = { workspace = true, optional = true }

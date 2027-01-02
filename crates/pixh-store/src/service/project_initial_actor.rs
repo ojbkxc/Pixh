@@ -22,6 +22,16 @@ use pixh_tool_broker::{durable::ProjectFact, project_protocol::Stage};
 mod project_local_fixture;
 #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
 pub(super) use project_local_fixture::LiveProjectLocalFixture;
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub use project_local_fixture::{
+    ConsumedProjectDisclosureFixture, FreshProjectDisclosureArm, ProjectContinuationFixtureOutcome,
+    ProjectContinuationLocalStep, ProjectContinuationTerminal, ProjectDisclosureFixtureChallenge,
+    ProjectDisclosureFixtureDecision, ProjectDisclosureFixtureStep, ProjectDisclosureFixtureTicket,
+};
+#[cfg(all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"))]
+pub(in crate::service) use project_local_fixture::{
+    ContinuationFixtureMessage, LiveProjectDisclosureFixture,
+};
 #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
 pub use project_local_fixture::{
     ProjectLocalFixtureChallenge, ProjectLocalFixtureDecision, ProjectLocalReadOutcome,
