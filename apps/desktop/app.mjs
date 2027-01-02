@@ -3311,6 +3311,9 @@ function previewMediaType(bytes, name) {
 function setupFilePreview() {
   const picker = $("preview-picker"), dialog = $("file-preview"), body = $("preview-body");
   const info = $("preview-info"), source = $("preview-source");
+  const append = $("preview-append"), draft = $("prompt");
+  const hint = $("preview-hint"), defaultHint = hint.textContent;
+  let appended = false;
   const textLimit = 1024 * 1024;
   let selected, reader;
 
@@ -3343,7 +3346,7 @@ function setupFilePreview() {
     reader.readAsDataURL(file.slice(0, file.size, mime));
   }
 
-  function showText(file, bytes) {
+  function showText(file, bytes, conversation) {
     const partial = file.size > bytes.length;
     let text;
     try {
@@ -3371,6 +3374,28 @@ function setupFilePreview() {
       body.scrollTop = 0;
     };
     source.onclick = () => { raw = !raw; render(); };
+    // Only offer complete UTF-8 source. Never copy a rendered fragment,
+    // filesystem path, media bytes or the filename into a note.
+    if (!partial && text.trim()) {
+      const original = draft.value;
+      const separator = original && !original.endsWith("\n") ? "\n" : "";
+      const addition = separator + text.replace(/\r\n?/g, "\n");
+      append.hidden = false;
+      append.disabled = original.length + addition.length > draft.maxLength;
+      if (append.disabled) hint.textContent = "追加后会超过本地笔记的 20,000 字符上限。未修改草稿。";
+      append.onclick = () => {
+        if (!dialog.open || selected !== file || append.disabled) return;
+        if (view !== "chat" || state.active !== conversation || draft.value !== original) {
+          append.disabled = true;
+          hint.textContent = "当前对话或草稿已变更，请重新选择文件。";
+          return;
+        }
+        draft.setRangeText(addition, original.length, original.length, "end");
+        draft.dispatchEvent(new Event("input", {bubbles:true}));
+        appended = true;
+        dialog.close();
+      };
+    }
     render();
   }
 
@@ -3384,6 +3409,7 @@ function setupFilePreview() {
     const file = picker.files[0];
     picker.value = "";
     if (!file || view !== "chat" || dialog.open) return;
+    const conversation = state.active;
     selected = file;
     $("preview-name").textContent = file.name;
     info.textContent = "正在读取…";
@@ -3397,7 +3423,7 @@ function setupFilePreview() {
       if (selected !== file) return;
       const mime = previewMediaType(bytes, file.name);
       if (mime) showMedia(file, mime);
-      else showText(file, bytes);
+      else showText(file, bytes, conversation);
     } catch {
       if (selected === file) info.textContent = "无法读取文件，请重新选择。";
     }
@@ -3414,10 +3440,12 @@ function setupFilePreview() {
       media.load();
     }
     body.replaceChildren();
-    source.onclick = null;
-    source.hidden = true;
+    source.onclick = append.onclick = null;
+    source.hidden = append.hidden = true;
+    hint.textContent = defaultHint;
     $("preview-name").textContent = info.textContent = "";
-    insertToggle.focus();
+    (appended ? draft : insertToggle).focus();
+    appended = false;
   };
 }
 setupFilePreview();

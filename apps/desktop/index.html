@@ -207,7 +207,8 @@
             <button id="preview-source" type="button" hidden>查看原文</button>
           </div>
           <div id="preview-body" tabindex="0" role="region" aria-label="文件内容"></div>
-          <p id="preview-hint">仅在当前窗口预览。文件不会加入对话、保存或发送给模型。</p>
+          <p id="preview-hint">预览不会保存文件或发送给模型。追加原文只会修改本地笔记草稿。</p>
+          <button id="preview-append" type="button" hidden aria-describedby="preview-hint">追加原文到本地草稿</button>
         </dialog>
       </section>
       <section id="native-chat" data-panel hidden aria-label="工作区原生对话">
