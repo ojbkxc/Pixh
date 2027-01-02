@@ -88,7 +88,8 @@ impl RequestRecord {
     }
     #[cfg(any(
         test,
-        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-project-initial")
     ))]
     pub(super) fn from_call(header: Header, parsed: &ParsedCall) -> Result<Self, StoreError> {
         let bytes = serde_json::to_vec(&CallBody {
@@ -131,7 +132,8 @@ impl ResultRecord {
     }
     #[cfg(any(
         test,
-        all(target_os = "linux", feature = "project-local-read-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-project-initial")
     ))]
     pub(super) fn from_output(
         header: Header,
@@ -173,7 +175,8 @@ impl FinishRecord {
     }
     #[cfg(any(
         test,
-        all(target_os = "linux", feature = "project-continuation-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-continuation-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-project-initial")
     ))]
     pub(super) fn from_text(
         header: Header,

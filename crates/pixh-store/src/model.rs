@@ -245,6 +245,17 @@ pub(super) fn readback(
     key: RunKey,
     expected: u64,
 ) -> Result<ModelReadback, StoreError> {
+    #[cfg(feature = "provider-protocol-journal")]
+    if super::protocol_model::is_protocol(state, key)? {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
+    readback_bound(state, key, expected)
+}
+pub(super) fn readback_bound(
+    state: &Catalog,
+    key: RunKey,
+    expected: u64,
+) -> Result<ModelReadback, StoreError> {
     let (d, b) = bound(state, key)?;
     if state.revision != expected {
         return Err(StoreError::RevisionConflict);
@@ -422,6 +433,10 @@ pub(super) fn admit(state: &mut Catalog, admission: &Admission) -> Result<Intent
 
 pub(super) fn reject_generic_core(state: &Catalog, command: Command) -> Result<(), StoreError> {
     let key = command.key();
+    #[cfg(feature = "provider-protocol-journal")]
+    if super::protocol_model::is_protocol(state, key)? {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
     let desk = scope_desk(state, scope_of(key))?;
     // Only the original core's cancellation latch is exposed for a model
     // admission. Trusted completion uses the atomic model record instead.
@@ -443,6 +458,17 @@ pub(super) fn reject_generic_reply(
     Ok(())
 }
 pub(super) fn complete(
+    state: &mut Catalog,
+    request: RequestId,
+    completion: &Completion,
+) -> Result<(), StoreError> {
+    #[cfg(feature = "provider-protocol-journal")]
+    if super::protocol_model::is_protocol(state, completion.key)? {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
+    complete_bound(state, request, completion)
+}
+pub(super) fn complete_bound(
     state: &mut Catalog,
     request: RequestId,
     completion: &Completion,
@@ -498,6 +524,13 @@ pub(super) fn complete(
 /// Trusted native owner only: exact one local terminal fact, no assistant
 /// or result ID. The existing core alone controls phase/capacity.
 pub(super) fn end(state: &mut Catalog, end: &End) -> Result<(), StoreError> {
+    #[cfg(feature = "provider-protocol-journal")]
+    if super::protocol_model::is_protocol(state, end.key)? {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
+    end_bound(state, end)
+}
+pub(super) fn end_bound(state: &mut Catalog, end: &End) -> Result<(), StoreError> {
     let (desk, binding) = bound(state, end.key)?;
     let run = desk.workspace.get(end.key)?;
     if run.fence != Some(end.fence) {

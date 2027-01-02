@@ -59,13 +59,18 @@ pub(super) struct Captured {
     stage: PriorStage,
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(target_os = "linux", feature = "project-storage-project-recovery")
+))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Candidate {
     pub(super) scope: pixh_team::Scope,
     pub(super) task: pixh_team::TaskId,
     pub(super) key: RunKey,
     pub(super) stage: PriorStage,
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+    pub(super) fence: Option<pixh_core::DispatchFence>,
     pub(super) cancel_requested: bool,
     pub(super) grant_revoked: bool,
     pub(super) revision: u64,
@@ -430,7 +435,10 @@ impl Captured {
         }
         .map_err(|_| StoreError::InvalidInput)
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-storage-project-recovery")
+    ))]
     pub(super) fn verify_closed(&self, state: &Catalog, expected: u64) -> Result<(), StoreError> {
         self.verify_closed_with(state, expected, false)
     }
@@ -487,13 +495,18 @@ impl Captured {
         }
         Ok(())
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-storage-project-recovery")
+    ))]
     pub(super) fn candidate(&self, revision: u64) -> Candidate {
         Candidate {
             scope: self.binding.task.scope,
             task: self.binding.task.task,
             key: self.binding.key,
             stage: self.stage,
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+            fence: self.run.fence,
             cancel_requested: self.run.cancel_requested,
             grant_revoked: self.project.revocation_revision.is_some(),
             revision,
@@ -528,7 +541,8 @@ impl Captured {
     }
     #[cfg(any(
         test,
-        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-project-recovery")
     ))]
     pub(super) fn record(&self, state: &Catalog) -> Result<Write, StoreError> {
         let expected = state.revision;
@@ -558,7 +572,10 @@ impl Captured {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(target_os = "linux", feature = "project-storage-project-recovery")
+))]
 pub(super) fn capture_startup(state: &Catalog) -> Result<BTreeMap<RunKey, Captured>, StoreError> {
     let mut cohort = BTreeMap::new();
     for desk in state.desks.values() {

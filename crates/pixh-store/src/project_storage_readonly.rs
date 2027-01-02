@@ -30,6 +30,33 @@ impl Stamp {
         }
     }
 }
+// Read only the fixed SQLite header while the exclusive HostProfile is
+// held. This is a routing hint, never a schema/backup authorization. Short
+// or non-v7 files go through the existing ordinary open path and its full
+// guards. A positive v7 hint must still pass full verified read-only custody.
+#[cfg(feature = "project-storage-ordinary-team")]
+pub(super) fn native_startup_v7_header(profile: &HostProfile) -> Result<bool, StoreError> {
+    use std::io::Read as _;
+    let path = profile.root().join(DB);
+    if !check_file(&path, true)? {
+        return Ok(false);
+    }
+    let node = HeldNode::open(path, false)?;
+    let mut header = [0u8; 64];
+    let result = (&node.handle).read_exact(&mut header);
+    node.verify()?;
+    match result {
+        Ok(()) => Ok(&header[..16] == b"SQLite format 3\0"
+            && i32::from_be_bytes(
+                header[60..64]
+                    .try_into()
+                    .map_err(|_| StoreError::CorruptState)?,
+            ) as i64
+                == PRODUCT_TOOL_VERSION),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
 struct HeldNode {
     path: PathBuf,
     handle: fs::File,
@@ -427,9 +454,21 @@ pub enum CompatibleV7OpenKind {
     Model,
     #[cfg(feature = "project-storage-ordinary-team")]
     Team,
+    #[cfg(feature = "project-storage-project-initial")]
+    ProjectInitial,
+    #[cfg(feature = "project-storage-project-recovery")]
+    ProjectRecovery,
 }
 #[cfg(feature = "project-storage-ordinary-compat")]
 impl CompatibleV7OpenKind {
+    #[cfg(feature = "project-storage-project-initial")]
+    pub(super) fn is_project_initial(self) -> bool {
+        matches!(self, Self::ProjectInitial)
+    }
+    #[cfg(feature = "project-storage-project-recovery")]
+    pub(super) fn is_project_recovery(self) -> bool {
+        matches!(self, Self::ProjectRecovery)
+    }
     pub(super) fn is_model(self) -> bool {
         #[cfg(feature = "project-storage-ordinary-model")]
         {
@@ -461,6 +500,14 @@ impl CompatibleV7Custody {
     pub(super) fn model_compatible(&self) -> bool {
         self.1.is_model()
     }
+    #[cfg(feature = "project-storage-project-initial")]
+    pub(super) fn project_initial(&self) -> bool {
+        self.1.is_project_initial()
+    }
+    #[cfg(feature = "project-storage-project-recovery")]
+    pub(super) fn project_recovery(&self) -> bool {
+        self.1.is_project_recovery()
+    }
     #[cfg(feature = "project-storage-ordinary-team")]
     pub(super) fn team_compatible(&self) -> bool {
         self.1.is_team()
@@ -470,7 +517,10 @@ impl CompatibleV7Custody {
         &mut self,
         profile: &HostProfile,
     ) -> Result<(), StoreError> {
-        if !self.model_compatible() {
+        let permitted = self.model_compatible();
+        #[cfg(feature = "project-storage-project-initial")]
+        let permitted = permitted || self.project_initial();
+        if !permitted {
             return Err(StoreError::CapabilitiesDisabled);
         }
         self.0.verify_nodes(profile)?;
@@ -521,8 +571,21 @@ impl VerifiedReadOnlyProjectStorage {
         if self.custody.version() != PRODUCT_TOOL_VERSION || !self.custody.predecessor_verified() {
             return Err(StoreError::UnsupportedSchema);
         }
+        #[cfg(feature = "project-storage-project-recovery")]
+        if kind.is_project_recovery() {
+            crate::project_recovery::capture_recovery(&self.state)?;
+            return Ok(());
+        }
+        #[cfg(feature = "project-storage-project-initial")]
+        let closed_project_history = kind.is_project_initial();
+        #[cfg(not(feature = "project-storage-project-initial"))]
+        let closed_project_history = false;
+        #[cfg(feature = "project-storage-project-initial")]
+        if closed_project_history && !self.state.project_initial_run_idle() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if self.state.desks.values().any(|desk| {
-            !desk.project_runs.is_empty()
+            (!closed_project_history && !desk.project_runs.is_empty())
                 || desk.workspace.list().any(|run| {
                     if run.phase == RunPhase::Closed {
                         return false;
@@ -646,6 +709,10 @@ impl VerifiedReadOnlyProjectStorage {
             head,
             profile,
             poisoned: false,
+            #[cfg(feature = "provider-protocol-journal")]
+            protocol_worker_claim: None,
+            #[cfg(feature = "team-profile-set-activation")]
+            team_profile_set_lock: false,
             #[cfg(feature = "project-initial-e2e-rehearsal")]
             initial_fixture: None,
             project_storage_readonly: None,

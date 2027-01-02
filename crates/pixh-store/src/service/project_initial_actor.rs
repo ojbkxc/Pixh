@@ -16,7 +16,23 @@ use pixh_provider::{
     },
 };
 use pixh_team::{Scope, TaskId};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+#[path = "project_initial_product_arm.rs"]
+mod product_arm;
 use pixh_tool_broker::{durable::ProjectFact, project_protocol::Stage};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use product_arm::{
+    ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
+    ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectContinuationTerminalReceipt,
+    ProjectContinuationTerminalStatus, ProjectDisclosureDenied, ProjectDisclosurePreparationTicket,
+    ProjectDisclosureProductDecision, ProjectDisclosureProductReview, ProjectDisclosureProductStep,
+    ProjectDisclosureProductTicket, ProjectDisclosureReviewView, ProjectInitialProductTicket,
+    ProjectLocalProductChallenge, ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome,
+    ProjectLocalResultReady,
+};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub(super) use product_arm::{LiveProductInitial, ProductInitialMessage};
 #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
 #[path = "project_local_fixture.rs"]
 mod project_local_fixture;
@@ -51,6 +67,10 @@ pub struct FreshProjectInitialArm {
 
 /// Exact consumed receipt handed back to the future sole runtime owner.
 /// This fixture does not expose a provider transport method or live grant.
+#[cfg(any(
+    all(test, feature = "project-initial-arm-rehearsal"),
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+))]
 pub struct ConsumedProjectInitialArm {
     binding: TeamExecutionBinding,
     fence: pixh_core::DispatchFence,
@@ -124,6 +144,7 @@ impl HostService {
         task: TaskId,
         expected: u64,
         preparation: &VerifiedInitialPreparation,
+        product: bool,
     ) -> Result<
         (
             TeamTaskExpectation,
@@ -135,26 +156,58 @@ impl HostService {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
         self.store.available()?;
-        if !cfg!(test) && !self.store.write_mode()?.initial_fixture() {
+        if product {
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            if !self.store.compatible_v7_project_initial() {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "project-storage-project-initial")))]
+            return Err(StoreError::CapabilitiesDisabled);
+        } else {
+            #[cfg(any(
+                all(test, feature = "project-initial-arm-rehearsal"),
+                all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            ))]
+            if (!cfg!(test) && !self.store.write_mode()?.initial_fixture())
+                || !self.ordinary_v7_fixture
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            #[cfg(not(any(
+                all(test, feature = "project-initial-arm-rehearsal"),
+                all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            )))]
             return Err(StoreError::CapabilitiesDisabled);
         }
-        if !self.ordinary_v7_fixture
-            || !self.team_execution_enabled
+        if !self.team_execution_enabled
             || self.live_team_target.is_some()
             || schema_version(&self.store.conn)? != PRODUCT_TOOL_VERSION
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
-        let snapshot = self.team_read(auth, scope, expected)?;
-        let context =
+        let context = if product {
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            {
+                self.project_product_context_for_preparation(auth, scope, task, expected)?
+            }
+            #[cfg(not(all(target_os = "linux", feature = "project-storage-project-initial")))]
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+        } else {
+            let snapshot = self.team_read(auth, scope, expected)?;
             team_dispatch::team_request_context(&snapshot, scope, task, expected, |id| {
                 self.team_execution_read_owned(auth, scope, expected, id)
-            })?;
-        let configured = self
-            .team_member_profiles(auth, scope, expected)?
-            .into_iter()
-            .find(|row| row.member == context.task.member)
-            .ok_or(StoreError::InvalidInput)?;
+            })?
+        };
+        let configured = (if product {
+            team_member_profile::read(&self.store.state, scope, expected)?
+        } else {
+            self.team_member_profiles(auth, scope, expected)?
+        })
+        .into_iter()
+        .find(|row| row.member == context.task.member)
+        .ok_or(StoreError::InvalidInput)?;
         if configured.scope != scope || configured.member_revision != context.task.member_revision {
             return Err(StoreError::RequestConflict);
         }
@@ -163,21 +216,35 @@ impl HostService {
             configured.provider_catalog_revision,
             configured.profile,
         )?;
-        if metadata.mode() != ProfileMode::Anonymous
-            || metadata.transport_eligibility() != ProviderTransport::LocalLoopbackAnonymous
-            || metadata.model() != configured.model
-        {
-            return Err(StoreError::CapabilitiesDisabled);
+        if metadata.model() != configured.model {
+            return Err(StoreError::RequestConflict);
         }
-        // The private initial transport currently admits only this literal
-        // IPv4 loopback route, never arbitrary configured endpoint/secret.
-        let destination =
-            url::Url::parse(metadata.destination()).map_err(|_| StoreError::InvalidInput)?;
-        if destination.host_str() != Some("127.0.0.1")
-            || destination.port().is_none()
-            || destination.path() != "/v1/chat/completions"
+        let (authentication, transport) = match (metadata.mode(), metadata.transport_eligibility())
         {
-            return Err(StoreError::InvalidInput);
+            (ProfileMode::Anonymous, ProviderTransport::LocalLoopbackAnonymous) => (
+                AuthenticationMode::Anonymous,
+                ProfileSetupTransport::LocalLoopbackAnonymous,
+            ),
+            (ProfileMode::Anonymous, ProviderTransport::PublicHttps) if product => (
+                AuthenticationMode::Anonymous,
+                ProfileSetupTransport::PublicHttps,
+            ),
+            (ProfileMode::BearerRequired, ProviderTransport::PublicHttps) if product => (
+                AuthenticationMode::BearerRequired,
+                ProfileSetupTransport::PublicHttps,
+            ),
+            _ => return Err(StoreError::CapabilitiesDisabled),
+        };
+        if !product {
+            // Existing private fixture stays literal IPv4 and this exact path.
+            let destination =
+                url::Url::parse(metadata.destination()).map_err(|_| StoreError::InvalidInput)?;
+            if destination.host_str() != Some("127.0.0.1")
+                || destination.port().is_none()
+                || destination.path() != "/v1/chat/completions"
+            {
+                return Err(StoreError::InvalidInput);
+            }
         }
         let model = ModelId::new(metadata.model()).map_err(|_| StoreError::InvalidInput)?;
         let profile = ProfileVersion::new(
@@ -189,8 +256,8 @@ impl HostService {
             profile,
             model: &model,
             protocol: metadata.protocol(),
-            authentication: AuthenticationMode::Anonymous,
-            transport: ProfileSetupTransport::LocalLoopbackAnonymous,
+            authentication,
+            transport,
             canonical_destination: metadata.destination(),
         };
         let initial = InitialProjectRequest::prepare(
@@ -215,6 +282,7 @@ impl HostService {
         &self,
         auth: &HostAuthority,
         arm: &FreshProjectInitialArm,
+        product: bool,
     ) -> Result<(), StoreError> {
         if !Arc::ptr_eq(&self.identity, &arm.identity) {
             return Err(StoreError::Unauthorized);
@@ -223,7 +291,7 @@ impl HostService {
         let scope = arm.binding.task.scope;
         let task = arm.binding.task.task;
         let (current, configured, selection) =
-            self.checked_preparation(auth, scope, task, expected, &arm.preparation)?;
+            self.checked_preparation(auth, scope, task, expected, &arm.preparation, product)?;
         if current != arm.binding.task
             || selection != arm.binding.selection
             || configured.binding_revision != arm.mode.member_binding_revision
@@ -279,6 +347,10 @@ impl HostService {
         Ok(())
     }
 
+    #[cfg(any(
+        all(test, feature = "project-initial-arm-rehearsal"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn admit_project_initial_fixture(
         &mut self,
         auth: &HostAuthority,
@@ -288,7 +360,7 @@ impl HostService {
         preparation: VerifiedInitialPreparation,
     ) -> Result<FreshProjectInitialArm, StoreError> {
         let (task, configured, selection) =
-            self.checked_preparation(auth, scope, task, expected, &preparation)?;
+            self.checked_preparation(auth, scope, task, expected, &preparation, false)?;
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         if self.live_project_initial_fixture.is_some() {
             return Err(StoreError::Unavailable);
@@ -327,6 +399,30 @@ impl HostService {
             member_binding_revision: configured.binding_revision,
             grant,
         };
+        self.commit_initial_arm(
+            auth,
+            scope,
+            expected,
+            task,
+            selection,
+            preparation,
+            mode,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_initial_arm(
+        &mut self,
+        auth: &HostAuthority,
+        scope: Scope,
+        expected: u64,
+        task: TeamTaskExpectation,
+        selection: ModelSelection,
+        preparation: VerifiedInitialPreparation,
+        mode: project_queue::HistoricalProjectMode,
+        product: bool,
+    ) -> Result<FreshProjectInitialArm, StoreError> {
         let Record::TeamQueue(queue) = self.store.state.team_queue_record(
             expected,
             task,
@@ -402,7 +498,7 @@ impl HostService {
                 fence,
                 preparation,
             };
-            self.exact_initial_arm(auth, &proof)?;
+            self.exact_initial_arm(auth, &proof, product)?;
             Ok(proof)
         })();
         // A failed result after the queue commit is conservatively uncertain;
@@ -416,12 +512,16 @@ impl HostService {
         }
     }
 
+    #[cfg(any(
+        all(test, feature = "project-initial-arm-rehearsal"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn consume_project_initial_arm_fixture(
         &mut self,
         auth: &HostAuthority,
         arm: FreshProjectInitialArm,
     ) -> Result<ConsumedProjectInitialArm, StoreError> {
-        self.exact_initial_arm(auth, &arm)?;
+        self.exact_initial_arm(auth, &arm, false)?;
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         let ticket = {
             if self.live_project_initial_fixture.is_some() {
@@ -897,6 +997,10 @@ impl HostService {
 }
 
 impl CatalogActor {
+    #[cfg(any(
+        all(test, feature = "project-initial-arm-rehearsal"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub fn admit_project_initial_fixture(
         &self,
         scope: Scope,
@@ -914,6 +1018,10 @@ impl CatalogActor {
         ))?;
         receive(rx)
     }
+    #[cfg(any(
+        all(test, feature = "project-initial-arm-rehearsal"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub fn consume_project_initial_arm_fixture(
         &self,
         arm: FreshProjectInitialArm,
@@ -969,7 +1077,7 @@ impl CatalogActor {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "project-initial-arm-rehearsal"))]
 mod tests {
     use super::*;
     use crate::service::project_migration::tests::{Scratch, initialize};

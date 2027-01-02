@@ -6,6 +6,8 @@ use pixh_provider::{registry::ModelId, transport::Endpoint};
 use std::sync::Arc;
 use url::Url;
 mod protocol_v2;
+#[cfg(feature = "team-profile-set-activation")]
+pub(crate) mod team_activation;
 pub use protocol_v2::{
     ApprovedAnthropicMetadata, ProtocolMigrationPlan, ProtocolMigrationReceipt,
     ProtocolProviderMetadata, ProtocolProviderSnapshot, ProtocolProviderSummary,
@@ -306,6 +308,16 @@ impl State {
         for desk in history.desks.values() {
             for binding in desk.models.values() {
                 let selection = &binding.selection;
+                #[cfg(feature = "provider-protocol-journal")]
+                let protocol = desk.protocol_models.get(&binding.key.run);
+                #[cfg(feature = "provider-protocol-journal")]
+                if let Some(protocol) = protocol
+                    && (self.schema != MetadataSchema::V2
+                        || selection.profile_id <= self.legacy_floor
+                        || self.revision < protocol.provider_catalog_revision)
+                {
+                    return Err(StoreError::CorruptState);
+                }
                 if selection.profile_id <= self.legacy_floor {
                     continue;
                 }
@@ -314,17 +326,51 @@ impl State {
                     .checked_sub(self.legacy_floor + 1)
                     .and_then(|i| usize::try_from(i).ok())
                     .ok_or(StoreError::CorruptState)?;
-                let s = &self
-                    .rows
-                    .get(index)
-                    .ok_or(StoreError::CorruptState)?
-                    .summary;
-                if s.protocol != ProviderProtocol::OpenAiChatCompletions
+                let row = self.rows.get(index).ok_or(StoreError::CorruptState)?;
+                let s = &row.summary;
+                #[cfg(feature = "provider-protocol-journal")]
+                let expected_protocol =
+                    protocol.map_or(ProviderProtocol::OpenAiChatCompletions, |p| p.protocol());
+                #[cfg(not(feature = "provider-protocol-journal"))]
+                let expected_protocol = ProviderProtocol::OpenAiChatCompletions;
+                if s.protocol != expected_protocol
                     || s.version.id != selection.profile_id
                     || s.model != selection.model
                     || s.version.revision < selection.profile_revision
                 {
                     return Err(StoreError::CorruptState);
+                }
+                #[cfg(feature = "provider-protocol-journal")]
+                if let Some(protocol) = protocol {
+                    use pixh_provider::registry::{
+                        ProfileId, ProfileVersion, protocol::ProfileDraft,
+                    };
+                    if s.credential_policy != protocol.credential_policy() {
+                        return Err(StoreError::CorruptState);
+                    }
+                    // The durable metadata row is immutable except for its
+                    // generation/status or removal. A still-retained route
+                    // must match the historically approved generation hash.
+                    if let Some(destination) = &row.destination {
+                        let version = ProfileVersion::new(
+                            ProfileId::from_raw(selection.profile_id)
+                                .map_err(|_| StoreError::CorruptState)?,
+                            selection.profile_revision,
+                        )
+                        .map_err(|_| StoreError::CorruptState)?;
+                        let profile = ProfileDraft::https(
+                            protocol.protocol(),
+                            destination,
+                            &selection.model,
+                            protocol.credential_policy(),
+                        )
+                        .map_err(|_| StoreError::CorruptState)?
+                        .bind_after_native_approval(version)
+                        .map_err(|_| StoreError::CorruptState)?;
+                        if profile.binding_sha256() != protocol.route_sha256 {
+                            return Err(StoreError::CorruptState);
+                        }
+                    }
                 }
             }
         }
@@ -479,11 +525,48 @@ pub struct ProviderCatalog<'a> {
 }
 impl<'a> ProviderCatalog<'a> {
     pub(super) fn open(owner: &'a mut CatalogStore) -> Result<Self, StoreError> {
+        Self::open_with_creation(owner, true)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub(super) fn open_existing_project_metadata(
+        owner: &'a mut CatalogStore,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_creation(owner, false)
+    }
+
+    fn open_with_creation(
+        owner: &'a mut CatalogStore,
+        permit_creation: bool,
+    ) -> Result<Self, StoreError> {
         owner.available()?;
         owner.write_mode()?;
         let floor = history_floor(&owner.state)?;
         let root = owner.profile.root();
         let present = check_paths(root)?;
+        #[cfg(feature = "provider-protocol-journal")]
+        if !present && owner.protocol_worker_claim.is_some() {
+            return Err(StoreError::CorruptState);
+        }
+        #[cfg(feature = "team-profile-set-activation")]
+        if !present && owner.team_profile_set_lock {
+            return Err(StoreError::CorruptState);
+        }
+        if !present && !permit_creation {
+            return Err(StoreError::Unavailable);
+        }
+        #[cfg(feature = "provider-protocol-journal")]
+        if !present
+            && owner
+                .state
+                .desks
+                .values()
+                .any(|desk| !desk.protocol_models.is_empty())
+        {
+            // An existing typed admission cannot be reassigned to a freshly
+            // allocated metadata DB or hidden in a new legacy floor.
+            return Err(StoreError::CorruptState);
+        }
         if !present {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -497,10 +580,13 @@ impl<'a> ProviderCatalog<'a> {
             #[cfg(unix)]
             std::fs::File::open(root)?.sync_all()?;
         }
-        let mut conn = Connection::open_with_flags(
-            root.join(NAME),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if !permit_creation {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
+        // No SQLITE_OPEN_CREATE. Even if the existing file disappears,
+        // reopening a historical project never allocates an identity DB.
+        let mut conn = Connection::open_with_flags(root.join(NAME), flags)?;
         let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let empty = app == 0 && version == 0 && schema_objects(&conn)?.is_empty();
@@ -562,8 +648,17 @@ impl<'a> ProviderCatalog<'a> {
         read_state(&self.conn, &self.owner.state)
     }
     pub fn snapshot(&mut self) -> Result<ProviderSnapshot, StoreError> {
-        let state = self.current()?;
-        Ok(ProviderSnapshot {
+        Ok(Self::legacy_snapshot(self.current()?))
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub(super) fn read_existing_project_snapshot(
+        owner: &CatalogStore,
+    ) -> Result<ProviderSnapshot, StoreError> {
+        let state = Self::read_existing_state(owner)?.ok_or(StoreError::Unavailable)?;
+        Ok(Self::legacy_snapshot(state))
+    }
+    fn legacy_snapshot(state: State) -> ProviderSnapshot {
+        ProviderSnapshot {
             revision: state.revision,
             // Legacy renderer/runtime must never see a new protocol as a
             // usable OpenAI profile. Catalog revision still covers all rows.
@@ -572,7 +667,7 @@ impl<'a> ProviderCatalog<'a> {
                 .into_iter()
                 .filter_map(|r| r.summary.legacy(r.destination.as_deref()))
                 .collect(),
-        })
+        }
     }
     pub fn protocol_snapshot(&mut self) -> Result<ProtocolProviderSnapshot, StoreError> {
         let state = self.current()?;
@@ -637,6 +732,14 @@ impl<'a> ProviderCatalog<'a> {
         &mut self,
         plan: ProtocolMigrationPlan,
     ) -> Result<ProtocolMigrationReceipt, StoreError> {
+        #[cfg(feature = "team-profile-set-activation")]
+        if self.owner.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(feature = "provider-protocol-journal")]
+        if self.owner.protocol_worker_claim.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if self.owner.write_mode()?.initial_fixture() {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -720,11 +823,19 @@ impl<'a> ProviderCatalog<'a> {
         expected: u64,
         version: ProviderVersion,
     ) -> Result<ApprovedProviderMetadata, StoreError> {
+        let state = Self::read_existing_state(owner)?.ok_or(StoreError::Unavailable)?;
+        if state.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        Self::enabled_metadata_from(state, version)
+    }
+
+    fn read_existing_state(owner: &CatalogStore) -> Result<Option<State>, StoreError> {
         owner.available()?;
         owner.write_mode()?;
         let root = owner.profile.root();
         if !check_paths(root)? {
-            return Err(StoreError::Unavailable);
+            return Ok(None);
         }
         let conn = Connection::open_with_flags(
             root.join(NAME),
@@ -743,11 +854,71 @@ impl<'a> ProviderCatalog<'a> {
         if !check_paths(root)? {
             return Err(StoreError::UnsafeStore);
         }
+        Ok(Some(state))
+    }
+
+    // Explicit protocol candidate only: legacy tag6 cannot bind any
+    // Anthropic metadata row, even Disabled. Historical unknown IDs retain
+    // ordinary legacy behavior; never allocate metadata here.
+    #[cfg(feature = "provider-protocol-activation")]
+    pub(super) fn reject_nonlegacy_model_selection(
+        owner: &CatalogStore,
+        selection: &ModelSelection,
+    ) -> Result<(), StoreError> {
+        if let Some(state) = Self::read_existing_state(owner)?
+            && state.rows.iter().any(|row| {
+                row.summary.version.id == selection.profile_id
+                    && row.summary.protocol != ProviderProtocol::OpenAiChatCompletions
+            })
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "provider-protocol-activation")]
+    pub(super) fn read_existing_enabled_anthropic(
+        owner: &CatalogStore,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProtocolProviderMetadata, StoreError> {
+        let state = Self::read_existing_state(owner)?.ok_or(StoreError::Unavailable)?;
+        Self::enabled_anthropic_from(state, expected, version)
+    }
+
+    #[cfg(feature = "provider-protocol-activation")]
+    fn enabled_anthropic_from(
+        state: State,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProtocolProviderMetadata, StoreError> {
+        if state.schema != MetadataSchema::V2 {
+            return Err(StoreError::MigrationRequired);
+        }
         if state.revision != expected {
             return Err(StoreError::RevisionConflict);
         }
-        Self::enabled_metadata_from(state, version)
+        let row = state
+            .rows
+            .into_iter()
+            .find(|row| row.summary.version.id == version.id)
+            .ok_or(StoreError::InvalidInput)?;
+        if row.summary.version != version {
+            return Err(StoreError::RevisionConflict);
+        }
+        if row.summary.protocol != ProviderProtocol::AnthropicMessages
+            || row.summary.credential_policy != ProviderCredentialPolicy::FreshAnthropicApiKey
+            || row.summary.state != ProfileState::Enabled
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(ProtocolProviderMetadata {
+            catalog_revision: expected,
+            summary: row.summary,
+            destination: row.destination.ok_or(StoreError::CorruptState)?,
+        })
     }
+
     fn enabled_metadata_from(
         state: State,
         version: ProviderVersion,
@@ -869,6 +1040,34 @@ impl<'a> ProviderCatalog<'a> {
         version: ProviderVersion,
         next: ProfileState,
     ) -> Result<ProviderCommit, StoreError> {
+        self.set_state_for_protocol(
+            expected,
+            version,
+            next,
+            ProviderProtocol::OpenAiChatCompletions,
+        )
+    }
+
+    #[cfg(feature = "provider-protocol-activation")]
+    pub(super) fn set_anthropic_state(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+        next: ProfileState,
+    ) -> Result<ProviderCommit, StoreError> {
+        if self.owner.write_mode()?.initial_fixture() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.set_state_for_protocol(expected, version, next, ProviderProtocol::AnthropicMessages)
+    }
+
+    fn set_state_for_protocol(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+        next: ProfileState,
+        protocol: ProviderProtocol,
+    ) -> Result<ProviderCommit, StoreError> {
         if self.owner.write_mode()?.initial_fixture()
             && (expected != 1
                 || version != (ProviderVersion { id: 1, revision: 1 })
@@ -889,7 +1088,7 @@ impl<'a> ProviderCatalog<'a> {
         if row.summary.version != version {
             return Err(StoreError::RevisionConflict);
         }
-        if row.summary.protocol != ProviderProtocol::OpenAiChatCompletions {
+        if row.summary.protocol != protocol {
             return Err(StoreError::CapabilitiesDisabled);
         }
         if row.summary.state == ProfileState::Removed || row.summary.state == next {
@@ -919,6 +1118,53 @@ impl<'a> ProviderCatalog<'a> {
         expected: u64,
         version: ProviderVersion,
     ) -> Result<ProviderCommit, StoreError> {
+        self.record_activation_for_protocol(
+            expected,
+            version,
+            ProviderProtocol::OpenAiChatCompletions,
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub(super) fn record_project_reactivation(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+        metadata: &ApprovedProviderMetadata,
+    ) -> Result<ProviderCommit, StoreError> {
+        self.record_activation_for_protocol(
+            expected,
+            version,
+            ProviderProtocol::OpenAiChatCompletions,
+            Some(metadata),
+        )
+    }
+
+    #[cfg(feature = "provider-protocol-activation")]
+    pub(super) fn record_anthropic_activation(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProviderCommit, StoreError> {
+        if self.owner.write_mode()?.initial_fixture() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.record_activation_for_protocol(
+            expected,
+            version,
+            ProviderProtocol::AnthropicMessages,
+            None,
+        )
+    }
+
+    fn record_activation_for_protocol(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+        protocol: ProviderProtocol,
+        exact_metadata: Option<&ApprovedProviderMetadata>,
+    ) -> Result<ProviderCommit, StoreError> {
         if self.owner.write_mode()?.initial_fixture()
             && (expected != 2 || version != (ProviderVersion { id: 1, revision: 2 }))
         {
@@ -937,8 +1183,16 @@ impl<'a> ProviderCatalog<'a> {
         if row.summary.version != version {
             return Err(StoreError::RevisionConflict);
         }
-        if row.summary.protocol != ProviderProtocol::OpenAiChatCompletions {
+        if row.summary.protocol != protocol {
             return Err(StoreError::CapabilitiesDisabled);
+        }
+        if let Some(metadata) = exact_metadata
+            && (row.destination.as_deref() != Some(metadata.destination())
+                || row.summary.model != metadata.model()
+                || legacy_mode(row.summary.protocol, row.summary.credential_policy)
+                    != Some(metadata.mode()))
+        {
+            return Err(StoreError::RequestConflict);
         }
         if row.summary.state != ProfileState::Enabled {
             return Err(StoreError::InvalidInput);
@@ -963,6 +1217,14 @@ impl<'a> ProviderCatalog<'a> {
         receipt: ProviderCommit,
         before_digest: [u8; 32],
     ) -> Result<ProviderCommit, StoreError> {
+        #[cfg(feature = "team-profile-set-activation")]
+        if self.owner.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(feature = "provider-protocol-journal")]
+        if self.owner.protocol_worker_claim.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         state.validate(&self.owner.state)?;
         let row = state
             .rows

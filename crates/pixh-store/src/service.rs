@@ -3,19 +3,88 @@
 use super::*;
 #[cfg(feature = "team-execution-product")]
 use pixh_core::Review;
+#[cfg(feature = "team-execution-wave-rehearsal")]
+mod team_wave;
+#[cfg(feature = "team-profile-set-mixed-wave")]
+pub use team_wave::{TeamMixedWaveAdmission, TeamMixedWavePollWitness};
+#[cfg(feature = "team-execution-wave-rehearsal")]
+pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};
+#[cfg(feature = "team-profile-set-activation")]
+mod team_profile_set;
+#[cfg(feature = "team-profile-set-activation")]
+pub use team_profile_set::{
+    ClaimedTeamProfileSet, TeamProfileSetActivation, TeamProfileSetReadWitness,
+    TeamProfileSetReadback, TeamProfileSetWorkerClaim,
+};
+#[cfg(feature = "team-execution-product")]
+enum LiveTeamTargets {
+    None,
+    Single(TeamFencedTarget),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    Wave {
+        identity: Arc<()>,
+        targets: BTreeMap<RunKey, team_wave::WaveLiveTarget>,
+        #[cfg(feature = "team-profile-set-mixed-wave")]
+        set_witness: Option<TeamProfileSetReadWitness>,
+    },
+}
+#[cfg(feature = "team-execution-product")]
+impl LiveTeamTargets {
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 use serde::Serialize;
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_initial_product_mode;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_product_context;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_product_review;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_product_status;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_product_review::{
+    ProjectResultReviewDecision, ProjectResultReviewPreview, ProjectResultReviewReceipt,
+    ProjectResultReviewView,
+};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_product_status::{
+    ProjectProductFinalText, ProjectProductPolicyView, ProjectProductStage, ProjectProductStatus,
+};
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 mod project_storage_compatible_actor;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_initial_product_mode::ProjectInitialProductModeView;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 mod project_storage_readonly_actor;
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use project_storage_compatible_actor::{
     CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView,
 };
+#[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+pub use project_storage_compatible_actor::{
+    NativeV7Startup, NativeV7StartupPreview, NativeV7StartupView,
+};
+#[cfg(feature = "provider-protocol-journal")]
+mod protocol_model_actor;
+#[cfg(feature = "provider-protocol-activation")]
+mod provider_protocol_actor;
 mod selected_model_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 pub use project_storage_readonly_actor::ProjectStorageReadback;
+#[cfg(feature = "provider-protocol-journal")]
+pub use protocol_model_actor::{
+    NativeProtocolStartup, ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest,
+    ProtocolModelMigrationPreview, ProtocolModelRecoveryPreview, ProtocolModelSetupState,
+    ProtocolModelStorage, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
+};
+#[cfg(feature = "provider-protocol-activation")]
+pub use provider_protocol_actor::{
+    ProtocolActorChangePreview, ProtocolActorChangeReceipt, ProtocolActorMigrationPreview,
+    ProtocolActorOperation,
+};
 #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
 mod project_storage_migration;
 #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
@@ -29,9 +98,21 @@ mod tool_fixture_actor;
 pub use tool_fixture_actor::{SyntheticFixtureDecision, ToolFixtureReadback};
 #[cfg(any(
     all(test, feature = "project-initial-arm-rehearsal"),
-    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+    all(target_os = "linux", feature = "project-storage-project-initial")
 ))]
 mod project_initial_actor;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_initial_actor::{
+    ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
+    ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectContinuationTerminalReceipt,
+    ProjectContinuationTerminalStatus, ProjectDisclosureDenied, ProjectDisclosurePreparationTicket,
+    ProjectDisclosureProductDecision, ProjectDisclosureProductReview, ProjectDisclosureProductStep,
+    ProjectDisclosureProductTicket, ProjectDisclosureReviewView, ProjectInitialProductTicket,
+    ProjectLocalProductChallenge, ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome,
+    ProjectLocalResultReady,
+};
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 mod project_initial_fixture;
 #[cfg(all(test, feature = "project-tool-product"))]
@@ -116,6 +197,14 @@ pub struct ModelRuntimeSetupState {
     pub revision: u64,
     pub body_storage: bool,
     pub runtime_enabled: bool,
+}
+/// Same-actor, read-only projection of already configured, eligible
+/// existing provider versions. No credential, endpoint or authority.
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectReactivationSnapshot {
+    pub snapshot: ProviderSnapshot,
+    pub eligible: Vec<ProviderVersion>,
 }
 /// Native readback of a durable model admission left by a prior leased
 /// session. No fence, destination, credentials, transcript text or authority.
@@ -233,7 +322,13 @@ pub struct HostService {
     #[cfg(feature = "team-execution-product")]
     team_execution_enabled: bool,
     #[cfg(feature = "team-execution-product")]
-    live_team_target: Option<TeamFencedTarget>,
+    live_team_target: LiveTeamTargets,
+    #[cfg(feature = "team-profile-set-activation")]
+    pending_team_profile_set: Option<Arc<()>>,
+    #[cfg(feature = "team-profile-set-activation")]
+    active_team_profile_set: Option<Arc<team_profile_set::worker_claim::ClaimFacts>>,
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    live_project_initial_product: Option<project_initial_actor::LiveProductInitial>,
     #[cfg(feature = "team-execution-product")]
     prior_team_recovery: Option<BTreeMap<RunKey, TeamExecutionBinding>>,
     #[cfg(all(test, feature = "project-tool-product"))]
@@ -257,6 +352,12 @@ pub struct HostService {
     /// Never capture a run created by this session or repurpose a live worker.
     #[cfg(feature = "provider-profile-metadata")]
     prior_model_recovery: Option<BTreeMap<RunKey, PriorModelBinding>>,
+    #[cfg(feature = "provider-protocol-journal")]
+    live_protocol_activation: Option<(u64, ProviderVersion)>,
+    #[cfg(feature = "provider-protocol-journal")]
+    live_protocol_runs: BTreeMap<RunKey, protocol_model_actor::LiveProtocolRun>,
+    #[cfg(feature = "provider-protocol-journal")]
+    prior_protocol_recovery: BTreeMap<RunKey, ProtocolModelReadback>,
 }
 impl fmt::Debug for HostService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -284,6 +385,13 @@ impl HostService {
         }
         let store = match mode {
             OpenMode::Ordinary => CatalogStore::open(profile)?,
+            #[cfg(feature = "provider-protocol-journal")]
+            OpenMode::ProtocolModel => {
+                if capabilities.runtime {
+                    return Err(StoreError::CapabilitiesDisabled);
+                }
+                CatalogStore::open_version(profile, mode)?
+            }
             OpenMode::Body => CatalogStore::open_mode(profile, true)?,
             OpenMode::Team => CatalogStore::open_version(profile, OpenMode::Team)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -409,6 +517,12 @@ impl HostService {
         } else {
             None
         };
+        #[cfg(feature = "provider-protocol-journal")]
+        let prior_protocol_recovery = if mode == OpenMode::ProtocolModel {
+            protocol_model_actor::capture_prior_protocol_runs(&store.state)?
+        } else {
+            BTreeMap::new()
+        };
         let identity = Arc::new(());
         let auth = HostAuthority {
             identity: identity.clone(),
@@ -423,7 +537,13 @@ impl HostService {
                 #[cfg(feature = "team-execution-product")]
                 team_execution_enabled: false,
                 #[cfg(feature = "team-execution-product")]
-                live_team_target: None,
+                live_team_target: LiveTeamTargets::None,
+                #[cfg(feature = "team-profile-set-activation")]
+                pending_team_profile_set: None,
+                #[cfg(feature = "team-profile-set-activation")]
+                active_team_profile_set: None,
+                #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+                live_project_initial_product: None,
                 #[cfg(feature = "team-execution-product")]
                 prior_team_recovery,
                 #[cfg(all(test, feature = "project-tool-product"))]
@@ -445,9 +565,22 @@ impl HostService {
                 prior_tool_fixtures,
                 #[cfg(feature = "provider-profile-metadata")]
                 prior_model_recovery,
+                #[cfg(feature = "provider-protocol-journal")]
+                live_protocol_activation: None,
+                #[cfg(feature = "provider-protocol-journal")]
+                live_protocol_runs: BTreeMap::new(),
+                #[cfg(feature = "provider-protocol-journal")]
+                prior_protocol_recovery,
             },
             auth,
         ))
+    }
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    fn reject_live_team_wave_mutation(&self) -> Result<(), StoreError> {
+        if matches!(&self.live_team_target, LiveTeamTargets::Wave { .. }) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
     }
     fn verify_authority(&self, auth: &HostAuthority) -> Result<(), StoreError> {
         if auth.revoked || !Arc::ptr_eq(&self.identity, &auth.identity) {
@@ -464,6 +597,8 @@ impl HostService {
         auth: &HostAuthority,
     ) -> Result<crate::ProviderCatalog<'_>, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
         if self.store.project_storage_readonly.is_some() {
             return Err(StoreError::CapabilitiesDisabled);
@@ -474,6 +609,11 @@ impl HostService {
             let permitted = false;
             #[cfg(feature = "project-storage-ordinary-model")]
             let permitted = self.store.compatible_v7_model() && self.capabilities.runtime;
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            let permitted = permitted
+                || (self.store.compatible_v7_project_initial()
+                    && self.capabilities.runtime
+                    && self.store.state.project_initial_setup_idle());
             if !permitted {
                 return Err(StoreError::CapabilitiesDisabled);
             }
@@ -508,9 +648,19 @@ impl HostService {
         self.verify_authority(auth)?;
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
         let compatible_model = self.store.compatible_v7_model();
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        let compatible_model = compatible_model || self.store.compatible_v7_project_initial();
         #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-model")))]
         let compatible_model = false;
         let _ = compatible_model;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && (!self.team_enabled
+                || !self.team_execution_enabled
+                || !self.store.state.project_initial_run_idle())
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if self.store.project_storage_compatible.is_some()
             && (!compatible_model || self.capabilities.runtime)
@@ -546,6 +696,8 @@ impl HostService {
         }
         // Never reopen the prior-session reconciliation door after a grant.
         self.prior_model_recovery = None;
+        #[cfg(feature = "provider-protocol-journal")]
+        self.prior_protocol_recovery.clear();
         self.capabilities.runtime = true;
         Ok(ModelRuntimeSetupState {
             revision: self.store.state.revision,
@@ -701,6 +853,164 @@ impl HostService {
         self.open_provider_profiles(auth)
     }
     #[cfg(feature = "provider-profile-metadata")]
+    fn actor_provider_snapshot(
+        &mut self,
+        auth: &HostAuthority,
+    ) -> Result<ProviderSnapshot, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            self.model_runtime_authority(auth)?;
+            if !self.store.state.project_initial_run_idle()
+                || self.live_project_initial_product.is_some()
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            return ProviderCatalog::read_existing_project_snapshot(&self.store);
+        }
+        self.actor_provider_profiles(auth)?.snapshot()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_reactivation_context(
+        &self,
+        auth: &HostAuthority,
+    ) -> Result<(pixh_team::Scope, &Desk, pixh_team::Snapshot), StoreError> {
+        if !self.store.compatible_v7_project_initial()
+            || self.store.state.project_initial_setup_idle()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.model_runtime_authority(auth)?;
+        self.store.available()?;
+        if !self.store.state.project_initial_run_idle()
+            || self.live_project_initial_product.is_some()
+            || self.live_team_target.is_some()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let selected = self.store.state.selected.ok_or(StoreError::InvalidInput)?;
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&selected)
+            .ok_or(StoreError::CorruptState)?;
+        let scope = pixh_team::Scope {
+            workspace: selected,
+            epoch: desk.workspace.epoch(),
+        };
+        let team = self.team_read(auth, scope, self.store.state.revision)?;
+        Ok((scope, desk, team))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_has_bound_profile(
+        scope: pixh_team::Scope,
+        desk: &Desk,
+        team: &pixh_team::Snapshot,
+        expected: u64,
+        version: ProviderVersion,
+        model: &str,
+    ) -> bool {
+        // At least one exact still-configured member owns this prior
+        // profile ID/model. No arbitrary existing profile may take
+        // over closed project history.
+        desk.member_profiles.values().any(|binding| {
+            binding.scope == scope
+                && binding.profile.id == version.id
+                && binding.profile.revision <= version.revision
+                && binding.provider_catalog_revision <= expected
+                && binding.model == model
+                && team.members.iter().any(|member| {
+                    member.id == binding.member
+                        && member.config_revision == binding.member_revision
+                        && member.kind == pixh_team::MemberKind::AgentSeat
+                })
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_existing_reactivation_metadata(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
+        let (scope, desk, team) = self.project_reactivation_context(auth)?;
+        let metadata = self.actor_enabled_provider_metadata(auth, expected, version)?;
+        if !Self::project_has_bound_profile(scope, desk, &team, expected, version, metadata.model())
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(metadata)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn read_project_reactivation_snapshot(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<Option<ProjectReactivationSnapshot>, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.available()?;
+        if self.store.state.revision != expected || self.store.head.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        if !self.store.compatible_v7_project_initial()
+            || self.store.state.project_initial_setup_idle()
+        {
+            return Ok(None);
+        }
+        let (scope, desk, team) = self.project_reactivation_context(auth)?;
+        // One verified read-only metadata snapshot, one actor-selected team
+        // context. No row-wise DB reopens and no renderer inference.
+        let snapshot = ProviderCatalog::read_existing_project_snapshot(&self.store)?;
+        let eligible = snapshot
+            .profiles
+            .iter()
+            .filter(|row| {
+                row.state == ProfileState::Enabled
+                    && row.transport != ProviderTransport::Unavailable
+                    && snapshot.revision < MAX_REV
+                    && row.version.revision < MAX_REV
+                    && Self::project_has_bound_profile(
+                        scope,
+                        desk,
+                        &team,
+                        snapshot.revision,
+                        row.version,
+                        &row.model,
+                    )
+            })
+            .map(|row| row.version)
+            .collect();
+        Ok(Some(ProjectReactivationSnapshot { snapshot, eligible }))
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    fn actor_activate_provider_profile(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProviderCommit, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            let metadata = self.project_existing_reactivation_metadata(auth, expected, version)?;
+            // Existing metadata must still be exact at the activation
+            // transaction. No namespace allocation, route or model edit.
+            return ProviderCatalog::open_existing_project_metadata(&mut self.store)?
+                .record_project_reactivation(expected, version, &metadata);
+        }
+        self.actor_provider_profiles(auth)?
+            .record_activation(expected, version)
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
     fn actor_enabled_provider_metadata(
         &self,
         auth: &HostAuthority,
@@ -736,6 +1046,12 @@ impl HostService {
         expected: u64,
     ) -> Result<TeamCatalogSetupState, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_run_idle()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         let compatible = self.store.project_storage_compatible.is_some();
         #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-compat")))]
@@ -793,6 +1109,13 @@ impl HostService {
     // compatibility lease or the existing disposable fixture admits v7.
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn ordinary_team_storage(&self, version: i64) -> bool {
+        // ProjectInitial may read retained ordinary team results and set up
+        // the same provider/member catalog. Its distinct record policy and
+        // direct admission gate still forbid ordinary team execution.
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_project_initial() {
+            return true;
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
         if version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_team() {
             return true;
@@ -840,6 +1163,10 @@ impl HostService {
         if self.store.project_storage_compatible.is_some() {
             #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
             let permitted = self.store.compatible_v7_team();
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            let permitted = permitted
+                || (self.store.compatible_v7_project_initial()
+                    && self.store.state.project_initial_run_idle());
             #[cfg(not(feature = "project-storage-ordinary-team"))]
             let permitted = false;
             if !permitted {
@@ -952,6 +1279,26 @@ impl HostService {
         if transport == ProviderTransport::Unavailable {
             return Err(StoreError::InvalidInput);
         }
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            let candidate = team_member_profile::Write {
+                expected_binding_revision,
+                binding: TeamMemberProfileBinding {
+                    scope,
+                    member,
+                    member_revision,
+                    binding_revision: expected.checked_add(1).ok_or(StoreError::Bound)?,
+                    provider_catalog_revision,
+                    profile,
+                    model: metadata.model().to_owned(),
+                },
+            };
+            if !self.store.state.project_same_profile_rebind(&candidate) {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+        }
         Ok(TeamMemberProfilePreview {
             request,
             member_name: row.name.clone(),
@@ -1020,6 +1367,10 @@ impl HostService {
     ) -> Result<(CommitReceipt, TeamExecutionReadback), StoreError> {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if !self.team_execution_enabled
             || self.live_team_target.is_some()
             || !self.ordinary_team_storage(schema_version(&self.store.conn)?)
@@ -1083,7 +1434,7 @@ impl HostService {
             return Err(StoreError::OutcomeUnknown);
         }
         let target = TeamFencedTarget::from_binding(&binding, fence);
-        self.live_team_target = Some(target);
+        self.live_team_target = LiveTeamTargets::Single(target);
         let armed = self
             .team_execution_read_owned(auth, scope, receipt.revision, binding.task.task)
             .map_err(|_| StoreError::OutcomeUnknown)?
@@ -1108,7 +1459,7 @@ impl HostService {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
         if !self.team_execution_enabled
-            || self.live_team_target != Some(settlement.target())
+            || !matches!(&self.live_team_target, LiveTeamTargets::Single(target) if *target == settlement.target())
             || matches!(&settlement, TeamSettlement::Review { .. })
         {
             return Err(StoreError::CapabilitiesDisabled);
@@ -1127,7 +1478,7 @@ impl HostService {
             return Err(StoreError::OutcomeUnknown);
         }
         if terminal {
-            self.live_team_target = None;
+            self.live_team_target = LiveTeamTargets::None;
         }
         Ok(receipt)
     }
@@ -1902,6 +2253,8 @@ impl HostService {
         capacity: usize,
     ) -> Result<u64, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         let title = title_input(title)?;
         let r = self.store.execute(
             None,
@@ -1925,6 +2278,8 @@ impl HostService {
         id: Option<WorkspaceId>,
     ) -> Result<u64, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         Ok(self
             .store
             .execute(None, expected, |_| Ok(Record::Select(id)), false)?
@@ -1939,6 +2294,8 @@ impl HostService {
         command: Command,
     ) -> Result<CommittedTransition, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         Ok(self
             .store
             .execute(
@@ -1960,6 +2317,8 @@ impl HostService {
         command: Command,
     ) -> Result<CommitReceipt, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.store.execute(
             Some(id),
             expected_global,
@@ -2005,6 +2364,8 @@ impl HostService {
         expected: u64,
     ) -> Result<HostSnapshot, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.teams()?;
         self.store.execute(
             None,
@@ -2021,6 +2382,8 @@ impl HostService {
         expected: u64,
     ) -> Result<HostSnapshot, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.teams()?;
         self.store
             .execute(None, expected, |catalog| catalog.local_cancel(key), true)?;
@@ -2034,6 +2397,8 @@ impl HostService {
         write: transcript::TranscriptWrite,
     ) -> Result<CommitReceipt, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
         self.store
             .execute(id, expected, |_| Ok(Record::Transcript(write)), true)
     }
@@ -2073,6 +2438,14 @@ impl HostService {
         selection: ModelSelection,
     ) -> Result<CommitReceipt, StoreError> {
         self.model_runtime_authority(auth)?;
+        #[cfg(feature = "team-execution-wave-rehearsal")]
+        self.reject_live_team_wave_mutation()?;
+        #[cfg(feature = "provider-protocol-activation")]
+        ProviderCatalog::reject_nonlegacy_model_selection(&self.store, &selection)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         self.store.execute(
             None,
             expected,
@@ -2140,6 +2513,30 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(feature = "team-profile-set-activation")]
+    TeamProfileSet(Box<team_profile_set::TeamProfileSetMessage>),
+    #[cfg(feature = "provider-protocol-journal")]
+    ProtocolJournal(Box<protocol_model_actor::JournalCommand>),
+    #[cfg(feature = "provider-protocol-activation")]
+    ProtocolProvider(Box<provider_protocol_actor::ProtocolActorCommand>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductStatus(RunKey, u64, SyncSender<Result<ProjectProductStatus, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductPolicy(u64,SyncSender<Result<ProjectProductPolicyView,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductFinalText(RunKey, u64, SyncSender<Result<ProjectProductFinalText, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductTaskStatus(pixh_team::Scope,pixh_team::TaskId,u64,SyncSender<Result<Option<ProjectProductStatus>,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectResultReviewPreview(pixh_team::Scope,pixh_team::TaskId,RunKey,ResultId,u64,SyncSender<Result<ProjectResultReviewPreview,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectResultReviewCommit(Box<ProjectResultReviewDecision>,SyncSender<Result<ProjectResultReviewReceipt,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectInitialModeReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectInitialProductModeView,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductContext(pixh_team::Scope, pixh_team::TaskId, u64, SyncSender<Result<TeamRequestContext, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectInitialProduct(Box<project_initial_actor::ProductInitialMessage>),
     #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
     PreviewProjectStorageMigration(pixh_team::Scope,u64,SyncSender<Result<ProjectStorageMigrationPreview,StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
@@ -2225,6 +2622,14 @@ enum Message {
         u64,
         ProviderVersion,
         SyncSender<Result<ProviderCommit, StoreError>>,
+    ),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectReactivationSnapshot(u64, SyncSender<Result<Option<ProjectReactivationSnapshot>, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    CheckProjectExistingReactivation(
+        u64,
+        ProviderVersion,
+        SyncSender<Result<(), StoreError>>,
     ),
     #[cfg(feature = "provider-profile-metadata")]
     ProviderMetadata(
@@ -2322,6 +2727,22 @@ enum Message {
         TeamMemberProfilePreview,
         SyncSender<Result<(CommitReceipt, TeamMemberProfileBinding), StoreError>>,
     ),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    TeamWaveMutationBlocked(u64, SyncSender<Result<bool, StoreError>>),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    TeamWaveSupported(u64, SyncSender<Result<bool, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+    NativeV7StartupMode(u64, SyncSender<Result<Option<CompatibleV7OpenKind>, StoreError>>),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    AdmitTeamWave(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    AdmitMixedTeamWave(TeamProfileSetReadWitness,pixh_team::Scope,u64,Vec<TeamWaveEntry>,SyncSender<Result<TeamMixedWaveAdmission,StoreError>>),
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    VerifyMixedWavePoll(TeamProfileSetReadWitness,team_wave::WaveToken,u64,SyncSender<Result<TeamExecutionReadback,StoreError>>),
+    #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
+    AdmitTeamWaveTestFailure(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    SettleTeamWave(u64, team_wave::WaveToken, team_wave::WaveSettlement, SyncSender<Result<CommitReceipt, StoreError>>),
     #[cfg(feature = "team-execution-product")]
     AdmitTeamExecution(
         u64,
@@ -2597,6 +3018,92 @@ impl CatalogActor {
                     }
                     while let Ok(msg) = receiver.recv() {
                         match msg {
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectInitialProduct(message) => {
+                                service.product_initial_message(&auth, *message)
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductTaskStatus(scope, task, expected, reply) => {
+                                let _ = reply.send(service.read_project_product_task_status(
+                                    &auth, scope, task, expected,
+                                ));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectResultReviewPreview(
+                                scope,
+                                task,
+                                key,
+                                result,
+                                expected,
+                                reply,
+                            ) => {
+                                let _ = reply.send(service.preview_project_result_review(
+                                    &auth, scope, task, key, result, expected,
+                                ));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectResultReviewCommit(decision, reply) => {
+                                let _ = reply
+                                    .send(service.commit_project_result_review(&auth, *decision));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductFinalText(key, expected, reply) => {
+                                let _ = reply.send(
+                                    service.read_project_product_final_text(&auth, key, expected),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductPolicy(expected, reply) => {
+                                let _ = reply
+                                    .send(service.read_project_product_policy(&auth, expected));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductStatus(key, expected, reply) => {
+                                let _ = reply.send(
+                                    service.read_project_product_status(&auth, key, expected),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductContext(scope, task, expected, reply) => {
+                                let _ = reply
+                                    .send(service.read_project_product_context(
+                                        &auth, scope, task, expected,
+                                    ));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectInitialModeReadback(scope, expected, reply) => {
+                                let _ =
+                                    reply.send(service.project_initial_product_mode_readback(
+                                        &auth, scope, expected,
+                                    ));
+                            }
                             #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
                             Message::PreviewProjectStorageMigration(scope, expected, reply) => {
                                 let _ = reply.send(
@@ -2674,6 +3181,65 @@ impl CatalogActor {
                                         .send(service.run_fixture_fault(
                                             &auth, expected, w, e, &call, after,
                                         ));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::TeamWaveMutationBlocked(expected, reply) => {
+                                let _ =
+                                    reply.send(service.team_wave_mutation_blocked(&auth, expected));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::TeamWaveSupported(expected, reply) => {
+                                let _ = reply.send(service.team_wave_supported(&auth, expected));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-ordinary-team"
+                            ))]
+                            Message::NativeV7StartupMode(expected, reply) => {
+                                let _ = reply.send(service.native_v7_startup_mode(&auth, expected));
+                            }
+                            #[cfg(feature = "team-profile-set-mixed-wave")]
+                            Message::VerifyMixedWavePoll(witness, token, expected, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .verify_mixed_wave_poll(&auth, &witness, token, expected),
+                                );
+                            }
+                            #[cfg(feature = "team-profile-set-mixed-wave")]
+                            Message::AdmitMixedTeamWave(
+                                witness,
+                                scope,
+                                expected,
+                                entries,
+                                reply,
+                            ) => {
+                                let result = service.admit_mixed_team_wave(
+                                    &auth, witness, scope, expected, entries,
+                                );
+                                let committed = result.is_ok();
+                                if reply.send(result).is_err() && committed {
+                                    service.store.poisoned = true;
+                                }
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::AdmitTeamWave(scope, expected, entries, reply) => {
+                                let _ = reply
+                                    .send(service.admit_team_wave(&auth, scope, expected, entries));
+                            }
+                            #[cfg(all(test, feature = "team-execution-wave-rehearsal"))]
+                            Message::AdmitTeamWaveTestFailure(scope, expected, entries, reply) => {
+                                let _ = reply.send(service.admit_team_wave_internal(
+                                    &auth,
+                                    scope,
+                                    expected,
+                                    entries,
+                                    Some(1),
+                                ));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::SettleTeamWave(expected, token, cancel, reply) => {
+                                let _ = reply
+                                    .send(service.settle_team_wave(&auth, expected, token, cancel));
                             }
                             #[cfg(feature = "team-execution-product")]
                             Message::AdmitTeamExecution(
@@ -2950,11 +3516,7 @@ impl CatalogActor {
                             }
                             #[cfg(feature = "provider-profile-metadata")]
                             Message::ProviderSnapshot(reply) => {
-                                let _ = reply.send(
-                                    service
-                                        .actor_provider_profiles(&auth)
-                                        .and_then(|mut p| p.snapshot()),
-                                );
+                                let _ = reply.send(service.actor_provider_snapshot(&auth));
                             }
                             #[cfg(feature = "provider-profile-metadata")]
                             Message::ProviderCreate(expected, metadata, reply) => {
@@ -2976,8 +3538,29 @@ impl CatalogActor {
                             Message::ProviderActivate(expected, version, reply) => {
                                 let _ = reply.send(
                                     service
-                                        .actor_provider_profiles(&auth)
-                                        .and_then(|mut p| p.record_activation(expected, version)),
+                                        .actor_activate_provider_profile(&auth, expected, version),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectReactivationSnapshot(expected, reply) => {
+                                let _ = reply.send(
+                                    service.read_project_reactivation_snapshot(&auth, expected),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::CheckProjectExistingReactivation(expected, version, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .project_existing_reactivation_metadata(
+                                            &auth, expected, version,
+                                        )
+                                        .map(|_| ()),
                                 );
                             }
                             #[cfg(feature = "provider-profile-metadata")]
@@ -3021,6 +3604,18 @@ impl CatalogActor {
                             Message::SelectedModelReadback(scope, user, rev, reply) => {
                                 let _ = reply
                                     .send(service.selected_model_readback(&auth, scope, user, rev));
+                            }
+                            #[cfg(feature = "team-profile-set-activation")]
+                            Message::TeamProfileSet(command) => {
+                                service.handle_team_profile_set_message(&auth, *command);
+                            }
+                            #[cfg(feature = "provider-protocol-activation")]
+                            Message::ProtocolProvider(command) => {
+                                (*command).handle(&mut service, &auth)
+                            }
+                            #[cfg(feature = "provider-protocol-journal")]
+                            Message::ProtocolJournal(command) => {
+                                (*command).handle(&mut service, &auth)
                             }
                             Message::ModelAdmit(rev, scope, user, selection, reply) => {
                                 let _ = reply
@@ -3170,6 +3765,37 @@ impl CatalogActor {
         self.send(Message::ProviderActivate(expected, version, tx))?;
         receive(rx)
     }
+    /// Read-only existing-route eligibility. None means the selected
+    /// actor mode is not closed ProjectInitial history. An unavailable
+    /// or conflicted actor never fabricates an empty eligibility list.
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub fn project_reactivation_snapshot(
+        &self,
+        expected_global_revision: u64,
+    ) -> Result<Option<ProjectReactivationSnapshot>, StoreError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProjectReactivationSnapshot(
+            expected_global_revision,
+            reply,
+        ))?;
+        receive(rx)
+    }
+
+    /// Native-only read-only preflight. The activation commit independently
+    /// repeats all selected-member, profile, revision and idle checks.
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub fn check_project_existing_reactivation(
+        &self,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<(), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::CheckProjectExistingReactivation(
+            expected, version, tx,
+        ))?;
+        receive(rx)
+    }
+
     /// Native-only exact version readback. Destination must never be logged
     /// or marshalled to renderer; no credential is present.
     #[cfg(feature = "provider-profile-metadata")]
