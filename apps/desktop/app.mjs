@@ -40,7 +40,8 @@ let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
 let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette, projectView;
-let syncChatScrollBottom, syncTranscriptScrollBottom, syncProviderPresets, syncPurgeTemplates;
+let syncChatScrollBottom, syncTranscriptScrollBottom, syncProviderPresets, syncPurgeTemplates, syncModeStrip, syncSettingsStatus;
+const viewComposerDrafts = new Map();
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -123,13 +124,15 @@ function copyMessageText(text, button) {
     notify("当前环境无法访问剪贴板。");
     return;
   }
+  const originalLabel = button.dataset.copyLabel || button.textContent || "复制";
+  button.dataset.copyLabel = originalLabel;
   Promise.resolve()
     .then(() => write.call(navigator.clipboard, text))
     .then(() => {
       button.textContent = "已复制";
       notify("已复制消息内容。");
       setTimeout(() => {
-        if (button.isConnected) button.textContent = "复制";
+        if (button.isConnected) button.textContent = originalLabel;
       }, 1500);
     })
     .catch(() => {
@@ -363,6 +366,20 @@ function updateNavigationLabels(){
 }
 function show(next, focus = true) {
   if(focus)viewTouched=true;
+  const previousView = view;
+  const promptInput = $("prompt");
+  if (previousView === "chat" && next !== "chat" && promptInput) {
+    if (promptInput.value) {
+      viewComposerDrafts.set("chat", {
+        conversationId: state.active,
+        value: promptInput.value,
+        selectionStart: promptInput.selectionStart,
+        selectionEnd: promptInput.selectionEnd,
+      });
+    } else {
+      viewComposerDrafts.delete("chat");
+    }
+  }
   view = next;
   for (const b of document.querySelectorAll("[data-view]")) {
     if (b.getAttribute("data-view") === next) b.setAttribute("aria-current", "page");
@@ -371,7 +388,17 @@ function show(next, focus = true) {
   for (const p of document.querySelectorAll("[data-panel]")) {
     p.hidden = p.id !== next;
   }
-  if (next === "chat") resizePrompt();
+  if (next === "chat") {
+    const saved = viewComposerDrafts.get("chat");
+    if (saved && saved.conversationId === state.active && promptInput && !promptInput.value) {
+      promptInput.value = saved.value;
+      if (typeof saved.selectionStart === "number" && typeof saved.selectionEnd === "number") {
+        promptInput.setSelectionRange(saved.selectionStart, saved.selectionEnd);
+      }
+    }
+    viewComposerDrafts.delete("chat");
+    resizePrompt();
+  }
   updateNavigationLabels();
   closeNav(false);
   nativeHistoryView?.update();
@@ -385,6 +412,8 @@ function show(next, focus = true) {
   purgeView?.update();
   syncProviderPresets?.();
   syncPurgeTemplates?.();
+  syncModeStrip?.();
+  syncSettingsStatus?.();
   if(next==="settings"&&bridge&&!bridgeBusy){
     purgeView?.refresh();
     if(providers===undefined)providerView?.refresh();
@@ -583,6 +612,18 @@ function render() {
       appendMessageMeta(item, "我的记录 · 未发送给模型", m.text, text => {
         if (view === "chat") insertQuote($("prompt"), text);
       });
+      const refillBtn = el("button", "填入重试", "copy-btn message-refill");
+      refillBtn.type = "button";
+      refillBtn.title = "填入输入框重新编辑或重发（不会自动提交）";
+      refillBtn.setAttribute("aria-label", "填入重试第 " + (index + 1) + " 条消息");
+      refillBtn.onclick = () => {
+        const input = $("prompt");
+        input.value = m.text;
+        resizePrompt();
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+        notify("已填入输入框，请核对后再提交。");
+      };
       const editBtn = el("button", "编辑", "copy-btn message-edit");
       editBtn.type = "button";
       editBtn.title = "编辑这条本地记录";
@@ -612,7 +653,7 @@ function render() {
         $("prompt").focus();
         messages.lastElementChild?.scrollIntoView({block: "nearest"});
       };
-      item.querySelector(".message-meta").append(editBtn, fork, delBtn);
+      item.querySelector(".message-meta").append(refillBtn, editBtn, fork, delBtn);
       messages.append(item);
     }
   }
@@ -728,6 +769,8 @@ function renderNative(){
   purgeView?.update();
   syncProviderPresets?.();
   syncPurgeTemplates?.();
+  syncModeStrip?.();
+  syncSettingsStatus?.();
   commandPalette?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
@@ -3061,8 +3104,164 @@ function setupPurgeTemplates() {
   sync();
   return sync;
 }
+function setupModeStrip() {
+  const strip = $("mode-strip");
+  if (!strip) return () => {};
+  const tabs = [...strip.querySelectorAll("[data-mode-target]")];
+  const sync = () => {
+    const caps = snapshot?.capabilities ?? null;
+    const online = Boolean(bridge && caps);
+    const badgeState = {
+      chat: caps?.modelSetup === true
+        ? { text: "本地笔记", state: "local" }
+        : { text: "本地模式", state: "local" },
+      "native-chat": !online
+        ? { text: "需桌面端", state: "offline" }
+        : caps.projectReadOnly === true
+          ? { text: "受控只读项目", state: "readonly" }
+          : caps.transcript === true
+            ? { text: "原生对话", state: "ready" }
+            : { text: "未启用", state: "disabled" },
+      team: !online
+        ? { text: "本地看板", state: "local" }
+        : caps.teamExecutionActions === true && caps.runtime === true
+          ? { text: "团队执行", state: "ready" }
+          : caps.teamCatalog === true
+            ? { text: "团队目录", state: "ready" }
+            : caps.teams === true
+              ? { text: "任务队列", state: "readonly" }
+              : { text: "未启用", state: "disabled" },
+      settings: !online
+        ? { text: "本地设置", state: "local" }
+        : caps.runtime === true
+          ? { text: "模型已启用", state: "ready" }
+          : caps.modelSetup === true
+            ? { text: "模型未启用", state: "disabled" }
+            : { text: "基础设置", state: "local" },
+    };
+    for (const tab of tabs) {
+      const target = tab.dataset.modeTarget;
+      const selected = view === target;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      const badge = tab.querySelector("[data-mode-badge]");
+      const info = badgeState[target];
+      if (badge && info) {
+        badge.textContent = info.text;
+        badge.setAttribute("data-state", info.state);
+      }
+    }
+  };
+  for (const tab of tabs) {
+    tab.onclick = () => {
+      const target = tab.dataset.modeTarget;
+      if (target === "native-chat") {
+        openNativeChatPage();
+        const projectFiles = $("project-files");
+        if (snapshot?.capabilities?.projectReadOnly === true && projectFiles && !projectFiles.hidden) {
+          projectFiles.open = true;
+        }
+      } else if (target) {
+        show(target);
+      }
+    };
+    tab.onkeydown = (e) => {
+      if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      const idx = tabs.indexOf(tab);
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        tabs[nextIdx].focus();
+      }
+    };
+  }
+  sync();
+  return sync;
+}
+function setupSettingsCategories() {
+  const bar = $("settings-tabs");
+  const panel = $("settings");
+  const capList = $("capability-status-list");
+  const emptyHint = $("settings-filter-empty");
+  if (!bar || !panel) return () => {};
+  const pills = [...bar.querySelectorAll("[data-settings-filter]")];
+  const cards = [...panel.querySelectorAll("[data-settings-group]")];
+  let activeFilter = "all";
+
+  const capabilityItems = [
+    ["modelSetup", "模型配置管理"],
+    ["runtime", "模型运行时"],
+    ["modelDisconnect", "会话断开与密钥清理"],
+    ["modelLocalTransport", "本机回环 HTTP（匿名）"],
+    ["transcript", "原生对话记录"],
+    ["workspaces", "原生工作区管理"],
+    ["projectReadOnly", "受控只读项目浏览"],
+    ["teams", "原生任务队列"],
+    ["teamCatalog", "原生团队目录"],
+    ["teamExecutionActions", "团队执行动作"],
+  ];
+
+  const renderCapabilities = () => {
+    if (!capList) return;
+    capList.replaceChildren();
+    const caps = bridge ? snapshot?.capabilities ?? null : null;
+    if (!caps) {
+      const row = el("div", undefined, "status-kv-row");
+      row.append(el("dt", "运行环境"));
+      const dd = el("dd");
+      const pill = el("span", bridge ? "尚未取得有效原生快照" : "浏览器本地模式（无原生能力）", "status-pill");
+      pill.setAttribute("data-state", "offline");
+      dd.append(pill);
+      row.append(dd);
+      capList.append(row);
+      return;
+    }
+    for (const [flag, label] of capabilityItems) {
+      const row = el("div", undefined, "status-kv-row");
+      row.append(el("dt", label));
+      const dd = el("dd");
+      const enabled = caps[flag] === true;
+      const pill = el("span", enabled ? "已启用" : "未启用", "status-pill");
+      pill.setAttribute("data-state", enabled ? "ready" : "disabled");
+      dd.append(pill);
+      row.append(dd);
+      capList.append(row);
+    }
+  };
+
+  const applyFilter = () => {
+    let visibleCount = 0;
+    const offline = document.documentElement.hasAttribute("data-offline");
+    for (const pill of pills) {
+      pill.setAttribute("aria-pressed", String(pill.dataset.settingsFilter === activeFilter));
+    }
+    for (const card of cards) {
+      const matches = activeFilter === "all" || card.dataset.settingsGroup === activeFilter;
+      card.hidden = !matches;
+      const hiddenByOffline = offline && card.id === "purge-card";
+      if (matches && !hiddenByOffline) visibleCount++;
+    }
+    if (emptyHint) emptyHint.hidden = visibleCount > 0;
+    renderCapabilities();
+  };
+
+  for (const pill of pills) {
+    pill.onclick = () => {
+      activeFilter = pill.dataset.settingsFilter || "all";
+      applyFilter();
+    };
+  }
+  applyFilter();
+  return applyFilter;
+}
 syncProviderPresets = setupProviderPresets();
 syncPurgeTemplates = setupPurgeTemplates();
+syncModeStrip = setupModeStrip();
+syncSettingsStatus = setupSettingsCategories();
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();

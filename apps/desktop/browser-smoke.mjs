@@ -1871,4 +1871,125 @@ try{
     await context.close();
     console.log("PIXH provider presets & Purge templates PASS", width, localEnabled);
   }
+  // Track 4: GPT-style mode strip, draft preservation, refill-to-composer,
+  // rich safe Markdown, Settings categories, honest status cards & responsive layout.
+  for (const [width, colorScheme, withNative] of [[1280, "light", false], [390, "dark", true], [320, "light", true]]) {
+    const context = await browser.newContext({viewport: {width, height: 780}, colorScheme});
+    if (withNative) {
+      await context.addInitScript(() => {
+        const snap = {
+          schema: 1, revision: 2,
+          workspaces: [{id: "1", workspaceEpoch: "7", title: "UX workspace"}],
+          selectedWorkspaceId: "1", runs: [],
+          capabilities: {
+            runtime: true, teams: true, transcript: true, workspaces: true,
+            modelSetup: true, modelDisconnect: true, projectReadOnly: true, teamCatalog: true,
+          },
+        };
+        window.pixhHost = {
+          invoke: async (c) => {
+            if (c === "get_snapshot") return structuredClone(snap);
+            if (c === "get_provider_profiles") return {runtimeEnabled: true, transcriptBody: true, sessionUncertain: false, catalogRevision: 1, activeProfileId: null, activeProfileRevision: null, profiles: []};
+            if (c === "get_purge_settings") return {settings: {enabled: false, presetPosition: "head", presetText: "", rewriteRules: []}};
+            if (c === "read_transcript") return {workspaceId: "1", workspaceEpoch: "7", revision: 2, entries: [], nextAfterRevision: null};
+            if (c === "get_team_catalog_capabilities") return {schema: 1, workspaceId: "1", workspaceEpoch: "7", revision: 2, capabilities: {teamCatalog: true, teamExecution: false, teamReview: false}};
+            if (c === "read_team_catalog") return {workspaceId: "1", workspaceEpoch: "7", revision: 2, members: [], tasks: []};
+            if (c === "get_project_status") return {authorized: false, rootLabel: null};
+            throw Error("unexpected ux fixture command " + c);
+          },
+        };
+      });
+    }
+    const page = await context.newPage();
+    const errs = [], foreign = [];
+    page.on("pageerror", () => errs.push("page-error"));
+    await page.route("**/*", route => {
+      if (new URL(route.request().url()).origin !== origin) {
+        foreign.push("unexpected-origin");
+        return route.abort();
+      }
+      return route.continue();
+    });
+    const fits = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "horizontal overflow at " + width);
+    await page.goto(origin);
+    if (withNative) await page.getByText("原生状态已读取", {exact: true}).waitFor();
+    await fits();
+    // 1. Mode strip reflects real capability state truthfully.
+    assert.equal(await page.locator('[data-mode-badge="chat"]').textContent(), withNative ? "本地笔记" : "本地模式");
+    assert.equal(await page.locator('[data-mode-badge="native-chat"]').textContent(), withNative ? "受控只读项目" : "需桌面端");
+    assert.equal(await page.locator('[data-mode-badge="team"]').textContent(), withNative ? "团队目录" : "本地看板");
+    assert.equal(await page.locator('[data-mode-badge="settings"]').textContent(), withNative ? "模型已启用" : "本地设置");
+    // 2. Unsent #prompt draft & selection survive mode strip switches.
+    if (withNative) await page.locator("#mode-tab-chat").click();
+    const prompt = page.locator("#prompt");
+    await prompt.fill("跨视图保留的草稿内容");
+    await prompt.evaluate(el => el.setSelectionRange(1, 5));
+    await page.locator("#mode-tab-team").click();
+    assert.equal(await page.locator("#mode-tab-team").getAttribute("aria-selected"), "true");
+    await fits();
+    await page.locator("#mode-tab-settings").click();
+    assert.equal(await page.locator("#mode-tab-settings").getAttribute("aria-selected"), "true");
+    await fits();
+    // 3. Settings category filters & honest read-only status cards.
+    await page.locator('[data-settings-filter="security"]').click();
+    assert.equal(await page.locator("#security-status-card").isVisible(), true);
+    assert.equal(await page.locator("#plugins-status-card").isHidden(), true);
+    assert.equal(await page.locator("#security-status-card button, #security-status-card input").count(), 0);
+    const capText = await page.locator("#capability-status-list").textContent();
+    assert.ok(capText.includes(withNative ? "已启用" : "浏览器本地模式"));
+    await page.locator('[data-settings-filter="plugins"]').click();
+    assert.equal(await page.locator("#plugins-status-card").isVisible(), true);
+    assert.equal(await page.locator("#security-status-card").isHidden(), true);
+    assert.equal(await page.locator("#plugins-status-card button, #plugins-status-card input").count(), 0);
+    assert.ok((await page.locator("#plugins-status-card").textContent()).includes("Wave 2"));
+    await page.locator('[data-settings-filter="data"]').click();
+    assert.equal(await page.locator("#export").isVisible(), true);
+    await page.locator('[data-settings-filter="purge"]').click();
+    assert.equal(await page.locator(withNative ? "#purge-card" : "#settings-filter-empty").isVisible(), true);
+    await page.locator('[data-settings-filter="all"]').click();
+    assert.equal(await page.locator("#security-status-card").isVisible(), true);
+    assert.equal(await page.locator("#plugins-status-card").isVisible(), true);
+    await fits();
+    // 4. Return to chat via mode strip and confirm draft + selection preserved.
+    await page.locator("#mode-tab-chat").click();
+    assert.equal(await prompt.inputValue(), "跨视图保留的草稿内容");
+    assert.deepEqual(await prompt.evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 5]);
+    // 5. Rich safe Markdown rendering (table, task list, blockquote, safe vs unsafe link, code copy).
+    const rich = [
+      "## 摘要",
+      "> 第一行",
+      "> 第二行",
+      "- [ ] 待完成",
+      "- [x] 已完成",
+      "| 列 A | 列 B |",
+      "| :--- | ---: |",
+      "| [安全](https://example.com) | [危险](javascript:alert(1)) |",
+      "```js",
+      "const ok = true;",
+      "```",
+    ].join("\n");
+    await prompt.fill(rich);
+    await prompt.press("Enter");
+    const msg = page.locator("#messages article").first();
+    await msg.locator(".md-table-wrap table").waitFor();
+    assert.equal(await msg.locator(".md-task-item input[type=checkbox]:disabled").count(), 2);
+    assert.equal(await msg.locator(".md-task-item input[type=checkbox]:checked").count(), 1);
+    assert.equal(await msg.locator("blockquote").textContent(), "第一行\n第二行");
+    assert.equal(await msg.locator("a").count(), 1);
+    assert.equal(await msg.locator("a").getAttribute("rel"), "noopener noreferrer");
+    assert.ok((await msg.textContent()).includes("[危险](javascript:alert(1))"));
+    assert.equal(await msg.locator(".markdown-code-lang").textContent(), "js");
+    assert.equal(await msg.locator(".markdown-code-bar button").textContent(), "复制代码");
+    await fits();
+    // 6. 填入重试 fills #prompt, focuses it, and never auto-submits.
+    await msg.locator(".message-refill").click();
+    assert.equal(await prompt.inputValue(), rich);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "prompt");
+    assert.equal(await page.locator("#messages article").count(), 1);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("跨视图保留")), false);
+    assert.deepEqual(errs, []);
+    assert.deepEqual(foreign, []);
+    await context.close();
+    console.log("PIXH Track 4 workbench UX PASS", width, colorScheme, withNative ? "native" : "local");
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

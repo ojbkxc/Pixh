@@ -118,6 +118,24 @@
           <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
         </button>
       </header>
+      <div id="mode-strip" class="mode-strip" role="tablist" aria-label="工作模式">
+        <button id="mode-tab-chat" class="mode-tab" type="button" role="tab" data-mode-target="chat" aria-selected="true" aria-controls="chat">
+          <span class="mode-tab-title">对话</span>
+          <span class="mode-badge" data-mode-badge="chat" data-state="local">本地模式</span>
+        </button>
+        <button id="mode-tab-project" class="mode-tab" type="button" role="tab" data-mode-target="native-chat" aria-selected="false" aria-controls="native-chat">
+          <span class="mode-tab-title">项目 Agent</span>
+          <span class="mode-badge" data-mode-badge="native-chat" data-state="offline">需桌面端</span>
+        </button>
+        <button id="mode-tab-team" class="mode-tab" type="button" role="tab" data-mode-target="team" aria-selected="false" aria-controls="team">
+          <span class="mode-tab-title">团队协作</span>
+          <span class="mode-badge" data-mode-badge="team" data-state="local">本地看板</span>
+        </button>
+        <button id="mode-tab-settings" class="mode-tab" type="button" role="tab" data-mode-target="settings" aria-selected="false" aria-controls="settings">
+          <span class="mode-tab-title">设置</span>
+          <span class="mode-badge" data-mode-badge="settings" data-state="local">本地设置</span>
+        </button>
+      </div>
       <div id="message-find" role="search" aria-label="查找当前对话" hidden>
         <input id="find-query" type="search" aria-label="查找已加载的消息" placeholder="查找已加载的消息" maxlength="256" autocomplete="off" spellcheck="false">
         <span id="find-count" role="status" aria-label="匹配消息"></span>
@@ -325,7 +343,16 @@
         <div id="task-list" class="task-list"></div>
       </section>
       <section id="settings" data-panel hidden aria-label="设置">
-        <div class="settings-card appearance">
+        <div id="settings-tabs" class="settings-tabs" role="group" aria-label="设置分类">
+          <button type="button" class="settings-tab" data-settings-filter="all" aria-pressed="true">全部</button>
+          <button type="button" class="settings-tab" data-settings-filter="providers" aria-pressed="false">服务商与模型</button>
+          <button type="button" class="settings-tab" data-settings-filter="purge" aria-pressed="false">破甲治理</button>
+          <button type="button" class="settings-tab" data-settings-filter="security" aria-pressed="false">凭据与权限</button>
+          <button type="button" class="settings-tab" data-settings-filter="plugins" aria-pressed="false">插件与外观</button>
+          <button type="button" class="settings-tab" data-settings-filter="data" aria-pressed="false">本地数据</button>
+        </div>
+        <p id="settings-filter-empty" class="section-hint" hidden>当前为浏览器本地模式，此分类的原生配置仅在 Pixh 桌面端可用。</p>
+        <div class="settings-card appearance" data-settings-group="plugins">
           <h2><label for="theme">外观</label></h2>
           <select id="theme">
             <option value="system">跟随系统</option>
@@ -333,7 +360,7 @@
             <option value="dark">深色</option>
           </select>
         </div>
-        <div class="settings-card">
+        <div class="settings-card" data-settings-group="providers">
           <h2>模型连接</h2>
           <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>
           <p id="provider-status" role="status" aria-live="polite">尚未读取模型服务。</p>
@@ -377,7 +404,7 @@
             <p class="section-hint">密钥仅交给原生服务，不保存在浏览器或导出文件；重启后需重新启用配置。</p>
           </div>
         </div>
-        <div class="settings-card" id="purge-card">
+        <div class="settings-card" id="purge-card" data-settings-group="purge">
           <h2>破甲控制台</h2>
           <p class="section-hint">仅改写发给模型的用户消息，保留原始对话记录，不添加角色。默认关闭。开启后，每次发送前仍需确认最终请求。</p>
           <p id="purge-status" role="status" aria-live="polite">尚未读取破甲配置。</p>
@@ -416,7 +443,45 @@
           </details>
           <button class="primary" id="purge-save" type="button">保存破甲配置</button>
         </div>
-        <div class="settings-card">
+        <div class="settings-card status-card" id="security-status-card" data-settings-group="security">
+          <h2>凭据与权限状态</h2>
+          <p class="section-hint">只读状态视图，反映当前会话的真实密钥托管策略与原生能力标志，不提供伪造开关。</p>
+          <dl class="status-kv-list">
+            <div class="status-kv-row">
+              <dt>密钥托管方式</dt>
+              <dd><span class="status-pill" data-state="readonly">仅会话内存 / 易失托管</span></dd>
+            </div>
+            <div class="status-kv-row">
+              <dt>本地存储策略</dt>
+              <dd>API Key 不写入浏览器 localStorage 或导出 JSON，断开或重启后需重新启用</dd>
+            </div>
+            <div class="status-kv-row">
+              <dt>端点切换清理</dt>
+              <dd><span class="status-pill" data-state="ready">切换服务商模板时清空已输入密钥草稿</span></dd>
+            </div>
+          </dl>
+          <h3 class="status-subhead">当前原生能力标志</h3>
+          <dl id="capability-status-list" class="status-kv-list" aria-live="polite"></dl>
+        </div>
+        <div class="settings-card status-card" id="plugins-status-card" data-settings-group="plugins">
+          <h2>插件与扩展状态</h2>
+          <p class="section-hint">当前仅展示真实运行时状态，不包含占位市场或模拟安装按钮。</p>
+          <dl class="status-kv-list">
+            <div class="status-kv-row">
+              <dt>目录与签名校验库</dt>
+              <dd><span class="status-pill" data-state="ready">已就绪</span></dd>
+            </div>
+            <div class="status-kv-row">
+              <dt>WASM 插件运行时</dt>
+              <dd><span class="status-pill" data-state="planned">计划于 Wave 2 接入</span></dd>
+            </div>
+            <div class="status-kv-row">
+              <dt>桌面端插件管理界面</dt>
+              <dd><span class="status-pill" data-state="planned">计划于 Wave 2 接入</span></dd>
+            </div>
+          </dl>
+        </div>
+        <div class="settings-card" data-settings-group="data">
           <h2>本地数据</h2>
           <p id="local-export-scope" class="section-hint">此 JSON 仅含当前浏览器中的对话笔记、手动任务和界面设置，不含原生工作区、原生对话记录、原生任务队列或团队目录。请勿在此保存密钥。</p>
           <button id="export" type="button" aria-describedby="local-export-scope">导出浏览器本地记录 JSON</button>
