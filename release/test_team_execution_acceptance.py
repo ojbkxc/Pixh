@@ -200,7 +200,7 @@ class Tests(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
         self.assertIn("workflow_dispatch:",src)
         self.assertIn("contents: read",src)
-        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"', '"+gate.WIN_PREFLIGHT_BRANCH+"', '"+gate.WIN_UIA_BRANCH+"']",src)
+        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.LINUX_ATSPI_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"', '"+gate.WIN_PREFLIGHT_BRANCH+"', '"+gate.WIN_UIA_BRANCH+"']",src)
         self.assertIn("if: github.event_name == 'push'",src)
         for forbidden in ("contents: write","upload-artifact","secrets.","--reset-team-product",
                           "--model-runtime-product","gh release","git push","branches: [main]"):

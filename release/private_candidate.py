@@ -259,7 +259,13 @@ def main():
             and (not args.team_execution_loopback or
                  (args.team_execution_acceptance and args.system_install and args.platform=="linux-x64")),
             "candidate-team-loopback-mode")
-    from team_execution_acceptance import MAC_AX_ENTRYPOINT, WIN_PREFLIGHT_ENTRYPOINT, WIN_UIA_ENTRYPOINT
+    from team_execution_acceptance import LINUX_ATSPI_ENTRYPOINT, MAC_AX_ENTRYPOINT, WIN_PREFLIGHT_ENTRYPOINT, WIN_UIA_ENTRYPOINT
+    from team_execution_linux_atspi_preflight import ENV as LINUX_ATSPI_ENV, INTENT as LINUX_ATSPI_INTENT
+    linux_atspi_requested=os.environ.get(LINUX_ATSPI_ENV)==LINUX_ATSPI_INTENT
+    require((LINUX_ATSPI_ENV not in os.environ or linux_atspi_requested) and
+            (not linux_atspi_requested or (args.team_execution_acceptance and args.system_install and
+             args.platform=="linux-x64" and not args.team_execution_loopback)),
+            "candidate-linux-atspi-preflight-mode")
     from team_execution_windows_uia_preflight import INTENT as WIN_UIA_INTENT
     from team_execution_windows_preflight import INTENT as WIN_PREFLIGHT_INTENT
     from team_execution_macos_ax_preflight import INTENT_PREFLIGHT
@@ -318,6 +324,8 @@ def main():
             require(type(product.get("linuxLoopbackRequested")) is bool
                     and args.team_execution_loopback is (platform=="linux-x64" and product["linuxLoopbackRequested"]),
                     "candidate-team-loopback-dispatch")
+            require(linux_atspi_requested is (product.get("entrypoint")==LINUX_ATSPI_ENTRYPOINT),
+                    "candidate-linux-atspi-preflight-dispatch")
             require(mac_ax_requested is (product.get("entrypoint")==MAC_AX_ENTRYPOINT),
                     "candidate-macos-ax-preflight-dispatch")
             require(win_preflight_requested is (product.get("entrypoint")==WIN_PREFLIGHT_ENTRYPOINT),
@@ -410,6 +418,7 @@ def main():
         if args.system_install:
             from private_system_install import verify_system_install
             options={"team_execution_loopback":True} if args.team_execution_loopback else {}
+            if linux_atspi_requested: options["team_linux_atspi_preflight"]=True
             if mac_ax_requested: options["team_macos_ax_preflight"]=True
             if win_preflight_requested: options["team_windows_preflight"]=True
             if win_uia_requested: options["team_windows_uia_preflight"]=True
@@ -444,6 +453,14 @@ def main():
                 else:
                     require("teamExecutionLoopback" not in installed["normalLaunch"],
                             "candidate-unexpected-team-loopback")
+                if linux_atspi_requested:
+                    from team_execution_linux_atspi_preflight import validate_final_preflight
+                    observed=validate_final_preflight(installed["normalLaunch"]["linuxTeamAtspiPreflight"],
+                            source_context(platform),product,(record["bytes"],record["sha256"]))
+                    print("PIXH_LINUX_TEAM_ATSPI_PREFLIGHT_READY "+json.dumps(observed,separators=(",", ":")),flush=True)
+                else:
+                    require("linuxTeamAtspiPreflight" not in installed["normalLaunch"],
+                            "candidate-unexpected-linux-atspi-preflight")
                 if mac_ax_requested:
                     from team_execution_macos_ax_preflight import validate_final_preflight
                     observed=validate_final_preflight(installed["normalLaunch"]["macTeamAxPreflight"],

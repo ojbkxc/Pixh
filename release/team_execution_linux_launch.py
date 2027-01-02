@@ -26,6 +26,7 @@ ENV_FIELDS=("GITHUB_ACTIONS","CI","RUNNER_ENVIRONMENT","RUNNER_OS","RUNNER_ARCH"
             "GITHUB_SHA","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT","GITHUB_ACTOR","GITHUB_ACTOR_ID",
             "GITHUB_TRIGGERING_ACTOR","GITHUB_EVENT_PATH","RUNNER_TEMP","PIXH_TARGET_PLATFORM",
             "PIXH_TEAM_EXECUTION_ACCEPTANCE_INTENT","PIXH_EXPECTED_SOURCE","PIXH_EXPECTED_TREE",
+            "PIXH_LINUX_TEAM_ATSPI_PREFLIGHT_INTENT",
             "PATH","USER","LOGNAME")
 MAX_RECEIPT=16*1024
 MAX_DIAGNOSTIC=1024*1024
@@ -158,7 +159,8 @@ def verify_isolated_rustc(env):
     require(rustc_identity(path,env)==digest,"team-ui-rustc-digest")
     return path
 
-def namespace_argv(env,work,uid,gid,parent,args,rustc):
+def namespace_argv(env,work,uid,gid,parent,args,rustc,*,atspi_readonly=False):
+    require(type(atspi_readonly) is bool,"team-ui-launch-driver-mode")
     clean={k:env[k] for k in ENV_FIELDS if k in env}
     path,digest=rustc
     clean.update(PATH=str(path.parent)+os.pathsep+clean['PATH'],RUSTUP_AUTO_INSTALL="0",
@@ -183,7 +185,8 @@ def namespace_argv(env,work,uid,gid,parent,args,rustc):
             "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE xvfb-ready" >&3; exec "$@" 2>&3 3>&-',"--",
             "/usr/bin/dbus-run-session","--",
             "/bin/bash","-euc",'printf "%s\n" "PIXH_TEAM_UI_STAGE dbus-ready" >&2; exec "$@"',"--",
-            "/usr/bin/python3",str(ROOT/"release/team_execution_installed_linux.py"),*args]
+            "/usr/bin/python3",str(ROOT/("release/team_execution_linux_atspi_preflight.py" if atspi_readonly
+                                        else "release/team_execution_installed_linux.py")),*args]
 
 
 def private_regular(path,uid,limit):
@@ -221,7 +224,7 @@ def read_xvfb_error(work,uid):
         os.close(fd)
 
 
-def verified_namespace_process(env,args,timeout):
+def verified_namespace_process(env,args,timeout,*,atspi_readonly=False):
     uid,gid=os.getuid(),os.getgid()
     require(uid!=0 and gid!=0,"team-ui-launch-nonroot")
     rustc=resolve_installed_rustc(env)
@@ -230,7 +233,7 @@ def verified_namespace_process(env,args,timeout):
     with tempfile.TemporaryDirectory(prefix="pixh-team-loopback-scope-",dir=temp) as loc:
         work=Path(loc).resolve(strict=True)
         prepare_xvfb_files(work,uid)
-        argv=namespace_argv(env,work,uid,gid,parent,args,rustc)
+        argv=namespace_argv(env,work,uid,gid,parent,args,rustc,atspi_readonly=atspi_readonly)
         proc=subprocess.run(argv,cwd=ROOT,env={"PATH":env["PATH"],"LANG":"C.UTF-8"},
                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=False,timeout=timeout)
         stage_result(proc.stderr,proc.returncode,read_xvfb_error(work,uid))

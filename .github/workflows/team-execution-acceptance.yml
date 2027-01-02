@@ -5,7 +5,7 @@ name: Pixh private native team execution acceptance
 # is read-only AX feasibility, never consent/execution or release/signer input.
 on:
   push:
-    branches: ['private-team-execution/linux-installed-acceptance-v1', 'private-team-execution/macos-ax-preflight-v1', 'private-team-execution/windows-modal-preflight-v1', 'private-team-execution/windows-uia-preflight-v1']
+    branches: ['private-team-execution/linux-installed-acceptance-v1', 'private-team-execution/linux-atspi-readonly-preflight-v1', 'private-team-execution/macos-ax-preflight-v1', 'private-team-execution/windows-modal-preflight-v1', 'private-team-execution/windows-uia-preflight-v1']
   workflow_dispatch:
     inputs:
       intent:
@@ -70,7 +70,7 @@ jobs:
           test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             case "$GITHUB_REF:$PIXH_TARGET_PLATFORM" in
-              refs/heads/private-team-execution/linux-installed-acceptance-v1:linux-x64) ;;
+              refs/heads/private-team-execution/linux-installed-acceptance-v1:linux-x64|refs/heads/private-team-execution/linux-atspi-readonly-preflight-v1:linux-x64) ;;
               refs/heads/private-team-execution/macos-ax-preflight-v1:macos-x64|refs/heads/private-team-execution/macos-ax-preflight-v1:macos-arm64) ;;
               refs/heads/private-team-execution/windows-modal-preflight-v1:windows-x64|refs/heads/private-team-execution/windows-uia-preflight-v1:windows-x64) ;;
               *) exit 1 ;;
@@ -120,8 +120,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev xvfb xauth dbus-x11 openbox wmctrl xdotool
+      - name: Install only standard Linux AT-SPI read-only tools
+        if: github.ref == 'refs/heads/private-team-execution/linux-atspi-readonly-preflight-v1' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y iproute2 libglib2.0-bin python3-gi gir1.2-atspi-2.0 at-spi2-core x11-utils
       - name: Install matching Linux accessibility and WebDriver tools
-        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.linux_loopback)
+        if: runner.os == 'Linux' && github.ref != 'refs/heads/private-team-execution/linux-atspi-readonly-preflight-v1' && (github.event_name == 'push' || inputs.linux_loopback)
         shell: bash
         run: |
           set -euo pipefail
@@ -130,7 +136,7 @@ jobs:
           test ! -e "$RUNNER_TEMP/pixh-webdriver-tools" && test ! -L "$RUNNER_TEMP/pixh-webdriver-tools"
           cargo install --locked --version '=2.1.0' --registry crates-io --root "$RUNNER_TEMP/pixh-webdriver-tools" tauri-driver
       - name: Verify isolated Linux UI environment before compilation
-        if: runner.os == 'Linux' && (github.event_name == 'push' || inputs.linux_loopback)
+        if: runner.os == 'Linux' && github.ref != 'refs/heads/private-team-execution/linux-atspi-readonly-preflight-v1' && (github.event_name == 'push' || inputs.linux_loopback)
         shell: bash
         env:
           PIXH_RUN_INSTALLED_TEAM_LOOPBACK: '1'
@@ -153,7 +159,10 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = Linux ]; then
             set --
-            if [ "$LINUX_LOOPBACK" = true ]; then
+            if [[ "$GITHUB_REF" == refs/heads/private-team-execution/linux-atspi-readonly-preflight-v1 ]]; then
+              test "$LINUX_LOOPBACK" != true
+              export PIXH_LINUX_TEAM_ATSPI_PREFLIGHT_INTENT=verify-installed-team-linux-atspi-readonly-v1
+            elif [ "$LINUX_LOOPBACK" = true ]; then
               export PIXH_RUN_INSTALLED_TEAM_LOOPBACK=1
               set -- --team-execution-loopback
             fi
