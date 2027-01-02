@@ -23,7 +23,7 @@ import sys
 import tarfile
 import tempfile
 
-from private_notice_resources import (prepare_notice_resources, extract_deb_notice_member,
+from private_notice_resources import (PI_ARCHIVE, prepare_notice_resources, extract_deb_notice_member,
     extract_nsis_notices, verify_notice_readback, nsis_member_types)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -121,6 +121,11 @@ def inspect_deb(artifact, work, version, notice_plan=None):
                         shutil.copyfileobj(tar.extractfile(item), file)
                     count += 1
                 if notice_plan is not None:
+                    expected_pi = getattr(notice_plan, "pi_archive", None)
+                    if expected_pi and item.name.removeprefix("./") == "usr/lib/Pixh/" + PI_ARCHIVE:
+                        require(item.isfile() and item.size == expected_pi[0], "deb-pi-runtime-member")
+                        with (notice_root / PI_ARCHIVE).open("xb") as dest:
+                            shutil.copyfileobj(tar.extractfile(item), dest)
                     extract_deb_notice_member(tar,item,notice_root,notice_plan,notice_seen)
         proc.stdout.close()
         require(proc.wait() == 0 and count == 1, "deb-payload-missing")
@@ -347,6 +352,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pixh-bundle-config-", dir=os.environ["RUNNER_TEMP"]) as config_dir:
         config_root = Path(config_dir)
         notice_plan = prepare_notice_resources(ROOT,config_root/"notice-stage",host_os.lower())
+        if product is not None and product.get("workspaceVersion") == "1.0.3":
+            archive = config_root / PI_ARCHIVE
+            subprocess.run([sys.executable, "-B", str(ROOT/"pi-runtime/scripts/portable.py"),
+                            platform, str(archive)], cwd=ROOT, check=True,
+                           stdout=sys.stderr, timeout=600)
+            notice_plan.pi_archive = file_digest(archive)
+            notice_plan.resources[archive.as_posix()] = PI_ARCHIVE
         overlay["bundle"]["resources"] = notice_plan.resources
         if host_os == "macOS":
             # Existing product artwork is preserved; prepare the required ICNS container.

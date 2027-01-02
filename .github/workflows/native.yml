@@ -4,6 +4,9 @@ on:
     branches: [main, 'release-candidate/**']
     paths:
       - 'apps/desktop/**'
+      - 'apps/pi/**'
+      - 'pi-runtime/**'
+      - 'scripts/pi/check-client.mjs'
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -172,6 +175,18 @@ jobs:
           cargo clippy --locked -p pixh-desktop --features native-macos-quit-rehearsal,tauri/custom-protocol --bin pixh-macos-quit-rehearsal -- -D warnings
           cargo build --locked -p pixh-desktop --features native-macos-quit-rehearsal,tauri/custom-protocol --bin pixh-macos-quit-rehearsal
           python release/macos_quit_rehearsal.py
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: pi-runtime/.node-version
+          package-manager-cache: false
+      - name: Prepare locked pi dependencies for offline installer resource
+        working-directory: pi-runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test test/*.test.mjs
+          node probe.mjs
       - name: Compile and test exact native model product
         shell: bash
         env:

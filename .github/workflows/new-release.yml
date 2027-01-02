@@ -245,6 +245,18 @@ jobs:
           TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.transcript-smoke-overlay.json)" cargo build --locked -p pixh-desktop --features native-transcript-smoke,tauri/custom-protocol
       - name: Verify actual embedded transcript and durable scoped readback
         run: python release/native_smoke_ci.py transcript
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: pi-runtime/.node-version
+          package-manager-cache: false
+      - name: Prepare locked pi dependencies for offline installer resource
+        working-directory: pi-runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test test/*.test.mjs
+          node probe.mjs
       - name: Compile and test exact native model product
         shell: bash
         env:

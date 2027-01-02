@@ -29,6 +29,7 @@ class NoticePlan:
     expected: dict
     verifier: Path
     inventory_sha256: str
+    pi_archive: tuple | None = None
 
 
 def require(condition, code):
@@ -194,7 +195,22 @@ def prepare_notice_resources(source, stage, platform):
     return plan
 
 
+PI_ARCHIVE = "Pixh-pi.zip"
+
+
+def verify_pi_resource(candidate_root, plan):
+    expected = getattr(plan, "pi_archive", None)
+    if expected is None:
+        return
+    path = candidate_root / PI_ARCHIVE
+    require(path.is_file() and not path.is_symlink() and
+            not getattr(path.lstat(), "st_file_attributes", 0) & 0x400 and
+            path.stat().st_size == expected[0] and digest(path) == expected[1],
+            "packaged-pi-runtime-mismatch")
+
+
 def verify_notice_readback(candidate_root, plan, platform):
+    verify_pi_resource(candidate_root, plan)
     result=audit(candidate_root,plan,platform)
     require(rows(result)==plan.files,"packaged-notice-inventory-mismatch")
     n=result["notices"]
@@ -281,6 +297,14 @@ def extract_nsis_notices(seven, artifact, members, work, plan, command, member_t
             layout=prefix
             selected[rel]=raw
     require(set(selected)==set(plan.files),"nsis-notice-member-missing")
+    if getattr(plan, "pi_archive", None) is not None:
+        matches = [m for m in members if posixpath.basename(m.replace(chr(92), "/")).casefold() == PI_ARCHIVE.casefold()]
+        require(len(matches) == 1 and matches[0].replace(chr(92), "/") == layout + PI_ARCHIVE,
+                "nsis-pi-runtime-member")
+        meta = (member_types or {}).get(matches[0], {})
+        require(not meta.get("Symbolic Link") and not meta.get("Hard Link") and
+                meta.get("Folder", "-") != "+", "nsis-pi-runtime-type")
+        selected[PI_ARCHIVE] = matches[0]
     extraction=work/"notice-readback"
     extraction.mkdir()
     listfile=work/"notice-members.txt"

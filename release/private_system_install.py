@@ -17,7 +17,7 @@ import time
 
 from private_candidate import POLICY, assert_arch, command, file_digest, require
 from private_normal_launch import verify_normal_launch
-from private_notice_resources import verify_notice_readback
+from private_notice_resources import PI_ARCHIVE, verify_notice_readback
 
 def fresh(path):
     require(not path.exists() and not path.is_symlink(), "install-path-already-present")
@@ -91,6 +91,8 @@ def deb_paths(items, plan):
     """Allow source-generated application resources only; no arbitrary /usr payload."""
     notice_files={"usr/lib/Pixh/"+p for p in plan.files}
     exact={"usr/bin/pixh","usr/share/applications/Pixh.desktop"}|notice_files
+    if getattr(plan, "pi_archive", None) is not None:
+        exact.add("usr/lib/Pixh/" + PI_ARCHIVE)
     required=exact.copy()
     files=set()
     dirs=set()
