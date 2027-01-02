@@ -399,6 +399,8 @@ impl NativeRuntimeHandle {
 pub(crate) struct PersistedGeneration {
     pub(crate) catalog_revision: u64,
     pub(crate) version: pixh_store::ProviderVersion,
+    #[cfg(feature = "native-project-tool-evidence")]
+    pub(crate) project_authority: Option<crate::project_evidence::ProjectProviderAuthority>,
 }
 
 enum WorkerGeneration {
@@ -515,6 +517,17 @@ impl NativeRuntimeWorker {
         }
         validate_worker_timeouts(timeouts)?;
         generation.verify_current(&actor)?;
+        // Same actual registry and actor enter the original worker thread.
+        // No project route/permit is exposed; a legacy no-policy worker has
+        // no authority to bind future project evidence.
+        #[cfg(feature = "native-project-tool-evidence")]
+        if let WorkerGeneration::Persisted(persisted) = &generation
+            && let Some(authority) = &persisted.project_authority
+        {
+            authority
+                .verify_current(&actor, &registry)
+                .map_err(WorkerError::Runtime)?;
+        }
         let (sender, receiver) = mpsc::channel(MAILBOX);
         let (stop, stop_rx) = watch::channel(false);
         let identity = Arc::new(());

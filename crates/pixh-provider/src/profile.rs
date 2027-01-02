@@ -56,6 +56,10 @@ impl ProviderProfile {
     pub(crate) fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
+    #[cfg(all(feature = "project-tool-response", feature = "persisted-activation"))]
+    pub(crate) fn authentication_mode(&self) -> AuthenticationMode {
+        self.credentials.authentication_mode()
+    }
     pub fn credential_status(&self) -> CredentialStatus {
         self.credentials.status()
     }

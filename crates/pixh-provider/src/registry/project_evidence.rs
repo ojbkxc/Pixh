@@ -7,6 +7,11 @@ use crate::project_tool::{
     ContinuationPreparation, Error as PreparationError, InitialProjectRequest, ParsedCall,
 };
 use std::sync::Arc;
+#[cfg(feature = "persisted-activation")]
+use {
+    super::{ProfileSetupTransport, protocol::Protocol},
+    crate::{profile::AuthenticationMode, transport::Endpoint},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -41,6 +46,31 @@ pub struct InitialBinding {
     pub model: ModelId,
     pub context_sha256: [u8; 32],
     pub request_sha256: [u8; 32],
+}
+
+/// Exact durable provider comparison data from the native actor. This is
+/// not approval or execution authority and is never renderer input.
+#[cfg(feature = "persisted-activation")]
+pub struct ProjectProviderRequirement<'a> {
+    pub profile: ProfileVersion,
+    pub model: &'a ModelId,
+    pub protocol: Protocol,
+    pub authentication: AuthenticationMode,
+    pub transport: ProfileSetupTransport,
+    pub canonical_destination: &'a str,
+}
+
+/// Opaque non-clone comparison binding held by the single persisted worker.
+/// No key, destination getter, Debug/Serialize, native approval, or POST.
+#[cfg(feature = "persisted-activation")]
+pub struct NativeProjectAuthority {
+    incarnation: Arc<()>,
+    profile: ProfileVersion,
+    model: ModelId,
+    protocol: Protocol,
+    authentication: AuthenticationMode,
+    transport: ProfileSetupTransport,
+    destination: String,
 }
 
 /// Move-only initial preparation after affirmative native host consent.
@@ -178,7 +208,156 @@ impl VerifiedInitialToolRequest {
     }
 }
 
+fn verify_historical_initial(
+    prepared: &PreparedInitial,
+    historical: &InitialProjectRequest,
+    expected: &InitialBinding,
+) -> Result<(), Error> {
+    if &prepared.binding() != expected
+        || historical.context_sha256() != expected.context_sha256
+        || historical.request_sha256() != expected.request_sha256
+        || historical.request() != prepared.request.request()
+        || historical.message_count() != prepared.request.message_count()
+        || historical.content_bytes() != prepared.request.content_bytes()
+    {
+        return Err(Error::BindingMismatch);
+    }
+    Ok(())
+}
+
 impl ProviderRegistry {
+    #[cfg(feature = "persisted-activation")]
+    fn checked_native_project_provider(
+        &self,
+        required: &ProjectProviderRequirement<'_>,
+    ) -> Result<(), Error> {
+        if !self.configuration_locked
+            || self.entries.len() != 1
+            || required.protocol != Protocol::OpenAiChatCompletions
+        {
+            return Err(Error::BindingMismatch);
+        }
+        let entry = self
+            .entries
+            .get(&required.profile.id())
+            .ok_or(RegistryError::MissingProfile)?;
+        if entry.version != required.profile {
+            return Err(RegistryError::StaleRevision.into());
+        }
+        if &entry.model != required.model {
+            return Err(RegistryError::ModelMismatch.into());
+        }
+        // Use actual immutable profile mode and status, never inspect key bytes.
+        let status = match required.authentication {
+            AuthenticationMode::Anonymous => CredentialStatus::Anonymous,
+            AuthenticationMode::BearerRequired => CredentialStatus::Ready,
+        };
+        if entry.profile.authentication_mode() != required.authentication
+            || entry.profile.credential_status() != status
+        {
+            return Err(Error::BindingMismatch);
+        }
+        let endpoint = match required.transport {
+            ProfileSetupTransport::PublicHttps => Endpoint::https(required.canonical_destination),
+            ProfileSetupTransport::LocalLoopbackAnonymous => {
+                if required.authentication != AuthenticationMode::Anonymous {
+                    return Err(Error::BindingMismatch);
+                }
+                Endpoint::local_model_http(required.canonical_destination)
+            }
+        }
+        .map_err(|_| Error::BindingMismatch)?;
+        if endpoint.canonical_url().as_str() != required.canonical_destination
+            || entry.profile.endpoint().canonical_url().as_str() != required.canonical_destination
+        {
+            return Err(Error::BindingMismatch);
+        }
+        Ok(())
+    }
+
+    /// Only a trusted persisted activation owner may retain this comparison
+    /// object after exact actor acknowledgement. It cannot admit or send.
+    #[cfg(feature = "persisted-activation")]
+    pub fn bind_native_project_authority(
+        &self,
+        required: &ProjectProviderRequirement<'_>,
+    ) -> Result<NativeProjectAuthority, Error> {
+        self.checked_native_project_provider(required)?;
+        Ok(NativeProjectAuthority {
+            incarnation: Arc::clone(&self.incarnation),
+            profile: required.profile,
+            model: required.model.clone(),
+            protocol: required.protocol,
+            authentication: required.authentication,
+            transport: required.transport,
+            destination: required.canonical_destination.to_owned(),
+        })
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    pub fn verify_native_project_authority(
+        &self,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+    ) -> Result<(), Error> {
+        if !Arc::ptr_eq(&self.incarnation, &authority.incarnation) {
+            return Err(RegistryError::WrongRegistry.into());
+        }
+        if authority.profile != required.profile
+            || &authority.model != required.model
+            || authority.protocol != required.protocol
+            || authority.authentication != required.authentication
+            || authority.transport != required.transport
+            || authority.destination != required.canonical_destination
+        {
+            return Err(Error::BindingMismatch);
+        }
+        self.checked_native_project_provider(required)
+    }
+
+    /// Read-only preflight of the actual move-only prepared request. Requires
+    /// fresh actor metadata supplied by the same native persisted worker.
+    #[cfg(feature = "persisted-activation")]
+    pub fn verify_native_project_prepared(
+        &self,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+        prepared: &PreparedInitial,
+        historical: &InitialProjectRequest,
+        expected: &InitialBinding,
+    ) -> Result<(), Error> {
+        self.verify_native_project_authority(authority, required)?;
+        self.checked_project_initial(prepared)?;
+        if prepared.profile != required.profile || &prepared.model != required.model {
+            return Err(Error::BindingMismatch);
+        }
+        verify_historical_initial(prepared, historical, expected)
+    }
+
+    /// Provider/team evidence comparison only; still no actual local grant,
+    /// native IO/disclosure approval, dispatch, or durable receipt.
+    #[cfg(feature = "persisted-activation")]
+    pub fn verify_native_project_authorized_evidence(
+        &self,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+        evidence: InitialToolRequestEvidence,
+        historical: InitialProjectRequest,
+        expected: InitialBinding,
+    ) -> Result<VerifiedInitialToolRequest, Error> {
+        self.verify_native_project_prepared(
+            authority,
+            required,
+            &evidence.prepared,
+            &historical,
+            &expected,
+        )?;
+        Ok(VerifiedInitialToolRequest {
+            evidence,
+            historical,
+        })
+    }
+
     fn checked_project_initial(&self, prepared: &PreparedInitial) -> Result<&Entry, Error> {
         if !Arc::ptr_eq(&self.incarnation, &prepared.incarnation) {
             return Err(RegistryError::WrongRegistry.into());
@@ -263,15 +442,7 @@ impl ProviderRegistry {
         expected: InitialBinding,
     ) -> Result<VerifiedInitialToolRequest, Error> {
         self.checked_project_initial(&evidence.prepared)?;
-        if evidence.binding() != expected
-            || historical.context_sha256() != expected.context_sha256
-            || historical.request_sha256() != expected.request_sha256
-            || historical.request() != evidence.prepared.request.request()
-            || historical.message_count() != evidence.prepared.request.message_count()
-            || historical.content_bytes() != evidence.prepared.request.content_bytes()
-        {
-            return Err(Error::BindingMismatch);
-        }
+        verify_historical_initial(&evidence.prepared, &historical, &expected)?;
         Ok(VerifiedInitialToolRequest {
             evidence,
             historical,
@@ -344,6 +515,255 @@ mod tests {
             .unwrap();
         (registry, profile.version)
     }
+    #[cfg(feature = "persisted-activation")]
+    fn locked_project_registry(
+        endpoint: Endpoint,
+        profile: ProfileVersion,
+        mode: AuthenticationMode,
+    ) -> ProviderRegistry {
+        ProviderRegistry::from_persisted_activation(
+            profile,
+            ApprovedProfile::confirmed_by_host(endpoint, ModelId::new("fixture").unwrap(), mode),
+            super::super::ActivationCredential::from_native_input(match mode {
+                AuthenticationMode::Anonymous => None,
+                AuthenticationMode::BearerRequired => Some("synthetic-fixture-key".into()),
+            }),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    #[test]
+    fn native_project_binding_requires_exact_endpoint_auth_policy_protocol_and_incarnation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let destination = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let endpoint = Endpoint::local_model_http(&destination).unwrap();
+        let model = ModelId::new("fixture").unwrap();
+        let profile =
+            ProfileVersion::new(super::super::ProfileId::from_raw(1).unwrap(), 1).unwrap();
+        let registry = locked_project_registry(endpoint, profile, AuthenticationMode::Anonymous);
+        let requirement = ProjectProviderRequirement {
+            profile,
+            model: &model,
+            protocol: Protocol::OpenAiChatCompletions,
+            authentication: AuthenticationMode::Anonymous,
+            transport: ProfileSetupTransport::LocalLoopbackAnonymous,
+            canonical_destination: &destination,
+        };
+        let authority = registry
+            .bind_native_project_authority(&requirement)
+            .unwrap();
+        registry
+            .verify_native_project_authority(&authority, &requirement)
+            .unwrap();
+        let foreign = locked_project_registry(
+            Endpoint::local_model_http(&destination).unwrap(),
+            profile,
+            AuthenticationMode::Anonymous,
+        );
+        assert_eq!(
+            registry.summary(profile.id()).unwrap(),
+            foreign.summary(profile.id()).unwrap()
+        );
+        assert!(matches!(
+            foreign.verify_native_project_authority(&authority, &requirement),
+            Err(Error::Registry(RegistryError::WrongRegistry))
+        ));
+        let other_destination = format!("http://{}/v1/other", listener.local_addr().unwrap());
+        let other = locked_project_registry(
+            Endpoint::local_model_http(&other_destination).unwrap(),
+            profile,
+            AuthenticationMode::Anonymous,
+        );
+        assert_eq!(
+            registry.summary(profile.id()).unwrap(),
+            other.summary(profile.id()).unwrap()
+        );
+        assert!(other.bind_native_project_authority(&requirement).is_err());
+        let bearer = locked_project_registry(
+            Endpoint::local_model_http(&destination).unwrap(),
+            profile,
+            AuthenticationMode::BearerRequired,
+        );
+        assert!(bearer.bind_native_project_authority(&requirement).is_err());
+
+        let stale = ProfileVersion::new(profile.id(), 2).unwrap();
+        let another_profile =
+            ProfileVersion::new(super::super::ProfileId::from_raw(2).unwrap(), 1).unwrap();
+        let another_model = ModelId::new("different").unwrap();
+        let normalized = format!(
+            "http://{}/v1/a/../chat/completions",
+            listener.local_addr().unwrap()
+        );
+        for wrong in [
+            ProjectProviderRequirement {
+                profile: stale,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                profile: another_profile,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                model: &another_model,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                protocol: Protocol::AnthropicMessages,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                authentication: AuthenticationMode::BearerRequired,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                transport: ProfileSetupTransport::PublicHttps,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                canonical_destination: &other_destination,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                canonical_destination: &normalized,
+                ..requirement
+            },
+        ] {
+            assert!(registry.bind_native_project_authority(&wrong).is_err());
+            assert!(
+                registry
+                    .verify_native_project_authority(&authority, &wrong)
+                    .is_err()
+            );
+        }
+        let (ephemeral, same_profile) =
+            self::registry(Endpoint::local_model_http(&destination).unwrap());
+        assert_eq!(same_profile, profile);
+        assert!(
+            ephemeral
+                .bind_native_project_authority(&requirement)
+                .is_err()
+        );
+        let challenge = registry
+            .initial_project_tool_challenge(profile, model.clone(), initial([1; 32]))
+            .unwrap();
+        let prepared = registry
+            .confirm_initial_project_tool_by_host(challenge)
+            .unwrap();
+        let expected = prepared.binding();
+        registry
+            .verify_native_project_prepared(
+                &authority,
+                &requirement,
+                &prepared,
+                &initial([1; 32]),
+                &expected,
+            )
+            .unwrap();
+        assert!(
+            registry
+                .verify_native_project_prepared(
+                    &authority,
+                    &requirement,
+                    &prepared,
+                    &initial([2; 32]),
+                    &expected
+                )
+                .is_err()
+        );
+        let other_request=InitialProjectRequest::prepare(
+            json!({"model":"fixture","stream":true,"n":1,"messages":[{"role":"user","content":"different text"}]}),[1;32]).unwrap();
+        assert!(
+            registry
+                .verify_native_project_prepared(
+                    &authority,
+                    &requirement,
+                    &prepared,
+                    &other_request,
+                    &expected
+                )
+                .is_err()
+        );
+        let foreign_prepared = foreign
+            .confirm_initial_project_tool_by_host(
+                foreign
+                    .initial_project_tool_challenge(profile, model.clone(), initial([1; 32]))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            foreign_prepared.binding().request_sha256,
+            expected.request_sha256
+        );
+        assert!(
+            registry
+                .verify_native_project_prepared(
+                    &authority,
+                    &requirement,
+                    &foreign_prepared,
+                    &initial([1; 32]),
+                    &expected
+                )
+                .is_err()
+        );
+        assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    #[test]
+    fn native_project_https_bearer_mode_is_exact_and_never_local_fallback() {
+        let destination = "https://fixture.invalid/v1/chat/completions";
+        let model = ModelId::new("fixture").unwrap();
+        let profile =
+            ProfileVersion::new(super::super::ProfileId::from_raw(7).unwrap(), 3).unwrap();
+        let registry = locked_project_registry(
+            Endpoint::https(destination).unwrap(),
+            profile,
+            AuthenticationMode::BearerRequired,
+        );
+        let requirement = ProjectProviderRequirement {
+            profile,
+            model: &model,
+            protocol: Protocol::OpenAiChatCompletions,
+            authentication: AuthenticationMode::BearerRequired,
+            transport: ProfileSetupTransport::PublicHttps,
+            canonical_destination: destination,
+        };
+        let authority = registry
+            .bind_native_project_authority(&requirement)
+            .unwrap();
+        registry
+            .verify_native_project_authority(&authority, &requirement)
+            .unwrap();
+        for wrong in [
+            ProjectProviderRequirement {
+                authentication: AuthenticationMode::Anonymous,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                transport: ProfileSetupTransport::LocalLoopbackAnonymous,
+                ..requirement
+            },
+            ProjectProviderRequirement {
+                canonical_destination: "https://FIXTURE.invalid/v1/chat/completions",
+                ..requirement
+            },
+        ] {
+            assert!(registry.bind_native_project_authority(&wrong).is_err());
+        }
+        let other = locked_project_registry(
+            Endpoint::https(destination).unwrap(),
+            profile,
+            AuthenticationMode::Anonymous,
+        );
+        assert!(other.bind_native_project_authority(&requirement).is_err());
+        // No transport exists here, so this fixture cannot send a request.
+    }
+
     fn stream(done: bool) -> Vec<u8> {
         let args = "{ \"components\": [\"docs\", \"fixture.txt\"] }";
         let first = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{

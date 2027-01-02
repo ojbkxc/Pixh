@@ -327,9 +327,24 @@ fn activate_current_profile_worker_inner(
     }
     // A lost activation acknowledgement or worker startup failure never
     // causes an activation retry or a recovered key; reconcile metadata.
+    #[cfg(feature = "native-project-tool-evidence")]
+    let project_authority = setup_transport
+        .map(|transport| {
+            crate::project_evidence::ProjectProviderAuthority::bind(
+                &registry,
+                receipt.catalog_revision,
+                receipt.version,
+                &current,
+                transport,
+            )
+            .map_err(|_| ActivationError::BindingMismatch)
+        })
+        .transpose()?;
     let generation = PersistedGeneration {
         catalog_revision: receipt.catalog_revision,
         version: receipt.version,
+        #[cfg(feature = "native-project-tool-evidence")]
+        project_authority,
     };
     let worker = match purge {
         Some(purge) => NativeRuntimeWorker::start_persisted_with_purge(
@@ -491,6 +506,121 @@ mod tests {
         no_tcp(&listener);
         worker.shutdown().unwrap();
         let actor = Arc::try_unwrap(actor).ok().unwrap();
+        actor.shutdown().unwrap();
+        no_tcp(&listener);
+    }
+
+    #[cfg(feature = "native-project-tool-evidence")]
+    #[test]
+    fn native_project_authority_rechecks_exact_actual_durable_generation_without_post() {
+        use crate::project_evidence::ProjectProviderAuthority;
+        use pixh_store::ProviderProtocol;
+        let scratch = Scratch::new();
+        let listener = listener();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let actor = CatalogActor::open(
+            HostProfile::open(&scratch.app()).unwrap(),
+            HostCapabilities::default(),
+        )
+        .unwrap();
+        actor.enable_model_runtime(0).unwrap();
+        let created = actor
+            .create_provider_profile(
+                0,
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(&url, "fixture-model")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(actor.enabled_provider_metadata(1, created.version).is_err());
+        let enabled = actor
+            .set_provider_profile_state(1, created.version, ProfileState::Enabled)
+            .unwrap();
+        let metadata = actor.enabled_provider_metadata(2, enabled.version).unwrap();
+        let (registry, summary) = prepare_registry(&metadata, enabled.version, absent()).unwrap();
+        let (foreign, foreign_summary) =
+            prepare_registry(&metadata, enabled.version, absent()).unwrap();
+        assert_eq!(summary, foreign_summary);
+        let receipt = actor.activate_provider_profile(2, enabled.version).unwrap();
+        verify_receipt(2, summary.version, receipt).unwrap();
+        let current = actor
+            .enabled_provider_metadata(receipt.catalog_revision, receipt.version)
+            .unwrap();
+        verify_metadata(&metadata, &current).unwrap();
+        assert_eq!(current.protocol(), ProviderProtocol::OpenAiChatCompletions);
+        let policy = ProfileSetupTransport::LocalLoopbackAnonymous;
+        let authority = ProjectProviderAuthority::bind(
+            &registry,
+            receipt.catalog_revision,
+            receipt.version,
+            &current,
+            policy,
+        )
+        .unwrap();
+        authority.verify_current(&actor, &registry).unwrap();
+        assert!(authority.verify_current(&actor, &foreign).is_err());
+        assert!(
+            ProjectProviderAuthority::bind(
+                &registry,
+                receipt.catalog_revision,
+                receipt.version,
+                &current,
+                ProfileSetupTransport::PublicHttps
+            )
+            .is_err()
+        );
+        let wrong = ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+            &format!("http://{}/v1/other", listener.local_addr().unwrap()),
+            "fixture-model",
+        )
+        .unwrap();
+        assert!(
+            ProjectProviderAuthority::bind(
+                &registry,
+                receipt.catalog_revision,
+                receipt.version,
+                &wrong,
+                policy
+            )
+            .is_err()
+        );
+        let wrong_mode = ApprovedProviderMetadata::confirmed_by_host(
+            &url,
+            "fixture-model",
+            ProfileMode::BearerRequired,
+        )
+        .unwrap();
+        assert!(
+            ProjectProviderAuthority::bind(
+                &registry,
+                receipt.catalog_revision,
+                receipt.version,
+                &wrong_mode,
+                policy
+            )
+            .is_err()
+        );
+        assert!(
+            ProjectProviderAuthority::bind(
+                &registry,
+                receipt.catalog_revision,
+                enabled.version,
+                &current,
+                policy
+            )
+            .is_err()
+        );
+        no_tcp(&listener);
+        actor
+            .set_provider_profile_state(
+                receipt.catalog_revision,
+                receipt.version,
+                ProfileState::Disabled,
+            )
+            .unwrap();
+        assert!(authority.verify_current(&actor, &registry).is_err());
         actor.shutdown().unwrap();
         no_tcp(&listener);
     }

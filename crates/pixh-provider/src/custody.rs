@@ -48,6 +48,10 @@ impl Credentials {
     pub(crate) fn new(mode: AuthenticationMode) -> Self {
         Self { mode, secret: None }
     }
+    #[cfg(all(feature = "project-tool-response", feature = "persisted-activation"))]
+    pub(crate) fn authentication_mode(&self) -> AuthenticationMode {
+        self.mode
+    }
     pub(crate) fn status(&self) -> CredentialStatus {
         match (self.mode, self.secret.is_some()) {
             (AuthenticationMode::Anonymous, _) => CredentialStatus::Anonymous,

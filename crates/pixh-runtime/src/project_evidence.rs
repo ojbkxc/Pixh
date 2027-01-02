@@ -8,25 +8,113 @@ use crate::{
 };
 use pixh_core::{DispatchFence, RunKey, RunPhase};
 use pixh_provider::{
-    profile::CredentialStatus,
+    profile::AuthenticationMode,
     project_tool::InitialProjectRequest,
     registry::{
-        ModelId, ProfileId, ProfileVersion, ProviderRegistry,
+        ModelId, ProfileId, ProfileSetupTransport, ProfileVersion, ProviderRegistry,
         project_evidence::{
-            InitialBinding, InitialToolRequestEvidence, VerifiedInitialToolRequest,
+            InitialBinding, InitialToolRequestEvidence, NativeProjectAuthority,
+            ProjectProviderRequirement, VerifiedInitialToolRequest,
         },
     },
 };
 use pixh_store::{
-    CatalogActor, ProviderVersion, TeamExecutionBinding,
+    ApprovedProviderMetadata, CatalogActor, ProfileMode, ProviderTransport, ProviderVersion,
+    TeamExecutionBinding,
     team_domain::{Scope, TaskId},
     team_request_context_digest,
 };
 use serde_json::json;
 
+/// Owned only by the original persisted native worker after its exact
+/// activation commit/readback with explicitly selected product transport.
+/// This private-constructor comparison object contains no grant or permit.
+pub struct ProjectProviderAuthority {
+    catalog_revision: u64,
+    version: ProviderVersion,
+    transport: ProfileSetupTransport,
+    provider: NativeProjectAuthority,
+}
+
+fn profile_version(version: ProviderVersion) -> Result<ProfileVersion, RuntimeError> {
+    Ok(ProfileVersion::new(
+        ProfileId::from_raw(version.id)?,
+        version.revision,
+    )?)
+}
+
+fn provider_requirement<'a>(
+    metadata: &'a ApprovedProviderMetadata,
+    profile: ProfileVersion,
+    model: &'a ModelId,
+    transport: ProfileSetupTransport,
+) -> Result<ProjectProviderRequirement<'a>, RuntimeError> {
+    let expected = match transport {
+        ProfileSetupTransport::PublicHttps => ProviderTransport::PublicHttps,
+        ProfileSetupTransport::LocalLoopbackAnonymous => ProviderTransport::LocalLoopbackAnonymous,
+    };
+    if metadata.transport_eligibility() != expected || metadata.model() != model.as_str() {
+        return Err(RuntimeError::BindingMismatch);
+    }
+    Ok(ProjectProviderRequirement {
+        profile,
+        model,
+        protocol: metadata.protocol(),
+        authentication: match metadata.mode() {
+            ProfileMode::Anonymous => AuthenticationMode::Anonymous,
+            ProfileMode::BearerRequired => AuthenticationMode::BearerRequired,
+        },
+        transport,
+        canonical_destination: metadata.destination(),
+    })
+}
+
+impl ProjectProviderAuthority {
+    pub(crate) fn bind(
+        registry: &ProviderRegistry,
+        catalog_revision: u64,
+        version: ProviderVersion,
+        metadata: &ApprovedProviderMetadata,
+        transport: ProfileSetupTransport,
+    ) -> Result<Self, RuntimeError> {
+        const MAX_REVISION: u64 = 9_007_199_254_740_991;
+        if !(1..=MAX_REVISION).contains(&catalog_revision) {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let profile = profile_version(version)?;
+        let model = ModelId::new(metadata.model())?;
+        let required = provider_requirement(metadata, profile, &model, transport)?;
+        let provider = registry
+            .bind_native_project_authority(&required)
+            .map_err(|_| RuntimeError::BindingMismatch)?;
+        Ok(Self {
+            catalog_revision,
+            version,
+            transport,
+            provider,
+        })
+    }
+
+    pub(crate) fn verify_current(
+        &self,
+        actor: &CatalogActor,
+        registry: &ProviderRegistry,
+    ) -> Result<(), RuntimeError> {
+        let metadata = actor.enabled_provider_metadata(self.catalog_revision, self.version)?;
+        let profile = profile_version(self.version)?;
+        let model = ModelId::new(metadata.model())?;
+        let required = provider_requirement(&metadata, profile, &model, self.transport)?;
+        registry
+            .verify_native_project_authority(&self.provider, &required)
+            .map_err(|_| RuntimeError::BindingMismatch)
+    }
+}
+
 /// Verified actual transport evidence tied to the same current durable
 /// RunKey/fence and rederived immutable historical request. Move-only,
-/// no IPC/deserialization, approval, local permit or actor commit.
+/// no IPC/deserialization, approval, local permit or actor commit. A separate
+/// live native ProjectHost grant check is mandatory; no historical fact or
+/// provider matching can establish root-handle custody or IO authority.
 pub struct VerifiedTeamInitialRequest {
     key: RunKey,
     fence: DispatchFence,
@@ -85,6 +173,7 @@ fn rederive_initial(
 pub fn verify_team_initial_tool_request(
     actor: &CatalogActor,
     registry: &ProviderRegistry,
+    authority: &ProjectProviderAuthority,
     scope: Scope,
     task: TaskId,
     expected_revision: u64,
@@ -120,9 +209,12 @@ pub fn verify_team_initial_tool_request(
         id: selection.profile_id,
         revision: selection.profile_revision,
     };
-    if configured.member_revision != binding.task.member_revision
+    if configured.scope != scope
+        || configured.member_revision != binding.task.member_revision
         || configured.profile != durable_profile
         || configured.model != selection.model
+        || authority.catalog_revision != configured.provider_catalog_revision
+        || authority.version != durable_profile
     {
         return Err(RuntimeError::BindingMismatch);
     }
@@ -131,29 +223,23 @@ pub fn verify_team_initial_tool_request(
     if metadata.model() != selection.model {
         return Err(RuntimeError::BindingMismatch);
     }
-    let profile = ProfileVersion::new(
-        ProfileId::from_raw(selection.profile_id)?,
-        selection.profile_revision,
-    )?;
+    let profile = profile_version(durable_profile)?;
     let model = ModelId::new(&selection.model)?;
-    let summary = registry.summary(profile.id())?;
-    if summary.version != profile
-        || summary.model != model
-        || !matches!(
-            summary.credential_status,
-            CredentialStatus::Anonymous | CredentialStatus::Ready
-        )
-    {
-        return Err(RuntimeError::BindingMismatch);
-    }
+    let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
     let expected = InitialBinding {
         profile,
-        model,
+        model: model.clone(),
         context_sha256: selection.context_sha256,
         request_sha256: binding.request_sha256,
     };
     let evidence = registry
-        .verify_initial_project_tool_evidence(evidence, initial, expected)
+        .verify_native_project_authorized_evidence(
+            &authority.provider,
+            &required,
+            evidence,
+            initial,
+            expected,
+        )
         .map_err(|_| RuntimeError::BindingMismatch)?;
     Ok(VerifiedTeamInitialRequest {
         key: binding.key,

@@ -170,6 +170,11 @@ impl ApprovedProviderMetadata {
     pub fn mode(&self) -> ProfileMode {
         self.mode
     }
+    /// This legacy activation metadata is constructed only for the OpenAI
+    /// protocol. Typed v2 Anthropic rows cannot pass enabled_metadata_from.
+    pub fn protocol(&self) -> ProviderProtocol {
+        ProviderProtocol::OpenAiChatCompletions
+    }
 }
 fn validate_model(model: &str) -> Result<(), StoreError> {
     ModelId::new(model).map_err(|_| StoreError::InvalidInput)?;
