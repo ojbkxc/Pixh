@@ -39,7 +39,9 @@ owns its desktop workbench, consent, durable storage and release custody. Do
 not patch files inside `node_modules`; keep Pixh-specific behavior outside the
 SDK or propose generally useful changes upstream.
 
-This lane currently establishes version tracking and a loadable upstream SDK
-closure. Routing the desktop's normal agent sessions through this SDK is the
-next integration stage; until then the native Rust model path remains the
-default execution engine. See [the upstream pi design note](../docs/upstream-pi.md).
+Main already has an optional source-mode local pi entry (`apps/pi`, opened with
+`/pixh`) that drives the user's installed pi. This package is the exact,
+reproducible upstream SDK closure for compatibility checks and eventual bundled
+runtime support. It is not included in the v1.0.3 installers and does not
+replace the built-in native Rust model path. See
+[the upstream pi design note](../docs/upstream-pi.md).
