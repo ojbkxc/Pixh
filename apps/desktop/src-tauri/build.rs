@@ -87,6 +87,7 @@ fn main() {
             "get_provider_profiles",
             "get_purge_settings",
             "set_purge_settings",
+            "preview_purge_settings",
             "enable_model_runtime",
             "create_provider_profile",
             "activate_provider_profile",

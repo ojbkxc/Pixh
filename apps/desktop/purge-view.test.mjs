@@ -17,23 +17,82 @@ const original = {
   ],
 };
 
-function fixture(settings) {
-  const fields = {}, writes = [];
+function fixture(settings, preview) {
+  const fields = {}, writes = [], requests = [];
   const $ = id => fields[id] ??= {
+    text: "",
+    focus() {},
     get value() { return this.text ?? ""; },
     set value(value) { this.text = value.replace(/\r\n?/g, "\n"); },
   };
   const bridge = createBridge({async invoke(command, payload) {
     if (command === "get_purge_settings") return {settings};
+    if (command === "preview_purge_settings") {
+      requests.push(structuredClone(payload));
+      return preview;
+    }
     assert.equal(command, "set_purge_settings");
     writes.push(structuredClone(payload.settings));
     return payload;
   }});
-  const view = vm.runInNewContext(app.slice(start, end + 2) + "\ncreatePurgeView()", {
-    $, bridge, snapshot: {capabilities: {modelSetup: true}}, bridgeBusy: false, bridgeUncertain: false,
-  });
-  return {view, $, writes};
+  const scope = {
+    $, bridge, view:"settings", snapshot: {capabilities: {modelSetup: true}}, bridgeBusy: false, bridgeUncertain: false,
+  };
+  const view = vm.runInNewContext(app.slice(start, end + 2) + "\ncreatePurgeView()", scope);
+  return {view, $, writes, requests, scope};
 }
+
+test("preview uses only the unsaved draft and explicit sample, never saves or reads a conversation", async () => {
+  const {view, $, writes, requests, scope} = fixture(original, {
+    text:"<b>example</b>\n\ndraft", rewrites:1, presetInjected:true,
+  });
+  await view.refresh();
+  assert.equal($("purge-preview").disabled, true);
+  $("purge-enabled").checked = true;
+  $("purge-preset").value = "draft";
+  $("purge-position").value = "tail";
+  $("purge-rules").value = "test => <b>example</b>";
+  $("purge-sample").value = "test";
+  $("purge-sample").oninput();
+  assert.equal($("purge-preview").disabled, false);
+  await $("purge-preview").onclick();
+  assert.deepEqual(requests, [{text:"test",settings:{
+    enabled:true, presetPosition:"tail", presetText:"draft",
+    rewriteRules:[{from:"test",to:"<b>example</b>",enabled:true}],
+  }}]);
+  assert.equal($("purge-result").value, "<b>example</b>\n\ndraft");
+  assert.equal($("purge-preview-output").hidden, false);
+  assert.match($("purge-preview-status").textContent, /改写 1 处/);
+  scope.view = "chat";
+  view.update();
+  assert.equal($("purge-sample").value, "");
+  assert.equal($("purge-result").value, "");
+  assert.deepEqual(writes, []);
+});
+
+test("a late preview cannot reappear after a draft edit or clearing the sample", async () => {
+  for (const change of ["edit", "clear"]) {
+    let finish;
+    const {view, $, requests} = fixture(original, new Promise(resolve => { finish = resolve; }));
+    await view.refresh();
+    $("purge-sample").value = "test";
+    $("purge-sample").oninput();
+    const pending = $("purge-preview").onclick();
+    assert.equal(requests.length, 1);
+    assert.equal($("purge-preview").disabled, true);
+    if (change === "clear") $("purge-clear").onclick();
+    else {
+      $("purge-preset").value = "another";
+      $("purge-preset").oninput();
+    }
+    finish({text:"old",rewrites:0,presetInjected:false});
+    await pending;
+    assert.equal($("purge-preview-output").hidden, true);
+    assert.equal($("purge-result").value, "");
+    assert.equal($("purge-preview-status").hidden, true);
+    assert.equal($("purge-sample").value, change === "clear" ? "" : "test");
+  }
+});
 
 test("changing position or preset preserves exact unedited settings across saves", async () => {
   const {view, $, writes} = fixture(original);
@@ -78,7 +137,7 @@ test("settings IPC is registered in the explicit product capability only", () =>
   const build = source("build.rs");
   const product = build.slice(build.indexOf("= if model_runtime {"), build.indexOf("} else if team_webview_smoke {", build.indexOf("= if model_runtime {")));
   const permissions = name => JSON.parse(source("capabilities/" + name + ".json")).permissions;
-  for (const op of ["get", "set"]) {
+  for (const op of ["get", "set", "preview"]) {
     const command = op + "_purge_settings";
     const permission = "allow-" + command.replaceAll("_", "-");
     assert.ok(product.includes('"' + command + '"'));

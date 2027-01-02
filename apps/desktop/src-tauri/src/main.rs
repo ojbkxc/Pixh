@@ -194,6 +194,7 @@ fn model_bridge() -> String {
                 command === 'get_provider_profiles' ? [] :
                 command === 'get_purge_settings' ? [] :
                 command === 'set_purge_settings' ? ['settings'] :
+                command === 'preview_purge_settings' ? ['settings','text'] :
                 command === 'enable_model_runtime' ? ['expectedRevision'] :
                 command === 'create_provider_profile' ? ['expectedCatalogRevision','endpoint','model','mode','credential'] :
                 command === 'activate_provider_profile' ? ['expectedCatalogRevision','profileId','profileRevision','credential'] :
@@ -243,6 +244,7 @@ fn main() {
         model_host::get_provider_profiles,
         model_host::get_purge_settings,
         model_host::set_purge_settings,
+        model_host::preview_purge_settings,
         model_host::enable_model_runtime,
         model_host::create_provider_profile,
         model_host::activate_provider_profile,

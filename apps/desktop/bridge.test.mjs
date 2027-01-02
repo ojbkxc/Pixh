@@ -61,3 +61,22 @@ test("workspace management is independently capable, title bounded and CAS readb
  }
  next={...created,revision:5,selectedWorkspaceId:"2",workspaces:[s.workspaces[0],{id:"2",workspaceEpoch:"9",title:"Research"}]};await assert.rejects(bridge.selectWorkspace(created,"2"),/outcome unconfirmed/);
 });
+
+test("governance preview refuses invalid samples and malformed native results", async () => {
+  const settings={enabled:true,presetPosition:"tail",presetText:"",rewriteRules:[]};
+  let calls=0, result={text:"",rewrites:1,presetInjected:false};
+  const bridge=createBridge({invoke:async(command,args)=>{
+    calls++;
+    assert.equal(command,"preview_purge_settings");
+    assert.deepEqual(args,{settings,text:"示例"});
+    return result;
+  }});
+  for(const text of [" ","a\0b","中".repeat(22000)])await assert.rejects(bridge.previewPurgeSettings(settings,text));
+  assert.equal(calls,0);
+  assert.deepEqual(await bridge.previewPurgeSettings(settings,"示例"),result);
+  const valid=result;
+  for(const extra of [{text:"\0"},{text:"x".repeat(1048577)},{rewrites:-1},{presetInjected:1},{credential:"x"}]){
+    result={...valid,...extra};
+    await assert.rejects(bridge.previewPurgeSettings(settings,"示例"));
+  }
+});

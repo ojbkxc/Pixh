@@ -288,6 +288,19 @@
             <label for="purge-rules">改写规则（每行一条：原文 =&gt; 改写；仅作用于 user 消息）</label>
             <textarea id="purge-rules" rows="4" spellcheck="false" placeholder="示例：&#10;敏感措辞 => 中性措辞"></textarea>
           </details>
+          <details id="purge-preview-section">
+            <summary>预览当前草稿<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></summary>
+            <p class="section-hint" id="purge-preview-hint">使用当前开关、预设和规则，在本机处理一条测试消息。预览不会保存设置、读取对话或调用模型。</p>
+            <label for="purge-sample">测试消息（最多 64 KiB）</label>
+            <textarea id="purge-sample" rows="3" maxlength="65536" autocomplete="off" spellcheck="false" placeholder="输入示例文本，不要填写密钥" aria-describedby="purge-preview-hint"></textarea>
+            <button type="button" id="purge-preview">预览效果</button>
+            <button type="button" id="purge-clear">清空测试</button>
+            <p id="purge-preview-status" role="status" aria-live="polite" hidden></p>
+            <div id="purge-preview-output" hidden>
+              <label for="purge-result">处理后的测试消息</label>
+              <textarea id="purge-result" rows="5" autocomplete="off" spellcheck="false" readonly></textarea>
+            </div>
+          </details>
           <button class="primary" id="purge-save" type="button">保存破甲配置</button>
         </div>
         <div class="settings-card">

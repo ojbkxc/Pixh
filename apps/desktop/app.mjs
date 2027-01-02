@@ -789,8 +789,12 @@ function createProviderView(){
 function createPurgeView(){
   const enabled=$("purge-enabled"),position=$("purge-position"),preset=$("purge-preset"),
     rules=$("purge-rules"),save=$("purge-save"),status=$("purge-status");
+  const sample=$("purge-sample"),preview=$("purge-preview"),clear=$("purge-clear"),
+    previewStatus=$("purge-preview-status"),result=$("purge-result"),output=$("purge-preview-output");
+  let previewVersion=0,previewing=false;
   let loaded=null,message="",busy=false;
   const available=()=>!!bridge&&snapshot?.capabilities?.modelSetup===true;
+  const locked=()=>!available()||!loaded||busy||bridgeBusy||bridgeUncertain;
   const rulesText=list=>(list??[]).map(rule=>rule.from+" => "+rule.to).join("\n");
   function parseRules(text){
     const out=[];
@@ -803,7 +807,50 @@ function createPurgeView(){
     }
     return out;
   }
+  function draftSettings(){
+    const presetText=preset.value===loaded.preset?loaded.settings.presetText:preset.value;
+    const rewriteRules=rules.value===loaded.rules?loaded.settings.rewriteRules:parseRules(rules.value);
+    return {enabled:enabled.checked,presetText,presetPosition:position.value,rewriteRules};
+  }
+  function previewMessage(text){
+    previewStatus.textContent=text;
+    previewStatus.hidden=!text;
+  }
+  function invalidatePreview(){
+    previewVersion++;
+    result.value="";
+    output.hidden=true;
+    previewMessage("");
+  }
+  function clearSample(){
+    sample.value="";
+    invalidatePreview();
+  }
+  clear.onclick=()=>{clearSample();update();sample.focus()};
+  for(const field of [enabled,position,preset,rules,sample]){
+    field.oninput=()=>{invalidatePreview();update()};
+  }
+  preview.onclick=async()=>{
+    if(locked()||previewing||view!=="settings"||!sample.value.trim())return;
+    invalidatePreview();
+    let draft;
+    try{draft=draftSettings()}catch(error){previewMessage(error.message);return}
+    const version=previewVersion;
+    previewing=true;update();previewMessage("正在本机预览…");
+    try{
+      const response=await bridge.previewPurgeSettings(draft,sample.value);
+      if(version!==previewVersion)return;
+      result.value=response.text;
+      output.hidden=false;
+      previewMessage(!draft.enabled?"请求治理已关闭，消息保持原样。":
+        "改写 "+response.rewrites+" 处 · "+(response.presetInjected?"已注入预设":"未注入预设")+
+        (response.text.trim()?"":" · 结果为空，请检查规则。"));
+    }catch{
+      if(version===previewVersion)previewMessage("无法预览，请检查规则和文本长度。未保存设置。");
+    }finally{previewing=false;update()}
+  };
   function show(next){
+    invalidatePreview();
     enabled.checked=next.enabled;position.value=next.presetPosition;
     preset.value=next.presetText;rules.value=rulesText(next.rewriteRules);
     // Textareas normalize line endings. The line editor also cannot represent
@@ -812,11 +859,15 @@ function createPurgeView(){
     loaded={settings:next,preset:preset.value,rules:rules.value};
   }
   function update(){
-    const disabled=!available()||!loaded||busy||bridgeBusy||bridgeUncertain;
-    for(const field of [enabled,position,preset,rules,save])field.disabled=disabled;
+    const disabled=locked();
+    if(view!=="settings"||!available())clearSample();
+    for(const field of [enabled,position,preset,rules,save,sample])field.disabled=disabled;
+    preview.disabled=disabled||previewing||!sample.value.trim();
+    clear.disabled=!sample.value;
     status.textContent=busy?"正在同步破甲配置…":message||(!bridge?"尚未连接原生服务。":!available()?"当前原生服务未提供模型配置，破甲控制台不可用。":loaded?"已读取破甲配置。启用后仅影响之后发起的模型请求。":"尚未读取破甲配置。");
   }
   async function refresh(){
+    invalidatePreview();
     if(!available()){loaded=null;update();return}
     busy=true;message="";update();
     try{show(await bridge.getPurgeSettings())}
@@ -824,14 +875,14 @@ function createPurgeView(){
     finally{busy=false;update()}
   }
   save.onclick=async()=>{
-    if(!available()||!loaded||busy||bridgeBusy||bridgeUncertain)return;
-    const presetText=preset.value===loaded.preset?loaded.settings.presetText:preset.value;
-    let list;
-    try{list=rules.value===loaded.rules?loaded.settings.rewriteRules:parseRules(rules.value)}
+    if(locked())return;
+    let draft;
+    try{draft=draftSettings()}
     catch(error){message=error.message;update();return}
+    invalidatePreview();
     busy=true;message="";update();
     try{
-      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText,presetPosition:position.value,rewriteRules:list});
+      const next=await bridge.setPurgeSettings(draft);
       show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
     }catch{message="破甲配置保存失败或结果未确认，请重新读取核对。"}
     finally{busy=false;update()}

@@ -1087,6 +1087,33 @@ struct CancelPayload {
 struct PurgePayload {
     settings: PurgeSettings,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PurgePreviewPayload {
+    settings: PurgeSettings,
+    text: String,
+}
+
+// Only a single caller-provided test message. This path has no catalog,
+// worker, credentials or reference to the live settings.
+fn preview_purge(payload: PurgePreviewPayload) -> Result<Value, &'static str> {
+    if payload.text.len() > pixh_store::MAX_USER_BODY_BYTES
+        || payload.text.trim().is_empty()
+        || payload.text.contains('\0')
+    {
+        return Err(REFUSED);
+    }
+    let settings = payload.settings.normalized().map_err(|_| REFUSED)?;
+    let mut messages = [json!({"role":"user","content":payload.text})];
+    let applied =
+        pixh_store::purge::govern_messages(&mut messages, &settings).map_err(|_| REFUSED)?;
+    Ok(json!({
+        "text": messages[0]["content"],
+        "rewrites": applied.rewrites,
+        "presetInjected": applied.preset_injected,
+    }))
+}
+
 fn parse_value<T: serde::de::DeserializeOwned>(
     value: &Value,
     keys: &[&str],
@@ -1150,6 +1177,19 @@ pub(crate) async fn set_purge_settings(
     tauri::async_runtime::spawn_blocking(move || owner.set_purge(payload.settings))
         .await
         .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn preview_purge_settings(
+    window: WebviewWindow,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    if !allowed_main(&window) {
+        return Err(REFUSED);
+    }
+    let payload = parse(&request, &["settings", "text"])?;
+    tauri::async_runtime::spawn_blocking(move || preview_purge(payload))
+        .await
+        .map_err(|_| UNAVAILABLE)?
 }
 #[tauri::command]
 pub(crate) async fn enable_model_runtime(
@@ -1557,6 +1597,63 @@ mod tests {
         );
         assert!(!host.snapshot().unwrap().capabilities.runtime);
         host.model.shutdown().unwrap();
+    }
+
+    #[test]
+    fn purge_preview_applies_draft_to_one_sample_only() {
+        let mut request = json!({
+            "text":"a a",
+            "settings":{
+                "enabled":true,
+                "presetText":"test",
+                "presetPosition":"tail",
+                "rewriteRules":[
+                    {"from":" a ","to":"b","enabled":true},
+                    {"from":"b","to":"c","enabled":false}
+                ]
+            }
+        });
+        let parse_preview =
+            |value: &Value| parse_value::<PurgePreviewPayload>(value, &["settings", "text"]);
+        assert_eq!(
+            preview_purge(parse_preview(&request).unwrap()).unwrap(),
+            json!({"text":"b b\n\ntest","rewrites":2,"presetInjected":true})
+        );
+        request["settings"]["enabled"] = false.into();
+        assert_eq!(
+            preview_purge(parse_preview(&request).unwrap()).unwrap(),
+            json!({"text":"a a","rewrites":0,"presetInjected":false})
+        );
+        request["workspaceId"] = "1".into();
+        assert!(parse_preview(&request).is_err());
+    }
+
+    #[test]
+    fn purge_preview_respects_native_text_and_settings_limits() {
+        for text in [
+            " ".into(),
+            "a\0b".into(),
+            "中".repeat(pixh_store::MAX_USER_BODY_BYTES / 3 + 1),
+        ] {
+            assert_eq!(
+                preview_purge(PurgePreviewPayload {
+                    settings: PurgeSettings::default(),
+                    text,
+                }),
+                Err(REFUSED)
+            );
+        }
+        let settings = PurgeSettings {
+            preset_text: "x".repeat(pixh_store::purge::MAX_PRESET_BYTES + 1),
+            ..PurgeSettings::default()
+        };
+        assert_eq!(
+            preview_purge(PurgePreviewPayload {
+                settings,
+                text: "sample".into(),
+            }),
+            Err(REFUSED)
+        );
     }
 
     #[test]

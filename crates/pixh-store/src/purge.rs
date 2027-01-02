@@ -180,17 +180,30 @@ pub fn govern_messages(
     }
 
     let mut rewrites = 0usize;
+    let mut remaining = MAX_CONTEXT_BYTES;
     for &index in &indexes {
         let mut text = content(messages, index);
         for rule in settings.rewrite_rules.iter().filter(|rule| rule.enabled) {
             if rule.from.is_empty() || !text.contains(rule.from.as_str()) {
                 continue;
             }
+            let matches = text.matches(rule.from.as_str()).count();
+            // A later replacement can match an earlier one's output. Check
+            // each expansion before allocating it, not just the final result.
+            if rule.to.len() > rule.from.len() {
+                let growth = rule.to.len() - rule.from.len();
+                if matches > MAX_CONTEXT_BYTES.saturating_sub(text.len()) / growth {
+                    return Err(PurgeError::ContextTooLarge);
+                }
+            }
             rewrites = rewrites
-                .checked_add(text.matches(rule.from.as_str()).count())
+                .checked_add(matches)
                 .ok_or(PurgeError::ContextTooLarge)?;
             text = text.replace(rule.from.as_str(), rule.to.as_str());
         }
+        remaining = remaining
+            .checked_sub(text.len())
+            .ok_or(PurgeError::ContextTooLarge)?;
         set_content(messages, index, text);
     }
 
@@ -398,6 +411,37 @@ mod tests {
             ..PurgeSettings::default()
         };
         assert_eq!(many.normalized(), Err(PurgeError::TooManyRules));
+    }
+
+    #[test]
+    fn rewrite_expansion_cannot_exceed_the_context_budget_mid_chain() {
+        let double = PurgeRule {
+            from: "a".into(),
+            to: "aa".into(),
+            enabled: true,
+        };
+        let mut settings = PurgeSettings {
+            enabled: true,
+            rewrite_rules: vec![double.clone()],
+            ..PurgeSettings::default()
+        };
+        let original = json!({"role":"user", "content":"a".repeat(MAX_CONTEXT_BYTES / 2)});
+        let mut rows = vec![original.clone()];
+        govern_messages(&mut rows, &settings).unwrap();
+        assert_eq!(content(&rows, 0).len(), MAX_CONTEXT_BYTES);
+
+        settings.rewrite_rules.push(double);
+        settings.rewrite_rules.push(PurgeRule {
+            from: "a".into(),
+            to: String::new(),
+            enabled: true,
+        });
+        let mut rows = vec![original.clone()];
+        assert_eq!(
+            govern_messages(&mut rows, &settings),
+            Err(PurgeError::ContextTooLarge)
+        );
+        assert_eq!(rows[0], original);
     }
 
     #[test]

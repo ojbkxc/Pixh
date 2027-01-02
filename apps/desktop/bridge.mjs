@@ -348,6 +348,16 @@ export function createBridge(host){
       if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
       return validatePurgeSettings(value.settings);
     },
+    async previewPurgeSettings(settings,text){
+      const result=await invoke("preview_purge_settings",{
+        settings:validatePurgeSettings(settings),text:transcriptText(text,true)
+      });
+      if(!exact(result,["text","rewrites","presetInjected"])||
+         typeof result.text!=="string"||!result.text.isWellFormed()||
+         result.text.includes("\0")||transcriptTextBytes(result.text)>1048576||
+         !validRevision(result.rewrites)||typeof result.presetInjected!=="boolean")modelError();
+      return {text:result.text,rewrites:result.rewrites,presetInjected:result.presetInjected};
+    },
     async setPurgeSettings(settings){
       const normalized=validatePurgeSettings(settings),value=await invoke("set_purge_settings",{settings:normalized});
       if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
