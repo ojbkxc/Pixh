@@ -6,10 +6,16 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import time
 
-from team_execution_windows_preflight import TARGET,VERSION,safe_environment,unique,require
+from team_execution_windows_preflight import TARGET,VERSION,safe_environment,unique,require,expected_body,revision
 
 INTENT="verify-installed-team-windows-uia-readonly-v1"
+DENIAL_INTENT="verify-installed-team-windows-uia-denial-v1"
+DENIAL_SCRIPT=Path(__file__).with_name("team_execution_windows_uia_denial.ps1")
+DENIAL_PHASES=frozenset(("startup","team-nav","team-refresh","team-enable","modal","deny","readback","complete"))
+DENIAL_REASONS=frozenset(("process","window","uia-root","tree","control","control-owner","control-pattern","changed",
+                         "dialog","dialog-body","dialog-control","dialog-focus","dialog-uncertain","action","denial-readback","uia-unavailable","probe-timeout","probe-invalid"))
 SCRIPT=Path(__file__).with_name("team_execution_windows_uia_probe.ps1")
 REASONS=frozenset(("process","window","uia-root","tree","control","control-owner","control-pattern",
                    "changed","uia-unavailable","probe-timeout","probe-invalid","profile-not-ready"))
@@ -90,20 +96,57 @@ def run_probe(process,native,creation,version,env):
     return parse_observation(done.stdout,done.returncode)
 
 
-def probe_existing_installed_process(process,native,installer,record,expected,profile,platform,launch_bounds):
+def parse_denial_observation(raw,returncode):
+    blocked={"status":"blocked","reason":"probe-invalid","phase":"startup"}
+    if returncode!=0 or not isinstance(raw,bytes) or not 0<len(raw)<=2048:return blocked
+    try:value=json.loads(raw,object_pairs_hook=unique)
+    except (ValueError,UnicodeError):return blocked
+    if value=={"status":"native-modal-denial-observed","reason":"none","phase":"complete",
+               "modalObserved":True,"noInvoked":True,"denialReadback":True} and all(
+               value.get(k) is True for k in ("modalObserved","noInvoked","denialReadback")):return value
+    if type(value) is dict and set(value)=={"status","reason","phase"} and value["status"]=="blocked" and type(value["reason"]) is str and value["reason"] in DENIAL_REASONS and type(value["phase"]) is str and value["phase"] in DENIAL_PHASES:return value
+    return blocked
+
+
+def run_denial_probe(process,native,creation,version,env,body):
+    powershell=Path(env["SYSTEMROOT"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+    require(VERSION.fullmatch(version) and creation.isascii() and creation.isdecimal() and type(body) is str
+            and 0<len(body)<2048,"windows-uia-denial-probe-scope")
+    try:
+        done=subprocess.run([str(powershell),"-NoProfile","-NonInteractive","-STA","-File",str(DENIAL_SCRIPT),
+                             "-ProductPid",str(process.pid),"-Creation",creation,
+                             "-NativePath",str(native),"-RuntimeVersion",version,"-ExpectedBody",body],
+                            env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=150)
+    except subprocess.TimeoutExpired:return {"status":"blocked","reason":"probe-timeout","phase":"startup"}
+    return parse_denial_observation(done.stdout,done.returncode)
+
+
+def initial_revision(profile):
+    from private_normal_launch import cleanup_identity
+    deadline=time.monotonic()+12
+    while True:
+        try:
+            state=revision(profile)
+            return state,cleanup_identity(profile,TARGET)
+        except FileNotFoundError:
+            if time.monotonic()>=deadline:raise ValueError("windows-uia-denial-profile-not-ready") from None
+            time.sleep(.2)
+
+
+def probe_existing_installed_process(process,native,installer,record,expected,profile,platform,launch_bounds,*,denial=False):
     from private_candidate import command,file_digest
     from private_normal_launch import profile_identity,verify_product_startup_disabled
     from private_product_build import source_context,receipt_path
     from private_system_install import ordinary,win_read,windows_installed_view
     from reset_candidate_policy import canonical,sha,no_secret_env
-    from team_execution_acceptance import WIN_UIA_ENTRYPOINT,build_record
+    from team_execution_acceptance import WIN_UIA_ENTRYPOINT,WIN_UIA_DENIAL_ENTRYPOINT,build_record
     import winreg,time
     no_secret_env(os.environ)
-    require(os.name=="nt" and platform==TARGET and
-            os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==INTENT and
+    require(type(denial) is bool and os.name=="nt" and platform==TARGET and
+            os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")== (DENIAL_INTENT if denial else INTENT) and
             os.environ.get("PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL")=="1","windows-uia-preflight-scope")
     ctx=source_context(TARGET)
-    require(ctx["entrypoint"]==WIN_UIA_ENTRYPOINT and ctx["publicationAuthorized"] is False
+    require(ctx["entrypoint"]==(WIN_UIA_DENIAL_ENTRYPOINT if denial else WIN_UIA_ENTRYPOINT) and ctx["publicationAuthorized"] is False
             and ctx["linuxLoopbackRequested"] is False,"windows-uia-preflight-context")
     native,installer,profile=map(Path,(native,installer,profile))
     temp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -137,10 +180,29 @@ def probe_existing_installed_process(process,native,installer,record,expected,pr
     unix_ns=unix_time_ns(creation)
     require(launch_bounds[0]-1_000_000_000<=unix_ns<=launch_bounds[1]+1_000_000_000,
             "windows-uia-preflight-launch-time")
-    result=run_probe(process,native,str(creation),version,env)
+    if denial:
+        prior,profile_owner=initial_revision(profile)
+        result=run_denial_probe(process,native,str(creation),version,env,expected_body(prior[1]))
+        # Denial failure after a possible modal action must never become clean
+        # acceptance. Preserve the fixed stage and let owner terminate its exact Popen.
+        if result["status"]!="native-modal-denial-observed":
+            print("PIXH_WINDOWS_TEAM_UIA_DENIAL_BLOCKED "+json.dumps(result,separators=(",",":")),flush=True)
+            raise ValueError("windows-uia-denial-unproven")
+        from private_normal_launch import cleanup_identity
+        require(revision(profile)==prior and cleanup_identity(profile,TARGET)==profile_owner,"windows-uia-denial-catalog-changed")
+    else:
+        result=run_probe(process,native,str(creation),version,env)
     require(owned_popen_creation(process,native)==creation and process.poll() is None
             and file_digest(native)==expected and file_digest(installer)==(record["bytes"],record["sha256"])
             and receipt_path(ctx).read_bytes()==raw,"windows-uia-preflight-changed")
+    if denial:
+        return {"schema":"pixh-windows-team-uia-denial-v1",**result,
+                **{k:ctx[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint")},
+                "nativeSha256":expected[1],"assetSha256":record["sha256"],"buildReceiptSha256":sha(canonical(build)),
+                "catalogUnchanged":True,"catalogRevision":prior[0][-1][0],"catalogEntries":prior[0][-1][1],
+                "providerMetadataAbsent":True,"providerConfigured":False,
+                "controlledExecutionVerified":False,"teamExecutionVerified":False,"externalNetworkIsolationVerified":False,
+                "fixturePostsMeasured":False,"publicationAuthorized":False}
     return {"schema":"pixh-windows-team-uia-preflight-v1",**result,
             **{k:ctx[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint")},
             "nativeSha256":expected[1],"assetSha256":record["sha256"],"buildReceiptSha256":sha(canonical(build)),
@@ -163,4 +225,20 @@ def validate_final_preflight(observed,context,build,asset):
     require((ready and observed.get("reason")=="none" or status=="blocked" and observed.get("reason") in REASONS)
             and observed.get("visibleTeamSettingsNavObserved") is ready
             and observed.get("invokePatternAvailabilityObserved") is ready,"windows-uia-preflight-final-status")
+    return observed
+
+def validate_final_denial(observed,context,build,asset):
+    from team_execution_acceptance import WIN_UIA_DENIAL_ENTRYPOINT
+    from reset_candidate_policy import canonical,sha
+    require(type(observed) is dict and observed.get("schema")=="pixh-windows-team-uia-denial-v1"
+            and context["entrypoint"]==WIN_UIA_DENIAL_ENTRYPOINT and context["target"]==TARGET
+            and all(observed.get(k)==context[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint"))
+            and observed.get("nativeSha256")==build["nativeSha256"] and observed.get("assetSha256")==asset[1]
+            and observed.get("buildReceiptSha256")==sha(canonical(build))
+            and observed.get("status")=="native-modal-denial-observed" and observed.get("phase")=="complete" and observed.get("reason")=="none"
+            and all(type(observed.get(k)) is int and observed[k]>=0 for k in ("catalogRevision","catalogEntries"))
+            and all(observed.get(k) is True for k in ("modalObserved","noInvoked","denialReadback","catalogUnchanged","providerMetadataAbsent"))
+            and all(observed.get(k) is False for k in ("providerConfigured","controlledExecutionVerified","teamExecutionVerified",
+                                                        "externalNetworkIsolationVerified","fixturePostsMeasured","publicationAuthorized")),
+            "windows-uia-denial-final-binding")
     return observed

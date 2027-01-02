@@ -277,9 +277,10 @@ def install_windows(candidate, platform, work, identity, expected, plan, *, prod
     try:
         options={}
         if windows_uia_record is not None:
-            from team_execution_windows_uia_preflight import probe_existing_installed_process
+            from team_execution_windows_uia_preflight import probe_existing_installed_process, DENIAL_INTENT
             def preflight(process,profile,started):
-                return probe_existing_installed_process(process,native,candidate,windows_uia_record,expected,profile,platform,started)
+                return probe_existing_installed_process(process,native,candidate,windows_uia_record,expected,profile,platform,started,
+                            denial=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==DENIAL_INTENT)
             options["installed_windows_uia_preflight"]=preflight
         result=installed_proof(native,destination,platform,work,identity,expected,plan,
                                product_runtime=product_runtime,**options)
@@ -359,8 +360,9 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
              "team-linux-atspi-preflight-install-mode")
     require(type(team_windows_uia_preflight) is bool and (not team_windows_uia_preflight or
             (platform=="windows-x64" and product_runtime is True and not team_windows_preflight and
-             os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")=="verify-installed-team-windows-uia-readonly-v1" and
-             os.environ.get("GITHUB_REF")=="refs/heads/private-team-execution/windows-uia-preflight-v1")),
+             (os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT"),os.environ.get("GITHUB_REF")) in (
+               ("verify-installed-team-windows-uia-readonly-v1","refs/heads/private-team-execution/windows-uia-preflight-v1"),
+               ("verify-installed-team-windows-uia-denial-v1","refs/heads/private-team-execution/windows-uia-denial-v1")))),
              "team-windows-uia-preflight-install-mode")
     require(type(team_windows_preflight) is bool and (not team_windows_preflight or
             (platform=="windows-x64" and product_runtime is True and

@@ -259,14 +259,14 @@ def main():
             and (not args.team_execution_loopback or
                  (args.team_execution_acceptance and args.system_install and args.platform=="linux-x64")),
             "candidate-team-loopback-mode")
-    from team_execution_acceptance import LINUX_ATSPI_ENTRYPOINT, MAC_AX_ENTRYPOINT, WIN_PREFLIGHT_ENTRYPOINT, WIN_UIA_ENTRYPOINT
+    from team_execution_acceptance import LINUX_ATSPI_ENTRYPOINT, MAC_AX_ENTRYPOINT, WIN_PREFLIGHT_ENTRYPOINT, WIN_UIA_ENTRYPOINT, WIN_UIA_DENIAL_ENTRYPOINT
     from team_execution_linux_atspi_preflight import ENV as LINUX_ATSPI_ENV, INTENT as LINUX_ATSPI_INTENT
     linux_atspi_requested=os.environ.get(LINUX_ATSPI_ENV)==LINUX_ATSPI_INTENT
     require((LINUX_ATSPI_ENV not in os.environ or linux_atspi_requested) and
             (not linux_atspi_requested or (args.team_execution_acceptance and args.system_install and
              args.platform=="linux-x64" and not args.team_execution_loopback)),
             "candidate-linux-atspi-preflight-mode")
-    from team_execution_windows_uia_preflight import INTENT as WIN_UIA_INTENT
+    from team_execution_windows_uia_preflight import INTENT as WIN_UIA_INTENT, DENIAL_INTENT as WIN_UIA_DENIAL_INTENT
     from team_execution_windows_preflight import INTENT as WIN_PREFLIGHT_INTENT
     from team_execution_macos_ax_preflight import INTENT_PREFLIGHT
     mac_ax_requested=os.environ.get("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT")==INTENT_PREFLIGHT
@@ -277,7 +277,8 @@ def main():
     require(("PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT" not in os.environ or win_preflight_requested) and
             (not win_preflight_requested or (args.team_execution_acceptance and args.system_install and
              args.platform=="windows-x64")),"candidate-windows-modal-preflight-mode")
-    win_uia_requested=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==WIN_UIA_INTENT
+    win_uia_denial_requested=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==WIN_UIA_DENIAL_INTENT
+    win_uia_requested=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT") in (WIN_UIA_INTENT,WIN_UIA_DENIAL_INTENT)
     require(("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT" not in os.environ or win_uia_requested) and
             (not win_uia_requested or (args.team_execution_acceptance and args.system_install and
              args.platform=="windows-x64" and not win_preflight_requested)),"candidate-windows-uia-mode")
@@ -330,7 +331,8 @@ def main():
                     "candidate-macos-ax-preflight-dispatch")
             require(win_preflight_requested is (product.get("entrypoint")==WIN_PREFLIGHT_ENTRYPOINT),
                     "candidate-windows-modal-preflight-dispatch")
-            require(win_uia_requested is (product.get("entrypoint")==WIN_UIA_ENTRYPOINT),
+            require(win_uia_requested is (product.get("entrypoint") in (WIN_UIA_ENTRYPOINT,WIN_UIA_DENIAL_ENTRYPOINT)) and
+                    win_uia_denial_requested is (product.get("entrypoint")==WIN_UIA_DENIAL_ENTRYPOINT),
                     "candidate-windows-uia-dispatch")
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
@@ -480,7 +482,13 @@ def main():
                 else:
                     require("windowsTeamModalPreflight" not in installed["normalLaunch"],
                             "candidate-unexpected-windows-modal-preflight")
-                if win_uia_requested:
+                if win_uia_denial_requested:
+                    from team_execution_windows_uia_preflight import validate_final_denial
+                    observed=validate_final_denial(installed["normalLaunch"]["windowsTeamUiaDenial"],
+                            source_context(platform),product,(record["bytes"],record["sha256"]))
+                    require("windowsTeamUiaPreflight" not in installed["normalLaunch"],"candidate-unexpected-windows-uia-preflight")
+                    print("PIXH_WINDOWS_TEAM_UIA_DENIAL_VERIFIED "+json.dumps(observed,separators=(",",":")),flush=True)
+                elif win_uia_requested:
                     from team_execution_windows_uia_preflight import validate_final_preflight
                     observed=validate_final_preflight(installed["normalLaunch"]["windowsTeamUiaPreflight"],
                             source_context(platform),product,(record["bytes"],record["sha256"]))
@@ -491,6 +499,8 @@ def main():
                 else:
                     require("windowsTeamUiaPreflight" not in installed["normalLaunch"],
                             "candidate-unexpected-windows-uia-preflight")
+                if not win_uia_denial_requested:
+                    require("windowsTeamUiaDenial" not in installed["normalLaunch"],"candidate-unexpected-windows-uia-denial")
                 return
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,

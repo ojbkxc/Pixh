@@ -19,7 +19,7 @@ class WindowsUiaPolicyTests(unittest.TestCase):
         self.assertEqual(delta.days*86400*10_000_000,uia.FILETIME_DATETIME_EPOCH)
         for high,low in ((True,0),(-1,0),(0,1<<32)):
             with self.assertRaises(ValueError):uia.filetime_ticks(high,low)
-        source=uia.SCRIPT.read_text(encoding="ascii")
+        source=uia.SCRIPT.read_text(encoding="ascii")+uia.SCRIPT.with_name("team_execution_windows_uia_common.ps1").read_text(encoding="ascii")
         self.assertIn("ProcessCreation([uint32]$ProductPid) -eq $expected",source)
         self.assertIn("exact/10==(ulong)cim/10",source)
         self.assertIn(".ToFileTimeUtc()",source)
@@ -49,11 +49,36 @@ class WindowsUiaPolicyTests(unittest.TestCase):
             self.assertFalse(hasattr(kernel,"CloseHandle"))
 
     def test_readonly_source_no_input(self):
-        source=uia.SCRIPT.read_text(encoding="ascii")
+        source=uia.SCRIPT.read_text(encoding="ascii")+uia.SCRIPT.with_name("team_execution_windows_uia_common.ps1").read_text(encoding="ascii")
         for required in ("AutomationElement]::FromHandle","::Compare","TryGetCurrentPattern","GetWindowThreadProcessId","OwnedIdentity","VersionInfo.ProductVersion"):
             self.assertIn(required,source)
         for forbidden in (".Invoke(", "SetFocus(", "SendKeys", "SetForegroundWindow", "PostMessage", "SendInput","DevTools","WebDriver","SetValue(", "Toggle("):
             self.assertNotIn(forbidden,source)
+
+    def test_denial_source_only_fixed_owner_bound_actions(self):
+        source=uia.DENIAL_SCRIPT.read_text(encoding="ascii")
+        common=uia.SCRIPT.with_name("team_execution_windows_uia_common.ps1").read_text(encoding="ascii")
+        for required in ("ExactDialog $h","$again.buttons[7].el","$first.buttons[7].h","$ExpectedBody","GetWindow($h,4)","WaitInvocation $enableTask","denialReadback=$true"):
+            self.assertIn(required,source)
+        self.assertEqual(source.count("[PixhFixedInvoke]::Start("),4)
+        self.assertEqual(source.count("pattern.Invoke()"),1)
+        for forbidden in ("buttons[6].el.TryGetCurrentPattern","buttons[2].el.TryGetCurrentPattern","SendKeys","SetForegroundWindow","SendInput","PostMessage","WebDriver","DevTools","SetValue("):
+            self.assertNotIn(forbidden,source+common)
+
+    def test_denial_receipt_false_or_unknown_is_not_success(self):
+        import json
+        good={"status":"native-modal-denial-observed","reason":"none","phase":"complete",
+              "modalObserved":True,"noInvoked":True,"denialReadback":True}
+        self.assertEqual(uia.parse_denial_observation(json.dumps(good).encode(),0),good)
+        for key,value in (("modalObserved",False),("noInvoked",1),("denialReadback",False),("phase","deny"),("status","blocked")):
+            self.assertEqual(uia.parse_denial_observation(json.dumps({**good,key:value}).encode(),0)["status"],"blocked")
+        self.assertEqual(uia.parse_denial_observation(b'{"status":"blocked","reason":"dialog-body","phase":"modal"}',0),
+            {"status":"blocked","reason":"dialog-body","phase":"modal"})
+        self.assertEqual(uia.parse_denial_observation(b'{"status":"blocked","reason":"private","phase":"modal"}',0)["reason"],"probe-invalid")
+        with patch.object(uia.subprocess,"run",side_effect=subprocess.TimeoutExpired(["private"],150)) as run:
+            result=uia.run_denial_probe(SimpleNamespace(pid=123),Path("/owned/pixh.exe"),"123456","159.0.4402.78",{"SYSTEMROOT":"/owned/windows"},"fixed body")
+        self.assertEqual(result,{"status":"blocked","reason":"probe-timeout","phase":"startup"})
+        self.assertEqual(run.call_count,1)
 
     def test_strict_observation(self):
         self.assertEqual(uia.parse_observation(b'{"status":"read-only-uia-exposure-observed","reason":"none"}',0),

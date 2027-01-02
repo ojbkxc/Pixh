@@ -578,11 +578,21 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
         if installed_windows_uia_preflight is not None:
             preflight=launch_once(native,platform,work,env,expected_title,windows_uia=True,
                 before_close=lambda process,started: installed_windows_uia_preflight(process,root,started))
-            require(type(preflight) is dict and preflight.get("schema")=="pixh-windows-team-uia-preflight-v1" and
-                    preflight.get("status") in ("blocked","read-only-uia-exposure-observed") and
-                    all(preflight.get(k) is False for k in ("nativeConsentVerified","nativeModalObserved","controlledExecutionVerified",
-                         "teamExecutionVerified","externalNetworkIsolationVerified","publicationAuthorized","inputActionPerformed")),
-                    "normal-windows-uia-receipt")
+            from team_execution_windows_uia_preflight import DENIAL_INTENT
+            denial=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==DENIAL_INTENT
+            if denial:
+                require(type(preflight) is dict and preflight.get("schema")=="pixh-windows-team-uia-denial-v1" and
+                        preflight.get("status")=="native-modal-denial-observed" and
+                        all(preflight.get(k) is True for k in ("modalObserved","noInvoked","denialReadback","catalogUnchanged","providerMetadataAbsent")) and
+                        all(preflight.get(k) is False for k in ("providerConfigured","controlledExecutionVerified","teamExecutionVerified",
+                            "externalNetworkIsolationVerified","fixturePostsMeasured","publicationAuthorized")),
+                        "normal-windows-uia-denial-receipt")
+            else:
+                require(type(preflight) is dict and preflight.get("schema")=="pixh-windows-team-uia-preflight-v1" and
+                        preflight.get("status") in ("blocked","read-only-uia-exposure-observed") and
+                        all(preflight.get(k) is False for k in ("nativeConsentVerified","nativeModalObserved","controlledExecutionVerified",
+                             "teamExecutionVerified","externalNetworkIsolationVerified","publicationAuthorized","inputActionPerformed")),
+                        "normal-windows-uia-receipt")
         elif installed_macos_preflight is None:
             launch_once(native,platform,work,env,expected_title)
             preflight=None
@@ -594,6 +604,8 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
                     all(preflight.get(k) is False for k in ("nativeConsentVerified","controlledExecutionVerified",
                         "externalNetworkIsolationVerified","publicationAuthorized")),"normal-macos-preflight-receipt")
         first=profile_identity(root)
+        if installed_windows_uia_preflight is not None and denial:
+            require(first[-1]==(preflight["catalogRevision"],preflight["catalogEntries"]),"normal-windows-uia-denial-closed-catalog")
         if product_runtime:
             verify_product_startup_disabled(root)
         observed_root=cleanup_identity(root,platform)
@@ -622,5 +634,5 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
     if installed_macos_preflight is not None:
         proof["macTeamAxPreflight"]=preflight
     if installed_windows_uia_preflight is not None:
-        proof["windowsTeamUiaPreflight"]=preflight
+        proof["windowsTeamUiaDenial" if denial else "windowsTeamUiaPreflight"]=preflight
     return proof
