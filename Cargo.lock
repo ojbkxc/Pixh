@@ -2434,6 +2434,7 @@ version = "1.0.2"
 dependencies = [
  "block2",
  "gtk",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -2445,6 +2446,7 @@ dependencies = [
  "pixh-store",
  "pixh-team",
  "pixh-tool-broker",
+ "plugin-manager",
  "serde",
  "serde_json",
  "tauri",

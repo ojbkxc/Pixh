@@ -27,6 +27,10 @@ use serde::Serialize;
 use std::sync::Arc;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 mod project_initial_product_mode;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_product_status;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_product_status::{ProjectProductStage, ProjectProductStatus};
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 mod project_storage_compatible_actor;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
@@ -37,9 +41,16 @@ mod project_storage_readonly_actor;
 pub use project_storage_compatible_actor::{
     CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView,
 };
+#[cfg(feature = "provider-protocol-activation")]
+mod provider_protocol_actor;
 mod selected_model_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 pub use project_storage_readonly_actor::ProjectStorageReadback;
+#[cfg(feature = "provider-protocol-activation")]
+pub use provider_protocol_actor::{
+    ProtocolActorChangePreview, ProtocolActorChangeReceipt, ProtocolActorMigrationPreview,
+    ProtocolActorOperation,
+};
 #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
 mod project_storage_migration;
 #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
@@ -2149,6 +2160,8 @@ impl HostService {
         selection: ModelSelection,
     ) -> Result<CommitReceipt, StoreError> {
         self.model_runtime_authority(auth)?;
+        #[cfg(feature = "provider-protocol-activation")]
+        ProviderCatalog::reject_nonlegacy_model_selection(&self.store, &selection)?;
         #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
         if self.store.compatible_v7_project_initial() {
             return Err(StoreError::CapabilitiesDisabled);
@@ -2220,6 +2233,10 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(feature = "provider-protocol-activation")]
+    ProtocolProvider(Box<provider_protocol_actor::ProtocolActorCommand>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductStatus(RunKey, u64, SyncSender<Result<ProjectProductStatus, StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectInitialModeReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectInitialProductModeView,StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
@@ -2406,6 +2423,8 @@ enum Message {
         TeamMemberProfilePreview,
         SyncSender<Result<(CommitReceipt, TeamMemberProfileBinding), StoreError>>,
     ),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    TeamWaveSupported(u64, SyncSender<Result<bool, StoreError>>),
     #[cfg(feature = "team-execution-wave-rehearsal")]
     AdmitTeamWave(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
     #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
@@ -2698,6 +2717,15 @@ impl CatalogActor {
                                 target_os = "linux",
                                 feature = "project-storage-project-initial"
                             ))]
+                            Message::ProjectProductStatus(key, expected, reply) => {
+                                let _ = reply.send(
+                                    service.read_project_product_status(&auth, key, expected),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
                             Message::ProjectInitialModeReadback(scope, expected, reply) => {
                                 let _ =
                                     reply.send(service.project_initial_product_mode_readback(
@@ -2781,6 +2809,10 @@ impl CatalogActor {
                                         .send(service.run_fixture_fault(
                                             &auth, expected, w, e, &call, after,
                                         ));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::TeamWaveSupported(expected, reply) => {
+                                let _ = reply.send(service.team_wave_supported(&auth, expected));
                             }
                             #[cfg(feature = "team-execution-wave-rehearsal")]
                             Message::AdmitTeamWave(scope, expected, entries, reply) => {
@@ -3148,6 +3180,10 @@ impl CatalogActor {
                             Message::SelectedModelReadback(scope, user, rev, reply) => {
                                 let _ = reply
                                     .send(service.selected_model_readback(&auth, scope, user, rev));
+                            }
+                            #[cfg(feature = "provider-protocol-activation")]
+                            Message::ProtocolProvider(command) => {
+                                (*command).handle(&mut service, &auth)
                             }
                             Message::ModelAdmit(rev, scope, user, selection, reply) => {
                                 let _ = reply

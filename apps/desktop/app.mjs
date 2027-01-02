@@ -1,6 +1,6 @@
 import {renderMarkdown} from "./markdown.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, projectScope, projectComponents } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, teamWaveScope, projectScope, projectAccessMode, projectComponents, pluginChangeSpec, pluginApplyReadback, pluginErrorKind } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -41,6 +41,7 @@ let workspaceTitleDraft = "";
 let workspaceChoice = null;
 let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette, projectView;
 let syncChatScrollBottom, syncTranscriptScrollBottom, syncProviderPresets, syncPurgeTemplates, syncModeStrip, syncSettingsStatus;
+let modelDiscoveryView, pluginManagementView;
 const viewComposerDrafts = new Map();
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
@@ -409,6 +410,8 @@ function show(next, focus = true) {
   syncTranscriptScrollBottom?.();
   teamCatalogView?.update();
   providerView?.update();
+  if(typeof modelDiscoveryView!=="undefined")modelDiscoveryView?.update();
+  if(typeof pluginManagementView!=="undefined")pluginManagementView?.update();
   purgeView?.update();
   syncProviderPresets?.();
   syncPurgeTemplates?.();
@@ -766,6 +769,8 @@ function renderNative(){
   syncMessageFind();
   teamCatalogView?.update();
   providerView?.update();
+  if(typeof modelDiscoveryView!=="undefined")modelDiscoveryView?.update();
+  if(typeof pluginManagementView!=="undefined")pluginManagementView?.update();
   purgeView?.update();
   syncProviderPresets?.();
   syncPurgeTemplates?.();
@@ -1043,8 +1048,9 @@ function createProjectView(){
     preview=$("project-preview"),previewTitle=$("project-preview-title"),previewBody=$("project-preview-body");
   let stateKey=null,grant=undefined,components=[],listing=null,readback=null,message="",unknown=false,rendered=null;
   let visibilityEpoch=0,focusTarget=null;
-  const metadataOnly=s=>s?.capabilities?.projectMetadata===true&&s.capabilities.projectReadOnly!==true;
-  const key=s=>{const scope=projectScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch,scope.expectedRevision,metadataOnly(s)?"metadata":"text"]):null};
+  const metadataOnly=s=>projectAccessMode(s)==="metadata";
+  const ownedOnly=s=>projectAccessMode(s)==="owned-area";
+  const key=s=>{const scope=projectScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch,scope.expectedRevision,projectAccessMode(s)]):null};
   const current=()=>projectScope(snapshot);
   const fresh=()=>!!current()&&stateKey===key(snapshot);
   const blocked=()=>bridgeBusy||!panel.open||!fresh()||grant===undefined;
@@ -1059,12 +1065,13 @@ function createProjectView(){
     panel.hidden=!active||!scope;
     unavailable.hidden=!active||!snapshot||!!scope||
       !(snapshot.capabilities.modelSetup===true||snapshot.capabilities.workspaces===true||snapshot.capabilities.projectReadOnly===true||snapshot.capabilities.projectMetadata===true);
-    unavailable.textContent=unavailable.hidden?"":snapshot.capabilities.projectReadOnly===true||metadataOnly(snapshot)?
+    unavailable.textContent=unavailable.hidden?"":projectAccessMode(snapshot)?
       "请先创建或选择原生工作区，再读取项目授权。":"当前桌面版本未提供项目文件只读授权，不会尝试访问文件。";
-    const metadata=!!scope&&metadataOnly(snapshot);
-    $("project-files-summary").textContent=metadata?"项目文件（仅目录信息）":"项目文件（只读）";
+    const metadata=!!scope&&metadataOnly(snapshot),owned=!!scope&&ownedOnly(snapshot);
+    $("project-files-summary").textContent=metadata?"项目文件（仅目录信息）":owned?"项目文件（已有私有项目 · 只读）":"项目文件（只读）";
     hint.textContent=metadata?
       "当前原生能力仅支持授权文件夹、查看名称和类型及文件大小、撤销授权。不支持读取文本或发送文件；不会自动访问，重启后需重新授权。":
+      owned?"仅在当前原生工作区，允许从 Pixh 应用私有项目目录中选择一个已有的直接子文件夹。不支持任意本机文件夹，不会自动创建文件夹、更改权限、读取或上传，重启后需重新授权。":
       "仅在当前原生工作区，通过系统选择器授权一个本机文件夹。不会自动读取、上传或加入对话，重启后需重新授权。";
     refresh.disabled=bridgeBusy;
     choose.disabled=mutationBlocked();choose.hidden=grant===undefined;
@@ -1076,11 +1083,11 @@ function createProjectView(){
     panel.setAttribute("aria-busy",String(bridgeBusy));
     status.textContent=bridgeBusy?"等待读取原生项目状态…":unknown?"上次授权操作结果未确认，请读取项目状态核对，不会自动重新授权。":message||
       (grant===undefined?"请读取当前工作区的项目授权。":grant===null?
-        metadata?"尚未选择文件夹。仅通过系统选择器授权目录信息。":"尚未选择文件夹。仅通过系统选择器授权本机只读访问。":
-        "已授权文件夹："+grant.displayName+(metadata?"。仅可读取目录信息。":"。点击读取文件列表。"));
-    choose.textContent=grant?"更换文件夹":"选择文件夹";
+        metadata?"尚未选择文件夹。仅通过系统选择器授权目录信息。":owned?"尚未选择已有私有项目文件夹。仅通过系统选择器授权只读访问。":"尚未选择文件夹。仅通过系统选择器授权本机只读访问。":
+        (owned?"已授权私有项目文件夹：":"已授权文件夹：")+grant.displayName+(metadata?"。仅可读取目录信息。":"。点击读取文件列表。"));
+    choose.textContent=owned?(grant?"更换已有私有项目文件夹":"选择已有私有项目文件夹"):(grant?"更换文件夹":"选择文件夹");
     if(panel.hidden){list.replaceChildren();previewBody.textContent="";preview.hidden=true;where.textContent="";return}
-    const signature=[grant,listing,readback,components,blocked(),unknown,view,metadata];
+    const signature=[grant,listing,readback,components,blocked(),unknown,view,metadata,owned];
     if(rendered?.every((v,i)=>v===signature[i]))return;
     rendered=signature;
     const focused=list.contains(document.activeElement)?document.activeElement.dataset.projectEntry:null;
@@ -1128,9 +1135,14 @@ function createProjectView(){
     if(visibilityEpoch!==expectedEpoch||key(actual)!==key(before)||view!=="native-chat"||!panel.open)throw Error("project scope changed");
     return actual;
   }
-  function failRead(next){
+  function failRead(prior,next){
     clearFiles();grant=undefined;message="项目读取未完成。请重新读取当前授权；文件可能不可访问、已变更或不是支持的文本。";
-    stateKey=key(next);
+    const before=projectScope(prior),after=projectScope(next);
+    // A revision-only drift in the same workspace/mode retains the explicit
+    // manual refresh notice, never the old grant, listing or text. A change
+    // to workspace/epoch/access mode must instead close the old panel.
+    if(view==="native-chat"&&stateKey===key(prior)&&before&&after&&before.workspaceId===after.workspaceId&&
+      before.workspaceEpoch===after.workspaceEpoch&&projectAccessMode(prior)===projectAccessMode(next))stateKey=key(next);
   }
   async function safeRead(work){
     if(!current()||bridgeBusy||!panel.open)return;
@@ -1143,7 +1155,7 @@ function createProjectView(){
         stateKey=key(next);result();return next;
       }catch{
         const next=await bridge.snapshot();
-        failRead(next);
+        failRead(prior,next);
         if(visibilityEpoch!==expectedEpoch)message="项目面板已关闭或切换。上次读取未显示，请重新读取项目授权。";
         return next;
       }
@@ -1168,7 +1180,7 @@ function createProjectView(){
           message="未批准选择文件夹。原授权保持不变。";
         }else if(kind==="choose"){
           const {status,...expected}=receipt;if(!equalGrant(expected,actual))throw Error();
-          message=metadataOnly(before)?"已核验目录信息授权。不会读取或发送文件内容。":"已核验只读授权。不会自动读取文件或发送内容。";
+          message=metadataOnly(before)?"已核验目录信息授权。不会读取或发送文件内容。":ownedOnly(before)?"已核验已有私有项目只读授权。不会自动读取文件或发送内容。":"已核验只读授权。不会自动读取文件或发送内容。";
         }else{
           if(actual!==null)throw Error();
           message="已撤销当前工作区的文件夹授权。";
@@ -1179,7 +1191,7 @@ function createProjectView(){
         clearFiles();grant=undefined;unknown=true;
         throw Error("project grant outcome unconfirmed");
       }
-    },{mutation:true,label:kind==="choose"?"选择项目文件夹":"撤销项目授权"});
+    },{mutation:true,label:kind==="choose"?(ownedOnly(prior)?"选择已有私有项目文件夹":"选择项目文件夹"):"撤销项目授权"});
   }
   choose.onclick=()=>changeGrant("choose");revoke.onclick=()=>changeGrant("revoke");
   function readDirectory(path){
@@ -1197,7 +1209,7 @@ function createProjectView(){
     if(blocked()||unknown||!grant||!listing||!listing.entries.includes(entry))return;
     const path=[...components,entry.name];if(!allowedPath(path,false))return;
     if(entry.kind==="directory")return readDirectory(path);
-    if(snapshot?.capabilities?.projectReadOnly!==true||entry.kind!=="file"||entry.bytes>1048576)return;
+    if(!["text","owned-area"].includes(projectAccessMode(snapshot))||entry.kind!=="file"||entry.bytes>1048576)return;
     const selected=grant;readback=null;
     return safeRead(async before=>{
       const result=await bridge.readProjectText(before,selected,path);
@@ -2331,8 +2343,9 @@ function createTeamCatalogView(){
   // Provider activation/disconnect uses a separate catalog revision (a
   // disconnect doesn't even advance it). Never reuse a previously proven
   // task admission eligibility after that actual connection changed.
-  function activeEligibility(info){
-    if(!info?.eligible||!actionFresh()||!providers)return false;
+  function activeEligibility(info){return actionFresh()&&matchesActiveEligibility(info)}
+  function matchesActiveEligibility(info){
+    if(!info?.eligible||!providers)return false;
     const active=activeModelProfile(providers),e=info.eligible;
     return !!active&&providers.catalogRevision===e.providerCatalogRevision&&
       active.id===e.profileId&&active.revision===e.profileRevision&&active.model===e.model;
@@ -2343,11 +2356,13 @@ function createTeamCatalogView(){
   async function readTask(next,taskId,withPrerequisites){
     const as=teamActionScope(next);if(!as)throw Error();
     const row=await bridge.readTeamExecution(next,taskId);
+    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!next.runs.some(r=>r.phase!=="closed"))await readExecution(next,true);
+    return taskEligibility(next,taskId,row,withPrerequisites,dep=>bridge.readTeamExecution(next,dep));
+  }
+  async function taskEligibility(next,taskId,row,withPrerequisites,readDependency){
+    const as=teamActionScope(next);if(!as)throw Error();
     let eligible=null,blocker=null;
     const busy=next.runs.some(r=>r.phase!=="closed");
-    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!busy){
-      await readExecution(next,true);
-    }
     if(withPrerequisites&&row===null){
       const task=loaded?.tasks.find(t=>t.id===taskId&&t.kind==="planned-execution"),
         member=loaded?.members.find(m=>m.id===task?.assignee&&m.kind==="agent-seat"),
@@ -2371,7 +2386,7 @@ function createTeamCatalogView(){
           if(other?.kind==="human-manual"){
             if(other.manualCompletedRevision===null)blocker={kind:"human-dependency",taskId:dep};
           }else if(other?.kind==="planned-execution"){
-            const actual=await bridge.readTeamExecution(next,dep);
+            const actual=await readDependency(dep);
             if(!actual||actual.phase!=="closed"||actual.cancelRequested||actual.result?.review!=="accepted")
               blocker={kind:"planned-dependency",taskId:dep};
           }else blocker={kind:"unverified"};
@@ -2560,6 +2575,138 @@ function createTeamCatalogView(){
     }else renderTaskBlocker(t,info,detail);
     content.append(detail);
   }
+  // An explicit bounded batch shares the existing native task catalog,
+  // bindings and run status. Selection is local intent, not admission.
+  const wavePanel=$("team-wave"),waveOptions=$("team-wave-options"),waveStatus=$("team-wave-status"),
+    waveVerify=$("team-wave-verify"),waveSend=$("team-wave-send"),waveClear=$("team-wave-clear"),waveResults=$("team-wave-results");
+  let waveKey=null,waveSelection=[],waveRead=null,waveReceipt=null,waveExpected=null,waveUnknown=false,waveMessage="",waveRender=null;
+  const waveScope=s=>s?.capabilities?.teamExecutionWave===true&&s.capabilities.teamCatalog===true?teamWaveScope(s):null;
+  const waveAvailable=()=>!!waveScope(snapshot);
+  const matchingSelection=ids=>ids.length===waveSelection.length&&ids.every((id,i)=>id===waveSelection[i]);
+  const waveFresh=()=>waveRead?.revision===snapshot?.revision&&waveRead.key===keyOf(waveScope(snapshot))&&matchingSelection(waveRead.ids);
+  const waveReady=()=>waveAvailable()&&waveFresh()&&!waveReceipt&&!waveUnknown&&!actionLock()&&!durableBusy()&&fresh()&&
+    snapshot.capabilities.runtime===true&&executionFresh()&&executionSetup.executionSetupEnabled&&
+    !transcriptView?.hasActiveModel()&&waveRead.infos.every(info=>info.row===null&&matchesActiveEligibility(info));
+  const waveFinished=()=>!!waveReceipt&&waveFresh()&&waveRead.infos.every(info=>info.row?.phase==="closed");
+  function resetWaveSelection(){
+    waveSelection=[];waveRead=null;waveReceipt=null;waveExpected=null;waveUnknown=false;waveMessage="";waveRender=null;
+  }
+  async function readWaveTasks(next,ids){
+    const selected=waveScope(next);if(!selected)throw Error();
+    const batch=await bridge.readTeamWave(next,ids);
+    const idle=!next.runs.some(r=>r.phase!=="closed");
+    if(idle)await readExecution(next,true);else loaded=await bridge.readTeamCatalog(next);
+    const dependencyRows=new Map(batch.rows.map(item=>[item.taskId,item.execution]));
+    const readDependency=async dep=>{
+      if(!dependencyRows.has(dep))dependencyRows.set(dep,await bridge.readTeamExecution(next,dep));
+      return dependencyRows.get(dep);
+    };
+    const infos=[];
+    for(const item of batch.rows)infos.push(await taskEligibility(next,item.taskId,item.execution,true,readDependency));
+    return {key:keyOf(selected),revision:next.revision,ids:[...ids],infos};
+  }
+  function verifyWaveRuns(read,receipt,expected){
+    if(!receipt||receipt.status!=="admitted"||read.revision<receipt.revision||read.infos.length!==receipt.runs.length)return false;
+    return read.infos.every((info,index)=>{
+      const run=receipt.runs[index],row=info.row,profile=expected[index];
+      return row&&row.taskId===run.taskId&&row.runId===run.runId&&row.profileId===profile.profileId&&
+        row.profileRevision===profile.profileRevision&&row.model===profile.model;
+    });
+  }
+  function updateWave(){
+    // A failed status read makes the snapshot unavailable, not a proof of
+    // scope loss. Hide all rows but retain the exact batch identity for an
+    // explicit readback after the same selected workspace is verified again.
+    if(!snapshot){wavePanel.hidden=true;waveOptions.replaceChildren();waveResults.replaceChildren();waveRender=null;return;}
+    const key=keyOf(waveScope(snapshot));
+    if(key!==waveKey){waveKey=key;resetWaveSelection();}
+    wavePanel.hidden=!key;
+    if(!key){waveOptions.replaceChildren();waveResults.replaceChildren();return}
+    const catalogFresh=fresh(),choiceLocked=bridgeBusy||!!waveReceipt||waveUnknown||actionLock()||durableBusy();
+    const rows=waveFresh()?waveRead.infos:null;
+    waveVerify.disabled=bridgeBusy||!waveSelection.length;
+    waveVerify.textContent=waveReceipt||waveUnknown?"刷新这批实际状态":"读取并核验所选任务";
+    waveSend.disabled=!waveReady();
+    waveClear.disabled=bridgeBusy||!waveSelection.length||waveUnknown||!!waveReceipt&&!waveFinished();
+    waveClear.textContent=waveReceipt?"清除已结束批次显示":"清除选择";
+    waveStatus.textContent=waveUnknown?"批次操作结果未确认；只可读取核对，不自动重发，请重启应用后再执行变更。":
+      actionUnknown?"原生执行状态未确认；仅可读取，不自动重发。":bridgeBusy?"等待原生状态…":
+      !catalogFresh?"请先读取原生团队目录。":!snapshot.capabilities.runtime?"模型服务尚未启用。":
+      waveRead&&!rows?"批次状态已变更，请重新读取实际状态。":waveMessage||(!waveSelection.length?"选择 1 至 6 项计划任务，系统不会自动核验或启动。":
+        !rows?"已选择 "+waveSelection.length+" 项；请核验实际状态。":waveReady()?"所选任务条件均已核验，提交仍需原生确认。":"所选任务尚未全部核验就绪，或已有运行。");
+    const signature=[loaded,waveSelection,waveRead,waveReceipt,waveUnknown,choiceLocked,rows,catalogFresh,bridgeBusy,providers];
+    if(waveRender?.every((value,i)=>value===signature[i]))return;
+    waveRender=signature;waveOptions.replaceChildren();waveResults.replaceChildren();
+    for(const task of catalogFresh?loaded.tasks.filter(t=>t.kind==="planned-execution"):[]){
+      const check=el("input"),label=el("label");check.type="checkbox";check.id="team-wave-select-"+task.id;
+      check.checked=waveSelection.includes(task.id);check.disabled=choiceLocked||!check.checked&&waveSelection.length>=6;
+      label.append(check,el("span",task.title+" · #"+task.id));waveOptions.append(label);
+      check.onchange=()=>{
+        if(choiceLocked||!catalogFresh||waveReceipt||waveUnknown)return;
+        if(check.checked&&waveSelection.length<6&&!waveSelection.includes(task.id))waveSelection=[...waveSelection,task.id];
+        else if(!check.checked)waveSelection=waveSelection.filter(id=>id!==task.id);
+        waveRead=null;waveMessage="";updateWave();$(check.id)?.focus();
+      };
+    }
+    if(!waveOptions.children.length)waveOptions.append(el("p",catalogFresh?"暂无计划任务。":"尚未读取目录。","section-hint"));
+    for(const id of waveSelection){
+      const info=rows?.find(item=>item.taskId===id),row=info?.row,title=loaded?.tasks.find(task=>task.id===id)?.title??("任务 #"+id);
+      const item=el("li",undefined,"catalog-row");const detail=el("div");
+      const blockers={busy:"仍有未结束运行",setup:"执行配置未启用",unverified:"目录未核验",assignment:"缺少计划席位",model:"模型未连接","model-unverified":"模型未核验",binding:"席位模型绑定不匹配","human-dependency":"人工依赖未完成","planned-dependency":"计划依赖尚未审核接受"};
+      const state=row?"运行 #"+row.runId+" · "+phaseLabels[row.phase]+(row.result?" · "+reviewLabels[row.result.review]:row.termination?" · "+terminationLabels[row.termination]:""):
+        !info?"状态待核验":matchesActiveEligibility(info)?"条件已核验 · 尚无运行记录":blockers[info.blocker?.kind]??"当前模型或任务条件已变更";
+      detail.append(el("strong",title+" · #"+id),el("p",state));
+      if(row?.cancelRequested)detail.append(el("p","已请求取消；不代表远端停止。"));
+      if(row?.result)detail.append(el("p","实际结果 #"+row.result.id+" · "+reviewLabels[row.result.review]));
+      item.append(detail);
+      if(row){
+        const open=button("查看任务 / 取消或审核","team-wave-open-"+id,async()=>{
+          await refreshTask(id);if(view==="team"&&!bridgeBusy&&actionTask===id)$("team-action-read-"+id)?.focus();
+        });
+        open.disabled=bridgeBusy;item.append(open);
+      }
+      waveResults.append(item);
+    }
+  }
+  waveVerify.onclick=()=>{
+    if(waveVerify.disabled||!waveAvailable())return;
+    const ids=[...waveSelection],pin=waveKey;
+    return nativeOperation(async()=>{
+      const next=await bridge.snapshot();
+      if(keyOf(waveScope(next))!==pin||!matchingSelection(ids))throw Error();
+      const actual=await readWaveTasks(next,ids);
+      if(waveReceipt&&waveExpected&&!verifyWaveRuns(actual,waveReceipt,waveExpected))throw Error();
+      waveRead=actual;waveMessage=waveReceipt?"本批实际运行状态已核验；以各任务状态为准。":"所选任务的实际状态已读取。";
+      return next;
+    });
+  };
+  waveClear.onclick=()=>{if(waveClear.disabled)return;resetWaveSelection();updateWave();};
+  waveSend.onclick=()=>{
+    if(!waveReady()||waveSend.disabled)return;
+    const before=snapshot,ids=[...waveSelection],pin=waveKey,known=waveRead,
+      expected=known.infos.map(info=>({...info.eligible})),tasks=ids.map((taskId,i)=>({taskId,bindingRevision:expected[i].bindingRevision}));
+    return nativeOperation(async()=>{
+      try{
+        const receipt=await bridge.sendTeamWave(before,tasks);
+        if(receipt.status==="admitted"){waveReceipt=receipt;waveExpected=expected;}
+        // Observe a possibly advancing actual batch. Never replay the send.
+        let next=null,actual=null;
+        for(let attempt=0;attempt<3;attempt++){
+          next=await bridge.snapshot();if(keyOf(waveScope(next))!==pin||!matchingSelection(ids)||next.revision<receipt.revision)throw Error();
+          try{actual=await readWaveTasks(next,ids);break}catch{if(attempt===2)throw Error();}
+        }
+        if(!actual)throw Error();
+        if(receipt.status==="denied"){
+          if(next.revision!==before.revision||actual.infos.some(info=>info.row!==null))throw Error();
+          waveMessage="未批准本次批次操作；未启动所选任务。";
+        }else{
+          if(!verifyWaveRuns(actual,receipt,expected))throw Error();
+          waveMessage="本批 "+ids.length+" 项任务的运行记录已核验。以实际状态为准，未自动安排依赖。";
+        }
+        waveRead=actual;actionRead=null;resetFollow();return next;
+      }catch{waveUnknown=true;actionUnknown=true;waveRead=null;throw Error("team wave outcome unconfirmed")}
+    },{mutation:true,label:"并发任务批次"});
+  };
   // Prior-run recovery has to be outside the catalog panel: on restart the
   // actual catalog/runtime capability is disabled until explicit enablement.
   const priorPanel=$("team-prior-recovery"),priorRefresh=$("team-prior-refresh"),priorList=$("team-prior-list");
@@ -2722,7 +2869,7 @@ function createTeamCatalogView(){
     if(wasFocused&&document.activeElement.id)focusId=document.activeElement.id;
     if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null;bindings=null;bindingProviders=null;bindingRendered=null;memberChoice.value="";profileChoice.value="";actionTask=null;actionRead=null;renderedAction=null;resetFollow()}
     panel.hidden=!s;
-    updateExecution();
+    updateExecution();updateWave();
     if(!s){board.replaceChildren();editor.replaceChildren();focusId=null;clearFollow();return}
     panel.setAttribute("aria-busy",String(bridgeBusy));
     const d=draft(),isFresh=fresh(),isLocked=locked();
@@ -3231,6 +3378,243 @@ function setupPurgeTemplates() {
   sync();
   return sync;
 }
+function createPluginManagementView(){
+  const card=$("plugin-management-card"),statePill=$("plugins-manager-state"),status=$("plugin-management-status"),
+    refresh=$("plugin-management-refresh"),open=$("plugin-management-open"),close=$("plugin-management-close"),
+    content=$("plugin-management-content"),trusted=$("plugin-trust-sources"),sourceChoice=$("plugin-offer-source"),
+    importButton=$("plugin-offer-import"),installedList=$("plugin-installed-list"),offerList=$("plugin-offer-list"),reconcile=$("plugin-management-reconcile");
+  let inventory=null,readback="unread",pending=null,message="",working=false,rendered=null;
+  const available=()=>snapshot?.capabilities?.pluginManagement===true;
+  const ready=()=>available()&&inventory?.status==="ready"&&readback==="verified";
+  const locked=()=>working||bridgeBusy||bridgeUncertain||!!pending||!ready();
+  const equality=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const labels={install:"原生确认安装",update:"核验并更新",disable:"原生确认禁用",reopen_inactive:"恢复为未激活",rollback:"原生确认回滚",remove:"原生确认移除"};
+  const stateLabels={installed_inactive:"已安装 · 未激活",disabled:"已禁用"};
+  function summary(row){
+    const body=el("div");
+    body.append(el("strong",row.plugin_id+" · v"+row.version),el("p",(row.kind==="core_wasm"?"WASM 核心包":"数据包")+" · "+(row.state===null?"本地签名候选":stateLabels[row.state])));
+    body.append(el("p","来源 "+row.source_id+" · 签名者 "+row.signer_id),el("p","包 SHA-256："+row.pack_sha256),el("p","字节数："+row.pack_bytes));
+    body.append(el("p","声明必需能力："+(row.required_capabilities.join("、")||"无")+"；可选能力："+(row.optional_capabilities.join("、")||"无")));
+    return body;
+  }
+  function requestId(){
+    const bytes=new Uint8Array(16);
+    globalThis.crypto.getRandomValues(bytes);
+    const id=[...bytes].map(value=>value.toString(16).padStart(2,"0")).join("");
+    if(!bytes.some(value=>value!==0))throw Error("native request identity unavailable");
+    return id;
+  }
+  function errorMessage(kind){
+    return ({canceled:"已取消文件选择。请读取当前会话核对。",
+      denied:"未批准原生操作。请读取实际目录核对，系统不会自动重试。",
+      stale:"原生插件目录或审核已变更。请重新读取并人工核对，不自动重试。",
+      unverified:"签名安装包或信任校验未通过。请读取目录核对，不会自动安装或执行。",
+      recovery:"原生插件目录需要恢复；管理操作已锁定。",
+      capacity:"已达原生管理容量限制。请读取目录核对。",
+      busy:"原生插件管理繁忙。请读取目录核对。"})[kind]??"插件操作结果尚未确认。请读取实际目录核对，不会自动重试。";
+  }
+  function setInventory(actual){inventory=actual;readback="verified";rendered=null;}
+  async function readSession(s){
+    try{return {kind:"inventory",actual:await bridge.pluginInventory(s)}}
+    catch(error){if(pluginErrorKind(error)==="not-open")return {kind:"closed"};throw error;}
+  }
+  function acceptRead(result){
+    if(result.kind==="inventory"){setInventory(result.actual);}
+    else{inventory=null;readback="closed";rendered=null;}
+  }
+  function update(){
+    const cap=available();
+    statePill.textContent=cap?"已提供原生管理入口":"当前版本未提供";
+    statePill.setAttribute("data-state",cap?"readonly":"disabled");
+    if(!cap){
+      // Null snapshot is not proof of session closure. Do not expose
+      // stale metadata, but retain the exact session for explicit readback.
+      content.hidden=true;trusted.replaceChildren();installedList.replaceChildren();offerList.replaceChildren();rendered=null;
+      if(snapshot){inventory=null;readback="unread";pending=null;message="";}
+      else if(inventory||pending){readback="unknown";}
+      open.disabled=refresh.disabled=close.disabled=true;return;
+    }
+    refresh.disabled=working||bridgeBusy;
+    open.disabled=working||bridgeBusy||bridgeUncertain||!!pending||readback!=="closed";
+    close.hidden=!inventory;close.disabled=working||bridgeBusy||!inventory||readback!=="verified";
+    content.hidden=!inventory||readback!=="verified";
+    importButton.disabled=locked()||!inventory?.trustedSources.some(row=>row.sourceId===sourceChoice.value);
+    sourceChoice.disabled=locked();
+    reconcile.hidden=!(pending&&(readback==="verified"&&inventory?.status==="ready"||readback==="closed"));
+    reconcile.disabled=working||bridgeBusy;
+    status.textContent=working?"等待原生选择、确认或目录核验…":
+      readback==="unread"?message||"尚未读取原生插件会话。请明确读取，不会自动选择信任。":
+      readback==="unknown"?message||"会话或变更尚未核验。仅可读取；不会自动重试。":
+      readback==="closed"?message||"当前未开启信任会话。请明确选择信任描述文件。":
+      inventory?.status==="needs_recovery"?"原生目录需要恢复或信任/签名校验未通过。无法安全管理；本界面不提供未经验证的恢复操作。请关闭会话并核对本机目录。":
+      message||"签名插件目录已核验 · 版本 "+inventory.stamp.revision+"。管理不会激活或执行插件。";
+    if(!inventory||readback!=="verified"){trusted.replaceChildren();installedList.replaceChildren();offerList.replaceChildren();rendered=null;return;}
+    const signature=[inventory,locked(),working,bridgeBusy];
+    if(rendered?.every((v,i)=>v===signature[i]))return;
+    rendered=signature;
+    trusted.replaceChildren();installedList.replaceChildren();offerList.replaceChildren();
+    const prior=sourceChoice.value;sourceChoice.replaceChildren();
+    for(const item of inventory.trustedSources){
+      const row=el("li");row.append(el("strong",item.sourceId+" · "+item.signerId),el("p","签名公钥指纹 SHA-256："+item.signerKeySha256),
+        el("p","本次批准的插件："+item.pluginIds.join("、")));trusted.append(row);
+      const option=el("option",item.sourceId+" · "+item.signerId);option.value=item.sourceId;sourceChoice.append(option);
+    }
+    if(inventory.trustedSources.some(row=>row.sourceId===prior))sourceChoice.value=prior;
+    importButton.disabled=locked()||!inventory.trustedSources.some(row=>row.sourceId===sourceChoice.value);
+    function actionButton(action,id){
+      const button=el("button",labels[action]);button.type="button";button.id="plugin-"+action+"-"+id;
+      button.setAttribute("aria-label",labels[action]+" "+id);button.disabled=locked();
+      button.onclick=()=>change(action,id);return button;
+    }
+    for(const row of inventory.installed){
+      const item=el("li",undefined,"catalog-row"),body=summary(row),actions=el("div",undefined,"catalog-actions");
+      const candidate=inventory.rollbackCandidates.find(value=>value.plugin_id===row.plugin_id);
+      if(candidate)body.append(el("p","原生已核验保留版本 v"+candidate.version+" · "+candidate.pack_sha256));
+      else body.append(el("p","无已核验保留回滚版本。","section-hint"));
+      for(const action of ["update","disable","reopen_inactive","rollback","remove"]){
+        try{pluginChangeSpec(inventory,action,row.plugin_id);actions.append(actionButton(action,row.plugin_id));}catch{}
+      }
+      item.append(body,actions);installedList.append(item);
+    }
+    if(!installedList.children.length)installedList.append(el("li",inventory.status==="ready"?"暂无已核验安装记录。":"当前安装记录不可核验。","section-hint"));
+    for(const row of inventory.offers){
+      const item=el("li",undefined,"catalog-row"),body=summary(row);item.append(body);
+      try{pluginChangeSpec(inventory,"install",row.plugin_id);item.append(actionButton("install",row.plugin_id));}
+      catch{body.append(el("p","已安装的同一插件请在安装记录中核验更新。","section-hint"));}
+      offerList.append(item);
+    }
+    if(!offerList.children.length)offerList.append(el("li",inventory.status==="ready"?"暂无本次导入的签名候选。":"当前候选记录不可核验。","section-hint"));
+  }
+  function perform(work){
+    if(!available()||working||bridgeBusy)return;
+    const s=snapshot;working=true;message="";update();
+    return nativeOperation(async()=>{
+      try{await work(s)}
+      catch(error){readback="unknown";message=errorMessage(pluginErrorKind(error));rendered=null;}
+      return bridge.snapshot();
+    },{label:"原生插件目录"}).finally(()=>{working=false;update()});
+  }
+  refresh.onclick=()=>perform(async s=>{
+    const result=await readSession(s);acceptRead(result);
+    message=result.kind==="closed"?"当前未开启信任会话。已安装包不由此会话自动移除。":
+      pending?"已读取实际插件目录。请核对待确认操作，不会自动重发。":"已读取当前原生插件目录。";
+  });
+  open.onclick=()=>{
+    if(open.disabled||readback!=="closed")return;
+    return perform(async s=>{
+      pending={kind:"open"};
+      try{
+        const actual=await bridge.openPluginManagement(s);
+        setInventory(actual);pending=null;message="本次信任会话已建立。只管理已核验安装包，不执行插件。";
+      }catch(error){
+        if(["canceled","denied"].includes(pluginErrorKind(error))){
+          const actual=await readSession(s);if(actual.kind!=="closed")throw Error();
+          acceptRead(actual);pending=null;message="未批准或已取消信任选择；会话未开启。";
+        }else throw error;
+      }
+    });
+  };
+  sourceChoice.onchange=update;
+  importButton.onclick=()=>{
+    if(importButton.disabled||locked())return;
+    const known=inventory,source=sourceChoice.value;
+    return perform(async s=>{
+      pending={kind:"import"};
+      try{
+        setInventory(await bridge.importPluginOffer(s,known,source));pending=null;
+        message="已核验本次本地签名候选目录；未安装、更新或执行插件。";
+      }catch(error){
+        if(["canceled","unverified"].includes(pluginErrorKind(error))){
+          const actual=await readSession(s);
+          if(actual.kind!=="inventory"||!equality(actual.actual,known))throw error;
+          acceptRead(actual);pending=null;
+          message=pluginErrorKind(error)==="canceled"?"已取消导入；候选和安装记录未变更。":"签名安装包未通过校验；候选和安装记录未变更。";
+        }else throw error;
+      }
+    });
+  };
+  function change(action,id){
+    if(locked())return;
+    const known=inventory;let spec,request;
+    try{spec=pluginChangeSpec(known,action,id);request=requestId()}catch{return}
+    return perform(async s=>{
+      pending={kind:"change",requestId:request,action,id};
+      let receipt;
+      try{receipt=await bridge.reviewPluginChange(s,known,action,id,request)}
+      catch(error){
+        if(pluginErrorKind(error)==="denied"){
+          const actual=await readSession(s);if(actual.kind!=="inventory"||!equality(actual.actual,known))throw error;
+          acceptRead(actual);pending=null;message="未批准本次插件变更，实际目录保持不变。";return;
+        }
+        throw error;
+      }
+      if(receipt.outcome==="unknown"){readback="unknown";message="插件变更结果未确认。仅可读取实际目录核对，不自动重发。";return;}
+      const actual=await readSession(s);
+      if(actual.kind!=="inventory"||!pluginApplyReadback(known,actual.actual,spec,receipt))throw Error();
+      acceptRead(actual);pending=null;message=labels[action].replace("原生确认","")+" · "+id+" 已由实际目录核验；不执行插件。";
+    });
+  }
+  close.onclick=()=>{
+    if(close.disabled||!inventory)return;
+    const known=inventory;
+    return perform(async s=>{
+      pending={kind:"close"};
+      await bridge.closePluginManagement(s,known);
+      const actual=await readSession(s);if(actual.kind!=="closed")throw Error();
+      acceptRead(actual);pending=null;message="本次信任会话已关闭并核验；已安装包仍保留，不会自动执行。";
+    });
+  };
+  reconcile.onclick=()=>{
+    if(reconcile.hidden||reconcile.disabled)return;
+    pending=null;message="已人工核对当前目录并关闭待确认状态。没有重新发送操作。";update();
+  };
+  return {update};
+}
+
+function createModelDiscoveryView(){
+  const panel=$("model-discovery"),form=$("model-discovery-form"),input=$("model-discovery-destination"),
+    submit=$("model-discovery-submit"),status=$("model-discovery-status"),list=$("model-discovery-results");
+  let bound=null,result=null,message="",requesting=false,uncertain=false,rendered=null;
+  const active=(s,p)=>s?.capabilities?.modelDiscovery===true&&s.capabilities.runtime===true&&activeModelProfile(p)?.mode==="anonymous"?activeModelProfile(p):null;
+  const key=(s,p)=>{const profile=active(s,p);return profile?JSON.stringify([s.revision,p.catalogRevision,profile.id,profile.revision,profile.model,profile.transport]):null};
+  const busy=()=>bridgeBusy||bridgeUncertain||!!transcriptView?.hasActiveModel()||snapshot?.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase));
+  const current=()=>view==="settings"&&snapshot?.capabilities?.modelDiscovery===true?key(snapshot,providers):null;
+  function update(){
+    const cap=snapshot?.capabilities?.modelDiscovery===true;
+    const next=current();
+    if(next!==bound){bound=next;input.value="";result=null;message="";uncertain=false;rendered=null;}
+    panel.hidden=!cap;
+    form.hidden=!next;
+    const profile=active(snapshot,providers);
+    input.disabled=!next||busy()||requesting||uncertain;
+    submit.disabled=input.disabled||uncertain||!profile||input.value.length>2048||!!providerInputIssue(input.value,profile.model,"anonymous",null,profile.transport);
+    input.placeholder=profile?.transport==="local-loopback-anonymous"?"http://127.0.0.1:端口/模型列表路径":"https://服务商域名/模型列表路径";
+    status.textContent=!next?"需连接匿名服务商；当前不支持带密钥的模型列表请求。":requesting?"等待原生确认及读取结果…":message||"请输入服务商的完整模型列表地址。";
+    list.hidden=!result?.length;
+    if(rendered!==result){rendered=result;list.replaceChildren();for(const model of result??[])list.append(el("li",model));}
+  }
+  input.oninput=()=>{result=null;message="";update()};
+  form.onsubmit=e=>{
+    e.preventDefault();
+    update();if(submit.disabled||form.hidden||!bound)return;
+    const s=snapshot,p=providers,pin=bound,destination=input.value;
+    input.value="";result=null;message="";requesting=true;update();
+    return nativeOperation(async()=>{
+      let receipt=null;
+      try{receipt=await bridge.discoverProviderModels(s,p,destination)}
+      catch{uncertain=true;notify("模型列表结果未确认，不自动重试。请读取配置核对。")}
+      const actual=await bridge.snapshot(),metadata=await readProviders(actual);
+      if(view!=="settings"||bound!==pin||key(actual,metadata)!==pin){result=null;return actual;}
+      if(!receipt){message="查询结果未确认；不会自动重试。请重新读取配置或切换页面后再明确请求。";return actual;}
+      if(receipt.status==="listed"){result=receipt.modelIds;message="已读取 "+result.length+" 个模型 ID；未更改当前模型配置。"}
+      else if(receipt.status==="denied")message="未批准读取；未发送模型列表请求。";
+      else message="服务商不支持或未返回可用模型列表（HTTP "+receipt.httpStatus+"）。";
+      return actual;
+    },{label:"读取模型列表",afterSuccess:()=>{requesting=false;update()}}).finally(()=>{requesting=false;update()});
+  };
+  return {update};
+}
+
 function setupModeStrip() {
   const strip = $("mode-strip");
   if (!strip) return () => {};
@@ -3244,9 +3628,11 @@ function setupModeStrip() {
         : { text: "本地模式", state: "local" },
       "native-chat": !online
         ? { text: "需桌面端", state: "offline" }
-        : caps.projectReadOnly === true
-          ? { text: "受控只读项目", state: "readonly" }
-          : caps.projectMetadata === true
+        : projectAccessMode(snapshot)==="owned-area"
+          ? { text: "私有项目只读", state: "readonly" }
+          : projectAccessMode(snapshot)==="text"
+            ? { text: "受控只读项目", state: "readonly" }
+            : projectAccessMode(snapshot)==="metadata"
             ? { text: "仅目录信息", state: "readonly" }
             : caps.transcript === true
               ? { text: "原生对话", state: "ready" }
@@ -3326,13 +3712,17 @@ function setupSettingsCategories() {
     ["runtime", "模型运行时"],
     ["modelDisconnect", "会话断开与密钥清理"],
     ["modelLocalTransport", "本机回环 HTTP（匿名）"],
+    ["modelDiscovery", "匿名服务商模型列表（原生确认）"],
     ["transcript", "原生对话记录"],
     ["workspaces", "原生工作区管理"],
     ["projectReadOnly", "受控只读项目浏览"],
+    ["projectOwnedArea", "限定已有私有项目目录"],
     ["projectMetadata", "项目目录信息（不读取内容）"],
     ["teams", "原生任务队列"],
     ["teamCatalog", "原生团队目录"],
     ["teamExecutionActions", "团队执行动作"],
+    ["teamExecutionWave", "显式并发任务批次（最多 6 项）"],
+    ["pluginManagement", "原生签名插件管理（不执行）"],
   ];
 
   const renderCapabilities = () => {
@@ -3372,9 +3762,10 @@ function setupSettingsCategories() {
     }
     for (const card of cards) {
       const matches = activeFilter === "all" || card.dataset.settingsGroup === activeFilter;
-      card.hidden = !matches;
+      const supported=card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
+      card.hidden = !matches||!supported;
       const hiddenByOffline = offline && card.id === "purge-card";
-      if (matches && !hiddenByOffline) visibleCount++;
+      if (matches && supported && !hiddenByOffline) visibleCount++;
     }
     if (emptyHint) emptyHint.hidden = visibleCount > 0;
     renderCapabilities();
@@ -3395,6 +3786,8 @@ syncSettingsStatus = setupSettingsCategories();
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();
+modelDiscoveryView=createModelDiscoveryView();
+pluginManagementView=createPluginManagementView();
 purgeView=createPurgeView();
 nativeHistoryView=createNativeHistoryView();
 commandPalette=createCommandPalette();

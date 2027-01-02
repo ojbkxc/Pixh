@@ -106,6 +106,10 @@ pub struct ProjectDisclosureProductReview {
     ticket: ProjectDisclosurePreparationTicket,
     candidate: ProductContinuationCandidate,
     view: ProjectDisclosureReviewView,
+    admission: Admission,
+    local_result: pixh_tool_broker::project_protocol::LocalResult,
+    disclosure: Disclosure,
+    transport: ProviderTransport,
 }
 pub struct ProjectDisclosureProductDecision {
     review: ProjectDisclosureProductReview,
@@ -114,6 +118,33 @@ pub struct ProjectDisclosureProductDecision {
 impl ProjectDisclosureProductReview {
     pub fn view(&self) -> &ProjectDisclosureReviewView {
         &self.view
+    }
+    /// Native-only read-only presentation of the verified durable records
+    /// and exact immutable wire payload. These facts confer no approval.
+    pub fn native_records(
+        &self,
+    ) -> (
+        Admission,
+        pixh_tool_broker::project_protocol::LocalResult,
+        Disclosure,
+    ) {
+        (self.admission, self.local_result, self.disclosure)
+    }
+    pub fn native_payload(
+        &self,
+    ) -> Option<(
+        &ParsedCall,
+        &pixh_provider::project_tool::ContinuationPreparation,
+        &[u8],
+    )> {
+        Some((
+            self.candidate.call(),
+            self.candidate.preparation(),
+            self.candidate.canonical_tool_result()?,
+        ))
+    }
+    pub fn native_transport(&self) -> ProviderTransport {
+        self.transport
     }
     /// Trusted native owner only after the separate affirmative disclosure
     /// decision about the exact local result and provider destination.
@@ -515,6 +546,11 @@ impl HostService {
         if BodyRef::from_bytes(&bytes).map_err(|_| StoreError::CorruptState)? != record.output {
             return Err(StoreError::CorruptState);
         }
+        // Review and subsequent dispatch are of the actual local-result
+        // bytes, not just equality of separately supplied scalar hashes.
+        if candidate.canonical_tool_result() != Some(bytes.as_slice()) {
+            return Err(StoreError::RequestConflict);
+        }
         Ok(live)
     }
 
@@ -535,6 +571,29 @@ impl HostService {
         )?;
         if Instant::now() >= live.deadline || live.cancel.is_cancelled() {
             return Err(StoreError::Unavailable);
+        }
+        let disclosure = live.record;
+        let (_, project, admission, metadata) = self.exact_product_result_stage(
+            auth,
+            ticket.key,
+            ticket.fence,
+            ticket.revision,
+            Stage::LocalReady,
+        )?;
+        let local_result = pixh_tool_broker::project_protocol::LocalResult {
+            header: Header {
+                expected_revision: project
+                    .ledger
+                    .last_revision()
+                    .ok_or(StoreError::CorruptState)?,
+                turn: admission.header.turn,
+            },
+            admission_sha256: admission.admission_sha256(),
+            output: disclosure.output,
+        };
+        let transport = metadata.transport_eligibility();
+        if transport == ProviderTransport::Unavailable {
+            return Err(StoreError::CapabilitiesDisabled);
         }
         let view = ProjectDisclosureReviewView {
             scope: grant.scope,
@@ -561,6 +620,10 @@ impl HostService {
             ticket,
             candidate,
             view,
+            admission,
+            local_result,
+            disclosure,
+            transport,
         })
     }
 
@@ -571,9 +634,7 @@ impl HostService {
         decision: ProjectDisclosureProductDecision,
     ) -> Result<ProjectDisclosureProductStep, StoreError> {
         let ProjectDisclosureProductReview {
-            ticket,
-            candidate,
-            view: _,
+            ticket, candidate, ..
         } = decision.review;
         let live = self.check_disclosure_candidate(
             auth,

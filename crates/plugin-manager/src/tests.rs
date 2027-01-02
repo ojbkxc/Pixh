@@ -577,4 +577,346 @@ mod linux_tests {
         assert!(inv_bad.installed.is_empty());
         assert!(inv_bad.stamp.is_none());
     }
+
+    #[cfg(feature = "native-reviewed-management")]
+    #[test]
+    fn actual_native_session_trust_offer_review_lifecycle_and_reselect() {
+        use crate::native_management::{
+            NativeManagementRequest, NativeManagementSession, NativeOfferRequest,
+            NativeOwnerDecision, NativeTrustReview,
+        };
+        use serde_json::{json, Value};
+        let dir = ScratchDir::new("native-session");
+        let (kp, pk) = keypair(&SEED_PRIMARY);
+        let source = SourceId::parse("local_pixh").unwrap();
+        let plugin = PluginId::parse("pixh.plugin.redact").unwrap();
+        let key_hex = pk.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let descriptor = serde_json::to_vec(&json!({"schemaVersion":1,"sources":[{
+            "sourceId":"local_pixh","signerId":"pixh_signer","publicKeyHex":key_hex,
+            "pluginIds":["pixh.plugin.redact"]
+        }]}))
+        .unwrap();
+        let review = || NativeTrustReview::from_selected_descriptor(&descriptor).unwrap();
+        assert_eq!(review().sources()[0].signer_key_sha256, sha256_hex(&pk));
+        assert!(matches!(
+            NativeManagementSession::open_reviewed(&dir.0, review(), NativeOwnerDecision::Deny),
+            Err(ManagerError::Denied)
+        ));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+        let trust = TrustStore::new([TrustedSource::new(
+            source.clone(),
+            SignerId::parse("pixh_signer").unwrap(),
+            pk,
+            [plugin.clone()],
+        )
+        .unwrap()])
+        .unwrap();
+        let (v1, sha1) = build_signed_wasm_frame(
+            &kp,
+            &source,
+            "1.0.0",
+            &["redact_context"],
+            &[],
+            b"\0asm\x01\0\0\0v1",
+            &trust,
+        );
+        let (v2, sha2) = build_signed_wasm_frame(
+            &kp,
+            &source,
+            "2.0.0",
+            &["format_tool_output", "redact_context"],
+            &[],
+            b"\0asm\x01\0\0\0v2",
+            &trust,
+        );
+        // Trusted synthetic decisions test the core. The desktop alone
+        // must supply a genuine OS modal and origin recheck.
+        let mut session =
+            NativeManagementSession::open_reviewed(&dir.0, review(), NativeOwnerDecision::Approve)
+                .unwrap();
+        let initial = session.inventory().unwrap();
+        assert!(
+            initial.management_only && initial.installed.is_empty() && initial.offers.is_empty()
+        );
+        let original_session = initial.session_id.clone();
+        let offer_req = |session_id: &str| {
+            NativeOfferRequest::decode(&json!({"sessionId":session_id,"sourceId":"local_pixh"}))
+                .unwrap()
+        };
+        let mut tampered = v1.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(matches!(
+            session.import_selected_offer(offer_req(&original_session), &tampered),
+            Err(ManagerError::Unverified)
+        ));
+        let imported = session
+            .import_selected_offer(offer_req(&original_session), &v1)
+            .unwrap();
+        assert_eq!(imported.offers[0].pack_sha256, sha1);
+        assert_eq!(imported.stamp, initial.stamp);
+        let req = |inv: &crate::native_management::NativeInventory,
+                   n: u8,
+                   action: &str,
+                   prev: Option<&Sha256Hex>,
+                   next: Option<&Sha256Hex>| {
+            let stamp = inv.stamp.as_ref().unwrap();
+            json!({"sessionId":inv.session_id,"requestId":req_id(n),"revision":stamp.revision,"stateSha256":stamp.state_sha256,
+                "action":action,"pluginId":plugin,"expectedPreviousPackSha256":prev,"proposedNextPackSha256":next})
+        };
+        let decode = |v: &Value| NativeManagementRequest::decode(v).unwrap();
+        let mut malformed = req(&imported, 1, "install", None, Some(&sha1));
+        malformed
+            .as_object_mut()
+            .unwrap()
+            .insert("approved".into(), Value::Bool(true));
+        assert!(NativeManagementRequest::decode(&malformed).is_err());
+        let mut malformed = req(&imported, 1, "install", None, Some(&sha1));
+        malformed
+            .as_object_mut()
+            .unwrap()
+            .remove("expectedPreviousPackSha256");
+        assert!(NativeManagementRequest::decode(&malformed).is_err());
+        let mut malformed = req(&imported, 1, "install", None, Some(&sha1));
+        malformed["revision"] = json!(0);
+        assert!(NativeManagementRequest::decode(&malformed).is_err());
+
+        let denied = session
+            .stage(decode(&req(&imported, 1, "install", None, Some(&sha1))))
+            .unwrap();
+        assert_eq!(
+            denied.view().detail.capability_diff.added_required,
+            vec![Capability::RedactContext]
+        );
+        assert!(matches!(
+            session.finish_reviewed(denied, NativeOwnerDecision::Deny),
+            Err(ManagerError::Denied)
+        ));
+        assert!(session.inventory().unwrap().installed.is_empty());
+        assert_eq!(session.inventory().unwrap().stamp, imported.stamp);
+        assert!(matches!(
+            session.stage(decode(&req(&imported, 1, "install", None, Some(&sha1)))),
+            Err(ManagerError::Conflict)
+        ));
+        let staged = session
+            .stage(decode(&req(&imported, 2, "install", None, Some(&sha1))))
+            .unwrap();
+        assert!(matches!(
+            session.import_selected_offer(offer_req(&original_session), &v2),
+            Err(ManagerError::Busy)
+        ));
+        let installed = session
+            .finish_reviewed(staged, NativeOwnerDecision::Approve)
+            .unwrap();
+        assert_eq!(installed.outcome, ApplyOutcome::Applied);
+        assert_eq!(
+            installed.verified_after.unwrap().state,
+            Some(InstallState::InstalledInactive)
+        );
+
+        let snapshot = session.inventory().unwrap();
+        let tamper_review = req(&snapshot, 90, "disable", Some(&sha1), None);
+        let staged = session.stage(decode(&tamper_review)).unwrap();
+        let object = dir.0.join(format!("pack-{}.piwp", sha1.as_str()));
+        let original = fs::read(&object).unwrap();
+        let mut altered = original.clone();
+        let last = altered.len() - 1;
+        altered[last] ^= 1;
+        fs::write(&object, altered).unwrap();
+        assert!(matches!(
+            session.finish_reviewed(staged, NativeOwnerDecision::Approve),
+            Err(ManagerError::RecoveryRequired)
+        ));
+        assert_eq!(
+            session.inventory().unwrap().status,
+            InventoryStatus::NeedsRecovery
+        );
+        // Test-only restoration of the exact bytes verifies that no catalog
+        // transition or approval replay occurred despite the affirmative input.
+        fs::write(&object, original).unwrap();
+        assert_eq!(session.inventory().unwrap().stamp, snapshot.stamp);
+        assert!(matches!(
+            session.stage(decode(&tamper_review)),
+            Err(ManagerError::Conflict)
+        ));
+        let staged = session
+            .stage(decode(&req(&snapshot, 3, "disable", Some(&sha1), None)))
+            .unwrap();
+        let disabled = session
+            .finish_reviewed(staged, NativeOwnerDecision::Approve)
+            .unwrap();
+        assert_eq!(
+            disabled.verified_after.unwrap().state,
+            Some(InstallState::Disabled)
+        );
+        let snapshot = session.inventory().unwrap();
+        let staged = session
+            .stage(decode(&req(
+                &snapshot,
+                4,
+                "reopen_inactive",
+                Some(&sha1),
+                None,
+            )))
+            .unwrap();
+        assert_eq!(
+            session
+                .finish_reviewed(staged, NativeOwnerDecision::Approve)
+                .unwrap()
+                .verified_after
+                .unwrap()
+                .state,
+            Some(InstallState::InstalledInactive)
+        );
+        let snapshot = session
+            .import_selected_offer(offer_req(&original_session), &v2)
+            .unwrap();
+        let staged = session
+            .stage(decode(&req(
+                &snapshot,
+                5,
+                "update",
+                Some(&sha1),
+                Some(&sha2),
+            )))
+            .unwrap();
+        assert_eq!(
+            staged.view().detail.capability_diff.added_required,
+            vec![Capability::FormatToolOutput]
+        );
+        let updated = session
+            .finish_reviewed(staged, NativeOwnerDecision::Approve)
+            .unwrap();
+        assert_eq!(updated.verified_after.unwrap().pack_sha256, sha2);
+        let updated_inventory = session.inventory().unwrap();
+        assert_eq!(updated_inventory.rollback_candidates.len(), 1);
+        assert_eq!(updated_inventory.rollback_candidates[0].pack_sha256, sha1);
+        assert_eq!(updated_inventory.rollback_candidates[0].plugin_id, plugin);
+        assert_eq!(
+            updated_inventory.rollback_candidates[0].version.as_str(),
+            "1.0.0"
+        );
+        assert_eq!(
+            updated_inventory.rollback_candidates[0].state,
+            Some(InstallState::InstalledInactive)
+        );
+        let rollback_object = dir.0.join(format!("pack-{}.piwp", sha1.as_str()));
+        let original_rollback = fs::read(&rollback_object).unwrap();
+        let mut tampered_rollback = original_rollback.clone();
+        let last = tampered_rollback.len() - 1;
+        tampered_rollback[last] ^= 1;
+        fs::write(&rollback_object, tampered_rollback).unwrap();
+        let recovery = session.inventory().unwrap();
+        assert_eq!(recovery.status, InventoryStatus::NeedsRecovery);
+        assert!(recovery.stamp.is_none());
+        assert!(
+            recovery.rollback_candidates.is_empty()
+                && recovery.installed.is_empty()
+                && recovery.offers.is_empty()
+        );
+        assert!(matches!(
+            session.stage(decode(&req(
+                &updated_inventory,
+                91,
+                "disable",
+                Some(&sha2),
+                None
+            ))),
+            Err(ManagerError::RecoveryRequired)
+        ));
+        // Restore only our own synthetic fixture bytes; the actual catalog
+        // never changed and no other lifecycle operation was authorized.
+        fs::write(&rollback_object, original_rollback).unwrap();
+        assert_eq!(session.inventory().unwrap(), updated_inventory);
+        let old_request = req(&updated_inventory, 6, "rollback", Some(&sha2), Some(&sha1));
+        session.revoke();
+        assert!(matches!(
+            session.inventory(),
+            Err(ManagerError::Unauthorized)
+        ));
+        drop(session);
+        // A different explicitly reviewed key cannot make installed bytes
+        // trusted, even with a previously known exact catalog stamp.
+        let (_, wrong_pk) = keypair(&SEED_WRONG);
+        let wrong_descriptor = serde_json::to_vec(&json!({"schemaVersion":1,"sources":[{
+            "sourceId":"local_pixh","signerId":"pixh_signer",
+            "publicKeyHex":wrong_pk.iter().map(|x|format!("{x:02x}")).collect::<String>(),
+            "pluginIds":["pixh.plugin.redact"]
+        }]}))
+        .unwrap();
+        let mut wrong = NativeManagementSession::open_reviewed(
+            &dir.0,
+            NativeTrustReview::from_selected_descriptor(&wrong_descriptor).unwrap(),
+            NativeOwnerDecision::Approve,
+        )
+        .unwrap();
+        assert_eq!(
+            wrong.inventory().unwrap().status,
+            InventoryStatus::NeedsRecovery
+        );
+        let mut forged = old_request.clone();
+        forged["sessionId"] = json!(wrong.session_id());
+        assert!(matches!(
+            wrong.stage(decode(&forged)),
+            Err(ManagerError::RecoveryRequired)
+        ));
+        let wrong_session = wrong.session_id().to_owned();
+        assert!(matches!(
+            wrong.import_selected_offer(offer_req(&wrong_session), &v1),
+            Err(ManagerError::RecoveryRequired)
+        ));
+        drop(wrong);
+        // Trust does not silently survive: explicitly reselect/review.
+        let mut session =
+            NativeManagementSession::open_reviewed(&dir.0, review(), NativeOwnerDecision::Approve)
+                .unwrap();
+        let snapshot = session.inventory().unwrap();
+        assert_ne!(snapshot.session_id, original_session);
+        assert_eq!(snapshot.installed[0].pack_sha256, sha2);
+        assert!(snapshot.offers.is_empty());
+        assert_eq!(snapshot.rollback_candidates.len(), 1);
+        assert_eq!(snapshot.rollback_candidates[0].pack_sha256, sha1);
+        assert!(matches!(
+            session.stage(decode(&old_request)),
+            Err(ManagerError::Conflict)
+        ));
+        let rollback = session
+            .stage(decode(&req(
+                &snapshot,
+                7,
+                "rollback",
+                Some(&sha2),
+                Some(&sha1),
+            )))
+            .unwrap();
+        assert_eq!(
+            session
+                .finish_reviewed(rollback, NativeOwnerDecision::Approve)
+                .unwrap()
+                .verified_after
+                .unwrap()
+                .pack_sha256,
+            sha1
+        );
+        let snapshot = session.inventory().unwrap();
+        let remove = session
+            .stage(decode(&req(&snapshot, 8, "remove", Some(&sha1), None)))
+            .unwrap();
+        assert_eq!(
+            session
+                .finish_reviewed(remove, NativeOwnerDecision::Approve)
+                .unwrap()
+                .outcome,
+            ApplyOutcome::Applied
+        );
+        assert!(session.inventory().unwrap().installed.is_empty());
+        let current_session = session.session_id().to_owned();
+        let snapshot = session
+            .import_selected_offer(offer_req(&current_session), &v1)
+            .unwrap();
+        assert!(matches!(
+            session.stage(decode(&req(&snapshot, 9, "install", None, Some(&sha1)))),
+            Err(ManagerError::Conflict)
+        ));
+    }
 }

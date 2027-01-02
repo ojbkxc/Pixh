@@ -28,6 +28,11 @@ path = "src/bin/macos-quit-rehearsal.rs"
 required-features = ["native-macos-quit-rehearsal"]
 
 [features]
+# Explicit isolated model-only candidates; never enabled by base model runtime.
+native-model-discovery = ["native-model-runtime", "pixh-runtime/native-model-discovery"]
+# Linux-only signed plugin management candidate; no execution.
+native-plugin-management = ["native-model-runtime", "dep:plugin-manager", "plugin-manager/native-reviewed-management", "dep:libc"]
+native-windows-project-product = ["native-team-execution-product", "native-windows-project-chooser-rehearsal"]
 native-macos-project-metadata = ["native-team-execution-product", "native-macos-project-chooser-rehearsal"]
 native-windows-project-chooser-rehearsal = ["native-os-consent", "dep:pixh-project", "pixh-project/private-windows-project-rehearsal", "windows/Win32_System_Com", "windows/Win32_UI_Shell"]
 native-macos-project-chooser-rehearsal = ["native-os-consent", "dep:pixh-project", "pixh-project/native-macos-project-core", "objc2-app-kit/NSOpenPanel", "objc2-app-kit/NSSavePanel"]
@@ -35,9 +40,13 @@ native-macos-quit-rehearsal = ["native-model-runtime", "objc2-app-kit/NSMenu", "
 native-project-product = ["native-team-execution-product", "dep:pixh-project"]
 native-project-live-grant-observation = ["native-project-product", "pixh-project/live-grant-observation"]
 native-project-local-tool-boundary = ["native-project-live-grant-observation", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol", "pixh-provider/project-tool-response"]
+# Explicit Linux project tool owner, no renderer registration or default build activation.
+native-project-local-product = ["native-project-local-tool-boundary", "pixh-store/project-storage-project-initial"]
 native-project-grant-rehearsal = ["dep:pixh-project"]
 native-project-storage-migration = ["native-team-execution-product", "pixh-store/project-storage-migration"]
 native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
+# Explicit native wave acceptance overlay; never enabled by default.
+native-team-wave-product = ["native-team-execution-product", "pixh-runtime/native-team-wave-rehearsal"]
 native-smoke = []
 native-transcript-smoke = ["native-smoke"]
 native-team-catalog-smoke = ["dep:pixh-team"]
@@ -58,6 +67,7 @@ path = "tests/native_team_catalog.rs"
 required-features = ["native-team-catalog-smoke"]
 
 [dependencies]
+plugin-manager = { path = "../../../crates/plugin-manager", optional = true }
 pixh-project = { path = "../../../crates/pixh-project", optional = true }
 pixh-tool-broker = { path = "../../../crates/pixh-tool-broker", optional = true }
 pixh-host = { path = "../../../crates/pixh-host" }
@@ -82,6 +92,7 @@ required-features = ["native-os-consent"]
 windows = { version = "=0.62.2", optional = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "=0.2.192", optional = true }
 gtk = { version = "=0.18.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

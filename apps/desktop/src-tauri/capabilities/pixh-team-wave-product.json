@@ -1,0 +1,11 @@
+{
+  "identifier": "pixh-team-wave-product",
+  "description": "Explicit native six-task wave consent and exact scoped durable readback only.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-send-team-wave",
+    "allow-read-team-wave"
+  ]
+}

@@ -239,6 +239,61 @@ pub(crate) fn disclose(
         ConsentKind::ProjectToolDisclosure,
     ))
 }
+/// Real C5 native review presentation. No renderer-supplied bytes or
+/// destination; source is the move-only reviewed actor candidate. The
+/// caller still owns the native OS decision and actual grant recheck.
+#[cfg(feature = "native-project-local-product")]
+pub(crate) fn disclose_product(
+    selected: CurrentWorkspace,
+    review: &pixh_store::ProjectDisclosureProductReview,
+) -> Option<ConsentText> {
+    let view = review.view();
+    let (admission, local, disclosure) = review.native_records();
+    let (call, prepared, actual_body) = review.native_payload()?;
+    let policy = match review.native_transport() {
+        pixh_store::ProviderTransport::PublicHttps => DestinationPolicy::HttpsOnly,
+        pixh_store::ProviderTransport::LocalLoopbackAnonymous => {
+            DestinationPolicy::LocalLoopbackOnly
+        }
+        pixh_store::ProviderTransport::Unavailable => return None,
+    };
+    let turn = disclosure.header.turn;
+    let profile = ProfileVersion::new(
+        pixh_provider::registry::ProfileId::from_raw(turn.profile_id).ok()?,
+        turn.profile_revision,
+    )
+    .ok()?;
+    let model = ModelId::new(&view.model).ok()?;
+    if view.scope.workspace != turn.key.workspace
+        || view.scope.epoch != turn.key.epoch
+        || view.key != turn.key
+        || view.fence != turn.fence
+        || view.revision != disclosure.header.expected_revision
+        || view.body != disclosure.output
+        || view.context_sha256 != disclosure.continuation_context_sha256
+        || view.request_sha256 != disclosure.continuation_request_sha256
+        || view.tool != call.tool()
+        || view.components.as_slice() != call.components()
+    {
+        return None;
+    }
+    disclose(
+        selected,
+        admission,
+        call,
+        local,
+        disclosure,
+        prepared,
+        actual_body,
+        Destination {
+            canonical_url: &view.destination,
+            model: &model,
+            profile,
+            policy,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2213,6 +2213,8 @@ pub use service::{
 };
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use service::{ProjectProductStage, ProjectProductStatus};
 
 struct CatalogStore {
     conn: Connection,
@@ -2747,6 +2749,11 @@ pub use service::{
 };
 #[cfg(feature = "provider-profile-metadata")]
 pub use service::{ModelRuntimeSetupState, PriorModelRecoveryCandidate};
+#[cfg(feature = "provider-protocol-activation")]
+pub use service::{
+    ProtocolActorChangePreview, ProtocolActorChangeReceipt, ProtocolActorMigrationPreview,
+    ProtocolActorOperation,
+};
 #[cfg(feature = "tool-execution-rehearsal")]
 pub use service::{SyntheticFixtureDecision, ToolFixtureReadback};
 pub type HostError = StoreError;

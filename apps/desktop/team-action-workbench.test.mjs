@@ -51,3 +51,39 @@ test("prior recovery read allowed without activated catalog, exact retained coho
   assert.deepEqual(calls.at(-1),["reconcile_prior_team",{...scope,expectedRevision:10,taskId:"5",runId:"20"}]);
   reply={...reply,termination:"not-attempted"};await assert.rejects(b.reconcilePriorTeam(cold,prior,"5"));
 });
+
+test("team wave is explicit, bounded ordered scoped receipt and actual result readback only",async()=>{
+  const wave={...s,capabilities:{...caps,teamExecutionWave:true}};
+  const tasks=[{taskId:"5",bindingRevision:7},{taskId:"6",bindingRevision:6}];
+  const admitted={status:"admitted",workspaceId:"1",workspaceEpoch:"7",revision:12,runs:[{taskId:"5",runId:"20",armRevision:10},{taskId:"6",runId:"22",armRevision:12}]};
+  let reply=admitted;const calls=[],b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.equal(validateSnapshot(wave).capabilities.teamExecutionWave,true);
+  assert.throws(()=>validateSnapshot({...wave,capabilities:{...wave.capabilities,teamExecutionWave:"yes"}}));
+  assert.throws(()=>validateSnapshot({...wave,capabilities:{...wave.capabilities,teamExecutionActions:false}}));
+  for(const invalid of [[],Array.from({length:7},(_,i)=>({taskId:String(i+1),bindingRevision:1})),[tasks[0],tasks[0]],[{...tasks[0],approved:true}],[{...tasks[0],bindingRevision:9}]]){
+    await assert.rejects(b.sendTeamWave(wave,invalid));
+  }
+  await assert.rejects(b.sendTeamWave(s,tasks));
+  await assert.rejects(b.readTeamWave(s,["5"]));
+  await assert.rejects(b.readTeamWave(wave,["5","5"]));
+  assert.equal(calls.length,0);
+  assert.deepEqual(await b.sendTeamWave(wave,tasks),admitted);
+  assert.deepEqual(calls[0],["send_team_wave",{...scope,tasks}]);
+  for(const bad of [
+    {...admitted,revision:11},{...admitted,workspaceEpoch:"8"},
+    {...admitted,runs:[admitted.runs[1],admitted.runs[0]]},
+    {...admitted,runs:[admitted.runs[0],{...admitted.runs[1],armRevision:11}]},
+    {...admitted,runs:[admitted.runs[0],{...admitted.runs[1],runId:"20"}]}
+  ]){reply=bad;await assert.rejects(b.sendTeamWave(wave,tasks));}
+  reply={status:"denied",revision:8};assert.deepEqual(await b.sendTeamWave(wave,tasks),reply);
+  const next={...wave,revision:12,runs:[run,{...run,id:"22"}]};
+  const first={...row,revision:12},second={...row,revision:12,taskId:"6",runId:"22"};
+  const actual={workspaceId:"1",workspaceEpoch:"7",revision:12,rows:[{taskId:"5",execution:first},{taskId:"6",execution:second}]};
+  reply=actual;
+  assert.deepEqual(await b.readTeamWave(next,["5","6"]),actual);
+  assert.deepEqual(calls.at(-1),["read_team_wave",{...scope,expectedRevision:12,taskIds:["5","6"]}]);
+  for(const bad of [{...actual,revision:11},{...actual,rows:[actual.rows[1],actual.rows[0]]},
+    {...actual,rows:[actual.rows[0],{taskId:"6",execution:{...second,runId:"20"}}]},
+    {...actual,rows:[actual.rows[0],{taskId:"6",execution:{...second,phase:"closed"}}]},
+    {...actual,rows:[actual.rows[0],{...actual.rows[1],body:"unexpected"}]}]){reply=bad;await assert.rejects(b.readTeamWave(next,["5","6"]));}
+});

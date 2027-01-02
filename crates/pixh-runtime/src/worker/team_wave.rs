@@ -58,6 +58,9 @@ pub struct TeamWaveRunView {
     pub key: RunKey,
     pub task: pixh_store::team_domain::TaskId,
     pub arm_revision: u64,
+    pub fence: pixh_core::DispatchFence,
+    pub selection_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
 }
 pub struct TeamWaveRunTicket {
     pub revision: u64,
@@ -270,6 +273,9 @@ impl WaveContext<'_> {
                 key: arm.target().key,
                 task: arm.target().task,
                 arm_revision: arm.revision(),
+                fence: arm.target().fence,
+                selection_sha256: arm.target().selection_sha256,
+                request_sha256: arm.target().request_sha256,
             })
             .collect();
         let (completion_tx, completion) = sync::sync_channel(1);

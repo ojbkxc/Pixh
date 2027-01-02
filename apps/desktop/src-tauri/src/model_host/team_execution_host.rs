@@ -1,6 +1,9 @@
 //! Optional ordinary native team execution on the existing model worker.
 //! Explicit user-selected task and trusted native approval; no auto-dispatch,
 //! second registry, tool execution, synthetic transcript or replay.
+#[cfg(feature = "native-team-wave-product")]
+#[path = "team_execution_host/team_wave_host.rs"]
+pub(crate) mod team_wave_host;
 use super::{ModelHost, id, model_host, parse, provider_version, safe_revision, scope};
 use crate::{host::NativeHost, native_consent::ConsentText};
 use pixh_core::{ClosedBy, Review, RunPhase};

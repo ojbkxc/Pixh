@@ -1,0 +1,6 @@
+{
+  "identifier": "pixh-model-discovery",
+  "description": "Explicit native one-shot anonymous active-provider model list consent.",
+  "windows": ["main"],
+  "permissions": ["allow-discover-provider-models"]
+}

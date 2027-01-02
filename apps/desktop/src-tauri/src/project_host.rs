@@ -1,10 +1,14 @@
 //! Native-only volatile project host. Ordinary builds do not register it.
 //! Explicit Linux candidate uses protected native choose/approval; the
 //! renderer never supplies paths. Test-only synthetic chooser is separate.
+#[cfg(not(all(target_os = "windows", feature = "native-windows-project-product")))]
+use pixh_project::ProjectGrant;
 use pixh_project::{
     AccessRequest, CurrentWorkspace, DirectoryListing, EntryKind, Error as ProjectError,
-    MAX_PATH_BYTES, MAX_PATH_COMPONENTS, ProjectGrant, TextFile,
+    MAX_PATH_BYTES, MAX_PATH_COMPONENTS, TextFile,
 };
+#[cfg(all(target_os = "windows", feature = "native-windows-project-product"))]
+use pixh_project::{WindowsOwnedGrant as ProjectGrant, WindowsPendingGrant, WindowsProjectsArea};
 use pixh_store::HostSnapshot;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -16,6 +20,10 @@ use std::{
     },
 };
 
+#[cfg(all(target_os = "linux", feature = "native-project-local-product"))]
+#[path = "project_local_product.rs"]
+#[allow(dead_code)] // Dormant native owner until explicit C5 startup/worker integration.
+pub(crate) mod local_product;
 #[cfg(all(target_os = "linux", feature = "native-project-local-tool-boundary"))]
 #[path = "project_local_tool.rs"]
 pub(crate) mod local_tool;
@@ -57,19 +65,37 @@ impl From<ProjectError> for HostError {
 /// must also prove the chosen root is not a broad user/system location,
 /// private app profile, or forbidden mounted alias. This type is not
 /// serializable/deserializable and must never be constructed from IPC.
-#[cfg(all(test, not(feature = "native-project-product")))]
+#[cfg(all(
+    test,
+    not(any(
+        feature = "native-project-product",
+        feature = "native-windows-project-product"
+    ))
+))]
 pub(crate) struct NativeApprovedSelection {
     path: PathBuf,
 }
 
-#[cfg(all(test, not(feature = "native-project-product")))]
+#[cfg(all(
+    test,
+    not(any(
+        feature = "native-project-product",
+        feature = "native-windows-project-product"
+    ))
+))]
 impl NativeApprovedSelection {
     pub(crate) fn from_confirmed_native_picker(path: PathBuf) -> Self {
         Self { path }
     }
 }
 
-#[cfg(all(test, not(feature = "native-project-product")))]
+#[cfg(all(
+    test,
+    not(any(
+        feature = "native-project-product",
+        feature = "native-windows-project-product"
+    ))
+))]
 pub(crate) enum NativePickerResult {
     Denied,
     Approved(NativeApprovedSelection),
@@ -509,7 +535,13 @@ impl ProjectHost {
         checked_scope(&actual, key)
     }
 
-    #[cfg(all(test, not(feature = "native-project-product")))]
+    #[cfg(all(
+        test,
+        not(any(
+            feature = "native-project-product",
+            feature = "native-windows-project-product"
+        ))
+    ))]
     pub(crate) fn choose(
         &self,
         request: ScopeRequest,
@@ -615,7 +647,60 @@ impl ProjectHost {
         Ok(ChooseReceipt::Granted { grant })
     }
 
-    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    #[cfg(all(feature = "native-windows-project-product", target_os = "windows"))]
+    pub(crate) fn choose_windows_owned(
+        &self,
+        request: ScopeRequest,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+        area: &WindowsProjectsArea,
+        native_pick: impl FnOnce(&std::path::Path) -> Result<Option<PathBuf>, HostError>,
+        native_approve: impl FnOnce(&WindowsPendingGrant, CurrentWorkspace) -> Result<bool, HostError>,
+    ) -> Result<ChooseReceipt, HostError> {
+        let key = request.key()?;
+        let mut session = self.lock()?;
+        self.current_scope(key, &mut snapshot)?;
+        let anchor = area.anchor()?;
+        let path = anchor.picker_start_path()?;
+        let picked = native_pick(&path)?;
+        let current = self.current_scope(key, &mut snapshot)?;
+        let Some(path) = picked else {
+            return Ok(ChooseReceipt::Denied);
+        };
+        let id = session.next_id.ok_or(HostError::Unavailable)?;
+        session.next_id = id.checked_add(1);
+        let pending = anchor.capture_native_selection(id, current, &path)?;
+        let display_name = pending
+            .display_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(HostError::Refused)?
+            .to_owned();
+        let current = self.current_scope(key, &mut snapshot)?;
+        pending.revalidate_for_native_consent(current)?;
+        if !native_approve(&pending, current)? {
+            self.current_scope(key, &mut snapshot)?;
+            return Ok(ChooseReceipt::Denied);
+        }
+        let current = self.current_scope(key, &mut snapshot)?;
+        let handle = pending.finish_after_native_approval(current)?;
+        let current = self.current_scope(key, &mut snapshot)?;
+        let active = ActiveGrant {
+            id,
+            workspace_id: current.workspace_id,
+            workspace_epoch: current.workspace_epoch,
+            display_name,
+            handle,
+        };
+        let grant = active.descriptor(current);
+        self.ensure_open()?;
+        session.active = Some(active);
+        Ok(ChooseReceipt::Granted { grant })
+    }
+
+    #[cfg(any(
+        all(feature = "native-project-product", target_os = "linux"),
+        all(feature = "native-windows-project-product", target_os = "windows")
+    ))]
     pub(crate) fn is_open(&self) -> bool {
         self.ensure_open().is_ok()
     }
@@ -681,11 +766,17 @@ impl ProjectHost {
         let key = request.key()?;
         let session = self.lock()?;
         let selected = self.current_scope(key, &mut snapshot)?;
-        let grant = session
+        let active = session
             .active
             .as_ref()
-            .filter(|active| active.matches_scope(selected))
-            .map(|active| active.descriptor(selected));
+            .filter(|active| active.matches_scope(selected));
+        #[cfg(all(feature = "native-windows-project-product", target_os = "windows"))]
+        if let Some(active) = active {
+            active
+                .handle
+                .revalidate_native_candidate(selected, active.access(selected))?;
+        }
+        let grant = active.map(|active| active.descriptor(selected));
         self.current_scope(key, &mut snapshot)?;
         Ok(grant)
     }

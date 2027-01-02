@@ -603,3 +603,120 @@ fn private_native_selection_stays_pending_and_bound_to_owned_anchor() {
     );
     drop(grant);
 }
+
+#[test]
+#[ignore = "explicit disposable native Windows NTFS feasibility job only"]
+fn private_existing_app_local_area_retains_chain_and_never_provisions() {
+    use pixh_project::{
+        AccessRequest, CurrentWorkspace, Entry, EntryKind, Error, TextFile, WindowsProjectsArea,
+    };
+    guard();
+    let scratch = Scratch::new();
+    // Synthetic application directory only, never the actual profile.
+    let app = scratch.0.canonicalize().unwrap().join("com.ojbkxc.pixh");
+    fs::create_dir(&app).unwrap();
+    assert!(WindowsProjectsArea::open_existing_app_local(&app).is_err());
+    let area_path = app.join("projects");
+    assert!(!area_path.exists());
+    fs::create_dir(&area_path).unwrap();
+    let child_path = area_path.join("child");
+    fs::create_dir(&child_path).unwrap();
+    let text = child_path.join("note.txt");
+    fs::write(&text, "synthetic").unwrap();
+    for p in [&text, &child_path] {
+        private_fixture_acl(p, false);
+    }
+    private_fixture_acl(&area_path, true);
+    assert!(WindowsProjectsArea::open_existing_app_local(&app).is_err());
+    private_fixture_acl(&area_path, false);
+    let area = WindowsProjectsArea::open_existing_app_local(&app).unwrap();
+    assert!(area.available());
+    // This target separately compiles the actual native kernel helpers.
+    // Prove the ancestor-only metadata check agrees with the held identity.
+    {
+        let root = fixture_anchor(&app);
+        let volume = prove_ntfs(&root);
+        assert_eq!(
+            windows_ntfs::read_list::native_ancestor_identity(&root, volume),
+            Ok(identity(&root))
+        );
+    }
+    let scope = CurrentWorkspace {
+        workspace_id: 9,
+        workspace_epoch: 2,
+        revision: 12,
+    };
+    let anchor = area.anchor().unwrap();
+    let path = anchor.picker_start_path().unwrap();
+    assert!(anchor.capture_native_selection(1, scope, &path).is_err());
+    let pending = area
+        .anchor()
+        .unwrap()
+        .capture_native_selection(2, scope, &path.join("child"))
+        .unwrap();
+    // Synthetic activation tests handle custody, not actual OS approval.
+    let grant = pending.finish_after_native_approval(scope).unwrap();
+    let request = AccessRequest {
+        grant_id: 2,
+        workspace_id: 9,
+        workspace_epoch: 2,
+        expected_revision: 12,
+    };
+    assert_eq!(
+        grant.list(scope, request, &[]).unwrap().entries,
+        vec![Entry {
+            name: "note.txt".into(),
+            kind: EntryKind::File,
+            bytes: Some(9),
+        }]
+    );
+    assert_eq!(
+        grant.read_text(scope, request, &["note.txt".into()]),
+        Ok(TextFile {
+            bytes: 9,
+            text: "synthetic".into(),
+        })
+    );
+    private_fixture_acl(&area_path, true);
+    assert!(!area.available());
+    assert!(area.anchor().is_err());
+    assert!(
+        grant
+            .read_text(scope, request, &["note.txt".into()])
+            .is_err()
+    );
+    private_fixture_acl(&area_path, false);
+    assert!(area.available());
+    assert!(matches!(
+        grant.list(
+            scope,
+            AccessRequest {
+                expected_revision: 11,
+                ..request
+            },
+            &[]
+        ),
+        Err(Error::ScopeMismatch)
+    ));
+    let alias = scratch.0.join("alias");
+    symlink_dir(&scratch.0, &alias).unwrap();
+    assert!(WindowsProjectsArea::open_existing_app_local(&alias.join("com.ojbkxc.pixh")).is_err());
+    fs::remove_dir(&alias).unwrap();
+    let moved = scratch.0.join("moved");
+    match fs::rename(&app, &moved) {
+        Ok(()) => {
+            assert!(!area.available());
+            assert!(
+                grant
+                    .read_text(scope, request, &["note.txt".into()])
+                    .is_err()
+            );
+        }
+        Err(error) => {
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+            assert!(area.available());
+        }
+    }
+    drop(grant);
+    drop(area);
+}

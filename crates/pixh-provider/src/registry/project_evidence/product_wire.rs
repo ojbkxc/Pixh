@@ -100,6 +100,27 @@ impl ProductContinuationCandidate {
     pub fn preparation(&self) -> &ContinuationPreparation {
         &self.preparation
     }
+    /// The exact parsed tool call and canonical bytes already present in
+    /// the immutable candidate. Presentation only; no admission or effect.
+    pub fn call(&self) -> &crate::project_tool::ParsedCall {
+        self.initial.call()
+    }
+    pub fn canonical_tool_result(&self) -> Option<&[u8]> {
+        let message = self
+            .preparation
+            .request()
+            .get("messages")?
+            .as_array()?
+            .last()?
+            .as_object()?;
+        if message.len() != 3
+            || message.get("role")?.as_str()? != "tool"
+            || message.get("tool_call_id")?.as_str()? != self.call().id()
+        {
+            return None;
+        }
+        Some(message.get("content")?.as_str()?.as_bytes())
+    }
     pub fn witness(&self) -> ProductContinuationWitness {
         ProductContinuationWitness {
             registry: Arc::clone(&self.initial.evidence.prepared.incarnation),
@@ -525,6 +546,8 @@ mod tests {
             )
             .unwrap();
             assert!(candidate.matches_initial(&initial_witness));
+            assert_eq!(candidate.canonical_tool_result(), Some(output.as_slice()));
+            assert_eq!(candidate.call().tool(), Tool::ListDirectory);
             let witness = candidate.witness();
             assert!(candidate.matches_witness(&witness));
             // An independently allocated witness with identical scalar

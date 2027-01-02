@@ -92,6 +92,22 @@ struct Planned {
 }
 
 impl HostService {
+    pub(super) fn team_wave_supported(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<bool, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.available()?;
+        if self.store.state.revision != expected
+            || self.store.head.revision != expected
+            || metadata(&self.store.conn)? != self.store.head
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        Ok(schema_version(&self.store.conn)? == TEAM_QUEUE_VERSION)
+    }
+
     pub(super) fn admit_team_wave(
         &mut self,
         auth: &HostAuthority,
@@ -460,6 +476,13 @@ impl HostService {
 }
 
 impl CatalogActor {
+    /// Read-only storage support, not runtime consent or dispatch authority.
+    pub fn team_wave_supported(&self, expected: u64) -> Result<bool, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TeamWaveSupported(expected, tx))?;
+        receive(rx)
+    }
+
     /// Only the explicitly enabled native rehearsal feature exposes this typed
     /// boundary. No renderer registration or automatic startup activation.
     pub fn admit_team_wave(

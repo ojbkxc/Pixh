@@ -171,9 +171,12 @@ pub(super) fn validate_protocol_row(
             ProviderProtocol::AnthropicMessages,
             ProviderCredentialPolicy::FreshAnthropicApiKey,
         ) => {
-            // Candidate metadata only. Runtime activation/admission requires
-            // independent protocol-aware worker and durable ledger changes.
-            if summary.state == ProfileState::Enabled {
+            // Explicit metadata activation build only. Older/non-opt-in
+            // builds refuse an Enabled Anthropic row. Even this feature
+            // does NOT grant model admission or a protocol-aware worker.
+            if summary.state == ProfileState::Enabled
+                && !cfg!(feature = "provider-protocol-activation")
+            {
                 return Err(StoreError::InvalidInput);
             }
             if let Some(dest) = destination {

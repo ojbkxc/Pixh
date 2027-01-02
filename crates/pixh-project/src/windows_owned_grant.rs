@@ -6,10 +6,10 @@ use crate::{
     AccessRequest, Binding, CurrentWorkspace, DirectoryListing, Error, TextFile, valid_component,
     validate_relative,
     windows_ntfs::{
-        FileIdInfo, GetVolumeInformationByHandleW, Handle,
+        FileIdInfo, GetVolumeInformationByHandleW, Handle, native_open, native_open_with_control,
         read_list::{
             CustodyPolicy, ReadOnlyRoot, Refusal, Result as NativeResult, file_identity,
-            path_component, verify_owned_anchor,
+            native_ancestor_identity, path_component, verify_owned_anchor,
         },
     },
 };
@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     ptr::null_mut,
+    sync::Arc,
 };
 
 const TOKEN_QUERY: u32 = 8;
@@ -54,6 +55,10 @@ unsafe extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn GetFinalPathNameByHandleW(handle: Handle, path: *mut u16, len: u32, flags: u32) -> u32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+}
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: Handle, output: *mut u8, len: u32, flags: u32) -> i32;
 }
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -319,6 +324,7 @@ struct OwnerPolicy {
     user: Sid,
     anchor_path: Vec<u16>,
     volume: u64,
+    area: Option<Arc<AreaChain>>,
 }
 impl CustodyPolicy for OwnerPolicy {
     fn verify(&self, handle: &OwnedHandle, anchor: bool) -> NativeResult<()> {
@@ -328,6 +334,9 @@ impl CustodyPolicy for OwnerPolicy {
                 || !self.user.matches(process_user()?.pointer()))
         {
             return Err(Refusal::Changed);
+        }
+        if anchor && let Some(area) = &self.area {
+            area.revalidate()?;
         }
         verify_acl(handle, &self.user)
     }
@@ -376,6 +385,208 @@ fn selected_child(anchor: &[u16], chosen: &Path) -> Result<String, Error> {
     Ok(name)
 }
 
+const PROJECTS_DIRECTORY: &str = "projects";
+const APP_LOCAL_DIRECTORY: &str = "com.ojbkxc.pixh";
+
+// The OS-derived application-data directory is passed by trusted native host
+// only. Do not canonicalize a pathname (which would follow reparse objects).
+// Parse exact drive spelling and raw components, including legitimate Unicode
+// account names. No UNC/device namespace/ADS/dot/alias/trailing-space syntax.
+struct AreaRoute {
+    drive: Vec<u16>,
+    components: Vec<Vec<u16>>,
+    expected: Vec<u16>,
+}
+fn native_area_route(app_root: &Path) -> NativeResult<AreaRoute> {
+    let raw: Vec<_> = app_root.as_os_str().encode_wide().collect();
+    let extended: Vec<_> = r"\\?\".encode_utf16().collect();
+    let raw = raw.strip_prefix(extended.as_slice()).unwrap_or(&raw);
+    if raw.len() > MAX_ANCHOR_PATH - 16
+        || raw.len() < 4
+        || !matches!(raw[0], 65..=90 | 97..=122)
+        || raw[1] != 58
+        || raw[2] != 92
+        || raw.contains(&0)
+    {
+        return Err(Refusal::Unsafe);
+    }
+    let mut components = Vec::new();
+    for part in raw[3..].split(|unit| *unit == 92) {
+        let text = String::from_utf16(part).map_err(|_| Refusal::Unsafe)?;
+        if part.is_empty()
+            || part.len() > 255
+            || text == "." || text == ".."
+            || text.ends_with(['.', ' '])
+            || text.chars().any(|c| c.is_control() || matches!(c, '/' | ':' | '~' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+        {
+            return Err(Refusal::Unsafe);
+        }
+        components.push(part.to_vec());
+    }
+    if components.len() > 24
+        || components.last().map(Vec::as_slice)
+            != Some(
+                APP_LOCAL_DIRECTORY
+                    .encode_utf16()
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+            )
+    {
+        return Err(Refusal::Unsafe);
+    }
+    let drive = [raw[0], 58, 92, 0];
+    if unsafe { GetDriveTypeW(drive.as_ptr()) } != DRIVE_FIXED {
+        return Err(Refusal::Unsafe);
+    }
+    components.push(PROJECTS_DIRECTORY.encode_utf16().collect());
+    let native_drive: Vec<_> = r"\??\"
+        .encode_utf16()
+        .chain(raw[..3].iter().copied())
+        .collect();
+    let expected: Vec<_> = extended
+        .into_iter()
+        .chain(raw.iter().copied())
+        .chain([92])
+        .chain(PROJECTS_DIRECTORY.encode_utf16())
+        .collect();
+    Ok(AreaRoute {
+        drive: native_drive,
+        components,
+        expected,
+    })
+}
+
+struct WalkedArea {
+    held: Vec<OwnedHandle>,
+    identity: Vec<FileIdInfo>,
+    volume: u64,
+}
+struct AreaChain {
+    drive: Vec<u16>,
+    components: Vec<Vec<u16>>,
+    held: Vec<OwnedHandle>,
+    identity: Vec<FileIdInfo>,
+    volume: u64,
+    expected: Vec<u16>,
+    user: Sid,
+}
+impl AreaChain {
+    fn walk(drive: &[u16], components: &[Vec<u16>]) -> NativeResult<WalkedArea> {
+        let root = native_open(None, drive.to_vec(), false).map_err(|_| Refusal::Unavailable)?;
+        let volume = ntfs_volume(&root)?;
+        let mut identities = vec![native_ancestor_identity(&root, volume)?];
+        let mut handles = vec![root];
+        for (index, name) in components.iter().enumerate() {
+            let parent = handles.last().ok_or(Refusal::Unavailable)?;
+            let last = index + 1 == components.len();
+            let h = native_open_with_control(Some(parent), name.clone(), false, last)
+                .map_err(|_| Refusal::Unavailable)?;
+            let id = if last {
+                verify_owned_anchor(&h, volume, None)?
+            } else {
+                native_ancestor_identity(&h, volume)?
+            };
+            handles.push(h);
+            identities.push(id);
+        }
+        Ok(WalkedArea {
+            held: handles,
+            identity: identities,
+            volume,
+        })
+    }
+    fn checked_fresh(&self) -> NativeResult<Vec<OwnedHandle>> {
+        let WalkedArea {
+            held: fresh,
+            identity: ids,
+            volume,
+        } = Self::walk(&self.drive, &self.components)?;
+        if ids != self.identity
+            || volume != self.volume
+            || fresh.len() != self.held.len()
+            || !self.user.matches(process_user()?.pointer())
+        {
+            return Err(Refusal::Changed);
+        }
+        for (index, old) in self.held.iter().enumerate() {
+            let id = if index + 1 == self.held.len() {
+                verify_owned_anchor(old, self.volume, None)?
+            } else {
+                native_ancestor_identity(old, self.volume)?
+            };
+            if id != self.identity[index] {
+                return Err(Refusal::Changed);
+            }
+        }
+        for h in [self.held.last(), fresh.last()] {
+            let h = h.ok_or(Refusal::Unavailable)?;
+            if final_local_path(h)? != self.expected || ntfs_volume(h)? != self.volume {
+                return Err(Refusal::Changed);
+            }
+            verify_acl(h, &self.user)?;
+        }
+        Ok(fresh)
+    }
+    fn revalidate(&self) -> NativeResult<()> {
+        self.checked_fresh().map(drop)
+    }
+}
+
+/// Native-owned existing application project area. This never creates a
+/// folder, changes an ACL, follows a reparse point, or accepts a renderer
+/// root. The native host must supply its trusted OS app-local-data path.
+/// A missing or unsuitable private area means unavailable.
+pub struct WindowsProjectsArea(Arc<AreaChain>);
+impl WindowsProjectsArea {
+    /// Nonpersistent native random grant namespace; never renderer supplied.
+    pub fn session_seed() -> Result<u64, Error> {
+        let mut bytes = [0u8; 8];
+        if unsafe { BCryptGenRandom(null_mut(), bytes.as_mut_ptr(), 8, 2) } != 0 {
+            return Err(Error::Unavailable);
+        }
+        // Keep space for a session's monotonically allocated grant IDs.
+        let seed = u64::from_le_bytes(bytes) & 0x7fff_ffff_ffff_ffff;
+        if seed == 0 {
+            return Err(Error::Unavailable);
+        }
+        Ok(seed)
+    }
+    pub fn open_existing_app_local(app_root: &Path) -> Result<Self, Error> {
+        let AreaRoute {
+            drive,
+            components,
+            expected,
+        } = native_area_route(app_root).map_err(map)?;
+        let WalkedArea {
+            held,
+            identity,
+            volume,
+        } = AreaChain::walk(&drive, &components).map_err(map)?;
+        let area = Arc::new(AreaChain {
+            drive,
+            components,
+            held,
+            identity,
+            volume,
+            expected,
+            user: process_user().map_err(map)?,
+        });
+        area.revalidate().map_err(map)?;
+        Ok(Self(area))
+    }
+    pub fn available(&self) -> bool {
+        self.0.revalidate().is_ok()
+    }
+    pub fn anchor(&self) -> Result<WindowsOwnedAnchor, Error> {
+        let mut fresh = self.0.checked_fresh().map_err(map)?;
+        let handle = fresh.pop().ok_or(Error::Unavailable)?;
+        let mut anchor = WindowsOwnedAnchor::from_trusted_handle(handle)?;
+        anchor.policy.area = Some(self.0.clone());
+        anchor.revalidate()?;
+        Ok(anchor)
+    }
+}
+
 /// One native-only, pre-authorized anchor handle. Not constructed from a
 /// picker path. The picker is merely a native selection of one direct child
 /// in this already trusted, current-user-only private NTFS folder.
@@ -390,6 +601,7 @@ impl WindowsOwnedAnchor {
             user: process_user().map_err(map)?,
             anchor_path: final_local_path(&handle).map_err(map)?,
             volume: ntfs_volume(&handle).map_err(map)?,
+            area: None,
         };
         let identity = verify_owned_anchor(&handle, policy.volume, Some(&policy)).map_err(map)?;
         Ok(Self {
@@ -498,6 +710,7 @@ impl WindowsOwnedGrant {
             user: process_user().map_err(map)?,
             anchor_path: final_local_path(&anchor).map_err(map)?,
             volume: ntfs_volume(&anchor).map_err(map)?,
+            area: None,
         };
         let root = ReadOnlyRoot::from_held_anchor(
             anchor,

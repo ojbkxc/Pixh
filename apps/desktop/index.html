@@ -309,6 +309,18 @@
           <div class="catalog-toolbar"><h2 id="team-catalog-heading">原生团队目录</h2><button id="catalog-refresh" type="button">读取团队目录</button></div>
           <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；人工开始和取消只记录本地状态，模型执行与审核仅在原生能力可用时提供；不自动执行。</p>
           <p id="catalog-status" role="status" aria-live="polite"></p>
+          <section id="team-wave" class="settings-card" hidden aria-labelledby="team-wave-heading">
+            <h3 id="team-wave-heading">并发任务批次（最多 6 项）</h3>
+            <p class="section-hint">手动选择当前计划任务，先核验席位、模型绑定、已接受的依赖与实际运行记录，再通过一次原生确认提交。不会自动启动后续依赖任务。</p>
+            <p id="team-wave-status" role="status" aria-live="polite"></p>
+            <fieldset id="team-wave-selection"><legend>选择计划任务（1 至 6 项）</legend><div id="team-wave-options"></div></fieldset>
+            <div class="catalog-actions">
+              <button type="button" id="team-wave-verify" disabled>读取并核验所选任务</button>
+              <button type="button" id="team-wave-send" disabled>原生确认并提交本批</button>
+              <button type="button" id="team-wave-clear" disabled>清除选择</button>
+            </div>
+            <ul id="team-wave-results" class="catalog-list" aria-label="所选任务的实际状态"></ul>
+          </section>
           <div id="catalog-board"></div>
           <details id="team-member-profiles" hidden>
             <summary>成员模型配置</summary>
@@ -406,6 +418,17 @@
             </form>
             <button id="provider-disconnect" type="button" hidden>断开当前模型连接</button>
             <p class="section-hint" id="provider-disconnect-hint" hidden>停止当前会话的模型连接并清除会话密钥，保留配置。重新连接需明确启用。</p>
+            <section id="model-discovery" hidden aria-label="读取服务商模型列表">
+              <h3>读取模型列表</h3>
+              <p class="section-hint">仅当前已连接的匿名服务商。输入同源的完整模型列表 GET 地址，不自动拼接路径；需另行原生确认，不发送对话或项目内容，不修改已保存模型。</p>
+              <p id="model-discovery-status" role="status" aria-live="polite"></p>
+              <form id="model-discovery-form" hidden>
+                <label for="model-discovery-destination">完整模型列表地址（勿填密钥）</label>
+                <input id="model-discovery-destination" type="url" maxlength="2048" required autocomplete="off" spellcheck="false">
+                <button id="model-discovery-submit" type="submit">原生确认并读取一次</button>
+              </form>
+              <ul id="model-discovery-results" hidden aria-label="已读取模型 ID"></ul>
+            </section>
             <p class="section-hint">密钥仅交给原生服务，不保存在浏览器或导出文件；重启后需重新启用配置。</p>
           </div>
         </div>
@@ -482,10 +505,33 @@
             </div>
             <div class="status-kv-row">
               <dt>桌面端插件管理界面</dt>
-              <dd><span class="status-pill" data-state="planned">计划于 Wave 2 接入</span></dd>
+              <dd><span id="plugins-manager-state" class="status-pill" data-state="disabled">当前版本未提供</span></dd>
             </div>
           </dl>
         </div>
+        <section id="plugin-management-card" class="settings-card" data-settings-group="plugins" hidden aria-labelledby="plugin-management-heading">
+          <h2 id="plugin-management-heading">原生签名插件管理</h2>
+          <p class="section-hint">仅本机选择信任描述和签名安装包，每次管理变更均需原生确认。安装后仍未激活，不执行插件、不自动联网；信任会话关闭后需重新选择。</p>
+          <p id="plugin-management-status" role="status" aria-live="polite"></p>
+          <div class="catalog-actions">
+            <button id="plugin-management-refresh" type="button">读取插件会话及目录</button>
+            <button id="plugin-management-open" type="button" disabled>原生选择信任描述</button>
+            <button id="plugin-management-close" type="button" hidden>关闭本次信任会话</button>
+          </div>
+          <div id="plugin-management-content" hidden>
+            <h3>本次会话信任源</h3>
+            <ul id="plugin-trust-sources" class="catalog-list"></ul>
+            <label for="plugin-offer-source">选择本次已信任的签名源</label>
+            <select id="plugin-offer-source"></select>
+            <button id="plugin-offer-import" type="button" disabled>原生选择本机签名安装包</button>
+            <h3>已核验安装记录</h3>
+            <ul id="plugin-installed-list" class="catalog-list"></ul>
+            <h3>本次导入的签名候选</h3>
+            <ul id="plugin-offer-list" class="catalog-list"></ul>
+            <p class="section-hint">更新只提交当前候选，实际版本水位与签名由原生校验；回滚只使用原生核验的保留版本。</p>
+          </div>
+          <button id="plugin-management-reconcile" type="button" hidden>已人工核对目录，关闭待确认状态（不重发）</button>
+        </section>
         <div class="settings-card" data-settings-group="data">
           <h2>本地数据</h2>
           <p id="local-export-scope" class="section-hint">此 JSON 仅含当前浏览器中的对话笔记、手动任务和界面设置，不含原生工作区、原生对话记录、原生任务队列或团队目录。请勿在此保存密钥。</p>

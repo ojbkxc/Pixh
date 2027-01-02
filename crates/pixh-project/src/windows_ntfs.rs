@@ -126,7 +126,7 @@ pub(crate) fn native_open(
     native_open_with_control(parent, name, data, false)
 }
 
-fn native_open_with_control(
+pub(crate) fn native_open_with_control(
     parent: Option<&OwnedHandle>,
     mut name: Vec<u16>,
     data: bool,
@@ -334,6 +334,31 @@ pub(crate) mod read_list {
             write: b.write,
             change: b.change,
         })
+    }
+
+    // Metadata-only custody walk through the native app-data ancestors.
+    // Windows AppData is commonly hidden; this exception never applies to
+    // a granted root or any listing/read target. No reparse, device, remote,
+    // offline/recall, pending-delete or non-directory handle is accepted.
+    pub(crate) fn native_ancestor_identity(h: &OwnedHandle, volume: u64) -> Result<FileIdInfo> {
+        let t: FileAttributeTagInfo = query(h, 9)?;
+        let s: FileStandardInfo = query(h, 1)?;
+        let i = file_identity(h)?;
+        let b: FileBasicInfo = query(h, 0)?;
+        if unsafe { GetFileType(h.as_raw_handle()) } != FILE_TYPE_DISK
+            || t.attributes & (REJECT_ATTRIBUTES & !(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+                != 0
+            || t.attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || t.tag != 0
+            || t.attributes != b.attributes
+            || i.volume != volume
+            || i.id == [0; 16]
+            || s.directory != 1
+            || s.delete_pending != 0
+        {
+            return Err(Refusal::Unsafe);
+        }
+        Ok(i)
     }
 
     // Deliberately narrower than cross-platform product vocabulary: fixture names

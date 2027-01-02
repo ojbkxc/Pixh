@@ -29,6 +29,8 @@ pub(crate) struct AppendMessageReceipt {
 
 #[derive(Clone)]
 pub(crate) struct NativeHost {
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    pub(crate) plugins: crate::native_plugins::NativePlugins,
     #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
     catalog: Arc<CatalogActor>,
     #[cfg(feature = "native-model-runtime")]
@@ -83,6 +85,8 @@ impl NativeHost {
         fs::create_dir_all(parent)
             .map_err(|_| io::Error::other("application data parent unavailable"))?;
         let profile = HostProfile::open(app_root).map_err(|e| io::Error::other(e.to_string()))?;
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        let plugins = crate::native_plugins::NativePlugins::new(profile.root());
         #[cfg(feature = "native-model-runtime")]
         let purge_path = profile.root().join("purge.json");
         let catalog = CatalogActor::open(
@@ -113,6 +117,8 @@ impl NativeHost {
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(Self {
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            plugins,
             #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
             catalog: Arc::new(catalog),
             #[cfg(feature = "native-model-runtime")]
@@ -164,12 +170,22 @@ impl NativeHost {
         let snapshot = self.snapshot()?;
         #[cfg(feature = "native-team-product")]
         let team_enabled = self.model.team_capability_at(snapshot.revision)?;
+        #[cfg(feature = "native-team-wave-product")]
+        let wave_supported = self.model.wave_supported_at(snapshot.revision)?;
         let mut value =
             serde_json::to_value(snapshot).map_err(|_| "native snapshot unavailable")?;
         let capabilities = value
             .get_mut("capabilities")
             .and_then(serde_json::Value::as_object_mut)
             .ok_or("native snapshot unavailable")?;
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        if self.plugins.ready()
+            && capabilities
+                .insert("pluginManagement".to_owned(), true.into())
+                .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
         if capabilities
             .insert("workspaces".to_owned(), serde_json::Value::Bool(true))
             .is_some()
@@ -231,6 +247,13 @@ impl NativeHost {
         {
             return Err("native snapshot capability collision");
         }
+        #[cfg(feature = "native-model-discovery")]
+        if capabilities
+            .insert("modelDiscovery".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
         #[cfg(feature = "native-team-product")]
         {
             if capabilities
@@ -254,6 +277,18 @@ impl NativeHost {
         for key in ["teamExecutionSetup", "teamExecutionActions"] {
             if capabilities
                 .insert(key.to_owned(), serde_json::Value::Bool(true))
+                .is_some()
+            {
+                return Err("native snapshot capability collision");
+            }
+        }
+        #[cfg(feature = "native-team-wave-product")]
+        if wave_supported {
+            if capabilities
+                .insert(
+                    "teamExecutionWave".to_owned(),
+                    serde_json::Value::Bool(true),
+                )
                 .is_some()
             {
                 return Err("native snapshot capability collision");
@@ -497,6 +532,8 @@ impl NativeHost {
 
     #[cfg(test)]
     fn shutdown(self) {
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        self.plugins.shutdown().unwrap();
         #[cfg(feature = "native-smoke")]
         self.shutdown_smoke().unwrap();
         #[cfg(feature = "native-model-runtime")]
@@ -771,6 +808,16 @@ mod tests {
                 .unwrap()
                 .remove("modelProfileLifecycle");
         }
+        #[cfg(feature = "native-model-discovery")]
+        {
+            assert_eq!(wire["capabilities"]["modelDiscovery"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelDiscovery");
+        }
+        #[cfg(not(feature = "native-model-discovery"))]
+        assert!(wire["capabilities"].get("modelDiscovery").is_none());
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("transcriptWindow").is_none());
         #[cfg(not(feature = "native-model-runtime"))]

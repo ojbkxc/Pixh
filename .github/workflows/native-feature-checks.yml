@@ -1,0 +1,186 @@
+name: Pixh private native feature verification
+on:
+  push:
+    branches: [release-candidate/core-parity-20270102-0051]
+    paths:
+      - 'apps/desktop/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/native-feature-checks.yml'
+permissions:
+  contents: read
+jobs:
+  private-feature:
+    name: Verify private ${{ matrix.feature }} (${{ matrix.platform }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    concurrency:
+      group: pixh-private-feature-${{ matrix.feature }}-${{ matrix.platform }}-${{ github.ref }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-model-discovery
+            overlay: tauri.model-discovery-overlay.json
+            proof: discovery
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-team-wave-product
+            overlay: tauri.team-wave-product-overlay.json
+            proof: wave
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+            host: x86_64-pc-windows-msvc
+            feature: native-model-discovery
+            overlay: tauri.model-discovery-overlay.json
+            proof: discovery
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+            host: x86_64-pc-windows-msvc
+            feature: native-team-wave-product
+            overlay: tauri.team-wave-product-overlay.json
+            proof: wave
+          - platform: macos-x64
+            runner: macos-26-intel
+            arch: X64
+            host: x86_64-apple-darwin
+            feature: native-model-discovery
+            overlay: tauri.model-discovery-overlay.json
+            proof: discovery
+          - platform: macos-x64
+            runner: macos-26-intel
+            arch: X64
+            host: x86_64-apple-darwin
+            feature: native-team-wave-product
+            overlay: tauri.team-wave-product-overlay.json
+            proof: wave
+          - platform: macos-arm64
+            runner: macos-26
+            arch: ARM64
+            host: aarch64-apple-darwin
+            feature: native-model-discovery
+            overlay: tauri.model-discovery-overlay.json
+            proof: discovery
+          - platform: macos-arm64
+            runner: macos-26
+            arch: ARM64
+            host: aarch64-apple-darwin
+            feature: native-team-wave-product
+            overlay: tauri.team-wave-product-overlay.json
+            proof: wave
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-plugin-management
+            overlay: tauri.plugin-management-overlay.json
+            proof: plugin
+          - platform: windows-x64
+            runner: windows-2025
+            arch: X64
+            host: x86_64-pc-windows-msvc
+            feature: native-windows-project-product
+            overlay: tauri.project-product-overlay.json
+            proof: windows-area
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Verify exact source, native target and opt-in overlay
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_HOST: ${{ matrix.host }}
+          PIXH_FEATURE: ${{ matrix.feature }}
+          PIXH_OVERLAY: ${{ matrix.overlay }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051'
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+          rustc -vV | grep -Fx "host: $EXPECTED_HOST"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD^{tree}
+          test -z "${TAURI_CONFIG+x}"
+          case "$PIXH_FEATURE:$PIXH_OVERLAY:$RUNNER_OS" in
+            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows) ;;
+            *) exit 1 ;;
+          esac
+          export TAURI_CONFIG="$(cat "apps/desktop/src-tauri/$PIXH_OVERLAY")"
+          cargo clippy --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --all-targets -- -D warnings
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --all-targets --color never | tee "$log"
+          case "$PIXH_FEATURE" in
+            native-model-discovery)
+              tr -d '\r' < "$log" | grep -F 'model_list_prompt_is_exact_anonymous_get_and_never_truncated ... ok'
+              tr -d '\r' < "$log" | grep -F 'host_discovery_denial_and_stale_payload_make_no_request ... ok'
+              ;;
+            native-team-wave-product)
+              tr -d '\r' < "$log" | grep -F 'exact_wave_policy_binds_six_unique_tasks_and_shared_native_destination ... ok'
+              tr -d '\r' < "$log" | grep -F 'exact_wave_receipts_and_payloads_reject_forged_identity ... ok'
+              ;;
+            native-windows-project-product)
+              tr -d '\r' < "$log" | grep -F 'existing_owned_area_is_not_implicitly_provisioned ... ok'
+              tr -d '\r' < "$log" | grep -F 'windows_project_prompt_and_native_owner_are_distinct ... ok'
+              ;;
+            native-plugin-management) ;;
+            *) exit 1 ;;
+          esac
+          cargo build --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --bin pixh
+      - name: Verify actual isolated feature contract without publication
+        shell: bash
+        env:
+          PIXH_PROOF: ${{ matrix.proof }}
+          PIXH_NTFS_PROOF_INTENT: verify-owned-ntfs-fixture-v1
+        run: |
+          set -euo pipefail
+          verify_loopback() {
+            local feature="$1" name="$2" output
+            output="$(cargo test --locked -p pixh-runtime --features "$feature" --test loopback --color never -- --exact "$name")"
+            printf '%s\n' "$output"
+            printf '%s\n' "$output" | tr -d '\r' | grep -Fx "test $name ... ok"
+            printf '%s\n' "$output" | tr -d '\r' | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+          }
+          case "$PIXH_PROOF" in
+            discovery)
+              verify_loopback native-model-discovery native_models_probe_uses_persisted_worker_and_one_exact_reviewed_get
+              verify_loopback native-model-discovery native_models_probe_refuses_credentialed_profiles_before_prompt
+              ;;
+            wave)
+              verify_loopback native-team-wave-rehearsal actual_native_worker_wave_six_posts_before_any_response_one_cancel_and_review
+              verify_loopback native-team-wave-rehearsal actual_native_wave_lost_receipt_ack_never_polls_provider
+              ;;
+            plugin)
+              test "$RUNNER_OS" = Linux
+              cargo clippy --locked -p plugin-manager --features native-reviewed-management --all-targets -- -D warnings
+              cargo test --locked -p plugin-manager --features native-reviewed-management --all-targets
+              ;;
+            windows-area)
+              test "$RUNNER_OS" = Windows
+              result="$(cargo test --locked -p pixh-project --features private-windows-project-rehearsal --test windows_ntfs_proof --color never -- --ignored --exact chain_rehearsal::private_existing_app_local_area_retains_chain_and_never_provisions --nocapture)"
+              printf '%s\n' "$result"
+              printf '%s\n' "$result" | tr -d '\r' | grep -Fx 'test chain_rehearsal::private_existing_app_local_area_retains_chain_and_never_provisions ... ok'
+              printf '%s\n' "$result" | tr -d '\r' | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+              ;;
+            *) exit 1 ;;
+          esac

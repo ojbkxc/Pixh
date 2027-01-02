@@ -24,12 +24,20 @@ mod model_host;
 #[cfg(feature = "native-model-runtime")]
 mod native_consent;
 mod native_origin;
-#[cfg(all(feature = "native-project-product", target_os = "linux"))]
+#[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+mod native_plugins;
+#[cfg(any(
+    all(feature = "native-project-product", target_os = "linux"),
+    all(feature = "native-windows-project-product", target_os = "windows")
+))]
 mod native_project;
 #[cfg(all(feature = "native-macos-project-metadata", target_os = "macos"))]
 #[path = "native_macos_project_ipc.rs"]
 mod native_project;
-#[cfg(all(feature = "native-project-product", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "native-project-product", target_os = "linux"),
+    all(feature = "native-windows-project-product", target_os = "windows")
+))]
 mod project_host;
 #[cfg(feature = "native-smoke")]
 mod rehearsal_custody;
@@ -56,6 +64,7 @@ async fn get_snapshot(
     let host = host.inner().clone();
     #[cfg(any(
         all(feature = "native-project-product", target_os = "linux"),
+        all(feature = "native-windows-project-product", target_os = "windows"),
         all(feature = "native-macos-project-metadata", target_os = "macos")
     ))]
     let project = window
@@ -65,6 +74,7 @@ async fn get_snapshot(
         let snapshot = host.snapshot_wire()?;
         #[cfg(any(
             all(feature = "native-project-product", target_os = "linux"),
+            all(feature = "native-windows-project-product", target_os = "windows"),
             all(feature = "native-macos-project-metadata", target_os = "macos")
         ))]
         {
@@ -74,8 +84,10 @@ async fn get_snapshot(
                     .get_mut("capabilities")
                     .and_then(serde_json::Value::as_object_mut)
                     .ok_or("native project unavailable")?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
                 caps.insert("projectReadOnly".into(), true.into());
+                #[cfg(all(feature = "native-windows-project-product", target_os = "windows"))]
+                caps.insert("projectOwnedArea".into(), true.into());
                 #[cfg(target_os = "macos")]
                 caps.insert("projectMetadata".into(), true.into());
             }
@@ -83,6 +95,7 @@ async fn get_snapshot(
         }
         #[cfg(not(any(
             all(feature = "native-project-product", target_os = "linux"),
+            all(feature = "native-windows-project-product", target_os = "windows"),
             all(feature = "native-macos-project-metadata", target_os = "macos")
         )))]
         Ok(snapshot)
@@ -326,6 +339,36 @@ fn model_bridge() -> String {
     BRIDGE.replace(TAIL, replacement)
 }
 
+#[cfg(feature = "native-model-discovery")]
+fn model_discovery_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let discovery_replacement = r#" :
+                command === 'discover_provider_models' ? ['expectedCatalogRevision','profileId','profileRevision','destination'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "model discovery bridge anchor changed"
+    );
+    script.replace(TAIL, discovery_replacement)
+}
+
+#[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+fn plugin_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let replacement = r#" :
+                command === 'get_plugin_inventory' ? [] :
+                command === 'open_plugin_management' ? [] :
+                command === 'import_plugin_offer' ? ['sessionId','sourceId'] :
+                command === 'review_plugin_change' ? ['sessionId','requestId','revision','stateSha256','action','pluginId','expectedPreviousPackSha256','proposedNextPackSha256'] :
+                command === 'close_plugin_management' ? ['sessionId'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "plugin bridge anchor changed"
+    );
+    script.replace(TAIL, replacement)
+}
+
 #[cfg(feature = "native-team-product")]
 fn team_bridge(script: String) -> String {
     const TAIL: &str = " : null;";
@@ -364,9 +407,23 @@ fn team_execution_bridge(script: String) -> String {
     );
     script.replace(TAIL, execution_replacement)
 }
+#[cfg(feature = "native-team-wave-product")]
+fn team_wave_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let replacement = r#" :
+                command === 'send_team_wave' ? ['workspaceId','workspaceEpoch','expectedRevision','tasks'] :
+                command === 'read_team_wave' ? ['workspaceId','workspaceEpoch','expectedRevision','taskIds'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "team wave bridge anchor changed"
+    );
+    script.replace(TAIL, replacement)
+}
 
 #[cfg(any(
     all(feature = "native-project-product", target_os = "linux"),
+    all(feature = "native-windows-project-product", target_os = "windows"),
     all(feature = "native-macos-project-metadata", target_os = "macos")
 ))]
 fn project_bridge(script: String) -> String {
@@ -449,8 +506,25 @@ fn main() {
         model_host::close_prior_model_run, $($extra),*]
         };
     }
-    #[cfg(all(feature = "native-model-runtime", not(feature = "native-team-product")))]
+    #[cfg(all(
+        feature = "native-model-runtime",
+        not(feature = "native-team-product"),
+        not(feature = "native-model-discovery"),
+        not(feature = "native-plugin-management")
+    ))]
     let builder = builder.invoke_handler(model_native_handlers!());
+    #[cfg(feature = "native-model-discovery")]
+    let builder = builder.invoke_handler(model_native_handlers!(
+        model_host::discovery::discover_provider_models
+    ));
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    let builder = builder.invoke_handler(model_native_handlers!(
+        native_plugins::get_plugin_inventory,
+        native_plugins::open_plugin_management,
+        native_plugins::import_plugin_offer,
+        native_plugins::review_plugin_change,
+        native_plugins::close_plugin_management
+    ));
     #[cfg(feature = "native-team-product")]
     macro_rules! team_native_handlers {
         ($($extra:path),*) => {
@@ -488,10 +562,20 @@ fn main() {
     #[cfg(all(
         feature = "native-team-execution-product",
         not(feature = "native-project-product"),
-        not(feature = "native-macos-project-metadata")
+        not(feature = "native-windows-project-product"),
+        not(feature = "native-macos-project-metadata"),
+        not(feature = "native-team-wave-product")
     ))]
     let builder = builder.invoke_handler(execution_native_handlers!());
-    #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+    #[cfg(feature = "native-team-wave-product")]
+    let builder = builder.invoke_handler(execution_native_handlers!(
+        model_host::team_execution_host::team_wave_host::send_team_wave,
+        model_host::team_execution_host::team_wave_host::read_team_wave
+    ));
+    #[cfg(any(
+        all(feature = "native-project-product", target_os = "linux"),
+        all(feature = "native-windows-project-product", target_os = "windows")
+    ))]
     let builder = builder.invoke_handler(execution_native_handlers!(
         native_project::choose_project_root,
         native_project::get_project_grant,
@@ -524,16 +608,26 @@ fn main() {
         #[cfg(all(feature = "native-macos-project-metadata", target_os = "macos"))]
         app.manage(native_project::NativeProject::open(host.clone(), &app_root));
         app.manage(host);
-        #[cfg(all(feature = "native-project-product", target_os = "linux"))]
+        #[cfg(any(
+            all(feature = "native-project-product", target_os = "linux"),
+            all(feature = "native-windows-project-product", target_os = "windows")
+        ))]
         app.manage(native_project::NativeProject::open(&app_root));
         #[cfg(feature = "native-model-runtime")]
         let script = model_bridge();
+        #[cfg(feature = "native-model-discovery")]
+        let script = model_discovery_bridge(script);
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        let script = plugin_bridge(script);
         #[cfg(feature = "native-team-product")]
         let script = team_bridge(script);
         #[cfg(feature = "native-team-execution-product")]
         let script = team_execution_bridge(script);
+        #[cfg(feature = "native-team-wave-product")]
+        let script = team_wave_bridge(script);
         #[cfg(any(
             all(feature = "native-project-product", target_os = "linux"),
+            all(feature = "native-windows-project-product", target_os = "windows"),
             all(feature = "native-macos-project-metadata", target_os = "macos")
         ))]
         let script = project_bridge(script);
@@ -559,13 +653,19 @@ fn main() {
             // lookup before run_return would panic before window creation.
             let owner = std::sync::Arc::new(std::sync::Mutex::new(None));
             let ready_owner = owner.clone();
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            let plugin_owner = std::sync::Arc::new(std::sync::Mutex::new(None));
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            let ready_plugins = plugin_owner.clone();
             #[cfg(any(
                 all(feature = "native-project-product", target_os = "linux"),
+                all(feature = "native-windows-project-product", target_os = "windows"),
                 all(feature = "native-macos-project-metadata", target_os = "macos")
             ))]
             let project_owner = std::sync::Arc::new(std::sync::Mutex::new(None));
             #[cfg(any(
                 all(feature = "native-project-product", target_os = "linux"),
+                all(feature = "native-windows-project-product", target_os = "windows"),
                 all(feature = "native-macos-project-metadata", target_os = "macos")
             ))]
             let ready_project = project_owner.clone();
@@ -576,8 +676,22 @@ fn main() {
                 {
                     *slot = Some(host.model.clone());
                 }
+                #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+                if matches!(event, tauri::RunEvent::Ready)
+                    && let Some(host) = handle.try_state::<NativeHost>()
+                    && let Ok(mut slot) = ready_plugins.lock()
+                {
+                    *slot = Some(host.plugins.clone());
+                }
+                #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+                if matches!(event, tauri::RunEvent::ExitRequested { .. })
+                    && let Some(host) = handle.try_state::<NativeHost>()
+                {
+                    host.plugins.begin_shutdown();
+                }
                 #[cfg(any(
                     all(feature = "native-project-product", target_os = "linux"),
+                    all(feature = "native-windows-project-product", target_os = "windows"),
                     all(feature = "native-macos-project-metadata", target_os = "macos")
                 ))]
                 if matches!(event, tauri::RunEvent::Ready)
@@ -591,6 +705,7 @@ fn main() {
             // Missing Ready/custody is failure, not a synthetic clean shutdown.
             #[cfg(any(
                 all(feature = "native-project-product", target_os = "linux"),
+                all(feature = "native-windows-project-product", target_os = "windows"),
                 all(feature = "native-macos-project-metadata", target_os = "macos")
             ))]
             let project_closed = project_owner
@@ -600,11 +715,22 @@ fn main() {
                 .is_some_and(|owner| owner.shutdown().is_ok());
             #[cfg(not(any(
                 all(feature = "native-project-product", target_os = "linux"),
+                all(feature = "native-windows-project-product", target_os = "windows"),
                 all(feature = "native-macos-project-metadata", target_os = "macos")
             )))]
             let project_closed = true;
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            let plugins_closed = plugin_owner
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .is_some_and(|owner| owner.shutdown().is_ok());
+            #[cfg(not(all(feature = "native-plugin-management", target_os = "linux")))]
+            let plugins_closed = true;
             let retained = owner.lock().ok().and_then(|mut slot| slot.take());
-            let closed = retained.is_some_and(|owner| owner.shutdown().is_ok()) && project_closed;
+            let closed = retained.is_some_and(|owner| owner.shutdown().is_ok())
+                && project_closed
+                && plugins_closed;
             if !closed {
                 eprintln!("Pixh model runtime shutdown not confirmed");
                 std::process::exit(1);

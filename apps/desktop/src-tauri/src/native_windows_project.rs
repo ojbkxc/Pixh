@@ -3,18 +3,26 @@
 //! private NTFS anchor, allocate a fresh grant ID, serialize ownership/revoke,
 //! and discard the grant on close. A picker path is never filesystem authority.
 use super::{
-    Completion, ConsentKind, ConsentText, DIALOG_OPEN, DecisionSink, NativeDecision,
-    ParentValidator, parent_ready, request_dialog,
+    Completion, ConsentKind, ConsentText, DIALOG_OPEN, DecisionSink, ParentValidator, parent_ready,
 };
+#[cfg(test)]
+use super::{NativeDecision, request_dialog};
+#[cfg(test)]
 use pixh_project::{
-    AccessRequest, CurrentWorkspace, DirectoryListing, Error, TextFile, WindowsOwnedAnchor,
-    WindowsOwnedGrant, WindowsPendingGrant,
+    AccessRequest, DirectoryListing, TextFile, WindowsOwnedAnchor, WindowsOwnedGrant,
+    WindowsPendingGrant,
 };
+use pixh_project::{CurrentWorkspace, Error};
+#[cfg(test)]
 use pixh_store::CatalogActor;
 use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, mpsc},
+    sync::atomic::Ordering,
+};
+#[cfg(test)]
+use std::{
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use tauri::WebviewWindow;
@@ -35,6 +43,7 @@ use windows::{
 };
 
 const MAX_PATH_UNITS: usize = 2048;
+#[cfg(test)]
 const DEADLINE: Duration = Duration::from_secs(80);
 const CANCELLED: i32 = 0x800704c7u32 as i32;
 
@@ -149,7 +158,7 @@ fn choose_native(owner: HWND, anchor: &Path) -> Result<Option<PathBuf>, Error> {
         selected_path(canonical).map(Some)
     }
 }
-fn request_folder(
+pub(crate) fn request_folder(
     window: &WebviewWindow,
     anchor: PathBuf,
     validate_parent: ParentValidator,
@@ -200,6 +209,7 @@ fn request_folder(
         sink.resolve(Err(Error::Unavailable));
     }
 }
+#[cfg(test)]
 fn wait<T>(
     window: &WebviewWindow,
     validate_parent: ParentValidator,
@@ -225,6 +235,7 @@ fn wait<T>(
         }
     }
 }
+#[cfg(test)]
 fn current_scope(
     actor: &CatalogActor,
     expected: CurrentWorkspace,
@@ -250,7 +261,7 @@ fn current_scope(
     }
     Ok(expected)
 }
-fn consent_text(path: &Path, scope: CurrentWorkspace) -> Option<ConsentText> {
+pub(crate) fn consent_text(path: &Path, scope: CurrentWorkspace) -> Option<ConsentText> {
     let path_text = path.to_str()?;
     let bytes = path_text.as_bytes();
     if !path.is_absolute() || path_text.len()>4096
@@ -268,6 +279,7 @@ fn consent_text(path: &Path, scope: CurrentWorkspace) -> Option<ConsentText> {
         ConsentKind::ProjectReadOnly,
     ))
 }
+#[cfg(test)]
 fn approve(
     window: &WebviewWindow,
     validate_parent: ParentValidator,
@@ -292,9 +304,11 @@ fn approve(
 // Actual local owner retains the privately approved handle, not a renderer
 // capability. Recheck the same actor before and after each bounded operation
 // and discard results if its selected scope/revision changes. Drop revokes.
+#[cfg(test)]
 struct ApprovedWindowsProject {
     grant: WindowsOwnedGrant,
 }
+#[cfg(test)]
 impl ApprovedWindowsProject {
     fn requested(actor: &CatalogActor, request: AccessRequest) -> Result<CurrentWorkspace, Error> {
         current_scope(
@@ -333,6 +347,7 @@ impl ApprovedWindowsProject {
 // Native blocking owner only. Not a renderer handler, no queue/replay. The
 // caller holds exclusive session custody and an unused grant ID. This function
 // returns a grant only after both actual native dialogs and exact actor checks.
+#[cfg(test)]
 fn choose_owned(
     actor: &CatalogActor,
     expected: CurrentWorkspace,

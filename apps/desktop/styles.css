@@ -1474,3 +1474,25 @@ details[open] summary svg { transform: rotate(180deg); }
   #save-hint { margin-top: 6px; }
   #team-setup, #team-execution-setup, #team-prior-recovery { padding: 14px 0; }
 }
+
+/* Explicit scoped team wave selection, never a simulated agent run queue. */
+#team-wave { min-width: 0; }
+#team-wave-status { color: var(--muted); font-size: 0.8125rem; overflow-wrap: anywhere; }
+#team-wave-selection { min-width: 0; margin: 8px 0; padding: 10px; border: 1px solid var(--separator); border-radius: 10px; }
+#team-wave-options { display: grid; gap: 6px; max-height: 18rem; overflow-y: auto; }
+#team-wave-options label { display: flex; align-items: flex-start; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+#team-wave-options input[type="checkbox"] { width: 16px; height: 16px; min-height: 16px; margin: 0.25em 0 0; flex: none; }
+#team-wave-options label span { min-width: 0; }
+#team-wave-results { margin-top: 10px; min-width: 0; }
+@media (max-width: 560px) {
+  #team-wave-results .catalog-row { grid-template-columns: minmax(0,1fr); }
+}
+
+/* Original local signed plugin management (no marketplace/runtime). */
+#plugin-management-card .catalog-row { min-width: 0; align-items: start; }
+#plugin-management-card p, #plugin-management-card strong { overflow-wrap: anywhere; }
+#plugin-management-card .catalog-list { margin-block: 0.5rem 1rem; }
+#plugin-management-card h3 { font-size: 0.9rem; margin-block: 1rem 0.5rem; }
+@media (max-width: 560px) {
+  #plugin-management-card .catalog-row { grid-template-columns: minmax(0,1fr); }
+}

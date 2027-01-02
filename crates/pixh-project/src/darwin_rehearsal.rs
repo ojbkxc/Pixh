@@ -1072,11 +1072,20 @@ mod tests {
         fs,
         io::Write,
         os::unix::fs::{DirBuilderExt, symlink},
-        sync::atomic::{AtomicU64, Ordering},
+        sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{SystemTime, UNIX_EPOCH},
     };
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+    // Every fixture shares a real temporary-parent directory. Production's
+    // full pre/post ancestor stamps intentionally detect directory changes;
+    // another test creating/removing its sibling can otherwise invalidate an
+    // unrelated APFS operation. Serialize only fixture lifetime, not the
+    // deliberate threaded in-fixture mutation proofs.
+    static FIXTURE_SERIAL: Mutex<()> = Mutex::new(());
 
     fn reserve_fixture_id(sequence: &AtomicU64) -> Option<u64> {
         sequence
@@ -1092,9 +1101,13 @@ mod tests {
         format!("pixh-darwin-project-{pid}-{timestamp}-{sequence}")
     }
 
-    struct Fixture(PathBuf);
+    struct Fixture {
+        path: PathBuf,
+        _serial: MutexGuard<'static, ()>,
+    }
     impl Fixture {
         fn new() -> Self {
+            let serial = FIXTURE_SERIAL.lock().expect("fixture lock poisoned");
             let path = std::env::temp_dir()
                 .canonicalize()
                 .unwrap()
@@ -1106,10 +1119,13 @@ mod tests {
                         .as_nanos(),
                 ));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-            Self(path)
+            Self {
+                path,
+                _serial: serial,
+            }
         }
         fn directory(&self, name: &str) -> PathBuf {
-            let path = self.0.join(name);
+            let path = self.path.join(name);
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             path
         }
@@ -1119,7 +1135,7 @@ mod tests {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(self.0.join(name))
+                .open(self.path.join(name))
                 .unwrap();
             file.write_all(contents).unwrap();
             file.sync_all().unwrap();
@@ -1130,7 +1146,7 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             // Unique test fixture only; never cleaned by production code.
-            fs::remove_dir_all(&self.0).unwrap();
+            fs::remove_dir_all(&self.path).unwrap();
         }
     }
 
@@ -1260,7 +1276,7 @@ mod tests {
             session.list(scope, exact, &[]).unwrap().entries[0].name,
             "other.txt"
         );
-        fs::rename(&different, fixture.0.join("home/Projects/former-other")).unwrap();
+        fs::rename(&different, fixture.path.join("home/Projects/former-other")).unwrap();
         fixture.directory("home/Projects/other");
         assert_eq!(session.current(scope), Err(Error::Changed));
         assert_eq!(session.list(scope, exact, &[]), Err(Error::Changed));
@@ -1359,7 +1375,7 @@ mod tests {
             grant.list(selected(11), foreign, &[]),
             Err(Error::ScopeMismatch)
         );
-        let renamed = fixture.0.join("home/Projects/former");
+        let renamed = fixture.path.join("home/Projects/former");
         fs::rename(&path, &renamed).unwrap();
         fixture.directory("home/Projects/sample");
         assert_eq!(
@@ -1376,16 +1392,16 @@ mod tests {
         let outside = fixture.directory("outside");
         let writable = fixture.directory("home/Projects/writable");
         fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
-        symlink("sample", fixture.0.join("home/Projects/alias")).unwrap();
+        symlink("sample", fixture.path.join("home/Projects/alias")).unwrap();
         for forbidden in [
-            fixture.0.join("home"),
-            fixture.0.join("home/Documents"),
-            fixture.0.join("home/Library"),
+            fixture.path.join("home"),
+            fixture.path.join("home/Documents"),
+            fixture.path.join("home/Library"),
             fixture
-                .0
+                .path
                 .join("home/Library/Application Support/com.ojbkxc.pixh"),
-            fixture.0.join("home/Applications"),
-            fixture.0.join("home/Projects/alias"),
+            fixture.path.join("home/Applications"),
+            fixture.path.join("home/Projects/alias"),
             outside,
             writable,
         ] {
@@ -1403,7 +1419,7 @@ mod tests {
         // selection and the human decision. Actual scratch files only.
         let candidate =
             DarwinProjectCandidate::from_native_selection(41, selected(10), &path, policy).unwrap();
-        fs::rename(&path, fixture.0.join("home/Projects/former")).unwrap();
+        fs::rename(&path, fixture.path.join("home/Projects/former")).unwrap();
         fixture.directory("home/Projects/sample");
         assert!(matches!(
             candidate.approve_after_native_confirmation(selected(10)),
@@ -1434,19 +1450,37 @@ mod tests {
     }
 
     #[test]
+    fn fixture_lifetime_holds_parent_serialization_through_cleanup() {
+        let fixture = Fixture::new();
+        let old = fixture.path.clone();
+        assert!(matches!(
+            FIXTURE_SERIAL.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        drop(fixture);
+        assert!(!old.exists());
+        let next = Fixture::new();
+        assert_ne!(next.path, old);
+    }
+
+    #[test]
     fn actual_apfs_list_and_held_regular_only() {
         let fixture = Fixture::new();
         fixture.directory("folder");
         let held = fixture.regular("note.txt", b"Pixh fixture");
         fixture.regular(".hidden", b"excluded");
         fixture.regular("hard.txt", b"linked");
-        fs::hard_link(fixture.0.join("hard.txt"), fixture.0.join("alias.txt")).unwrap();
-        symlink("note.txt", fixture.0.join("link.txt")).unwrap();
-        symlink("folder", fixture.0.join("linkdir")).unwrap();
-        let fifo = CString::new(fixture.0.join("fifo").as_os_str().as_bytes()).unwrap();
+        fs::hard_link(
+            fixture.path.join("hard.txt"),
+            fixture.path.join("alias.txt"),
+        )
+        .unwrap();
+        symlink("note.txt", fixture.path.join("link.txt")).unwrap();
+        symlink("folder", fixture.path.join("linkdir")).unwrap();
+        let fifo = CString::new(fixture.path.join("fifo").as_os_str().as_bytes()).unwrap();
         // SAFETY: unique new path inside the owned fixture; no FIFO is opened.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let root = Root::open_fixture(&fixture.0).unwrap();
+        let root = Root::open_fixture(&fixture.path).unwrap();
         let listing = root.list_with_observation(&[], || {}).unwrap();
         assert_eq!(
             listing
@@ -1488,7 +1522,7 @@ mod tests {
         let other = fixture.regular("second.txt", b"second");
         let nontext = fixture.regular("binary.txt", b"\0");
         let large = fixture.regular("large.txt", &vec![b'x'; MAX_TEXT_BYTES + 1]);
-        let root = Root::open_fixture(&fixture.0).unwrap();
+        let root = Root::open_fixture(&fixture.path).unwrap();
         assert_eq!(
             root.read_held_regular(&relative("first.txt"), &other, || {}),
             Err(Error::Changed)
@@ -1516,13 +1550,13 @@ mod tests {
         let fixture = Fixture::new();
         let selected = fixture.directory("selected");
         let root = Root::open_fixture(&selected).unwrap();
-        fs::rename(&selected, fixture.0.join("former")).unwrap();
+        fs::rename(&selected, fixture.path.join("former")).unwrap();
         fixture.directory("selected");
         assert_eq!(root.list_with_observation(&[], || {}), Err(Error::Changed));
-        let root = Root::open_fixture(&fixture.0).unwrap();
+        let root = Root::open_fixture(&fixture.path).unwrap();
         fixture.directory("branch");
         let file = fixture.regular("branch/note.txt", b"old");
-        let change = fixture.0.join("branch/note.txt");
+        let change = fixture.path.join("branch/note.txt");
         assert_eq!(
             root.read_held_regular(&relative("branch/note.txt"), &file, || {
                 std::thread::spawn(move || fs::write(change, b"updated").unwrap())
@@ -1531,8 +1565,8 @@ mod tests {
             }),
             Err(Error::Changed)
         );
-        let branch = fixture.0.join("branch");
-        let former = fixture.0.join("moved");
+        let branch = fixture.path.join("branch");
+        let former = fixture.path.join("moved");
         assert_eq!(
             root.list_with_observation(&relative("branch"), || {
                 std::thread::spawn(move || {

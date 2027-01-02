@@ -900,6 +900,29 @@ mod actual_product_owner {
                                         assert_eq!(disclosure.view().destination, destination);
                                         assert_eq!(disclosure.view().model, model.as_str());
                                         assert!(disclosure.view().body == reference);
+                                        let (admitted, local, disclosed) =
+                                            disclosure.native_records();
+                                        let (shown_call, shown_request, shown_body) =
+                                            disclosure.native_payload().unwrap();
+                                        assert_eq!(shown_body, body.as_slice());
+                                        assert_eq!(
+                                            shown_call.tool(),
+                                            pixh_provider::project_tool::Tool::ListDirectory
+                                        );
+                                        assert_eq!(
+                                            shown_request.request_sha256(),
+                                            digests.request_sha256
+                                        );
+                                        assert_eq!(local.output, reference);
+                                        assert_eq!(
+                                            local.admission_sha256,
+                                            admitted.admission_sha256()
+                                        );
+                                        assert_eq!(disclosed.output, reference);
+                                        assert_eq!(
+                                            disclosure.native_transport(),
+                                            ProviderTransport::LocalLoopbackAnonymous
+                                        );
                                         assert_eq!(
                                             disclosure.view().context_sha256,
                                             digests.context_sha256

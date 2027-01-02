@@ -1065,3 +1065,36 @@ test("new deliberate send replaces terminal presentation exactly once, while in-
     assert.deepEqual(w.counts(),[3,2,0]);
   }
 });
+
+test("discovery bridge requires actual anonymous capability, exact bounded model IDs and current readback",async()=>{
+  const s={...snapshot,capabilities:{...snapshot.capabilities,modelDiscovery:true,modelDisconnect:true,modelLocalTransport:true}};
+  const anonymous={...ready,sessionUncertain:false,profiles:[{...profile,mode:"anonymous",credentialStatus:"anonymous",transport:"local-loopback-anonymous"}]};
+  const target="http://127.0.0.1:4446/explicit/models";
+  const receipt={catalogRevision:3,profileId:"10",profileRevision:3};
+  let reply={status:"listed",...receipt,modelIds:["fixture-model","other/model+v1"]};
+  const calls=[],b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.equal(validateSnapshot(s).capabilities.modelDiscovery,true);
+  assert.throws(()=>validateSnapshot({...s,capabilities:{...s.capabilities,modelDiscovery:"yes"}}));
+  assert.throws(()=>validateSnapshot({...s,capabilities:{...s.capabilities,modelDisconnect:false}}));
+  for(const [state,p,url] of [
+    [snapshot,anonymous,target],
+    [s,{...anonymous,profiles:[{...profile,transport:"public-https"}]},"https://example.invalid/models"],
+    [s,anonymous,"http://localhost:4446/models"],
+    [s,anonymous,"http://127.0.0.1:4446/models?key=x"],
+    [s,{...anonymous,sessionUncertain:true},target]
+  ])await assert.rejects(b.discoverProviderModels(state,p,url));
+  assert.equal(calls.length,0);
+  assert.deepEqual(await b.discoverProviderModels(s,anonymous,target),reply);
+  assert.deepEqual(calls,[["discover_provider_models",{expectedCatalogRevision:3,profileId:"10",profileRevision:3,destination:target}]]);
+  for(const bad of [
+    {...reply,modelIds:["x","x"]},
+    {...reply,modelIds:["<script>"]},
+    {...reply,modelIds:Array.from({length:513},(_,i)=>"m"+i)},
+    {...reply,profileRevision:2},
+    {...reply,credential:"never"},
+    {...reply,modelIds:[]}
+  ]){reply=bad;await assert.rejects(b.discoverProviderModels(s,anonymous,target))}
+  reply={status:"denied",...receipt};assert.deepEqual(await b.discoverProviderModels(s,anonymous,target),reply);
+  reply={status:"unsupported-or-empty",...receipt,httpStatus:404};assert.deepEqual(await b.discoverProviderModels(s,anonymous,target),reply);
+  reply={...reply,httpStatus:401};await assert.rejects(b.discoverProviderModels(s,anonymous,target));
+});

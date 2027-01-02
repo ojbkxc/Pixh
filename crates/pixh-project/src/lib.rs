@@ -34,7 +34,9 @@ mod windows_ntfs;
 mod windows_owned_grant;
 #[cfg(all(target_os = "windows", feature = "private-windows-project-rehearsal"))]
 #[doc(hidden)]
-pub use windows_owned_grant::{WindowsOwnedAnchor, WindowsOwnedGrant, WindowsPendingGrant};
+pub use windows_owned_grant::{
+    WindowsOwnedAnchor, WindowsOwnedGrant, WindowsPendingGrant, WindowsProjectsArea,
+};
 
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 16;

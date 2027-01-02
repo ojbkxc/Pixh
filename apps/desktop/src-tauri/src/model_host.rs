@@ -3,6 +3,9 @@
 //! activation, migration, retries, or renderer-supplied consent.
 // Explicit file-relative paths keep this same module usable by the
 // ordinary product and by the separately scoped private native rehearsal.
+#[cfg(feature = "native-model-discovery")]
+#[path = "model_host/discovery.rs"]
+pub(crate) mod discovery;
 #[cfg(all(feature = "native-project-storage-migration", target_os = "linux"))]
 #[allow(dead_code)] // No IPC/capability wired until native migration-only lifecycle verification.
 #[path = "model_host/project_storage_migration.rs"]

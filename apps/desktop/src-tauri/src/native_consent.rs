@@ -76,6 +76,8 @@ enum ConsentKind {
     Disconnect,
     #[cfg(feature = "native-model-runtime")]
     ProfileState,
+    #[cfg(feature = "native-model-discovery")]
+    ModelsProbe,
     #[cfg(feature = "native-team-product")]
     TeamEnable,
     #[cfg(feature = "native-team-execution-product")]
@@ -84,6 +86,8 @@ enum ConsentKind {
     TeamMemberProfile,
     #[cfg(feature = "native-team-execution-product")]
     TeamTaskSend,
+    #[cfg(feature = "native-team-wave-product")]
+    TeamWaveSend,
     #[cfg(feature = "native-team-execution-product")]
     TeamResultReview,
     #[cfg(feature = "native-team-execution-product")]
@@ -101,13 +105,18 @@ enum ConsentKind {
             test,
             target_os = "windows",
             feature = "native-windows-project-chooser-rehearsal"
-        )
+        ),
+        all(target_os = "windows", feature = "native-windows-project-product")
     ))]
     ProjectReadOnly,
     #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
     ProjectToolLocal,
     #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
     ProjectToolDisclosure,
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    PluginTrust,
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    PluginChange,
 }
 
 // Explicit nondefault metadata product or private compile/test rehearsal.
@@ -124,12 +133,14 @@ pub(crate) mod macos_project;
 
 // Candidate-only Windows owner. No registered command/capability.
 #[cfg(all(
-    test,
     target_os = "windows",
-    feature = "native-windows-project-chooser-rehearsal"
+    any(
+        all(test, feature = "native-windows-project-chooser-rehearsal"),
+        feature = "native-windows-project-product"
+    )
 ))]
 #[path = "native_windows_project.rs"]
-mod windows_project;
+pub(crate) mod windows_project;
 
 pub(crate) struct ConsentText(String, ConsentKind);
 impl ConsentKind {
@@ -151,6 +162,8 @@ impl ConsentKind {
             Self::Disconnect => "Pixh - Disconnect provider",
             #[cfg(feature = "native-model-runtime")]
             Self::ProfileState => "Pixh - Change provider configuration",
+            #[cfg(feature = "native-model-discovery")]
+            Self::ModelsProbe => "Pixh - Confirm model list request",
             #[cfg(feature = "native-team-product")]
             Self::TeamEnable => "Pixh - Enable native team catalog",
             #[cfg(feature = "native-team-execution-product")]
@@ -159,6 +172,8 @@ impl ConsentKind {
             Self::TeamMemberProfile => "Pixh - Bind team member model",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamTaskSend => "Pixh - Confirm team task request",
+            #[cfg(feature = "native-team-wave-product")]
+            Self::TeamWaveSend => "Pixh - Confirm team task batch",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamResultReview => "Pixh - Review team task result",
             #[cfg(feature = "native-team-execution-product")]
@@ -176,13 +191,18 @@ impl ConsentKind {
                     test,
                     target_os = "windows",
                     feature = "native-windows-project-chooser-rehearsal"
-                )
+                ),
+                all(target_os = "windows", feature = "native-windows-project-product")
             ))]
             Self::ProjectReadOnly => "Pixh - Allow local project reading",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolLocal => "Pixh - Confirm one local project operation",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolDisclosure => "Pixh - Confirm project data disclosure",
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            Self::PluginTrust => "Pixh - Review plugin signing sources",
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            Self::PluginChange => "Pixh - Confirm plugin catalog change",
         }
     }
     #[cfg(not(windows))]
@@ -204,6 +224,8 @@ impl ConsentKind {
             Self::Disconnect => "Disconnect",
             #[cfg(feature = "native-model-runtime")]
             Self::ProfileState => "Confirm change",
+            #[cfg(feature = "native-model-discovery")]
+            Self::ModelsProbe => "Request model list once",
             #[cfg(feature = "native-team-product")]
             Self::TeamEnable => "Enable local team catalog",
             #[cfg(feature = "native-team-execution-product")]
@@ -212,6 +234,8 @@ impl ConsentKind {
             Self::TeamMemberProfile => "Bind member model",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamTaskSend => "Send task once",
+            #[cfg(feature = "native-team-wave-product")]
+            Self::TeamWaveSend => "Send batch once",
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamResultReview => "Confirm review",
             #[cfg(feature = "native-team-execution-product")]
@@ -231,6 +255,10 @@ impl ConsentKind {
             Self::ProjectToolLocal => "Read locally once",
             #[cfg(all(feature = "native-project-local-tool-boundary", target_os = "linux"))]
             Self::ProjectToolDisclosure => "Send shown project result once",
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            Self::PluginTrust => "Trust shown keys for this session",
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            Self::PluginChange => "Apply reviewed change",
         }
     }
 }
@@ -413,6 +441,61 @@ impl ConsentText {
         ))
     }
 
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    pub(crate) fn plugin_trust(
+        review: &plugin_manager::native_management::NativeTrustReview,
+    ) -> Option<Self> {
+        use std::fmt::Write;
+        let mut text =
+            "Trust the following local plugin signing sources for this session only?\n\n"
+                .to_owned();
+        for row in review.sources() {
+            writeln!(
+                &mut text,
+                "Source: {}\nSigner: {}\nPublic key SHA-256: {}",
+                row.source_id.as_str(),
+                row.signer_id.as_str(),
+                row.signer_key_sha256.as_str()
+            )
+            .ok()?;
+            for plugin in &row.plugin_ids {
+                writeln!(&mut text, "  Allowed plugin: {}", plugin.as_str()).ok()?;
+            }
+            text.push('\n');
+        }
+        writeln!(&mut text,"Reviewed descriptor SHA-256: {}\n\nThis authorizes only verification of locally selected signed packages. The key's identity is yours to verify. Nothing is installed, downloaded or executed. Each catalog change requires another native review. Trust is not silently restored after closing Pixh.",review.descriptor_sha256().as_str()).ok()?;
+        // Never truncate the set of sources or allowed plugin IDs.
+        (text.len() <= 4096).then_some(Self(text, ConsentKind::PluginTrust))
+    }
+
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    pub(crate) fn plugin_change(review: &plugin_manager::ReviewView) -> Option<Self> {
+        use std::fmt::Write;
+        if !review.detail.management_only
+            || review.detail.ttl_ms != plugin_manager::REVIEW_LIFETIME.as_millis() as u64
+        {
+            return None;
+        }
+        let d = &review.detail;
+        let mut text = format!(
+            "Apply this reviewed local plugin catalog change?\n\nAction: {:?}\nPlugin: {}\n",
+            d.action,
+            d.plugin_id.as_str()
+        );
+        for (label, meta) in [("Before", d.before.as_ref()), ("After", d.after.as_ref())] {
+            if let Some(meta) = meta {
+                writeln!(&mut text,"\n{label}: {} ({:?})\nSource: {}\nSigner: {}\nSigner key SHA-256: {}\nPackage SHA-256: {}",
+                    meta.version.as_str(),meta.state,meta.source_id.as_str(),meta.signer_id.as_str(),meta.signer_key_sha256.as_str(),meta.pack_sha256.as_str()).ok()?;
+            } else {
+                writeln!(&mut text, "\n{label}: none").ok()?;
+            }
+        }
+        let diff = &d.capability_diff;
+        writeln!(&mut text,"\nAdded required: {:?}\nRemoved required: {:?}\nAdded optional: {:?}\nRemoved optional: {:?}\n\nReview SHA-256: {}\n\nOnly this catalog change is approved. The package remains inactive, disabled, or is removed as shown; no plugin code runs and nothing is downloaded. Cancel makes no change.",
+            diff.added_required,diff.removed_required,diff.added_optional,diff.removed_optional,review.review_sha256.as_str()).ok()?;
+        (text.len() <= 4096).then_some(Self(text, ConsentKind::PluginChange))
+    }
+
     // Refuse an unrepresentable destination rather than silently shorten it.
     // Values must already have been canonicalized by the trusted registry.
     pub(crate) fn from_display(
@@ -518,6 +601,37 @@ impl ConsentText {
             ),
             ConsentKind::Enable,
         )
+    }
+    #[cfg(feature = "native-model-discovery")]
+    pub(crate) fn models_probe(view: &pixh_runtime::worker::ModelsProbeDisplay) -> Option<Self> {
+        use pixh_provider::profile::CredentialStatus;
+        let displayable = |url: &str| {
+            !url.is_empty()
+                && url.len() <= 2048
+                && url.bytes().all(|b| b.is_ascii_graphic())
+                && (url.starts_with("https://")
+                    || url.starts_with("http://127.0.0.1:")
+                    || url.starts_with("http://[::1]:"))
+        };
+        if view.credential_status != CredentialStatus::Anonymous
+            || view.catalog_revision > 9_007_199_254_740_991
+            || view.profile.revision() > 9_007_199_254_740_991
+            || !displayable(&view.profile_destination)
+            || !displayable(&view.probe_destination)
+        {
+            return None;
+        }
+        Some(Self(
+            format!(
+                "Request a model list once from this anonymous active provider?\n\nSaved provider destination: {}\nGET model list destination: {}\nProfile: {} / revision {}\nProvider catalog revision: {}\n\nNo API key, conversation, project file or model message will be sent. This request does not change the saved model or enable another configuration. The endpoint may record this request. No automatic retry.",
+                view.profile_destination,
+                view.probe_destination,
+                view.profile.id().get(),
+                view.profile.revision(),
+                view.catalog_revision
+            ),
+            ConsentKind::ModelsProbe,
+        ))
     }
     #[cfg(feature = "native-model-runtime")]
     pub(crate) fn disconnect(
@@ -655,6 +769,84 @@ impl ConsentText {
             ConsentKind::TeamTaskSend,
         ))
     }
+    #[cfg(feature = "native-team-wave-product")]
+    pub(crate) fn team_wave_send(
+        views: &[pixh_runtime::team_product::TeamConsentDisplay],
+        policy: DestinationPolicy,
+    ) -> Option<Self> {
+        use std::{collections::BTreeSet, fmt::Write as _};
+        let first = views.first()?;
+        if views.len() > 6 {
+            return None;
+        }
+        let (host, _) = canonical_host(&first.host)?;
+        let mut seen = BTreeSet::new();
+        let mut rows = String::new();
+        let mut total = 0usize;
+        let unsafe_label = |s: &str| {
+            s.chars().any(|c|matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+        };
+        for view in views {
+            // Reuse the same exact single-task native destination and label
+            // validation rather than widening any transport policy.
+            Self::team_task_send(view, policy)?;
+            if view.request.scope != first.request.scope
+                || view.request.expected_revision != first.request.expected_revision
+                || view.profile != first.profile
+                || view.scheme != first.scheme
+                || view.host != first.host
+                || view.port != first.port
+                || view.path != first.path
+                || view.model != first.model
+                || !seen.insert(view.request.task)
+                || unsafe_label(&view.task_title)
+                || unsafe_label(&view.member_name)
+            {
+                return None;
+            }
+            total = total.checked_add(view.content_bytes)?;
+            writeln!(
+                rows,
+                "Task {}: {} / member {}: {} / {} dependency records / {} content bytes",
+                view.request.task.get(),
+                view.task_title,
+                view.member_id.get(),
+                view.member_name,
+                view.dependency_count,
+                view.content_bytes
+            )
+            .ok()?;
+        }
+        if total > 6 * 1024 * 1024 {
+            return None;
+        }
+        let notice = if policy == DestinationPolicy::LocalLoopbackOnly {
+            LOCAL_TRANSPORT_NOTICE
+        } else {
+            "This may use provider quota."
+        };
+        let body = format!(
+            "Send these {} selected team tasks once, in parallel?\n\nDestination: {}://{}:{}{}\nProtocol: OpenAI Chat Completions\nModel: {}\nProfile: {} / revision {}\nWorkspace: {} / epoch {} / revision {}\n\n{}\nTotal context: {} content bytes. Each request includes its own task description, assigned member role and accepted dependency records.\n\nApprove only this exact batch. {notice} No automatic resend, follow-up task or tool execution.",
+            views.len(),
+            first.scheme,
+            host,
+            first.port,
+            first.path,
+            first.model,
+            first.profile.id().get(),
+            first.profile.revision(),
+            first.request.scope.workspace.get(),
+            first.request.scope.epoch.get(),
+            first.request.expected_revision,
+            rows,
+            total
+        );
+        if body.encode_utf16().count() > 8192 {
+            return None;
+        }
+        Some(Self(body, ConsentKind::TeamWaveSend))
+    }
+
     #[cfg(feature = "native-team-execution-product")]
     pub(crate) fn team_result_review(
         task: u64,
@@ -812,20 +1004,85 @@ pub(crate) fn request_dialog(
 }
 
 /// Real GTK folder picker on the native UI thread. Choosing is NOT approval.
-/// Shares the existing one-native-dialog-at-a-time gate with provider/team
-/// consent; no model request can duplicate or steal this prompt.
+/// Shares the one-native-dialog-at-a-time gate with provider/team and plugin consent.
 #[cfg(all(feature = "native-project-product", target_os = "linux"))]
 pub(crate) fn request_project_folder(
     window: &WebviewWindow,
     validate_parent: ParentValidator,
     callback: Completion<Result<Option<std::path::PathBuf>, &'static str>>,
 ) {
+    request_local_selection(
+        window,
+        validate_parent,
+        callback,
+        "Pixh - Choose a local project folder",
+        "Choose folder",
+        true,
+        "native project picker unavailable",
+    );
+}
+
+#[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(crate) enum PluginFileKind {
+    TrustDescriptor,
+    SignedOffer,
+}
+#[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+pub(crate) fn request_plugin_file(
+    window: &WebviewWindow,
+    kind: PluginFileKind,
+    validate_parent: ParentValidator,
+    callback: Completion<Result<Option<std::path::PathBuf>, &'static str>>,
+) {
+    let (title, accept) = match kind {
+        PluginFileKind::TrustDescriptor => (
+            "Pixh - Select a public plugin trust descriptor",
+            "Review trust descriptor",
+        ),
+        PluginFileKind::SignedOffer => (
+            "Pixh - Select a local signed plugin bundle",
+            "Review signed bundle",
+        ),
+    };
+    request_local_selection(
+        window,
+        validate_parent,
+        callback,
+        title,
+        accept,
+        false,
+        "native plugin picker unavailable",
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        feature = "native-project-product",
+        feature = "native-plugin-management"
+    )
+))]
+fn request_local_selection(
+    window: &WebviewWindow,
+    validate_parent: ParentValidator,
+    callback: Completion<Result<Option<std::path::PathBuf>, &'static str>>,
+    title: &'static str,
+    affirmative: &'static str,
+    folder: bool,
+    unavailable: &'static str,
+) {
     use gtk::{FileChooserAction, FileChooserDialog, ResponseType, prelude::*};
+    let action = if folder {
+        FileChooserAction::SelectFolder
+    } else {
+        FileChooserAction::Open
+    };
     if DIALOG_OPEN
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        callback(Err("native project picker unavailable"));
+        callback(Err(unavailable));
         return;
     }
     let sink = DecisionSink::new(Box::new(move |result| {
@@ -837,20 +1094,20 @@ pub(crate) fn request_project_folder(
     if window
         .run_on_main_thread(move || {
             if !parent_ready(&parent, validate_parent) {
-                completion.resolve(Err("native project picker unavailable"));
+                completion.resolve(Err(unavailable));
                 return;
             }
             let Ok(native_parent) = parent.gtk_window() else {
-                completion.resolve(Err("native project picker unavailable"));
+                completion.resolve(Err(unavailable));
                 return;
             };
             let dialog = FileChooserDialog::with_buttons(
-                Some("Pixh - Choose a local project folder"),
+                Some(title),
                 Some(&native_parent),
-                FileChooserAction::SelectFolder,
+                action,
                 &[
                     ("Cancel", ResponseType::Cancel),
-                    ("Choose folder", ResponseType::Accept),
+                    (affirmative, ResponseType::Accept),
                 ],
             );
             dialog.set_modal(true);
@@ -865,10 +1122,7 @@ pub(crate) fn request_project_folder(
                 // Literal native selection only; never a renderer filename,
                 // URI, typed approval boolean or arbitrary IPC path.
                 let result = if response == ResponseType::Accept {
-                    dialog
-                        .filename()
-                        .map(Some)
-                        .ok_or("native project picker unavailable")
+                    dialog.filename().map(Some).ok_or(unavailable)
                 } else {
                     Ok(None)
                 };
@@ -881,7 +1135,7 @@ pub(crate) fn request_project_folder(
         })
         .is_err()
     {
-        sink.resolve(Err("native project picker unavailable"));
+        sink.resolve(Err(unavailable));
     }
 }
 
@@ -1016,6 +1270,57 @@ fn show_platform(_parent: &WebviewWindow, _text: ConsentText, sink: DecisionSink
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native-model-discovery")]
+    #[test]
+    fn model_list_prompt_is_exact_anonymous_get_and_never_truncated() {
+        use pixh_provider::{
+            profile::{AuthenticationMode, CredentialStatus},
+            registry::{ApprovedProfile, ModelId, ProviderRegistry},
+            transport::Endpoint,
+        };
+        use pixh_runtime::worker::ModelsProbeDisplay;
+        let mut registry = ProviderRegistry::new();
+        let endpoint = "http://127.0.0.1:4446/chat/completions";
+        let destination = "http://127.0.0.1:4446/models";
+        let profile = registry
+            .create(ApprovedProfile::confirmed_by_host(
+                Endpoint::local_model_http(endpoint).unwrap(),
+                ModelId::new("fixture-model").unwrap(),
+                AuthenticationMode::Anonymous,
+            ))
+            .unwrap();
+        let mut display = ModelsProbeDisplay {
+            catalog_revision: 3,
+            profile: profile.version,
+            profile_destination: endpoint.into(),
+            probe_destination: destination.into(),
+            credential_status: CredentialStatus::Anonymous,
+        };
+        let prompt = ConsentText::models_probe(&display).unwrap();
+        assert_eq!(prompt.1.title(), "Pixh - Confirm model list request");
+        assert!(
+            prompt
+                .0
+                .contains(&format!("Saved provider destination: {endpoint}"))
+        );
+        assert!(
+            prompt
+                .0
+                .contains(&format!("GET model list destination: {destination}"))
+        );
+        assert!(
+            prompt
+                .0
+                .contains("No API key, conversation, project file or model message will be sent")
+        );
+        display.credential_status = CredentialStatus::Ready;
+        assert!(ConsentText::models_probe(&display).is_none());
+        display.credential_status = CredentialStatus::Anonymous;
+        display.probe_destination = format!("{destination}\ninduced display");
+        assert!(ConsentText::models_probe(&display).is_none());
+        display.probe_destination = "x".repeat(2049);
+        assert!(ConsentText::models_probe(&display).is_none());
+    }
     #[test]
     fn project_storage_migration_is_exact_local_storage_confirmation_only() {
         let selected = ProjectStorageScope {
@@ -1185,6 +1490,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         result.unwrap();
     }
+    #[cfg(feature = "native-team-wave-product")]
+    #[test]
+    fn exact_wave_policy_binds_six_unique_tasks_and_shared_native_destination() {
+        use pixh_core::{WorkspaceEpoch, WorkspaceId};
+        use pixh_provider::registry::{ProfileId, ProfileVersion};
+        use pixh_runtime::team_product::{TeamConsentDisplay, TeamConsentRequest};
+        use pixh_store::team_domain::{MemberId, Scope, TaskId};
+        let make = |task: u64| TeamConsentDisplay {
+            request: TeamConsentRequest {
+                scope: Scope {
+                    workspace: WorkspaceId::new(1).unwrap(),
+                    epoch: WorkspaceEpoch::new(2).unwrap(),
+                },
+                task: TaskId::new(task).unwrap(),
+                expected_revision: 9,
+                binding_revision: 8,
+            },
+            member_id: MemberId::new(4).unwrap(),
+            task_title: format!("Fixture task {task}"),
+            member_name: "Fixture member".into(),
+            dependency_count: 0,
+            profile: ProfileVersion::new(ProfileId::from_raw(5).unwrap(), 6).unwrap(),
+            scheme: "https".into(),
+            host: "api.example.test".into(),
+            port: 443,
+            path: "/v1/chat/completions".into(),
+            model: "fixture-model".into(),
+            context_sha256: [1; 32],
+            request_sha256: [2; 32],
+            content_bytes: 160,
+        };
+        let mut views = (1..=6).map(make).collect::<Vec<_>>();
+        let text = ConsentText::team_wave_send(&views, DestinationPolicy::HttpsOnly).unwrap();
+        assert_eq!(text.1.title(), "Pixh - Confirm team task batch");
+        #[cfg(not(windows))]
+        assert_eq!(text.1.affirmative(), "Send batch once");
+        assert!(text.0.contains("6 selected team tasks"));
+        assert!(
+            text.0
+                .contains("https://api.example.test:443/v1/chat/completions")
+        );
+        assert!(text.0.contains("Task 6: Fixture task 6"));
+        assert!(text.0.contains("960 content bytes"));
+        assert!(text.0.contains("No automatic resend"));
+        assert!(
+            ConsentText::team_wave_send(&views, DestinationPolicy::LocalLoopbackOnly).is_none()
+        );
+        views[5].request.task = views[0].request.task;
+        assert!(ConsentText::team_wave_send(&views, DestinationPolicy::HttpsOnly).is_none());
+        views[5] = make(6);
+        views[5].request.expected_revision = 10;
+        assert!(ConsentText::team_wave_send(&views, DestinationPolicy::HttpsOnly).is_none());
+        views[5] = make(6);
+        views[5].host = "other.example.test".into();
+        assert!(ConsentText::team_wave_send(&views, DestinationPolicy::HttpsOnly).is_none());
+        views[5] = make(6);
+        views[5].task_title = "Unsafe \u{202e} title".into();
+        assert!(ConsentText::team_wave_send(&views, DestinationPolicy::HttpsOnly).is_none());
+        views[5] = make(6);
+        views.push(make(7));
+        assert!(ConsentText::team_wave_send(&views, DestinationPolicy::HttpsOnly).is_none());
+    }
+
     fn view() -> ConsentDisplay<'static> {
         ConsentDisplay {
             workspace_id: 1,

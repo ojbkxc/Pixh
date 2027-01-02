@@ -4,11 +4,17 @@ fn main() {
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
     let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
     let model_runtime = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_RUNTIME").is_some();
+    let model_discovery = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_DISCOVERY").is_some();
+    let plugin_management = std::env::var_os("CARGO_FEATURE_NATIVE_PLUGIN_MANAGEMENT").is_some();
+    let team_wave_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WAVE_PRODUCT").is_some();
     let quit_rehearsal = std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_QUIT_REHEARSAL").is_some();
     let team_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_PRODUCT").is_some();
     let team_execution_product =
         std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_EXECUTION_PRODUCT").is_some();
-    let project_product = std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_PRODUCT").is_some();
+    let linux_project = std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_PRODUCT").is_some();
+    let windows_project =
+        std::env::var_os("CARGO_FEATURE_NATIVE_WINDOWS_PROJECT_PRODUCT").is_some();
+    let project_product = linux_project || windows_project;
     let mac_metadata = std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_PROJECT_METADATA").is_some();
     assert!(
         !mac_metadata
@@ -24,11 +30,18 @@ fn main() {
         !project_product || !project_rehearsal,
         "native project fixture and product are exclusive"
     );
+    let target = std::env::var("CARGO_CFG_TARGET_OS").ok();
     assert!(
-        !project_product
-            || (team_execution_product
-                && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux")),
+        !linux_project || !windows_project,
+        "native project platform features are exclusive"
+    );
+    assert!(
+        !linux_project || (team_execution_product && target.as_deref() == Some("linux")),
         "native-project-product is Linux-only and requires team execution product"
+    );
+    assert!(
+        !windows_project || (team_execution_product && target.as_deref() == Some("windows")),
+        "native-windows-project-product is Windows-only and requires team execution product"
     );
     assert!(
         !team_execution_product || team_product,
@@ -49,6 +62,45 @@ fn main() {
                 && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("macos")),
         "private Mac Quit rehearsal requires native-model-runtime only on macOS"
     );
+    assert!(
+        !model_discovery
+            || (model_runtime
+                && !team_product
+                && !team_execution_product
+                && !project_product
+                && !project_rehearsal
+                && !quit_rehearsal
+                && !mac_metadata
+                && !plugin_management
+                && !team_wave_product),
+        "native model discovery requires its isolated model-only configuration"
+    );
+    assert!(
+        !plugin_management
+            || (model_runtime
+                && !team_product
+                && !team_execution_product
+                && !project_product
+                && !quit_rehearsal
+                && !project_rehearsal
+                && !mac_metadata
+                && !model_discovery
+                && !team_wave_product
+                && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux")),
+        "native-plugin-management is a Linux model-only candidate with exact separate overlay"
+    );
+    assert!(
+        !team_wave_product
+            || (team_execution_product
+                && !project_product
+                && !mac_metadata
+                && !quit_rehearsal
+                && !project_rehearsal
+                && !model_discovery
+                && !plugin_management
+                && std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_STORAGE_MIGRATION").is_none()),
+        "native team wave requires its exclusive team execution overlay"
+    );
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
     if model_runtime {
         assert!(
@@ -59,12 +111,18 @@ fn main() {
                 && std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_none(),
             "native-model-runtime must not be combined with private smoke features"
         );
-        let expected_overlay = if quit_rehearsal {
+        let expected_overlay = if model_discovery {
+            include_str!("tauri.model-discovery-overlay.json")
+        } else if plugin_management {
+            include_str!("tauri.plugin-management-overlay.json")
+        } else if quit_rehearsal {
             include_str!("tauri.macos-quit-rehearsal-overlay.json")
         } else if project_product {
             include_str!("tauri.project-product-overlay.json")
         } else if mac_metadata {
             include_str!("tauri.macos-project-metadata-overlay.json")
+        } else if team_wave_product {
+            include_str!("tauri.team-wave-product-overlay.json")
         } else if team_execution_product {
             include_str!("tauri.team-execution-product-overlay.json")
         } else if team_product {
@@ -82,8 +140,11 @@ fn main() {
             !overlay.contains("pixh-model")
                 && !overlay.contains("pixh-team-product")
                 && !overlay.contains("pixh-team-execution-product")
+                && !overlay.contains("pixh-team-wave-product")
                 && !overlay.contains("pixh-project-product")
                 && !overlay.contains("pixh-macos-project-metadata")
+                && !overlay.contains("pixh-plugin-management")
+                && !overlay.contains("pixh-model-discovery")
                 && !overlay.contains("pixh-macos-quit-rehearsal")
                 && !overlay.contains("com.ojbkxc.pixh.macos-quit-rehearsal"),
             "model runtime capability requires native-model-runtime"
@@ -136,8 +197,11 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=tauri.macos-quit-rehearsal-overlay.json");
     println!("cargo:rerun-if-changed=tauri.model-runtime-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.model-discovery-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.plugin-management-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-execution-product-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.team-wave-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.project-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.macos-project-metadata-overlay.json");
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
@@ -199,7 +263,15 @@ fn main() {
         };
     }
     let commands: &'static [&'static str] = if model_runtime {
-        if project_product {
+        if plugin_management {
+            model_manifest_commands!(
+                "get_plugin_inventory",
+                "open_plugin_management",
+                "import_plugin_offer",
+                "review_plugin_change",
+                "close_plugin_management"
+            )
+        } else if project_product {
             execution_manifest_commands!(
                 "choose_project_root",
                 "get_project_grant",
@@ -214,10 +286,14 @@ fn main() {
                 "list_project_directory",
                 "revoke_project_grant"
             )
+        } else if team_wave_product {
+            execution_manifest_commands!("send_team_wave", "read_team_wave")
         } else if team_execution_product {
             execution_manifest_commands!()
         } else if team_product {
             team_manifest_commands!()
+        } else if model_discovery {
+            model_manifest_commands!("discover_provider_models")
         } else {
             model_manifest_commands!()
         }
