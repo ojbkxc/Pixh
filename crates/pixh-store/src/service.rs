@@ -5,8 +5,14 @@ use super::*;
 use pixh_core::Review;
 use serde::Serialize;
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+mod project_storage_compatible_actor;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 mod project_storage_readonly_actor;
+#[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+pub use project_storage_compatible_actor::{
+    CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView,
+};
 mod selected_model_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 pub use project_storage_readonly_actor::ProjectStorageReadback;
@@ -295,6 +301,13 @@ impl HostService {
                 CatalogStore::open_project_storage_readonly(profile)?
             }
         };
+        Self::from_opened_store(store, capabilities, mode)
+    }
+    fn from_opened_store(
+        store: CatalogStore,
+        capabilities: HostCapabilities,
+        mode: OpenMode,
+    ) -> Result<(Self, HostAuthority), StoreError> {
         #[cfg(all(test, feature = "project-tool-product"))]
         {
             let ordinary = mode == OpenMode::Ordinary;
@@ -452,6 +465,10 @@ impl HostService {
         if self.store.project_storage_readonly.is_some() {
             return Err(StoreError::CapabilitiesDisabled);
         }
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+        if self.store.project_storage_compatible.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         crate::provider_profiles::ProviderCatalog::open(&mut self.store)
     }
     #[cfg(feature = "provider-profile-metadata")]
@@ -480,6 +497,10 @@ impl HostService {
         expected: u64,
     ) -> Result<ModelRuntimeSetupState, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+        if self.store.project_storage_compatible.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(any(
             all(test, feature = "project-tool-product"),
             all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
@@ -684,11 +705,19 @@ impl HostService {
         expected: u64,
     ) -> Result<TeamCatalogSetupState, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+        let compatible = self.store.project_storage_compatible.is_some();
+        #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-compat")))]
+        let compatible = false;
+        let _ = compatible;
         #[cfg(any(
             all(test, feature = "project-tool-product"),
             all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
         ))]
-        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION && !self.ordinary_v7_fixture {
+        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION
+            && !self.ordinary_v7_fixture
+            && !compatible
+        {
             return Err(StoreError::CapabilitiesDisabled);
         }
         self.teams()?;
@@ -772,6 +801,10 @@ impl HostService {
         expected: u64,
     ) -> Result<TeamExecutionSetupState, StoreError> {
         self.team_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
+        if self.store.project_storage_compatible.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if self.capabilities.runtime || self.team_execution_enabled {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -2465,518 +2498,485 @@ impl CatalogActor {
         + Send
         + 'static,
     ) -> Result<Self, StoreError> {
+        Self::open_with_opener(
+            join_startup_failure,
+            move || HostService::open_mode(profile, capabilities, mode),
+            bootstrap,
+        )
+    }
+    fn open_with_opener(
+        join_startup_failure: bool,
+        opener: impl FnOnce() -> Result<(HostService, HostAuthority), StoreError> + Send + 'static,
+        bootstrap: impl FnOnce(&mut HostService, &HostAuthority) -> Result<(), StoreError>
+        + Send
+        + 'static,
+    ) -> Result<Self, StoreError> {
         let (sender, receiver) = mpsc::sync_channel(MAILBOX);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("pixh-native-catalog".into())
-            .spawn(
-                move || match HostService::open_mode(profile, capabilities, mode) {
-                    Ok((mut service, auth)) => {
-                        if let Err(error) = bootstrap(&mut service, &auth) {
-                            let _ = ready_tx.send(Err(error));
-                            return;
-                        }
-                        if ready_tx.send(Ok(())).is_err() {
-                            return;
-                        }
-                        while let Ok(msg) = receiver.recv() {
-                            match msg {
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-storage-migration"
-                                ))]
-                                Message::PreviewProjectStorageMigration(scope, expected, reply) => {
-                                    let _ =
-                                        reply.send(service.preview_project_storage_migration(
-                                            &auth, scope, expected,
-                                        ));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-storage-migration"
-                                ))]
-                                Message::CommitProjectStorageMigration(approval, reply) => {
-                                    let _ =
-                                        reply
-                                            .send(service.commit_project_storage_migration(
-                                                &auth, *approval,
-                                            ));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-storage-readonly-support"
-                                ))]
-                                Message::ProjectStorageReadback(scope, expected, reply) => {
-                                    let _ = reply.send(
-                                        service.project_storage_readback(&auth, scope, expected),
-                                    );
-                                }
-                                Message::Snapshot(reply) => {
-                                    let _ = reply.send(service.snapshot(&auth));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::TeamExecutionSetup(reply) => {
-                                    let _ = reply.send(service.team_execution_setup_state(&auth));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::EnableTeamExecution(expected, reply) => {
-                                    let _ =
-                                        reply.send(service.enable_team_execution(&auth, expected));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::TeamMemberProfiles(scope, expected, reply) => {
-                                    let _ = reply
-                                        .send(service.team_member_profiles(&auth, scope, expected));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::PreviewTeamMemberProfile(request, reply) => {
-                                    let _ = reply
-                                        .send(service.preview_team_member_profile(&auth, request));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::BindTeamMemberProfile(preview, reply) => {
-                                    let _ = reply
-                                        .send(service.bind_team_member_profile(&auth, preview));
-                                }
-                                #[cfg(feature = "tool-execution-rehearsal")]
-                                Message::ToolFixtureEnable(expected, decision, reply) => {
-                                    let _ = reply.send(
-                                        service.enable_tool_fixture(&auth, expected, decision),
-                                    );
-                                }
-                                #[cfg(feature = "tool-execution-rehearsal")]
-                                Message::ToolFixtureRun(expected, w, e, call, decision, reply) => {
-                                    let _ =
-                                        reply.send(service.run_tool_fixture(
-                                            &auth, expected, w, e, &call, decision,
-                                        ));
-                                }
-                                #[cfg(feature = "tool-execution-rehearsal")]
-                                Message::ToolFixtureRead(expected, key, id, reply) => {
-                                    let _ = reply
-                                        .send(service.read_tool_fixture(&auth, expected, key, &id));
-                                }
-                                #[cfg(feature = "tool-execution-rehearsal")]
-                                Message::ToolFixtureRecover(expected, key, decision, reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .recover_tool_fixture(&auth, expected, key, decision),
-                                    );
-                                }
-                                #[cfg(all(test, feature = "tool-execution-rehearsal"))]
-                                Message::ToolFixtureFault(expected, w, e, call, after, reply) => {
-                                    let _ = reply
+            .spawn(move || match opener() {
+                Ok((mut service, auth)) => {
+                    if let Err(error) = bootstrap(&mut service, &auth) {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                    if ready_tx.send(Ok(())).is_err() {
+                        return;
+                    }
+                    while let Ok(msg) = receiver.recv() {
+                        match msg {
+                            #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+                            Message::PreviewProjectStorageMigration(scope, expected, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .preview_project_storage_migration(&auth, scope, expected),
+                                );
+                            }
+                            #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
+                            Message::CommitProjectStorageMigration(approval, reply) => {
+                                let _ = reply.send(
+                                    service.commit_project_storage_migration(&auth, *approval),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-readonly-support"
+                            ))]
+                            Message::ProjectStorageReadback(scope, expected, reply) => {
+                                let _ = reply
+                                    .send(service.project_storage_readback(&auth, scope, expected));
+                            }
+                            Message::Snapshot(reply) => {
+                                let _ = reply.send(service.snapshot(&auth));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::TeamExecutionSetup(reply) => {
+                                let _ = reply.send(service.team_execution_setup_state(&auth));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::EnableTeamExecution(expected, reply) => {
+                                let _ = reply.send(service.enable_team_execution(&auth, expected));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::TeamMemberProfiles(scope, expected, reply) => {
+                                let _ = reply
+                                    .send(service.team_member_profiles(&auth, scope, expected));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::PreviewTeamMemberProfile(request, reply) => {
+                                let _ =
+                                    reply.send(service.preview_team_member_profile(&auth, request));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::BindTeamMemberProfile(preview, reply) => {
+                                let _ =
+                                    reply.send(service.bind_team_member_profile(&auth, preview));
+                            }
+                            #[cfg(feature = "tool-execution-rehearsal")]
+                            Message::ToolFixtureEnable(expected, decision, reply) => {
+                                let _ = reply
+                                    .send(service.enable_tool_fixture(&auth, expected, decision));
+                            }
+                            #[cfg(feature = "tool-execution-rehearsal")]
+                            Message::ToolFixtureRun(expected, w, e, call, decision, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .run_tool_fixture(&auth, expected, w, e, &call, decision),
+                                );
+                            }
+                            #[cfg(feature = "tool-execution-rehearsal")]
+                            Message::ToolFixtureRead(expected, key, id, reply) => {
+                                let _ = reply
+                                    .send(service.read_tool_fixture(&auth, expected, key, &id));
+                            }
+                            #[cfg(feature = "tool-execution-rehearsal")]
+                            Message::ToolFixtureRecover(expected, key, decision, reply) => {
+                                let _ = reply.send(
+                                    service.recover_tool_fixture(&auth, expected, key, decision),
+                                );
+                            }
+                            #[cfg(all(test, feature = "tool-execution-rehearsal"))]
+                            Message::ToolFixtureFault(expected, w, e, call, after, reply) => {
+                                let _ =
+                                    reply
                                         .send(service.run_fixture_fault(
                                             &auth, expected, w, e, &call, after,
                                         ));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::AdmitTeamExecution(
-                                    expected,
-                                    task,
-                                    configured,
-                                    selection,
-                                    hash,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.admit_team_execution(
-                                        &auth, expected, task, configured, selection, hash,
-                                    ));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::SettleTeamExecution(expected, settlement, reply) => {
-                                    let _ =
-                                        reply
-                                            .send(service.settle_team_execution(
-                                                &auth, expected, settlement,
-                                            ));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::ReadTeamExecution(scope, expected, task, reply) => {
-                                    let _ = reply.send(
-                                        service.read_team_execution(&auth, scope, expected, task),
-                                    );
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::ReviewTeamExecution(
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::AdmitTeamExecution(
+                                expected,
+                                task,
+                                configured,
+                                selection,
+                                hash,
+                                reply,
+                            ) => {
+                                let _ = reply.send(service.admit_team_execution(
+                                    &auth, expected, task, configured, selection, hash,
+                                ));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::SettleTeamExecution(expected, settlement, reply) => {
+                                let _ = reply.send(
+                                    service.settle_team_execution(&auth, expected, settlement),
+                                );
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::ReadTeamExecution(scope, expected, task, reply) => {
+                                let _ = reply.send(
+                                    service.read_team_execution(&auth, scope, expected, task),
+                                );
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::ReviewTeamExecution(
+                                scope,
+                                expected,
+                                task,
+                                result,
+                                accept,
+                                reply,
+                            ) => {
+                                let _ = reply.send(service.review_team_execution(
+                                    &auth, scope, expected, task, result, accept,
+                                ));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::PriorTeamCandidates(scope, expected, reply) => {
+                                let _ = reply
+                                    .send(service.prior_team_candidates(&auth, scope, expected));
+                            }
+                            #[cfg(feature = "team-execution-product")]
+                            Message::ReconcilePriorTeam(scope, expected, task, key, reply) => {
+                                let _ = reply.send(
+                                    service.reconcile_prior_team(&auth, scope, expected, task, key),
+                                );
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::PriorOrdinaryV7Candidates(scope, expected, reply) => {
+                                let _ = reply.send(service.prior_team_candidates_at_version(
+                                    &auth,
                                     scope,
                                     expected,
-                                    task,
-                                    result,
-                                    accept,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.review_team_execution(
-                                        &auth, scope, expected, task, result, accept,
-                                    ));
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::PriorTeamCandidates(scope, expected, reply) => {
-                                    let _ = reply.send(
-                                        service.prior_team_candidates(&auth, scope, expected),
-                                    );
-                                }
-                                #[cfg(feature = "team-execution-product")]
-                                Message::ReconcilePriorTeam(scope, expected, task, key, reply) => {
-                                    let _ =
-                                        reply.send(service.reconcile_prior_team(
-                                            &auth, scope, expected, task, key,
-                                        ));
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::PriorOrdinaryV7Candidates(scope, expected, reply) => {
-                                    let _ = reply.send(service.prior_team_candidates_at_version(
-                                        &auth,
-                                        scope,
-                                        expected,
-                                        PRODUCT_TOOL_VERSION,
-                                    ));
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::ReconcilePriorOrdinaryV7(
+                                    PRODUCT_TOOL_VERSION,
+                                ));
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::ReconcilePriorOrdinaryV7(
+                                scope,
+                                expected,
+                                task,
+                                key,
+                                reply,
+                            ) => {
+                                let _ = reply.send(service.reconcile_prior_team_at_version(
+                                    &auth,
                                     scope,
                                     expected,
                                     task,
                                     key,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.reconcile_prior_team_at_version(
-                                        &auth,
-                                        scope,
-                                        expected,
-                                        task,
-                                        key,
-                                        PRODUCT_TOOL_VERSION,
-                                    ));
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::AdmitOrdinaryV7Fixture(scope, expected, reply) => {
-                                    let _ = reply.send(
-                                        service.admit_ordinary_v7_fixture(&auth, scope, expected),
-                                    );
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::ProjectStorageSetupFixture(scope, expected, reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .project_storage_setup_fixture(&auth, scope, expected),
-                                    );
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::EnableProjectStorageFixture(scope, expected, reply) => {
-                                    let _ = reply
+                                    PRODUCT_TOOL_VERSION,
+                                ));
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::AdmitOrdinaryV7Fixture(scope, expected, reply) => {
+                                let _ = reply.send(
+                                    service.admit_ordinary_v7_fixture(&auth, scope, expected),
+                                );
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::ProjectStorageSetupFixture(scope, expected, reply) => {
+                                let _ = reply.send(
+                                    service.project_storage_setup_fixture(&auth, scope, expected),
+                                );
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::EnableProjectStorageFixture(scope, expected, reply) => {
+                                let _ =
+                                    reply
                                         .send(service.enable_project_storage_fixture(
                                             &auth, scope, expected,
                                         ));
-                                }
-                                #[cfg(any(
-                                    all(test, feature = "project-initial-arm-rehearsal"),
-                                    all(
-                                        target_os = "linux",
-                                        feature = "project-initial-e2e-rehearsal"
-                                    )
-                                ))]
-                                Message::AdmitProjectInitialFixture(
+                            }
+                            #[cfg(any(
+                                all(test, feature = "project-initial-arm-rehearsal"),
+                                all(
+                                    target_os = "linux",
+                                    feature = "project-initial-e2e-rehearsal"
+                                )
+                            ))]
+                            Message::AdmitProjectInitialFixture(
+                                scope,
+                                task,
+                                expected,
+                                preparation,
+                                reply,
+                            ) => {
+                                let _ = reply.send(service.admit_project_initial_fixture(
+                                    &auth,
                                     scope,
                                     task,
                                     expected,
-                                    preparation,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.admit_project_initial_fixture(
-                                        &auth,
-                                        scope,
-                                        task,
-                                        expected,
-                                        *preparation,
-                                    ));
-                                }
-                                #[cfg(any(
-                                    all(test, feature = "project-initial-arm-rehearsal"),
-                                    all(
-                                        target_os = "linux",
-                                        feature = "project-initial-e2e-rehearsal"
-                                    )
-                                ))]
-                                Message::ConsumeProjectInitialFixture(arm, reply) => {
-                                    let _ = reply.send(
-                                        service.consume_project_initial_arm_fixture(&auth, *arm),
-                                    );
-                                }
-                                #[cfg(all(
+                                    *preparation,
+                                ));
+                            }
+                            #[cfg(any(
+                                all(test, feature = "project-initial-arm-rehearsal"),
+                                all(
                                     target_os = "linux",
                                     feature = "project-initial-e2e-rehearsal"
-                                ))]
-                                Message::FinishProjectInitialFixture(ticket, evidence, reply) => {
-                                    let _ =
-                                        reply.send(service.finish_project_initial_fixture(
-                                            &auth, *ticket, *evidence,
-                                        ));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-initial-e2e-rehearsal"
-                                ))]
-                                Message::ReadProjectInitialFixtureOutcome(reply) => {
-                                    let _ = reply
-                                        .send(service.read_project_initial_fixture_outcome(&auth));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-initial-e2e-rehearsal"
-                                ))]
-                                Message::VerifyProjectInitialFixtureOutcome(outcome, reply) => {
-                                    let _ = reply
+                                )
+                            ))]
+                            Message::ConsumeProjectInitialFixture(arm, reply) => {
+                                let _ = reply
+                                    .send(service.consume_project_initial_arm_fixture(&auth, *arm));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-initial-e2e-rehearsal"
+                            ))]
+                            Message::FinishProjectInitialFixture(ticket, evidence, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .finish_project_initial_fixture(&auth, *ticket, *evidence),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-initial-e2e-rehearsal"
+                            ))]
+                            Message::ReadProjectInitialFixtureOutcome(reply) => {
+                                let _ =
+                                    reply.send(service.read_project_initial_fixture_outcome(&auth));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-initial-e2e-rehearsal"
+                            ))]
+                            Message::VerifyProjectInitialFixtureOutcome(outcome, reply) => {
+                                let _ =
+                                    reply
                                         .send(service.verify_project_initial_fixture_outcome(
                                             &auth, outcome,
                                         ));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-initial-e2e-rehearsal"
-                                ))]
-                                Message::AbortProjectInitialFixture(ticket, stop, reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .abort_project_initial_fixture(&auth, *ticket, *stop),
-                                    );
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-local-read-e2e-rehearsal"
-                                ))]
-                                Message::RequestProjectLocalFixture(ticket, evidence, reply) => {
-                                    let _ =
-                                        reply.send(service.request_project_local_fixture(
-                                            &auth, *ticket, *evidence,
-                                        ));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-local-read-e2e-rehearsal"
-                                ))]
-                                Message::DecideProjectLocalFixture(
-                                    decision,
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-initial-e2e-rehearsal"
+                            ))]
+                            Message::AbortProjectInitialFixture(ticket, stop, reply) => {
+                                let _ = reply.send(
+                                    service.abort_project_initial_fixture(&auth, *ticket, *stop),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-local-read-e2e-rehearsal"
+                            ))]
+                            Message::RequestProjectLocalFixture(ticket, evidence, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .request_project_local_fixture(&auth, *ticket, *evidence),
+                                );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-local-read-e2e-rehearsal"
+                            ))]
+                            Message::DecideProjectLocalFixture(decision, cancellation, reply) => {
+                                let _ = reply.send(service.decide_project_local_fixture(
+                                    &auth,
+                                    *decision,
                                     cancellation,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.decide_project_local_fixture(
-                                        &auth,
-                                        *decision,
-                                        cancellation,
-                                    ));
-                                }
-                                #[cfg(all(
-                                    target_os = "linux",
-                                    feature = "project-continuation-e2e-rehearsal"
-                                ))]
-                                Message::ContinuationFixture(message) => {
-                                    message.handle(&mut service, &auth)
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::PriorProjectCandidates(scope, expected, reply) => {
-                                    let _ = reply.send(
-                                        service.prior_project_candidates(&auth, scope, expected),
-                                    );
-                                }
-                                #[cfg(all(test, feature = "project-tool-product"))]
-                                Message::ReconcilePriorProject(
-                                    scope,
-                                    expected,
-                                    task,
-                                    key,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.reconcile_prior_project(
+                                ));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-continuation-e2e-rehearsal"
+                            ))]
+                            Message::ContinuationFixture(message) => {
+                                message.handle(&mut service, &auth)
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::PriorProjectCandidates(scope, expected, reply) => {
+                                let _ = reply
+                                    .send(service.prior_project_candidates(&auth, scope, expected));
+                            }
+                            #[cfg(all(test, feature = "project-tool-product"))]
+                            Message::ReconcilePriorProject(scope, expected, task, key, reply) => {
+                                let _ = reply
+                                    .send(service.reconcile_prior_project(
                                         &auth, scope, expected, task, key,
                                     ));
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::EnableTeamQueueFixture(expected, reply) => {
-                                    let _ = reply
-                                        .send(service.enable_team_queue_fixture(&auth, expected));
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::TeamQueueFixture(
-                                    expected,
-                                    task,
-                                    selection,
-                                    hash,
-                                    reply,
-                                ) => {
-                                    let _ = reply.send(service.team_queue_fixture(
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::EnableTeamQueueFixture(expected, reply) => {
+                                let _ =
+                                    reply.send(service.enable_team_queue_fixture(&auth, expected));
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::TeamQueueFixture(expected, task, selection, hash, reply) => {
+                                let _ = reply
+                                    .send(service.team_queue_fixture(
                                         &auth, expected, task, selection, hash,
                                     ));
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::TeamArmFixture(expected, record, reply) => {
-                                    let _ = reply
-                                        .send(service.team_arm_fixture(&auth, expected, record));
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::TeamQueueReadFixture(scope, expected, task, reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .team_queue_read_fixture(&auth, scope, expected, task),
-                                    );
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::TeamExecutionReadFixture(scope, expected, task, reply) => {
-                                    let _ =
-                                        reply.send(service.team_execution_read_fixture(
-                                            &auth, scope, expected, task,
-                                        ));
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::TeamSettleFixture(expected, settlement, reply) => {
-                                    let _ = reply.send(
-                                        service.team_settle_fixture(&auth, expected, settlement),
-                                    );
-                                }
-                                #[cfg(any(test, feature = "team-execution-rehearsal"))]
-                                Message::TeamQueueCancelFixture(expected, key, reply) => {
-                                    let _ = reply.send(
-                                        service.team_queue_cancel_fixture(&auth, expected, key),
-                                    );
-                                }
-                                Message::TeamSetup(reply) => {
-                                    let _ = reply.send(service.team_catalog_setup_state(&auth));
-                                }
-                                Message::EnableTeamCatalog(expected, reply) => {
-                                    let _ =
-                                        reply.send(service.enable_team_catalog(&auth, expected));
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::RuntimeSetup(reply) => {
-                                    let _ = reply.send(service.model_runtime_setup_state(&auth));
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::PriorRecoveryCandidates(scope, expected, reply) => {
-                                    let _ =
-                                        reply.send(service.prior_model_recovery_candidates(
-                                            &auth, scope, expected,
-                                        ));
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::ReconcilePriorModel(scope, expected, run, user, reply) => {
-                                    let _ =
-                                        reply.send(service.reconcile_prior_model(
-                                            &auth, scope, expected, run, user,
-                                        ));
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::EnableModelRuntime(expected, reply) => {
-                                    let _ =
-                                        reply.send(service.enable_model_runtime(&auth, expected));
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::ProviderSnapshot(reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .actor_provider_profiles(&auth)
-                                            .and_then(|mut p| p.snapshot()),
-                                    );
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::ProviderCreate(expected, metadata, reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .actor_provider_profiles(&auth)
-                                            .and_then(|mut p| p.create(expected, metadata)),
-                                    );
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::ProviderState(expected, version, next, reply) => {
-                                    let _ = reply.send(
-                                        service
-                                            .actor_provider_profiles(&auth)
-                                            .and_then(|mut p| p.set_state(expected, version, next)),
-                                    );
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::ProviderActivate(expected, version, reply) => {
-                                    let _ = reply.send(
-                                        service.actor_provider_profiles(&auth).and_then(|mut p| {
-                                            p.record_activation(expected, version)
-                                        }),
-                                    );
-                                }
-                                #[cfg(feature = "provider-profile-metadata")]
-                                Message::ProviderMetadata(expected, version, reply) => {
-                                    let _ =
-                                        reply.send(service.actor_enabled_provider_metadata(
-                                            &auth, expected, version,
-                                        ));
-                                }
-                                Message::Create(rev, id, epoch, title, capacity, reply) => {
-                                    let _ =
-                                        reply.send(service.create_workspace(
-                                            &auth, rev, id, epoch, &title, capacity,
-                                        ));
-                                }
-                                Message::Select(rev, id, reply) => {
-                                    let _ = reply.send(service.select_workspace(&auth, rev, id));
-                                }
-                                Message::Queue(id, epoch, rev, reply) => {
-                                    let _ = reply.send(service.queue_local(&auth, id, epoch, rev));
-                                }
-                                Message::Cancel(key, rev, reply) => {
-                                    let _ =
-                                        reply.send(service.cancel_queued_local(&auth, key, rev));
-                                }
-                                Message::TranscriptCommit(id, rev, write, reply) => {
-                                    let _ = reply
-                                        .send(service.commit_transcript(&auth, id, rev, write));
-                                }
-                                Message::TranscriptRead(read, reply) => {
-                                    let _ = reply.send(service.transcript(&auth, read));
-                                }
-                                Message::TranscriptWindowRead(read, reply) => {
-                                    let _ = reply.send(service.transcript_window(&auth, read));
-                                }
-                                Message::ModelContext(scope, user, rev, reply) => {
-                                    let _ =
-                                        reply.send(service.model_context(&auth, scope, user, rev));
-                                }
-                                Message::ModelReadback(scope, user, rev, reply) => {
-                                    let _ =
-                                        reply.send(service.model_readback(&auth, scope, user, rev));
-                                }
-                                Message::SelectedModelReadback(scope, user, rev, reply) => {
-                                    let _ = reply.send(
-                                        service.selected_model_readback(&auth, scope, user, rev),
-                                    );
-                                }
-                                Message::ModelAdmit(rev, scope, user, selection, reply) => {
-                                    let _ = reply.send(
-                                        service.admit_model(&auth, rev, scope, user, selection),
-                                    );
-                                }
-                                Message::ModelComplete(rev, completion, reply) => {
-                                    let _ =
-                                        reply.send(service.complete_model(&auth, rev, completion));
-                                }
-                                Message::ModelCancel(rev, key, reply) => {
-                                    let _ = reply.send(service.cancel_model(&auth, rev, key));
-                                }
-                                Message::ModelEnd(rev, end, reply) => {
-                                    let _ = reply.send(service.end_model(&auth, rev, end));
-                                }
-                                Message::TeamRead(scope, rev, reply) => {
-                                    let _ = reply.send(service.team_read(&auth, scope, rev));
-                                }
-                                Message::TeamMutate(scope, rev, action, reply) => {
-                                    let _ =
-                                        reply.send(service.team_mutate(&auth, scope, rev, action));
-                                }
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::TeamArmFixture(expected, record, reply) => {
+                                let _ =
+                                    reply.send(service.team_arm_fixture(&auth, expected, record));
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::TeamQueueReadFixture(scope, expected, task, reply) => {
+                                let _ = reply.send(
+                                    service.team_queue_read_fixture(&auth, scope, expected, task),
+                                );
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::TeamExecutionReadFixture(scope, expected, task, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .team_execution_read_fixture(&auth, scope, expected, task),
+                                );
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::TeamSettleFixture(expected, settlement, reply) => {
+                                let _ = reply
+                                    .send(service.team_settle_fixture(&auth, expected, settlement));
+                            }
+                            #[cfg(any(test, feature = "team-execution-rehearsal"))]
+                            Message::TeamQueueCancelFixture(expected, key, reply) => {
+                                let _ = reply
+                                    .send(service.team_queue_cancel_fixture(&auth, expected, key));
+                            }
+                            Message::TeamSetup(reply) => {
+                                let _ = reply.send(service.team_catalog_setup_state(&auth));
+                            }
+                            Message::EnableTeamCatalog(expected, reply) => {
+                                let _ = reply.send(service.enable_team_catalog(&auth, expected));
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::RuntimeSetup(reply) => {
+                                let _ = reply.send(service.model_runtime_setup_state(&auth));
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::PriorRecoveryCandidates(scope, expected, reply) => {
+                                let _ = reply.send(
+                                    service.prior_model_recovery_candidates(&auth, scope, expected),
+                                );
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::ReconcilePriorModel(scope, expected, run, user, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .reconcile_prior_model(&auth, scope, expected, run, user),
+                                );
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::EnableModelRuntime(expected, reply) => {
+                                let _ = reply.send(service.enable_model_runtime(&auth, expected));
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::ProviderSnapshot(reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .actor_provider_profiles(&auth)
+                                        .and_then(|mut p| p.snapshot()),
+                                );
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::ProviderCreate(expected, metadata, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .actor_provider_profiles(&auth)
+                                        .and_then(|mut p| p.create(expected, metadata)),
+                                );
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::ProviderState(expected, version, next, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .actor_provider_profiles(&auth)
+                                        .and_then(|mut p| p.set_state(expected, version, next)),
+                                );
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::ProviderActivate(expected, version, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .actor_provider_profiles(&auth)
+                                        .and_then(|mut p| p.record_activation(expected, version)),
+                                );
+                            }
+                            #[cfg(feature = "provider-profile-metadata")]
+                            Message::ProviderMetadata(expected, version, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .actor_enabled_provider_metadata(&auth, expected, version),
+                                );
+                            }
+                            Message::Create(rev, id, epoch, title, capacity, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .create_workspace(&auth, rev, id, epoch, &title, capacity),
+                                );
+                            }
+                            Message::Select(rev, id, reply) => {
+                                let _ = reply.send(service.select_workspace(&auth, rev, id));
+                            }
+                            Message::Queue(id, epoch, rev, reply) => {
+                                let _ = reply.send(service.queue_local(&auth, id, epoch, rev));
+                            }
+                            Message::Cancel(key, rev, reply) => {
+                                let _ = reply.send(service.cancel_queued_local(&auth, key, rev));
+                            }
+                            Message::TranscriptCommit(id, rev, write, reply) => {
+                                let _ =
+                                    reply.send(service.commit_transcript(&auth, id, rev, write));
+                            }
+                            Message::TranscriptRead(read, reply) => {
+                                let _ = reply.send(service.transcript(&auth, read));
+                            }
+                            Message::TranscriptWindowRead(read, reply) => {
+                                let _ = reply.send(service.transcript_window(&auth, read));
+                            }
+                            Message::ModelContext(scope, user, rev, reply) => {
+                                let _ = reply.send(service.model_context(&auth, scope, user, rev));
+                            }
+                            Message::ModelReadback(scope, user, rev, reply) => {
+                                let _ = reply.send(service.model_readback(&auth, scope, user, rev));
+                            }
+                            Message::SelectedModelReadback(scope, user, rev, reply) => {
+                                let _ = reply
+                                    .send(service.selected_model_readback(&auth, scope, user, rev));
+                            }
+                            Message::ModelAdmit(rev, scope, user, selection, reply) => {
+                                let _ = reply
+                                    .send(service.admit_model(&auth, rev, scope, user, selection));
+                            }
+                            Message::ModelComplete(rev, completion, reply) => {
+                                let _ = reply.send(service.complete_model(&auth, rev, completion));
+                            }
+                            Message::ModelCancel(rev, key, reply) => {
+                                let _ = reply.send(service.cancel_model(&auth, rev, key));
+                            }
+                            Message::ModelEnd(rev, end, reply) => {
+                                let _ = reply.send(service.end_model(&auth, rev, end));
+                            }
+                            Message::TeamRead(scope, rev, reply) => {
+                                let _ = reply.send(service.team_read(&auth, scope, rev));
+                            }
+                            Message::TeamMutate(scope, rev, action, reply) => {
+                                let _ = reply.send(service.team_mutate(&auth, scope, rev, action));
                             }
                         }
                     }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                    }
-                },
-            )?;
+                }
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                }
+            })?;
         if let Err(error) = receive(ready_rx) {
             if join_startup_failure {
                 drop(sender);

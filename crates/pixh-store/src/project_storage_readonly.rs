@@ -241,8 +241,10 @@ impl ProjectStorageReadOnlyCustody {
 /// read-only SQLite handle. The eventual CatalogActor may move these parts
 /// into its own storage, retaining custody and a central read-only gate.
 pub(super) struct VerifiedReadOnlyProjectStorage {
-    pub(super) profile: HostProfile,
+    // Drop SQLite before releasing the sole profile lease on a refused or
+    // abandoned pre-actor preview.
     pub(super) conn: Connection,
+    pub(super) profile: HostProfile,
     pub(super) state: Catalog,
     pub(super) head: Head,
     pub(super) custody: ProjectStorageReadOnlyCustody,
@@ -264,8 +266,15 @@ fn open_connection(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 fn validate_connection(conn: &Connection, version: i64) -> Result<(), StoreError> {
-    if !conn.is_readonly(rusqlite::DatabaseName::Main)?
-        || conn.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))? != 1
+    validate_connection_mode(conn, version, true)
+}
+fn validate_connection_mode(
+    conn: &Connection,
+    version: i64,
+    readonly: bool,
+) -> Result<(), StoreError> {
+    if conn.is_readonly(rusqlite::DatabaseName::Main)? != readonly
+        || conn.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))? != i64::from(readonly)
         || conn.query_row("PRAGMA trusted_schema", [], |r| r.get::<_, i64>(0))? != 0
         || conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))? != 1
         || conn.query_row("PRAGMA temp_store", [], |r| r.get::<_, i64>(0))? != 2
@@ -389,6 +398,147 @@ impl VerifiedReadOnlyProjectStorage {
             state,
             head,
             custody,
+        })
+    }
+}
+
+#[cfg(feature = "project-storage-ordinary-compat")]
+pub(super) struct CompatibleV7Custody(ProjectStorageReadOnlyCustody);
+#[cfg(feature = "project-storage-ordinary-compat")]
+impl CompatibleV7Custody {
+    pub(super) fn verify_nodes(&self, profile: &HostProfile) -> Result<(), StoreError> {
+        self.0.verify_nodes(profile)
+    }
+    // Called only after the existing actor's transaction has returned. The
+    // live catalog may have changed; the retained predecessor may not.
+    pub(super) fn refresh(
+        &mut self,
+        profile: &HostProfile,
+        conn: &Connection,
+        state: &Catalog,
+        head: Head,
+    ) -> Result<(), StoreError> {
+        let custody = &mut self.0;
+        custody.root.verify_identity()?;
+        custody.database.verify_identity()?;
+        for node in [&mut custody.root, &mut custody.database] {
+            let next = HeldNode::stamp(&node.path, node.directory)?;
+            if Stamp::from(&node.handle.metadata()?) != next {
+                return Err(StoreError::UnsafeStore);
+            }
+            node.stamp = next;
+        }
+        custody.verify_nodes(profile)?;
+        if metadata(conn)? != head
+            || state.revision != head.revision
+            || schema_version(conn)? != PRODUCT_TOOL_VERSION
+        {
+            return Err(StoreError::CorruptState);
+        }
+        custody.verify_nodes(profile)
+    }
+}
+
+#[cfg(feature = "project-storage-ordinary-compat")]
+impl VerifiedReadOnlyProjectStorage {
+    // First local-only compatible writer cohort: all project records and
+    // non-local unresolved histories require the separate recovery policy.
+    pub(super) fn verify_local_compatible(&self) -> Result<(), StoreError> {
+        self.custody
+            .verify(&self.profile, &self.conn, &self.state, self.head)?;
+        if self.custody.version() != PRODUCT_TOOL_VERSION || !self.custody.predecessor_verified() {
+            return Err(StoreError::UnsupportedSchema);
+        }
+        if self.state.desks.values().any(|desk| {
+            !desk.project_runs.is_empty()
+                || desk.workspace.list().any(|run| {
+                    if run.phase == RunPhase::Closed {
+                        return false;
+                    }
+                    run.phase != RunPhase::Queued
+                        || desk.models.contains_key(&run.key.run)
+                        || desk.team_runs.contains_run(run.key)
+                })
+        }) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        #[cfg(feature = "tool-execution-rehearsal")]
+        if self
+            .state
+            .desks
+            .values()
+            .any(|desk| !desk.tool_fixtures.is_empty())
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_local_compatible(self) -> Result<CatalogStore, StoreError> {
+        self.verify_local_compatible()?;
+        let Self {
+            profile,
+            conn,
+            state,
+            head,
+            custody,
+        } = self;
+        // The same lease stays held. Drop the read-only connection BEFORE
+        // opening exactly one writable handle; never use ordinary setup.
+        drop(conn);
+        custody.verify_nodes(&profile)?;
+        let mut conn = Connection::open_with_flags(
+            &custody.database.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        conn.pragma_update(None, "query_only", "OFF")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "synchronous", "EXTRA")?;
+        custody.verify_nodes(&profile)?;
+        validate_connection_mode(&conn, PRODUCT_TOOL_VERSION, false)?;
+        if conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))? != 3 {
+            return Err(StoreError::UnsafeStore);
+        }
+        let page = unsigned(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)?;
+        let max = MAX_DB_BYTES / page;
+        let actual =
+            unsigned(conn.query_row(&format!("PRAGMA max_page_count={max}"), [], |r| r.get(0))?)?;
+        if actual != max {
+            return Err(StoreError::Bound);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_connection_mode(&tx, PRODUCT_TOOL_VERSION, false)?;
+        let actual = reconstruct(&tx)?;
+        if actual.0 != state || actual.1 != head {
+            return Err(StoreError::RevisionConflict);
+        }
+        let predecessor = custody
+            .predecessor
+            .as_ref()
+            .ok_or(StoreError::CorruptState)?;
+        verify_predecessor(&tx, head, predecessor)?;
+        custody.verify_nodes(&profile)?;
+        tx.rollback()?;
+        custody.verify_nodes(&profile)?;
+        if metadata(&conn)? != head {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(CatalogStore {
+            conn,
+            state,
+            head,
+            profile,
+            poisoned: false,
+            #[cfg(feature = "project-initial-e2e-rehearsal")]
+            initial_fixture: None,
+            project_storage_readonly: None,
+            project_migration_sealed: false,
+            project_storage_compatible: Some(CompatibleV7Custody(custody)),
         })
     }
 }
