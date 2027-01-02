@@ -29,6 +29,9 @@ pub const MAX_INLINE_CREATE_TASK_BYTES: usize = 1
     + MAX_DESCRIPTION_BYTES;
 const _: () = assert!(MAX_INLINE_CREATE_TASK_BYTES <= 2048);
 pub const MAX_GLOBAL_REVISION: u64 = 9_007_199_254_740_991;
+pub const DEFAULT_TEAM_CONCURRENCY: usize = 6;
+pub const MAX_TEAM_CONCURRENCY: usize = 6;
+pub const MAX_MEMBER_INSTRUCTIONS_BYTES: usize = 4096;
 
 macro_rules! id {
     ($name:ident) => {
@@ -698,6 +701,110 @@ impl TeamCatalog {
         }
         Ok(true)
     }
+    /// Returns deterministic ascending `PlannedExecution` task IDs whose
+    /// assignee is an active `AgentSeat`, all dependencies are in
+    /// `accepted_tasks` (and not manually canceled), neither already accepted
+    /// nor in flight, and not manually canceled or completed, bounded by
+    /// `max_slots`.
+    pub fn ready_execution_wave(
+        &self,
+        accepted_tasks: &BTreeSet<TaskId>,
+        in_flight: &BTreeSet<TaskId>,
+        max_slots: usize,
+    ) -> Vec<TaskId> {
+        if max_slots == 0 {
+            return Vec::new();
+        }
+        self.tasks
+            .values()
+            .filter(|task| task.kind == TaskKind::PlannedExecution)
+            .filter(|task| !accepted_tasks.contains(&task.id) && !in_flight.contains(&task.id))
+            .filter(|task| {
+                task.manual_canceled_revision.is_none() && task.manual_completed_revision.is_none()
+            })
+            .filter(|task| {
+                task.assignee
+                    .and_then(|member_id| self.members.get(&member_id))
+                    .is_some_and(|member| member.kind == MemberKind::AgentSeat)
+            })
+            .filter(|task| {
+                task.dependencies.iter().all(|dep| {
+                    accepted_tasks.contains(dep)
+                        && self
+                            .tasks
+                            .get(dep)
+                            .is_some_and(|row| row.manual_canceled_revision.is_none())
+                })
+            })
+            .map(|task| task.id)
+            .take(max_slots)
+            .collect()
+    }
+}
+
+/// Validates bounded non-control UTF-8 member instructions (up to 4096 bytes).
+/// Permits horizontal tabs and newlines (`\t`, `\r`, `\n`) for multi-line
+/// instructions while rejecting all other control characters and empty input.
+pub fn validate_member_instructions(text: &str) -> Result<String, Error> {
+    if text.len() > MAX_MEMBER_INSTRUCTIONS_BYTES {
+        return Err(Error::InvalidText);
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(Error::InvalidText);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds deterministic handoff context containing strictly the target task,
+/// its assigned member, optional trimmed instructions, and ONLY accepted
+/// upstream dependency outputs whose `TaskId` appears in `task.dependencies`.
+/// Any unreferenced or cross-project entries in `accepted_upstream` are dropped.
+pub fn build_verified_handoff_context(
+    task: &Task,
+    member: &Member,
+    instructions: Option<&str>,
+    accepted_upstream: &[(TaskId, &str, &str)],
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut upstream_by_id: BTreeMap<TaskId, (&str, &str)> = BTreeMap::new();
+    for &(id, title, output) in accepted_upstream {
+        if task.dependencies.contains(&id) {
+            upstream_by_id.entry(id).or_insert((title, output));
+        }
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Task {}: {}", task.id.get(), task.title);
+    let _ = writeln!(
+        out,
+        "Assigned Member {}: {} ({})",
+        member.id.get(),
+        member.name,
+        member.role_label
+    );
+    if let Some(text) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "Member Instructions:\n{text}");
+    }
+    if !task.description.trim().is_empty() {
+        let _ = writeln!(out, "Task Description:\n{}", task.description.trim());
+    }
+    let mut emitted_header = false;
+    for dep_id in &task.dependencies {
+        if let Some((dep_title, dep_output)) = upstream_by_id.get(dep_id) {
+            if !emitted_header {
+                let _ = writeln!(out, "Verified Upstream Results:");
+                emitted_header = true;
+            }
+            let _ = writeln!(out, "- Task {} ({dep_title}):\n{dep_output}", dep_id.get());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1267,5 +1374,132 @@ mod tests {
             task((MAX_TASKS + 1) as u64, TaskKind::HumanManual, vec![]),
             Error::Capacity,
         );
+    }
+
+    #[test]
+    fn ready_execution_wave_filters_deterministically_and_bounds_slots() {
+        assert_eq!(DEFAULT_TEAM_CONCURRENCY, 6);
+        assert_eq!(MAX_TEAM_CONCURRENCY, 6);
+        let mut f = Fixture::new();
+        f.commit(member(1, MemberKind::Human));
+        f.commit(member(2, MemberKind::AgentSeat));
+        f.commit(member(3, MemberKind::AgentSeat));
+
+        f.commit(task(1, TaskKind::PlannedExecution, vec![]));
+        f.commit(task(2, TaskKind::PlannedExecution, vec![]));
+        f.commit(task(3, TaskKind::PlannedExecution, vec![tid(1)]));
+        f.commit(task(4, TaskKind::HumanManual, vec![]));
+        f.commit(task(5, TaskKind::PlannedExecution, vec![])); // unassigned
+        f.commit(task(6, TaskKind::PlannedExecution, vec![]));
+        f.commit(task(7, TaskKind::PlannedExecution, vec![]));
+        f.commit(task(8, TaskKind::HumanManual, vec![]));
+        f.commit(task(9, TaskKind::PlannedExecution, vec![tid(8)]));
+
+        f.assign(1, 2);
+        f.assign(2, 3);
+        f.assign(3, 2);
+        f.assign(4, 1);
+        f.assign(6, 2);
+        f.assign(7, 3);
+        f.assign(8, 1);
+        f.assign(9, 2);
+
+        // Cancel human task 8; dependent task 9 must stay blocked even if id passed in accepted set.
+        let rev8 = f.read().tasks[7].task.modified_revision;
+        f.commit(Command::CancelHumanTask {
+            task: tid(8),
+            expected_task_revision: rev8,
+        });
+
+        let mut accepted = BTreeSet::new();
+        let mut in_flight = BTreeSet::new();
+
+        assert_eq!(
+            f.team.ready_execution_wave(&accepted, &in_flight, 0),
+            vec![]
+        );
+        assert_eq!(
+            f.team
+                .ready_execution_wave(&accepted, &in_flight, DEFAULT_TEAM_CONCURRENCY),
+            vec![tid(1), tid(2), tid(6), tid(7)]
+        );
+        assert_eq!(
+            f.team.ready_execution_wave(&accepted, &in_flight, 2),
+            vec![tid(1), tid(2)]
+        );
+
+        in_flight.insert(tid(2));
+        assert_eq!(
+            f.team.ready_execution_wave(&accepted, &in_flight, 6),
+            vec![tid(1), tid(6), tid(7)]
+        );
+
+        in_flight.remove(&tid(2));
+        accepted.insert(tid(1));
+        accepted.insert(tid(8)); // manually canceled task must not unlock task 9
+        assert_eq!(
+            f.team.ready_execution_wave(&accepted, &in_flight, 6),
+            vec![tid(2), tid(3), tid(6), tid(7)]
+        );
+    }
+
+    #[test]
+    fn member_instructions_and_verified_handoff_context_enforce_bounds_and_isolation() {
+        assert_eq!(
+            validate_member_instructions("  Focus on correctness.\nCite lines.\tBe brief.  "),
+            Ok("Focus on correctness.\nCite lines.\tBe brief.".to_owned())
+        );
+        assert_eq!(validate_member_instructions("   "), Err(Error::InvalidText));
+        assert_eq!(
+            validate_member_instructions("bad\0null"),
+            Err(Error::InvalidText)
+        );
+        assert_eq!(
+            validate_member_instructions("bad\x1besc"),
+            Err(Error::InvalidText)
+        );
+        assert_eq!(
+            validate_member_instructions(&"a".repeat(MAX_MEMBER_INSTRUCTIONS_BYTES)),
+            Ok("a".repeat(MAX_MEMBER_INSTRUCTIONS_BYTES))
+        );
+        assert_eq!(
+            validate_member_instructions(&"a".repeat(MAX_MEMBER_INSTRUCTIONS_BYTES + 1)),
+            Err(Error::InvalidText)
+        );
+
+        let mut f = Fixture::new();
+        f.commit(member(2, MemberKind::AgentSeat));
+        f.commit(task(1, TaskKind::PlannedExecution, vec![]));
+        f.commit(task(2, TaskKind::PlannedExecution, vec![]));
+        f.commit(task(3, TaskKind::PlannedExecution, vec![tid(2), tid(1)]));
+        f.commit(task(99, TaskKind::PlannedExecution, vec![]));
+        f.assign(3, 2);
+
+        let snap = f.read();
+        let target = &snap.tasks[2].task;
+        let seat = &snap.members[0];
+        let context = build_verified_handoff_context(
+            target,
+            seat,
+            Some("  Verify outputs carefully  "),
+            &[
+                (tid(99), "Other Project", "SECRET_LEAK"),
+                (tid(2), "Second Dep", "output-two"),
+                (tid(1), "First Dep", "output-one"),
+                (tid(1), "Duplicate Dep", "IGNORED_DUPLICATE"),
+            ],
+        );
+
+        assert!(context.contains("Task 3: Task 3"));
+        assert!(context.contains("Verify outputs carefully"));
+        assert!(context.contains("output-one"));
+        assert!(context.contains("output-two"));
+        assert!(!context.contains("SECRET_LEAK"));
+        assert!(!context.contains("Other Project"));
+        assert!(!context.contains("IGNORED_DUPLICATE"));
+        // Canonical sorted dependency order: Task 1 before Task 2
+        let pos1 = context.find("output-one").unwrap();
+        let pos2 = context.find("output-two").unwrap();
+        assert!(pos1 < pos2);
     }
 }

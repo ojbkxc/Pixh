@@ -7,6 +7,8 @@ pub mod profile_activation;
 #[cfg(feature = "native-project-tool-evidence")]
 pub mod project_evidence;
 mod request_body;
+#[cfg(feature = "native-worker")]
+pub mod team_pool;
 #[cfg(feature = "native-team-execution-product")]
 pub mod team_product;
 #[cfg(feature = "native-team-execution-rehearsal")]
