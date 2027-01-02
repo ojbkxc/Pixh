@@ -855,7 +855,7 @@ fn decode_record(
             Record::ProjectStep(project_steps::Write::decode(raw, conn, request)?)
         }
         #[cfg(feature = "project-tool-product")]
-        30 | 33 if version == PRODUCT_TOOL_VERSION => {
+        30 | 33..=36 if version == PRODUCT_TOOL_VERSION => {
             Record::ProjectPrior(project_prior::Write::decode(raw)?)
         }
         _ => return Err(StoreError::CorruptState),
@@ -6985,6 +6985,7 @@ mod tests {
             CloseReason::CancelledBeforeAdmission,
             CloseReason::GrantRevokedBeforeDisclosure,
             CloseReason::PriorUnknown,
+            CloseReason::ObservedStopUnknown,
         ] {
             let wrong = Record::ProjectStep(Write::Close(Close { header, reason }));
             assert!(matches!(
@@ -8301,6 +8302,402 @@ mod tests {
                     .is_empty()
             );
             actor.shutdown().unwrap();
+        }
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_stop_observations_are_atomic_scoped_latches_and_recover() {
+        use pixh_tool_broker::project_protocol::{CloseReason, Terminal};
+        use project_prior::{Observation, PriorStage};
+        for stage in [
+            PriorStage::Queued,
+            PriorStage::ArmedEmpty,
+            PriorStage::Requested,
+            PriorStage::Admitted,
+            PriorStage::LocalReady,
+            PriorStage::DisclosureArmed,
+        ] {
+            for kind in [Observation::Cancel, Observation::Revoke] {
+                let scratch = Scratch::new();
+                let (mut store, binding) = private_project_prior_setup(&scratch, stage);
+                let expected = store.state.revision;
+                let before = store.state.clone();
+                let head = store.head;
+                let prior = project_prior::capture_current(&before, binding.key)
+                    .unwrap()
+                    .unwrap();
+                // Same immutable startup cohort can't authorize a changed
+                // history. A fresh leased actor after crash may recapture it.
+                let startup = project_prior::capture_startup(&before).unwrap();
+                let record = Record::ProjectPrior(prior.observation_record(&before, kind).unwrap());
+                let raw = encode_record(&record);
+                assert_eq!(raw[0], if kind == Observation::Cancel { 34 } else { 35 });
+                assert_eq!(raw[1], if stage == PriorStage::Queued { 33 } else { 30 });
+                assert!(record.body_bytes().is_none());
+                assert_eq!(
+                    decode_record(&raw, &before, &store.conn, rid(200), PRODUCT_TOOL_VERSION)
+                        .unwrap(),
+                    record
+                );
+                for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+                    assert!(decode_record(&raw, &before, &store.conn, rid(200), version).is_err());
+                }
+                for end in 0..raw.len() {
+                    assert!(
+                        decode_record(
+                            &raw[..end],
+                            &before,
+                            &store.conn,
+                            rid(200),
+                            PRODUCT_TOOL_VERSION
+                        )
+                        .is_err()
+                    );
+                }
+                let mut forged = raw.clone();
+                *forged.last_mut().unwrap() ^= 1;
+                let forged = decode_record(
+                    &forged,
+                    &before,
+                    &store.conn,
+                    rid(200),
+                    PRODUCT_TOOL_VERSION,
+                )
+                .unwrap();
+                assert!(before.propose(rid(200), &forged).is_err());
+                let mut wrong = raw.clone();
+                wrong[34..42].copy_from_slice(&99u64.to_le_bytes()); // queued run or armed fence
+                let wrong =
+                    decode_record(&wrong, &before, &store.conn, rid(200), PRODUCT_TOOL_VERSION)
+                        .unwrap();
+                assert!(before.propose(rid(200), &wrong).is_err());
+                let mut foreign = raw.clone();
+                let scope_at = if stage == PriorStage::Queued { 18 } else { 10 };
+                foreign[scope_at..scope_at + 8].copy_from_slice(&99u64.to_le_bytes());
+                let wrong = decode_record(
+                    &foreign,
+                    &before,
+                    &store.conn,
+                    rid(200),
+                    PRODUCT_TOOL_VERSION,
+                )
+                .unwrap();
+                assert!(before.propose(rid(200), &wrong).is_err());
+                // No observation yet: relabeling armed bytes as stop confirmation cannot close.
+                if stage != PriorStage::Queued {
+                    let mut stop = raw.clone();
+                    stop[0] = 36;
+                    let wrong =
+                        decode_record(&stop, &before, &store.conn, rid(200), PRODUCT_TOOL_VERSION)
+                            .unwrap();
+                    assert!(before.propose(rid(200), &wrong).is_err());
+                }
+                let count: i64 = store
+                    .conn
+                    .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+                    .unwrap();
+                {
+                    let tx = store
+                        .conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .unwrap();
+                    let Plan::New(p) = plan_tx(
+                        &tx,
+                        &before,
+                        head,
+                        Some(rid(200)),
+                        expected,
+                        |_| Ok(record.clone()),
+                        true,
+                    )
+                    .unwrap() else {
+                        panic!("observation plan")
+                    };
+                    assert_eq!(p.head.revision, expected + 1);
+                    assert!(p.receipt.intent.is_none());
+                    tx.rollback().unwrap();
+                }
+                assert_eq!(reconstruct(&store.conn).unwrap(), (before.clone(), head));
+                let receipt = store
+                    .execute(None, expected, |_| Ok(record.clone()), true)
+                    .unwrap();
+                assert_eq!(receipt.revision, expected + 1);
+                assert!(receipt.intent.is_none());
+                assert!(store.state.propose(rid(201), &record).is_err());
+                assert!(startup[&binding.key].record(&store.state).is_err());
+                let desk = &store.state.desks[&binding.key.workspace];
+                let retained = &desk.project_runs[&binding.key.run];
+                assert_eq!(
+                    retained.cancel_revision,
+                    (kind == Observation::Cancel).then_some(receipt.revision)
+                );
+                assert_eq!(
+                    retained.revocation_revision,
+                    (kind == Observation::Revoke).then_some(receipt.revision)
+                );
+                let run = desk.workspace.get(binding.key).unwrap();
+                assert!(run.cancel_requested && run.result_id.is_none());
+                if stage == PriorStage::Queued {
+                    assert_eq!(run.phase, RunPhase::Closed);
+                    assert_eq!(
+                        run.closed_by,
+                        Some(pixh_core::ClosedBy::CancelledBeforeDispatch)
+                    );
+                    assert!(retained.ledger.terminal().is_none());
+                    assert!(
+                        project_prior::capture_current(&store.state, binding.key)
+                            .unwrap()
+                            .is_none()
+                    );
+                    drop(store);
+                    let actor =
+                        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+                    assert!(
+                        actor
+                            .prior_project_candidates_fixture(binding.task.scope, receipt.revision)
+                            .unwrap()
+                            .is_empty()
+                    );
+                    actor.shutdown().unwrap();
+                    continue;
+                }
+                assert_eq!(run.phase, RunPhase::DispatchUncertain);
+                let latched = project_prior::capture_current(&store.state, binding.key)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(latched.candidate(receipt.revision).stage, stage);
+                assert!(latched.candidate(receipt.revision).cancel_requested);
+                let duplicate =
+                    Record::ProjectPrior(latched.observation_record(&store.state, kind).unwrap());
+                assert!(store.state.propose(rid(201), &duplicate).is_err());
+                // Different observation may commit once while already stopping;
+                // for an armed turn the fenced core latch never emits a second action.
+                let other = if kind == Observation::Cancel {
+                    Observation::Revoke
+                } else {
+                    Observation::Cancel
+                };
+                let other_record =
+                    Record::ProjectPrior(latched.observation_record(&store.state, other).unwrap());
+                let receipt = store
+                    .execute(None, receipt.revision, |_| Ok(other_record), true)
+                    .unwrap();
+                assert!(receipt.intent.is_none());
+                let both = project_prior::capture_current(&store.state, binding.key)
+                    .unwrap()
+                    .unwrap();
+                let candidate = both.candidate(receipt.revision);
+                assert!(candidate.cancel_requested && candidate.grant_revoked);
+                assert!(latched.record(&store.state).is_err());
+                if kind == Observation::Cancel {
+                    // Exact observed-stop record; no ordinary close, result or
+                    // separate request is allowed after the durable latch.
+                    let end =
+                        Record::ProjectPrior(both.observed_stop_record(&store.state).unwrap());
+                    let raw = encode_record(&end);
+                    assert_eq!(raw[0], 36);
+                    assert_eq!(
+                        decode_record(
+                            &raw,
+                            &store.state,
+                            &store.conn,
+                            rid(202),
+                            PRODUCT_TOOL_VERSION
+                        )
+                        .unwrap(),
+                        end
+                    );
+                    let closed = store
+                        .execute(None, receipt.revision, |_| Ok(end), true)
+                        .unwrap();
+                    assert!(closed.intent.is_none());
+                    let desk = &store.state.desks[&binding.key.workspace];
+                    let read = desk
+                        .team_runs
+                        .read_execution(&desk.workspace, closed.revision, binding.task.task)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(read.termination, Some(ModelEndReason::RemoteOutcomeUnknown));
+                    assert!(read.result.is_none() && read.run.cancel_requested);
+                    assert_eq!(
+                        desk.project_runs[&binding.key.run].ledger.terminal(),
+                        Some(Terminal::Closed(CloseReason::ObservedStopUnknown))
+                    );
+                    let final_state = store.state.clone();
+                    let final_head = store.head;
+                    drop(store);
+                    let reopened = scratch.store();
+                    assert_eq!(
+                        (reopened.state.clone(), reopened.head),
+                        (final_state, final_head)
+                    );
+                    assert_eq!(
+                        reopened
+                            .conn
+                            .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                                .get::<_, i64>(0))
+                            .unwrap(),
+                        count
+                    );
+                } else {
+                    // Actual actor cold reopen captures exact prior latch with
+                    // no worker/permit. Local confirmation stays remote unknown.
+                    drop(store);
+                    let actor =
+                        CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+                    assert_eq!(
+                        actor
+                            .prior_project_candidates_fixture(binding.task.scope, receipt.revision)
+                            .unwrap(),
+                        vec![candidate]
+                    );
+                    let close = actor
+                        .reconcile_prior_project_fixture(
+                            binding.task.scope,
+                            receipt.revision,
+                            binding.task.task,
+                            binding.key,
+                        )
+                        .unwrap();
+                    assert!(close.intent.is_none());
+                    actor.shutdown().unwrap();
+                    let reopened = scratch.store();
+                    both.verify_closed(&reopened.state, receipt.revision)
+                        .unwrap();
+                    assert_eq!(
+                        reopened
+                            .conn
+                            .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                                .get::<_, i64>(0))
+                            .unwrap(),
+                        count
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_stop_and_success_race_never_replaces_reviewed_result_or_accepts_late_body() {
+        use pixh_core::{ResultId, Review};
+        use pixh_tool_broker::project_protocol::{BodyRef, Header};
+        use project_prior::{Observation, PriorStage};
+        use project_steps::{FinishRecord, ReviewRecord, Write};
+        for stop_first in [true, false] {
+            let scratch = Scratch::new();
+            let (mut store, binding) =
+                private_project_prior_setup(&scratch, PriorStage::DisclosureArmed);
+            let expected = store.state.revision;
+            let prior = project_prior::capture_current(&store.state, binding.key)
+                .unwrap()
+                .unwrap();
+            let stop = Record::ProjectPrior(
+                prior
+                    .observation_record(&store.state, Observation::Revoke)
+                    .unwrap(),
+            );
+            let retained =
+                &store.state.desks[&binding.key.workspace].project_runs[&binding.key.run];
+            let header = Header {
+                expected_revision: expected,
+                turn: retained.ledger.turn().unwrap(),
+            };
+            let disclosure_sha = retained.ledger.disclosure().unwrap().disclosure_sha256();
+            let body = "fixed final synthetic result";
+            let finish = |revision| {
+                Record::ProjectStep(Write::Finish(
+                    FinishRecord::from_text(
+                        Header {
+                            expected_revision: revision,
+                            ..header
+                        },
+                        disclosure_sha,
+                        body,
+                    )
+                    .unwrap(),
+                ))
+            };
+            let count: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+                .unwrap();
+            if stop_first {
+                let receipt = store.execute(None, expected, |_| Ok(stop), true).unwrap();
+                // Fresh CAS alone does not make a late CompletionEvidence valid.
+                let late = finish(receipt.revision);
+                assert!(
+                    store
+                        .execute(None, receipt.revision, |_| Ok(late), true)
+                        .is_err()
+                );
+                let latched = project_prior::capture_current(&store.state, binding.key)
+                    .unwrap()
+                    .unwrap();
+                let terminal =
+                    Record::ProjectPrior(latched.observed_stop_record(&store.state).unwrap());
+                let closed = store
+                    .execute(None, receipt.revision, |_| Ok(terminal), true)
+                    .unwrap();
+                assert!(closed.intent.is_none());
+                assert_eq!(
+                    store
+                        .conn
+                        .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    count
+                );
+            } else {
+                let request = rid(200);
+                let completed = store
+                    .execute(Some(request), expected, |_| Ok(finish(expected)), true)
+                    .unwrap();
+                let id = ResultId::new(request.get()).unwrap();
+                let review = Record::ProjectStep(Write::Review(ReviewRecord {
+                    header: Header {
+                        expected_revision: completed.revision,
+                        ..header
+                    },
+                    result: id,
+                    final_body: BodyRef::from_bytes(body.as_bytes()).unwrap(),
+                    disclosure_sha256: disclosure_sha,
+                    accept: true,
+                }));
+                let reviewed = store
+                    .execute(None, completed.revision, |_| Ok(review), true)
+                    .unwrap();
+                let mut stale = encode_record(&stop);
+                stale[2..10].copy_from_slice(&reviewed.revision.to_le_bytes());
+                let stop = decode_record(
+                    &stale,
+                    &store.state,
+                    &store.conn,
+                    rid(202),
+                    PRODUCT_TOOL_VERSION,
+                )
+                .unwrap();
+                assert!(store.state.propose(rid(202), &stop).is_err());
+                let desk = &store.state.desks[&binding.key.workspace];
+                let read = desk
+                    .team_runs
+                    .read_execution(&desk.workspace, reviewed.revision, binding.task.task)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(read.run.result_id, Some(id));
+                assert!(matches!(read.run.review, Review::Accepted(_)));
+                assert!(!read.run.cancel_requested && read.termination.is_none());
+                assert_eq!(read.result.unwrap().body, body);
+                assert_eq!(
+                    store
+                        .conn
+                        .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                            .get::<_, i64>(0))
+                        .unwrap(),
+                    count + 1
+                );
+            }
         }
     }
 

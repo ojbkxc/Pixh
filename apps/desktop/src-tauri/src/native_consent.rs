@@ -44,9 +44,22 @@ pub(crate) struct ConsentDisplay<'a> {
     pub(crate) content_bytes: usize,
 }
 
+/// Native test-only comparison data. A future caller must obtain `selected`
+/// from the sole actor before showing the dialog, and recheck it after the
+/// native decision. This is not a wire DTO or an approval token.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProjectStorageScope {
+    pub(crate) workspace_id: u64,
+    pub(crate) workspace_epoch: u64,
+    pub(crate) revision: u64,
+}
+
 #[derive(Clone, Copy)]
 enum ConsentKind {
     Send,
+    #[cfg(test)]
+    ProjectStorageMigration,
     #[cfg(feature = "native-model-runtime")]
     Setup,
     #[cfg(feature = "native-model-runtime")]
@@ -78,6 +91,8 @@ impl ConsentKind {
     fn title(self) -> &'static str {
         match self {
             Self::Send => "Pixh - Confirm provider request",
+            #[cfg(test)]
+            Self::ProjectStorageMigration => "Pixh - Upgrade local project storage",
             #[cfg(feature = "native-model-runtime")]
             Self::Setup => "Pixh - Confirm provider configuration",
             #[cfg(feature = "native-model-runtime")]
@@ -108,6 +123,8 @@ impl ConsentKind {
     fn affirmative(self) -> &'static str {
         match self {
             Self::Send => "Send once",
+            #[cfg(test)]
+            Self::ProjectStorageMigration => "Upgrade local storage",
             #[cfg(feature = "native-model-runtime")]
             Self::Setup => "Confirm setup",
             #[cfg(feature = "native-model-runtime")]
@@ -234,6 +251,33 @@ fn destination_policy_allows(
 const LOCAL_TRANSPORT_NOTICE: &str = "Local service on this computer. HTTP is not encrypted. No API key is sent. The local service could forward data elsewhere.";
 
 impl ConsentText {
+    /// Pure confirmation text for an eventual explicit catalog-wide v5→v7
+    /// storage migration. Never show or commit it without the separately
+    /// verified inactive native session and exact fresh actor readback.
+    /// The test-only constructor cannot activate storage, a grant or a worker.
+    #[cfg(test)]
+    pub(crate) fn project_storage_migration(
+        selected: ProjectStorageScope,
+        expected: ProjectStorageScope,
+        schema_version: i64,
+    ) -> Option<Self> {
+        if selected != expected
+            || selected.workspace_id == 0
+            || selected.workspace_epoch == 0
+            || !(1..=9_007_199_254_740_991).contains(&selected.revision)
+            || schema_version != 5
+        {
+            return None;
+        }
+        Some(Self(
+            format!(
+                "Upgrade the local catalog for project-tool records?\n\nWorkspace: {} / epoch {}\nCatalog revision: {}\nStorage schema: v5 -> v7\n\nPixh will create and verify a private backup before upgrading the entire local catalog. Existing conversations and team records remain local. Older builds without v7 support will refuse to open this profile.\n\nThis only upgrades storage. It does not grant folder access, read project files, enable model runtime or team execution, start an agent, send requests, or approve any future operation. Separate native approvals are required.",
+                selected.workspace_id, selected.workspace_epoch, selected.revision,
+            ),
+            ConsentKind::ProjectStorageMigration,
+        ))
+    }
+
     #[cfg(all(feature = "native-project-product", target_os = "linux"))]
     pub(crate) fn project_read_only(
         path: &std::path::Path,
@@ -855,6 +899,91 @@ fn show_platform(_parent: &WebviewWindow, _text: ConsentText, sink: DecisionSink
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_storage_migration_is_exact_local_storage_confirmation_only() {
+        let selected = ProjectStorageScope {
+            workspace_id: 7,
+            workspace_epoch: 3,
+            revision: 11,
+        };
+        let prompt = ConsentText::project_storage_migration(selected, selected, 5).unwrap();
+        assert_eq!(prompt.1.title(), "Pixh - Upgrade local project storage");
+        #[cfg(not(windows))]
+        assert_eq!(prompt.1.affirmative(), "Upgrade local storage");
+        assert_eq!(
+            prompt.0,
+            concat!(
+                "Upgrade the local catalog for project-tool records?\n\n",
+                "Workspace: 7 / epoch 3\nCatalog revision: 11\nStorage schema: v5 -> v7\n\n",
+                "Pixh will create and verify a private backup before upgrading the entire local catalog. ",
+                "Existing conversations and team records remain local. Older builds without v7 support will refuse to open this profile.\n\n",
+                "This only upgrades storage. It does not grant folder access, read project files, enable model runtime or team execution, start an agent, send requests, or approve any future operation. Separate native approvals are required."
+            )
+        );
+        // Neither credentials/destination nor a root path/selected file are
+        // included; only numeric native identity and storage consequences.
+        for hidden in [
+            "Destination:",
+            "Authorization:",
+            "Folder:",
+            "https://",
+            "http://",
+        ] {
+            assert!(!prompt.0.contains(hidden));
+        }
+        for rejected_schema in [-1, 0, 2, 3, 4, 6, 7, 8] {
+            assert!(
+                ConsentText::project_storage_migration(selected, selected, rejected_schema)
+                    .is_none()
+            );
+        }
+        for wrong in [
+            ProjectStorageScope {
+                workspace_id: 8,
+                ..selected
+            },
+            ProjectStorageScope {
+                workspace_epoch: 4,
+                ..selected
+            },
+            ProjectStorageScope {
+                revision: 10,
+                ..selected
+            },
+            ProjectStorageScope {
+                revision: 12,
+                ..selected
+            },
+        ] {
+            assert!(ConsentText::project_storage_migration(selected, wrong, 5).is_none());
+            assert!(ConsentText::project_storage_migration(wrong, selected, 5).is_none());
+        }
+        for invalid in [
+            ProjectStorageScope {
+                workspace_id: 0,
+                ..selected
+            },
+            ProjectStorageScope {
+                workspace_epoch: 0,
+                ..selected
+            },
+            ProjectStorageScope {
+                revision: 0,
+                ..selected
+            },
+            ProjectStorageScope {
+                revision: 9_007_199_254_740_992,
+                ..selected
+            },
+        ] {
+            assert!(ConsentText::project_storage_migration(invalid, invalid, 5).is_none());
+        }
+        let max = ProjectStorageScope {
+            revision: 9_007_199_254_740_991,
+            ..selected
+        };
+        assert!(ConsentText::project_storage_migration(max, max, 5).is_some());
+    }
     fn view() -> ConsentDisplay<'static> {
         ConsentDisplay {
             workspace_id: 1,

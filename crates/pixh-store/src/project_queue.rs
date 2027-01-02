@@ -58,6 +58,9 @@ pub(super) struct ProjectState {
     pub(super) armed_revision: Option<u64>,
     pub(super) ledger: Ledger,
     pub(super) local_result_request: Option<RequestId>,
+    // Historical observations only: neither grants execution or proves a stop.
+    pub(super) cancel_revision: Option<u64>,
+    pub(super) revocation_revision: Option<u64>,
 }
 impl std::fmt::Debug for ProjectState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -143,6 +146,8 @@ pub(super) fn apply(state: &mut Catalog, write: &QueueRecord) -> Result<(), Stor
                 armed_revision: None,
                 ledger: Ledger::default(),
                 local_result_request: None,
+                cancel_revision: None,
+                revocation_revision: None,
             },
         )
         .is_some()

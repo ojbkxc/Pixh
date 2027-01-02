@@ -382,6 +382,14 @@ function show(next, focus = true) {
   if (focus) $("main").focus();
 }
 
+// Explicit page navigation should open the actual native conversation, not
+// just show a stale pane. History rows and Settings' return action already
+// perform their own scoped refresh; this is for the generic nav and palette.
+function openNativeChatPage(){
+  show("native-chat");
+  transcriptView?.readOnEntry();
+}
+
 function resolvedTheme(theme) {
   if (theme === "light" || theme === "dark") return theme;
   return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
@@ -763,7 +771,7 @@ function createCommandPalette(){
     const rows=[],add=(key,title,group,action,keywords="")=>rows.push({key,title,group,action,keywords});
     const native=snapshot?.capabilities?.modelSetup===true;
     add("view:chat",native?"本地笔记":"对话","页面",()=>show("chat"),"chat notes");
-    add("view:native","工作区对话","页面",()=>show("native-chat"),"workspace chat");
+    add("view:native","工作区对话","页面",openNativeChatPage,"workspace chat");
     add("view:team","团队任务","页面",()=>show("team"),"team tasks");
     add("view:settings","设置","页面",()=>show("settings"),"settings");
     if(native)add("view:models","模型配置","页面",()=>{show("settings");$("provider-refresh").focus()},"model provider");
@@ -1359,6 +1367,7 @@ function createTranscriptView(){
     send=$("model-send"),cancelModel=$("model-cancel"),checkModelButton=$("model-check"),
     openModelSettings=$("model-open-settings"),openWorkspaces=$("model-open-workspaces");
   const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null,modelTimer=null,renderedRecovery=null;
+  let entryReadPending=false,entryReadScheduled=false;
   // Actual owned runtime cannot exist without body storage. This fallback
   // permits durable reply readback when profile metadata is busy/unavailable,
   // but never grants a profile or send permission.
@@ -1547,7 +1556,31 @@ function createTranscriptView(){
       const last=$(focusIntent);if(document.activeElement===document.body||panel.contains(document.activeElement)){(last&&!last.disabled&&!last.hidden?last:refresh).focus()}focusIntent=null;
     }
     scheduleModelCheck();
+    scheduleEntryRead();
   }
+  function scheduleEntryRead(){
+    if(!entryReadPending)return;
+    if(view!=="native-chat"){entryReadPending=false;return}
+    if(bridgeBusy||entryReadScheduled)return;
+    // Do not nest nativeOperation/renderNative while a view is updating.
+    // A navigation while another read/mutation is in flight waits for that
+    // operation's actual new snapshot, not an inferred workspace selection.
+    entryReadScheduled=true;
+    void Promise.resolve().then(()=>{
+      entryReadScheduled=false;
+      if(!entryReadPending)return;
+      if(view!=="native-chat"){entryReadPending=false;return}
+      if(bridgeBusy)return;
+      entryReadPending=false;
+      const scope=currentScope();
+      // Fresh older windows are valid browsing state; don't jump to latest
+      // or lose a draft simply because the person returned to the page.
+      // Uncertain operations still need an explicit manual readback.
+      if(!bridge||bridgeUncertain||!scope||snapshot?.capabilities.modelSetup!==true||currentLoaded())return;
+      void readCurrentTranscript(keyOf(scope));
+    });
+  }
+  function readOnEntry(){entryReadPending=true;scheduleEntryRead()}
   function scheduleModelCheck(){
     if(modelTimer!==null){clearTimeout(modelTimer);modelTimer=null}
     const scope=currentScope(),m=scope?draft(keyOf(scope)).model:null;
@@ -1651,19 +1684,32 @@ function createTranscriptView(){
       return fresh;
     });
   }
-  refresh.onclick=()=>nativeOperation(async()=>{
-    const fresh=await bridge.snapshot(),scope=transcriptScope(fresh),box=scope?draft(keyOf(scope)):null;
-    // Provider metadata is unavailable during unresolved model admission.
-    // Do not erase a confirmed active selection or block transcript/status reads.
-    if(!waiting(box?.model)||recoveryEnabled(fresh))await readProviders(fresh);
-    if(scope){
-      await readRecovery(fresh,scope,box);
-      await loadLatest(fresh,scope);
-      if(!recoveryEnabled(fresh)&&box.model&&waiting(box.model)){try{await readModel(fresh,scope,box.model)}catch{box.model.status=null;box.model.state="unknown"}}
-      else await restoreModelFromTail(fresh,scope,box);
-    }
-    return fresh;
-  });
+  function readCurrentTranscript(entryKey){
+    return nativeOperation(async()=>{
+      const fresh=await bridge.snapshot(),scope=transcriptScope(fresh);
+      // Only the selected scope observed at explicit page entry grants an
+      // automatic read. A concurrent scope change must not reveal another
+      // workspace's transcript. Manual Refresh retains its existing semantics.
+      if(entryKey!==undefined){
+        if(view!=="native-chat")return fresh;
+        if(fresh.capabilities.modelSetup!==true||keyOf(scope)!==entryKey)throw Error("native chat entry scope changed");
+      }
+      const box=scope?draft(keyOf(scope)):null;
+      // Provider metadata is unavailable during unresolved model admission.
+      // Do not erase a confirmed active selection or block transcript/status reads.
+      if(!waiting(box?.model)||recoveryEnabled(fresh))await readProviders(fresh);
+      if(scope){
+        if(entryKey!==undefined&&view!=="native-chat")return fresh;
+        await readRecovery(fresh,scope,box);
+        if(entryKey!==undefined&&view!=="native-chat")return fresh;
+        await loadLatest(fresh,scope);
+        if(!recoveryEnabled(fresh)&&box.model&&waiting(box.model)){try{await readModel(fresh,scope,box.model)}catch{box.model.status=null;box.model.state="unknown"}}
+        else await restoreModelFromTail(fresh,scope,box);
+      }
+      return fresh;
+    });
+  }
+  refresh.onclick=()=>readCurrentTranscript();
   more.onclick=()=>{
     const s=snapshot,scope=currentScope(),known=loaded;
     if(!scope||!currentLoaded()||bridgeBusy)return;
@@ -1742,7 +1788,7 @@ function createTranscriptView(){
   };
   input.onkeydown=e=>{if(!e.isComposing&&e.key==="Enter"&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(!send.hidden){if(!send.disabled)send.click()}else $("transcript-form").requestSubmit()}};
   reconcile.onclick=()=>{const scope=currentScope();if(!scope||!currentLoaded()||loaded.next!==null||bridgeBusy)return;const box=draft(keyOf(scope));if(!box.pending)return;box.pending=null;box.text="";update();notify("已人工清除待确认草稿，未重发。")};
-  return {update,refresh:()=>refresh.onclick(),hasActiveModel:()=>recoveryEnabled(snapshot)?[...states.values()].some(box=>!!box.recoveryPending)||!!(currentScope()&&recoveryBlocked(snapshot,draft(keyOf(currentScope())))): [...states.values()].some(box=>waiting(box.model)||box.recoveryUnknown)};
+  return {update,refresh:()=>refresh.onclick(),readOnEntry,hasActiveModel:()=>recoveryEnabled(snapshot)?[...states.values()].some(box=>!!box.recoveryPending)||!!(currentScope()&&recoveryBlocked(snapshot,draft(keyOf(currentScope())))): [...states.values()].some(box=>waiting(box.model)||box.recoveryUnknown)};
 }
 
 /** Separate durable catalog UI. Never creates browser-local task records or
@@ -2497,7 +2543,7 @@ for (const button of document.querySelectorAll("[data-insert]")) {
 }
 
 for (const b of document.querySelectorAll("[data-view]")) {
-  b.onclick = () => show(b.dataset.view);
+  b.onclick = () => b.dataset.view==="native-chat"?openNativeChatPage():show(b.dataset.view);
 }
 
 $("new-chat").onclick = () => {

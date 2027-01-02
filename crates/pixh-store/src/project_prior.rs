@@ -11,6 +11,9 @@ use project_steps::{HEADER_BYTES, decode_header, encode_header, historical_turn}
 
 const ARMED: u8 = 30;
 const QUEUED: u8 = 33;
+const CANCEL: u8 = 34;
+const REVOKE: u8 = 35;
+const OBSERVED_STOP: u8 = 36;
 const ARMED_BYTES: usize = HEADER_BYTES + 1 + 32;
 const QUEUED_BYTES: usize = 1 + 6 * 8 + 32;
 
@@ -63,6 +66,8 @@ pub(super) struct Candidate {
     pub(super) task: pixh_team::TaskId,
     pub(super) key: RunKey,
     pub(super) stage: PriorStage,
+    pub(super) cancel_requested: bool,
+    pub(super) grant_revoked: bool,
     pub(super) revision: u64,
 }
 
@@ -100,11 +105,45 @@ pub(super) struct ArmedClose {
 pub(super) enum Write {
     Queue(QueueClose),
     Armed(ArmedClose),
+    CancelQueue(QueueClose),
+    CancelArmed(ArmedClose),
+    RevokeQueue(QueueClose),
+    RevokeArmed(ArmedClose),
+    ObservedStop(ArmedClose),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Observation {
+    Cancel,
+    Revoke,
 }
 
 impl Write {
+    fn observation(self) -> Option<Observation> {
+        match self {
+            Self::CancelQueue(_) | Self::CancelArmed(_) => Some(Observation::Cancel),
+            Self::RevokeQueue(_) | Self::RevokeArmed(_) => Some(Observation::Revoke),
+            _ => None,
+        }
+    }
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
         match self {
+            Self::CancelQueue(q) | Self::RevokeQueue(q) => {
+                out.push(if matches!(self, Self::CancelQueue(_)) {
+                    CANCEL
+                } else {
+                    REVOKE
+                });
+                Self::Queue(*q).encode(out);
+            }
+            Self::CancelArmed(a) | Self::RevokeArmed(a) | Self::ObservedStop(a) => {
+                out.push(match self {
+                    Self::CancelArmed(_) => CANCEL,
+                    Self::RevokeArmed(_) => REVOKE,
+                    _ => OBSERVED_STOP,
+                });
+                Self::Armed(*a).encode(out);
+            }
             Self::Queue(q) => {
                 out.push(QUEUED);
                 for n in [
@@ -128,6 +167,20 @@ impl Write {
     }
     pub(super) fn decode(raw: &[u8]) -> Result<Self, StoreError> {
         let record = match raw.first().copied() {
+            // New control records explicitly nest the old canonical target
+            // tag. Length alone cannot distinguish a truncated armed prefix.
+            Some(tag @ (CANCEL | REVOKE | OBSERVED_STOP))
+                if matches!(raw.get(1).copied(), Some(QUEUED | ARMED)) =>
+            {
+                match (tag, Self::decode(&raw[1..])?) {
+                    (CANCEL, Self::Queue(q)) => Self::CancelQueue(q),
+                    (REVOKE, Self::Queue(q)) => Self::RevokeQueue(q),
+                    (CANCEL, Self::Armed(a)) => Self::CancelArmed(a),
+                    (REVOKE, Self::Armed(a)) => Self::RevokeArmed(a),
+                    (OBSERVED_STOP, Self::Armed(a)) => Self::ObservedStop(a),
+                    _ => return Err(StoreError::CorruptState),
+                }
+            }
             Some(QUEUED) if raw.len() == QUEUED_BYTES => Self::Queue(QueueClose {
                 expected_revision: safe_rev(u64_at(raw, 1)?)?,
                 workspace_revision: safe_rev(u64_at(raw, 9)?)?,
@@ -191,6 +244,13 @@ pub(super) fn capture_current(
         || read.termination.is_some()
         || run.review != Review::Unreviewed
         || run.cancel_requested
+            != (project.cancel_revision.is_some() || project.revocation_revision.is_some())
+        || [project.cancel_revision, project.revocation_revision]
+            .into_iter()
+            .flatten()
+            .any(|r| r <= binding.authorized_revision || r > state.revision)
+        || (project.cancel_revision.is_some()
+            && project.cancel_revision == project.revocation_revision)
         || run.closed_by.is_some()
         || project.ledger.terminal().is_some()
         || project.local_result_request.is_some() != project.ledger.output().is_some()
@@ -204,6 +264,7 @@ pub(super) fn capture_current(
     let stage = match run.phase {
         RunPhase::Queued => {
             if run.fence.is_some()
+                || run.cancel_requested
                 || project.armed_revision.is_some()
                 || project.ledger.stage() != Stage::Empty
                 || project.ledger.turn().is_some()
@@ -216,7 +277,15 @@ pub(super) fn capture_current(
         RunPhase::DispatchUncertain => {
             let fence = run.fence.ok_or(StoreError::CorruptState)?;
             let armed = project.armed_revision.ok_or(StoreError::CorruptState)?;
-            if armed <= binding.authorized_revision || armed > state.revision {
+            if armed <= binding.authorized_revision
+                || armed > state.revision
+                || [project.cancel_revision, project.revocation_revision]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| {
+                        r <= armed || project.ledger.last_revision().is_some_and(|last| r <= last)
+                    })
+            {
                 return Err(StoreError::CorruptState);
             }
             let turn = historical_turn(binding, fence, project.mode);
@@ -316,6 +385,13 @@ impl Captured {
                 .disclosure()
                 .map(|d| d.disclosure_sha256()),
         );
+        // Preserve the original unlatched tag30/33 checkpoint bytes. New
+        // histories commit exact separate observations and the core latch.
+        if self.run.cancel_requested {
+            h.update(b"PIXH/project-stop-observations/v1\0");
+            h.update(self.project.cancel_revision.unwrap_or(0).to_le_bytes());
+            h.update(self.project.revocation_revision.unwrap_or(0).to_le_bytes());
+        }
         h.finalize().into()
     }
     fn header(&self, expected: u64) -> Result<Header, StoreError> {
@@ -325,7 +401,7 @@ impl Captured {
             turn: historical_turn(&self.binding, fence, self.project.mode),
         })
     }
-    fn closed_ledger(&self, expected: u64) -> Result<protocol::Ledger, StoreError> {
+    fn closed_ledger(&self, expected: u64, observed: bool) -> Result<protocol::Ledger, StoreError> {
         if self.stage == PriorStage::Queued {
             return Ok(self.project.ledger.clone());
         }
@@ -336,7 +412,9 @@ impl Captured {
             run: self.run,
             grant: Some(self.project.mode.grant),
         };
-        if self.stage == PriorStage::ArmedEmpty {
+        if observed {
+            self.project.ledger.close_after_observed_stop(ctx, header)
+        } else if self.stage == PriorStage::ArmedEmpty {
             self.project
                 .ledger
                 .close_prior_before_requested(ctx, header)
@@ -352,7 +430,16 @@ impl Captured {
         }
         .map_err(|_| StoreError::InvalidInput)
     }
+    #[cfg(test)]
     pub(super) fn verify_closed(&self, state: &Catalog, expected: u64) -> Result<(), StoreError> {
+        self.verify_closed_with(state, expected, false)
+    }
+    fn verify_closed_with(
+        &self,
+        state: &Catalog,
+        expected: u64,
+        observed: bool,
+    ) -> Result<(), StoreError> {
         let key = self.binding.key;
         let desk = state
             .desks
@@ -377,7 +464,9 @@ impl Captured {
             || project.mode != self.project.mode
             || project.armed_revision != self.project.armed_revision
             || project.local_result_request != self.project.local_result_request
-            || project.ledger != self.closed_ledger(expected)?
+            || project.cancel_revision != self.project.cancel_revision
+            || project.revocation_revision != self.project.revocation_revision
+            || project.ledger != self.closed_ledger(expected, observed)?
             || if queued {
                 !read.run.cancel_requested
                     || read.termination.is_some()
@@ -387,7 +476,11 @@ impl Captured {
                     || read.termination != Some(ModelEndReason::RemoteOutcomeUnknown)
                     || read.run.closed_by != Some(ClosedBy::ConfirmedExit)
                     || project.ledger.terminal()
-                        != Some(Terminal::Closed(CloseReason::PriorUnknown))
+                        != Some(Terminal::Closed(if observed {
+                            CloseReason::ObservedStopUnknown
+                        } else {
+                            CloseReason::PriorUnknown
+                        }))
             }
         {
             return Err(StoreError::CorruptState);
@@ -401,7 +494,30 @@ impl Captured {
             task: self.binding.task.task,
             key: self.binding.key,
             stage: self.stage,
+            cancel_requested: self.run.cancel_requested,
+            grant_revoked: self.project.revocation_revision.is_some(),
             revision,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn observation_record(
+        &self,
+        state: &Catalog,
+        kind: Observation,
+    ) -> Result<Write, StoreError> {
+        Ok(match (kind, self.record(state)?) {
+            (Observation::Cancel, Write::Queue(q)) => Write::CancelQueue(q),
+            (Observation::Cancel, Write::Armed(a)) => Write::CancelArmed(a),
+            (Observation::Revoke, Write::Queue(q)) => Write::RevokeQueue(q),
+            (Observation::Revoke, Write::Armed(a)) => Write::RevokeArmed(a),
+            _ => return Err(StoreError::CorruptState),
+        })
+    }
+    #[cfg(test)]
+    pub(super) fn observed_stop_record(&self, state: &Catalog) -> Result<Write, StoreError> {
+        match self.record(state)? {
+            Write::Armed(a) if self.run.cancel_requested => Ok(Write::ObservedStop(a)),
+            _ => Err(StoreError::InvalidInput),
         }
     }
     #[cfg(test)]
@@ -455,8 +571,13 @@ pub(super) fn apply(
     write: &Write,
 ) -> Result<(), StoreError> {
     let (key, expected, checkpoint) = match write {
-        Write::Queue(q) => (q.key, q.expected_revision, q.checkpoint),
-        Write::Armed(a) => (a.header.turn.key, a.header.expected_revision, a.checkpoint),
+        Write::Queue(q) | Write::CancelQueue(q) | Write::RevokeQueue(q) => {
+            (q.key, q.expected_revision, q.checkpoint)
+        }
+        Write::Armed(a)
+        | Write::CancelArmed(a)
+        | Write::RevokeArmed(a)
+        | Write::ObservedStop(a) => (a.header.turn.key, a.header.expected_revision, a.checkpoint),
     };
     if state.revision != expected || state.selected != Some(key.workspace) {
         return Err(StoreError::RevisionConflict);
@@ -464,6 +585,10 @@ pub(super) fn apply(
     let prior = capture_current(state, key)?.ok_or(StoreError::InvalidInput)?;
     if prior.checkpoint() != checkpoint {
         return Err(StoreError::InvalidInput);
+    }
+    let observed = matches!(write, Write::ObservedStop(_));
+    if let Some(kind) = write.observation() {
+        return apply_observation(state, &prior, write, expected, kind);
     }
     match write {
         Write::Queue(q) => {
@@ -476,14 +601,15 @@ pub(super) fn apply(
                 return Err(StoreError::CorruptState);
             }
         }
-        Write::Armed(a) => {
-            if prior.stage == PriorStage::Queued
+        Write::Armed(a) | Write::ObservedStop(a) => {
+            if (observed && !prior.run.cancel_requested)
+                || prior.stage == PriorStage::Queued
                 || prior.stage != a.stage
                 || prior.header(expected)? != a.header
             {
                 return Err(StoreError::InvalidInput);
             }
-            let next = prior.closed_ledger(expected)?;
+            let next = prior.closed_ledger(expected, observed)?;
             let target =
                 team_dispatch::FencedTarget::from_binding(&prior.binding, a.header.turn.fence);
             let desk = state
@@ -503,6 +629,87 @@ pub(super) fn apply(
                 .ok_or(StoreError::CorruptState)?
                 .ledger = next;
         }
+        _ => return Err(StoreError::CorruptState),
     }
-    prior.verify_closed(state, expected)
+    prior.verify_closed_with(state, expected, observed)
+}
+
+// These records are test-only ingress / historical replay. A future native
+// owner must authenticate distinct stop/revocation and exit observations.
+// A recorded grant never proves current authority or actual revocation.
+fn apply_observation(
+    state: &mut Catalog,
+    prior: &Captured,
+    write: &Write,
+    expected: u64,
+    kind: Observation,
+) -> Result<(), StoreError> {
+    let key = prior.binding.key;
+    let desk = state
+        .desks
+        .get(&key.workspace)
+        .ok_or(StoreError::CorruptState)?;
+    let workspace_revision = desk.workspace.revision();
+    match write {
+        Write::CancelQueue(q) | Write::RevokeQueue(q)
+            if prior.stage == PriorStage::Queued
+                && q.task == prior.binding.task.task
+                && q.workspace_revision == workspace_revision => {}
+        Write::CancelArmed(a) | Write::RevokeArmed(a)
+            if prior.stage != PriorStage::Queued
+                && a.stage == prior.stage
+                && a.header == prior.header(expected)? => {}
+        _ => return Err(StoreError::InvalidInput),
+    }
+    let already = match kind {
+        Observation::Cancel => prior.project.cancel_revision,
+        Observation::Revoke => prior.project.revocation_revision,
+    };
+    if already.is_some() {
+        return Err(StoreError::InvalidInput);
+    }
+    let committed = expected
+        .checked_add(1)
+        .filter(|r| *r <= MAX_REV)
+        .ok_or(StoreError::Bound)?;
+    if !prior.run.cancel_requested {
+        let (changed, intent) =
+            state.apply_core(workspace_revision, Command::RequestCancel(key))?;
+        if !changed || intent.is_some() {
+            return Err(StoreError::CorruptState);
+        }
+    }
+    let desk = state
+        .desks
+        .get_mut(&key.workspace)
+        .ok_or(StoreError::CorruptState)?;
+    let mut run = prior.run;
+    run.cancel_requested = true;
+    if prior.stage == PriorStage::Queued {
+        run.phase = RunPhase::Closed;
+        run.closed_by = Some(ClosedBy::CancelledBeforeDispatch);
+    }
+    let read = desk
+        .team_runs
+        .read_execution(&desk.workspace, expected, prior.binding.task.task)?
+        .ok_or(StoreError::CorruptState)?;
+    if read.run != run
+        || read.binding != prior.binding
+        || read.result.is_some()
+        || read.termination.is_some()
+    {
+        return Err(StoreError::CorruptState);
+    }
+    let retained = desk
+        .project_runs
+        .get_mut(&key.run)
+        .ok_or(StoreError::CorruptState)?;
+    if *retained != prior.project {
+        return Err(StoreError::CorruptState);
+    }
+    match kind {
+        Observation::Cancel => retained.cancel_revision = Some(committed),
+        Observation::Revoke => retained.revocation_revision = Some(committed),
+    }
+    Ok(())
 }

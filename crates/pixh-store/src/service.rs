@@ -9,6 +9,8 @@ use std::sync::Arc;
 mod tool_fixture_actor;
 #[cfg(feature = "tool-execution-rehearsal")]
 pub use tool_fixture_actor::{SyntheticFixtureDecision, ToolFixtureReadback};
+#[cfg(all(test, feature = "project-tool-product"))]
+mod project_migration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct HostCapabilities {
@@ -2002,6 +2004,18 @@ enum Message {
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
     #[cfg(all(test, feature = "project-tool-product"))]
+    ProjectStorageSetupFixture(
+        pixh_team::Scope,
+        u64,
+        SyncSender<Result<project_migration::ProjectStorageSetupState, StoreError>>,
+    ),
+    #[cfg(all(test, feature = "project-tool-product"))]
+    EnableProjectStorageFixture(
+        pixh_team::Scope,
+        u64,
+        SyncSender<Result<project_migration::ProjectStorageSetupState, StoreError>>,
+    ),
+    #[cfg(all(test, feature = "project-tool-product"))]
     PriorProjectCandidates(
         pixh_team::Scope,
         u64,
@@ -2235,6 +2249,20 @@ impl CatalogActor {
                                     let _ =
                                         reply.send(service.reconcile_prior_team(
                                             &auth, scope, expected, task, key,
+                                        ));
+                                }
+                                #[cfg(all(test, feature = "project-tool-product"))]
+                                Message::ProjectStorageSetupFixture(scope, expected, reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .project_storage_setup_fixture(&auth, scope, expected),
+                                    );
+                                }
+                                #[cfg(all(test, feature = "project-tool-product"))]
+                                Message::EnableProjectStorageFixture(scope, expected, reply) => {
+                                    let _ = reply
+                                        .send(service.enable_project_storage_fixture(
+                                            &auth, scope, expected,
                                         ));
                                 }
                                 #[cfg(all(test, feature = "project-tool-product"))]

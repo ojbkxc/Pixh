@@ -419,6 +419,9 @@ pub enum CloseReason {
     // Future exact startup cohort + separate host approval only; no replay
     // permit. The pure projection cannot authenticate that live host fact.
     PriorUnknown,
+    // A separately recorded stop observation followed by exact owner stop
+    // confirmation. It says nothing about prior remote effects.
+    ObservedStopUnknown,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Close {
@@ -522,7 +525,7 @@ impl Ledger {
         ctx: Context,
         header: Header,
     ) -> Result<Self, Error> {
-        header.check(ctx, false)?;
+        header.check(ctx, true)?;
         if self.stage() != Stage::Empty
             || self.turn.is_some()
             || self.last_revision.is_some()
@@ -537,6 +540,29 @@ impl Ledger {
         let mut next = self.clone();
         next.turn = Some(header.turn);
         next.terminal = Some(Terminal::Closed(CloseReason::PriorUnknown));
+        next.last_revision = Some(ctx.revision);
+        Ok(next)
+    }
+
+    /// Historical owner-stop closure after a durable cancel or revocation
+    /// latch. The store must separately authenticate the observation chain;
+    /// a core cancel flag cannot prove live worker exit or no remote effect.
+    pub fn close_after_observed_stop(&self, ctx: Context, header: Header) -> Result<Self, Error> {
+        header.check(ctx, true)?;
+        if !ctx.run.cancel_requested || self.stage() == Stage::Terminal {
+            return Err(Error::Stage);
+        }
+        let mut next = if self.stage() == Stage::Empty {
+            self.close_prior_before_requested(ctx, header)?
+        } else {
+            if self.turn != Some(header.turn)
+                || self.last_revision.is_none_or(|r| ctx.revision <= r)
+            {
+                return Err(Error::Stale);
+            }
+            self.clone()
+        };
+        next.terminal = Some(Terminal::Closed(CloseReason::ObservedStopUnknown));
         next.last_revision = Some(ctx.revision);
         Ok(next)
     }
@@ -670,6 +696,7 @@ impl Ledger {
                         self.stage() == Stage::DisclosureArmed
                     }
                     CloseReason::PriorUnknown => self.stage() != Stage::Empty,
+                    CloseReason::ObservedStopUnknown => false,
                 };
                 if !permitted {
                     return Err(Error::Stage);
@@ -861,6 +888,60 @@ mod tests {
                 .close_prior_before_requested(wrong, header(ctx))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn observed_stop_requires_exact_core_latch_and_never_fabricates_requested() {
+        let initial = initial();
+        let mut ctx = context(&initial);
+        let empty = Ledger::default();
+        assert!(empty.close_after_observed_stop(ctx, header(ctx)).is_err());
+        let requested = empty.propose(ctx, &requested(ctx), None).unwrap();
+        advance(&mut ctx);
+        assert!(
+            requested
+                .close_after_observed_stop(ctx, header(ctx))
+                .is_err()
+        );
+        ctx.run.cancel_requested = true;
+        for prior in [&empty, &requested] {
+            let closed = prior.close_after_observed_stop(ctx, header(ctx)).unwrap();
+            assert_eq!(
+                closed.terminal(),
+                Some(Terminal::Closed(CloseReason::ObservedStopUnknown))
+            );
+            assert!(closed.call() == prior.call());
+            assert!(closed.admission() == prior.admission());
+            assert_eq!(closed.output(), prior.output());
+            assert!(closed.close_after_observed_stop(ctx, header(ctx)).is_err());
+            assert!(
+                prior
+                    .propose(
+                        ctx,
+                        &Record::Close(Close {
+                            header: header(ctx),
+                            reason: CloseReason::ObservedStopUnknown
+                        }),
+                        None
+                    )
+                    .is_err()
+            );
+            let mut foreign = ctx;
+            foreign.run.fence = DispatchFence::from_persisted(99);
+            assert!(
+                prior
+                    .close_after_observed_stop(foreign, header(ctx))
+                    .is_err()
+            );
+        }
+        let prior = empty
+            .close_prior_before_requested(ctx, header(ctx))
+            .unwrap();
+        assert_eq!(
+            prior.terminal(),
+            Some(Terminal::Closed(CloseReason::PriorUnknown))
+        );
+        assert!(prior.call().is_none());
     }
 
     #[test]

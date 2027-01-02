@@ -196,7 +196,8 @@ fn close_code(reason: CloseReason) -> Option<u8> {
         CloseReason::ContinuationOutcomeUnknown => Some(8),
         CloseReason::CancelledBeforeAdmission
         | CloseReason::GrantRevokedBeforeDisclosure
-        | CloseReason::PriorUnknown => None,
+        | CloseReason::PriorUnknown
+        | CloseReason::ObservedStopUnknown => None,
     }
 }
 fn decode_close(code: u8) -> Result<CloseReason, StoreError> {
@@ -566,6 +567,8 @@ fn apply_arm(state: &mut Catalog, record: &ArmRecord) -> Result<(), StoreError> 
         .ok_or(StoreError::CapabilitiesDisabled)?;
     if retained.mode != record.mode
         || retained.armed_revision.is_some()
+        || retained.cancel_revision.is_some()
+        || retained.revocation_revision.is_some()
         || retained.ledger.stage() != Stage::Empty
     {
         return Err(StoreError::InvalidInput);
@@ -765,6 +768,14 @@ fn apply_protocol(
     }
     project_queue::verify_prior_member(desk, binding, retained.mode)?;
     let run = desk.workspace.get(key)?;
+    // A dedicated stop observation freezes progression, including generic
+    // closes and late completion. Only exact stop/prior recovery can settle.
+    if run.cancel_requested
+        || retained.cancel_revision.is_some()
+        || retained.revocation_revision.is_some()
+    {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
     let fence = run.fence.ok_or(StoreError::InvalidInput)?;
     let turn = historical_turn(binding, fence, retained.mode);
     // Grant originates only from earlier tag23, not from tag25's caller bytes.

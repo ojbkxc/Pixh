@@ -1190,6 +1190,103 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic scoped read-only project PASS",width,stale);
   }
+  // Generic sidebar and palette entry must load only the actual selected
+  // native workspace when its current transcript is absent or outdated.
+  for(const [width,mode] of [[1280,"sidebar"],[390,"palette-deferred"],[320,"scope-drift"]]){
+    const context=await browser.newContext({viewport:{width,height:844}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:200,workspaces:[{id:"1",workspaceEpoch:"7",title:"First audit workspace"},{id:"2",workspaceEpoch:"8",title:"Second audit workspace"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:false,workspaces:true,transcript:true,modelSetup:true,transcriptWindow:true}};
+      const rows=Array.from({length:101},(_,i)=>({id:String(i+3),revision:i+3,role:"user",replyTo:null,text:"Second workspace history "+(i+1)}));
+      const calls=[];let unblock;
+      window.__chatEntry={calls,defer:false,drift:false,release(){if(!unblock)throw Error("no deferred selection");unblock();unblock=null}};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot"){
+          if(window.__chatEntry.drift){window.__chatEntry.drift=false;s.selectedWorkspaceId="1";s.revision++}
+          return structuredClone(s);
+        }
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,catalogRevision:3,profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="select_workspace"){
+          if(p.expectedRevision!==s.revision||!s.workspaces.some(w=>w.id===p.workspaceId&&w.workspaceEpoch===p.workspaceEpoch))throw Error("wrong selection");
+          if(window.__chatEntry.defer){window.__chatEntry.defer=false;await new Promise(resolve=>{unblock=resolve})}
+          s.selectedWorkspaceId=p.workspaceId;s.revision++;return {};
+        }
+        if(c==="read_transcript_window"){
+          const w=s.workspaces.find(w=>w.id===s.selectedWorkspaceId);
+          if(p.workspaceId!==w.id||p.workspaceEpoch!==w.workspaceEpoch||p.expectedRevision!==s.revision||p.limit!==100)throw Error("wrong entry scope");
+          const all=w.id==="2"?rows:[],end=p.beforeRevision===null?all.length:all.findIndex(e=>e.revision===p.beforeRevision);
+          if(end<0)throw Error("wrong cursor");
+          const start=Math.max(0,end-100),entries=all.slice(start,end),tail=all.at(-1);
+          return {workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,revision:s.revision,entries,previousBeforeRevision:start?entries[0].revision:null,tail:tail?{id:tail.id,revision:tail.revision}:null,priorUserRefs:[]};
+        }
+        if(c==="read_model_run_status")return null;
+        throw Error("unexpected command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>new URL(route.request().url()).origin===origin?route.continue():(foreign.push("unexpected-origin"),route.abort()));
+    const mobile=width<=720,nav=async name=>{if(mobile)await page.locator("#open-nav").click();await page.locator('[data-view="'+name+'"]').click()};
+    const entry=async()=>{if(mode==="palette-deferred"){
+      await page.locator("#command-palette-open").click();
+      const query=page.locator("#command-query");await query.fill("工作区对话");await query.press("Enter");
+    }else await nav("native-chat")};
+    const windows=()=>page.evaluate(()=>window.__chatEntry.calls.filter(x=>x.c==="read_transcript_window").map(x=>x.p));
+    const choose=async id=>{await nav("team");await page.locator("#native-workspace-choice").selectOption(id);await page.locator('[data-native-action="workspace-select"]').click()};
+    await page.goto(origin);
+    await page.waitForFunction(()=>!document.getElementById("transcript-input").disabled);
+    assert.equal((await windows()).length,1);
+    await page.locator("#transcript-input").fill("Unsent first workspace draft");
+    if(mode==="palette-deferred")await page.evaluate(()=>window.__chatEntry.defer=true);
+    await choose("2");
+    if(mode==="palette-deferred"){
+      await page.waitForFunction(()=>window.__chatEntry.calls.some(x=>x.c==="select_workspace"&&x.p.workspaceId==="2"));
+      await entry();await page.locator("#native-chat").waitFor({state:"visible"});
+      assert.equal((await windows()).length,1);
+      await page.evaluate(()=>window.__chatEntry.release());
+    }else{
+      await page.getByText("当前工作区：Second audit workspace · #2",{exact:true}).waitFor();
+      if(mode==="scope-drift")await page.evaluate(()=>window.__chatEntry.drift=true);
+      await entry();
+    }
+    if(mode==="scope-drift"){
+      await page.getByText("原生状态未确认，请读取原生记录。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#model-send").isDisabled(),true);
+      assert.equal((await windows()).length,1);
+      await page.locator("#transcript-refresh").click();
+      await page.waitForFunction(()=>!document.getElementById("transcript-input").disabled);
+      assert.equal(await page.locator("#transcript-input").inputValue(),"Unsent first workspace draft");
+      assert.equal((await windows()).length,2);
+      assert.equal((await windows()).at(-1).workspaceId,"1");
+    }else{
+      await page.getByText("原生记录已核验。发送模型需原生确认。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-entries article").count(),100);
+      assert.equal(await page.locator("#transcript-input").isEnabled(),true);
+      assert.equal(await page.locator("#model-send").isEnabled(),false); // no text to send
+      let read=await windows();assert.equal(read.length,2);
+      assert.deepEqual(read.at(-1),{workspaceId:"2",workspaceEpoch:"8",expectedRevision:201,beforeRevision:null,limit:100});
+      await page.locator("#transcript-input").fill("Unsent second workspace draft");
+      await page.locator("#transcript-more").click();
+      await page.getByText("正在查看较早记录；返回最新记录后可继续对话，草稿保留。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-entries article").count(),1);
+      const oldPage=await windows();assert.equal(oldPage.length,3);
+      await nav("team");await entry();
+      await page.getByText("正在查看较早记录；返回最新记录后可继续对话，草稿保留。",{exact:true}).waitFor();
+      assert.deepEqual(await windows(),oldPage);
+      assert.equal(await page.locator("#transcript-input").inputValue(),"Unsent second workspace draft");
+      await page.locator("#transcript-latest").click();
+      await page.getByText("原生记录已核验。发送模型需原生确认。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-input").inputValue(),"Unsent second workspace draft");
+      await choose("1");await page.getByText("当前工作区：First audit workspace · #1",{exact:true}).waitFor();
+      await entry();await page.waitForFunction(()=>!document.getElementById("transcript-input").disabled);
+      assert.equal(await page.locator("#transcript-input").inputValue(),"Unsent first workspace draft");
+      read=await windows();assert.equal(read.length,5);assert.equal(read.at(-1).workspaceId,"1");
+    }
+    const mutations=await page.evaluate(()=>window.__chatEntry.calls.filter(x=>["select_workspace","append_user_message","send_model_message","queue_run"].includes(x.c)).map(x=>x.c));
+    assert.deepEqual(mutations,mode==="scope-drift"?["select_workspace"]:["select_workspace","select_workspace"]);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH bounded native chat page entry PASS",width,mode);
+  }
   // Genuine bounded renderer windows against a synthetic native projection
   // with >10k real fixture rows. No provider/network or actual native call.
   for(const [width,stale] of [[1280,false],[390,false],[320,true]]){
