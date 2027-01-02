@@ -1,0 +1,518 @@
+//! Explicit Linux-only private fixture composition on the original
+//! persisted native worker and sole owned v7 actor. No ordinary IPC, caller
+//! profile, external endpoint/key, OS prompt claim, local read or continuation.
+use super::*;
+use crate::{
+    profile_activation::{
+        ActivatedProfileWorker, ActivationError,
+        activate_current_profile_worker_for_transport_with_purge,
+    },
+    worker::{ProjectInitialFixtureRunTicket, WorkerError},
+};
+use pixh_provider::{
+    registry::{
+        ActivationCredential,
+        project_evidence::owned_loopback_fixture::{FIXTURE_MODEL, OwnedInitialLoopbackFixture},
+    },
+    transport::{Cancellation, Timeouts, Transport},
+};
+use pixh_store::{
+    ConsumedProjectInitialArm, PrivateProjectFixtureRuntimeLease, PrivateProjectFixtureSetup,
+    ProjectInitialFixtureOutcome, TeamMemberProfileRequest, purge::PurgeSettings,
+};
+use std::sync::{Arc, RwLock};
+
+/// Existing real persisted native worker. The fixture lease can only come
+/// from the store-owned disposable scratch and does not expose credentials.
+pub struct PrivateInitialFixtureWorker {
+    worker: Option<ActivatedProfileWorker>,
+    setup: PrivateProjectFixtureSetup,
+    revision: u64,
+    started: bool,
+}
+impl PrivateInitialFixtureWorker {
+    pub fn activate(
+        lease: PrivateProjectFixtureRuntimeLease,
+        timeouts: Timeouts,
+    ) -> Result<Self, ActivationError> {
+        let (actor, setup) = lease.into_restricted_actor();
+        let worker = activate_current_profile_worker_for_transport_with_purge(
+            Arc::clone(&actor),
+            setup.provider_catalog_revision,
+            setup.profile,
+            ActivationCredential::from_native_input(None),
+            timeouts,
+            Arc::new(RwLock::new(PurgeSettings::default())),
+            ProfileSetupTransport::LocalLoopbackAnonymous,
+        )?;
+        let result = (|| {
+            let version = worker.profile_version();
+            if version.id().get() != setup.profile.id
+                || setup.profile.revision.checked_add(1) != Some(version.revision())
+                || setup.provider_catalog_revision.checked_add(1) != Some(worker.catalog_revision())
+                || worker.setup_transport() != Some(ProfileSetupTransport::LocalLoopbackAnonymous)
+                || worker.summary().credential_status
+                    != pixh_provider::profile::CredentialStatus::Anonymous
+            {
+                return Err(ActivationError::BindingMismatch);
+            }
+            let preview = actor.preview_team_member_profile(TeamMemberProfileRequest {
+                scope: setup.scope,
+                expected_revision: setup.revision,
+                member: setup.member,
+                member_revision: setup.member_revision,
+                expected_binding_revision: None,
+                provider_catalog_revision: worker.catalog_revision(),
+                profile: ProviderVersion {
+                    id: version.id().get(),
+                    revision: version.revision(),
+                },
+            })?;
+            let (receipt, binding) = actor.bind_team_member_profile(preview)?;
+            if receipt.revision != setup.revision + 1
+                || receipt.intent.is_some()
+                || binding.profile.id != setup.profile.id
+                || binding.profile.revision != version.revision()
+                || binding.provider_catalog_revision != worker.catalog_revision()
+            {
+                return Err(ActivationError::BindingMismatch);
+            }
+            Ok(receipt.revision)
+        })();
+        match result {
+            Ok(revision) => Ok(Self {
+                worker: Some(worker),
+                setup,
+                revision,
+                started: false,
+            }),
+            Err(error) => {
+                worker.shutdown().map_err(ActivationError::Worker)?;
+                Err(error)
+            }
+        }
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// Explicit single-use synthetic fixture action. A stale revision is a
+    /// definite refusal (zero POST), never a reason to retry this socket.
+    pub fn run(
+        &mut self,
+        fixture: OwnedInitialLoopbackFixture,
+        expected_revision: u64,
+    ) -> Result<ProjectInitialFixtureRunTicket, WorkerError> {
+        if self.started {
+            fixture
+                .untouched()
+                .map_err(|_| WorkerError::OutcomeUnknown)?;
+            return Err(WorkerError::Inactive);
+        }
+        self.started = true;
+        self.worker
+            .as_ref()
+            .ok_or(WorkerError::Closed)?
+            .handle()
+            .project_initial_fixture(fixture, self.setup, expected_revision)
+    }
+    pub fn shutdown(mut self) -> Result<(), WorkerError> {
+        self.worker.take().ok_or(WorkerError::Closed)?.shutdown()
+    }
+}
+impl Drop for PrivateInitialFixtureWorker {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.shutdown();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectInitialFixtureReadback {
+    pub outcome: ProjectInitialFixtureOutcome,
+    // One only after the actual fixture service verified its same socket,
+    // exact POST and actual evidence. Unknown failure never asserts count.
+    pub verified_posts: Option<u8>,
+}
+
+pub(crate) struct ActiveInitialFixture {
+    fixture: OwnedInitialLoopbackFixture,
+    consumed: ConsumedProjectInitialArm,
+    historical: InitialProjectRequest,
+    expected: InitialBinding,
+}
+impl ActiveInitialFixture {
+    pub(crate) fn key(&self) -> RunKey {
+        self.consumed.key()
+    }
+    pub(crate) fn revision(&self) -> u64 {
+        self.consumed.revision()
+    }
+    pub(crate) fn abandon(
+        self,
+        actor: &CatalogActor,
+    ) -> Result<ProjectInitialFixtureReadback, RuntimeError> {
+        let (ticket, preparation) = self.consumed.into_dispatch();
+        let (untouched, stop) = self.fixture.stop_without_dispatch(preparation);
+        let outcome = actor.abort_project_initial_fixture(ticket, stop)?;
+        if untouched.is_err() {
+            return Err(RuntimeError::UnconfirmedCompletion);
+        }
+        Ok(ProjectInitialFixtureReadback {
+            outcome,
+            verified_posts: None,
+        })
+    }
+
+    pub(crate) async fn execute(
+        self,
+        actor: &CatalogActor,
+        registry: &ProviderRegistry,
+        authority: &ProjectProviderAuthority,
+        transport: &Transport,
+        cancellation: &Cancellation,
+    ) -> Result<ProjectInitialFixtureReadback, RuntimeError> {
+        let (ticket, preparation) = self.consumed.into_dispatch();
+        let before = (|| {
+            authority.verify_current(actor, registry)?;
+            let metadata =
+                actor.enabled_provider_metadata(authority.catalog_revision, authority.version)?;
+            let model = ModelId::new(metadata.model())?;
+            let profile = profile_version(authority.version)?;
+            let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
+            if required.canonical_destination != self.fixture.destination()
+                || cancellation.is_cancelled()
+            {
+                return Err(RuntimeError::Inactive);
+            }
+            registry
+                .verify_native_project_initial_comparison(
+                    &authority.provider,
+                    &required,
+                    &preparation,
+                )
+                .map_err(|_| RuntimeError::BindingMismatch)?;
+            Ok((metadata, model, profile))
+        })();
+        let (metadata, model, profile) = match before {
+            Ok(values) => values,
+            Err(_) => {
+                let (untouched, stop) = self.fixture.stop_without_dispatch(preparation);
+                let outcome = actor.abort_project_initial_fixture(ticket, stop)?;
+                if untouched.is_err() {
+                    return Err(RuntimeError::UnconfirmedCompletion);
+                }
+                return Ok(ProjectInitialFixtureReadback {
+                    outcome,
+                    verified_posts: None,
+                });
+            }
+        };
+        let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
+        let (result, stop) = self
+            .fixture
+            .execute_once_observed(
+                registry,
+                &authority.provider,
+                &required,
+                preparation,
+                transport,
+                cancellation,
+            )
+            .await;
+        match result {
+            Ok(receipt)
+                if receipt.post_count() == 1
+                    && receipt.request_sha256() == self.expected.request_sha256 =>
+            {
+                let evidence = registry.verify_native_project_authorized_evidence(
+                    &authority.provider,
+                    &required,
+                    receipt.into_evidence(),
+                    self.historical,
+                    self.expected,
+                );
+                match evidence {
+                    Ok(evidence) => {
+                        let outcome = actor.finish_project_initial_fixture(ticket, evidence)?;
+                        Ok(ProjectInitialFixtureReadback {
+                            outcome,
+                            verified_posts: Some(1),
+                        })
+                    }
+                    Err(_) => {
+                        let _ = actor.abort_project_initial_fixture(ticket, stop)?;
+                        Err(RuntimeError::UnconfirmedCompletion)
+                    }
+                }
+            }
+            _ => {
+                // Actual local transport returned; remote outcome remains
+                // unknown. No retry, even if failure appears before send.
+                let outcome = actor.abort_project_initial_fixture(ticket, stop)?;
+                Ok(ProjectInitialFixtureReadback {
+                    outcome,
+                    verified_posts: None,
+                })
+            }
+        }
+    }
+}
+
+/// Fixture-only synthetic confirmation seam; no actual OS prompt claim.
+/// Revalidate exact same actual actor/generation and owned listener before
+/// creating the native-prepared request; store independently rederives it.
+pub(crate) fn admit(
+    actor: &CatalogActor,
+    registry: &ProviderRegistry,
+    authority: &ProjectProviderAuthority,
+    setup: PrivateProjectFixtureSetup,
+    expected_revision: u64,
+    fixture: OwnedInitialLoopbackFixture,
+) -> Result<ActiveInitialFixture, RuntimeError> {
+    let result = (|| {
+        if setup.revision.checked_add(1) != Some(expected_revision)
+            || setup.profile.id != authority.version.id
+            || setup.profile.revision.checked_add(1) != Some(authority.version.revision)
+            || setup.provider_catalog_revision.checked_add(1) != Some(authority.catalog_revision)
+            || authority.transport != ProfileSetupTransport::LocalLoopbackAnonymous
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        authority.verify_current(actor, registry)?;
+        let current = context(actor, setup.scope, setup.task, expected_revision)?;
+        if current.task.member != setup.member
+            || current.task.member_revision != setup.member_revision
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let configured = actor
+            .team_member_profiles(setup.scope, expected_revision)?
+            .into_iter()
+            .find(|row| row.member == setup.member)
+            .ok_or(RuntimeError::BindingMismatch)?;
+        if configured.profile != authority.version
+            || configured.provider_catalog_revision != authority.catalog_revision
+            || configured.binding_revision != expected_revision
+            || configured.model != FIXTURE_MODEL
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let metadata =
+            actor.enabled_provider_metadata(authority.catalog_revision, authority.version)?;
+        let profile = profile_version(authority.version)?;
+        let model = ModelId::new(metadata.model())?;
+        let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
+        if required.canonical_destination != fixture.destination() {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let message = json!({"model":model.as_str(),"stream":true,"n":1,"messages":[{"role":"user","content":current.text}]});
+        let initial = || {
+            InitialProjectRequest::prepare(message.clone(), current.digest)
+                .map_err(|_| RuntimeError::BindingMismatch)
+        };
+        let challenge = registry
+            .initial_project_tool_challenge(profile, model.clone(), initial()?)
+            .map_err(|_| RuntimeError::BindingMismatch)?;
+        // Only the owned fixed fixture path; no general approval token/IPC.
+        let view = registry
+            .initial_project_tool_view(&challenge)
+            .map_err(|_| RuntimeError::BindingMismatch)?;
+        if view.credential_status() != pixh_provider::profile::CredentialStatus::Anonymous
+            || view.allowed_tool_names() != ["pixh_project_list", "pixh_project_read_text"]
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let prepared = registry
+            .confirm_initial_project_tool_by_host(challenge)
+            .map_err(|_| RuntimeError::BindingMismatch)?;
+        let expected = prepared.binding();
+        let historical = initial()?;
+        let verified = registry
+            .verify_native_project_initial_preparation(
+                &authority.provider,
+                &required,
+                prepared,
+                initial()?,
+                expected.clone(),
+            )
+            .map_err(|_| RuntimeError::BindingMismatch)?;
+        let arm = actor.admit_project_initial_fixture(
+            setup.scope,
+            setup.task,
+            expected_revision,
+            verified,
+        )?;
+        let consumed = actor.consume_project_initial_arm_fixture(arm)?;
+        Ok((consumed, historical, expected))
+    })();
+    match result {
+        Ok((consumed, historical, expected)) => Ok(ActiveInitialFixture {
+            fixture,
+            consumed,
+            historical,
+            expected,
+        }),
+        Err(error) => {
+            fixture
+                .untouched()
+                .map_err(|_| RuntimeError::UnconfirmedCompletion)?;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pixh_provider::registry::project_evidence::owned_loopback_fixture::InitialFixtureObservation;
+    use pixh_store::PrivateProjectInitialFixture;
+    use std::time::Duration;
+    fn timeouts() -> Timeouts {
+        Timeouts {
+            connect: Duration::from_secs(1),
+            idle: Duration::from_secs(2),
+            overall: Duration::from_secs(4),
+        }
+    }
+
+    #[test]
+    fn actual_owned_worker_one_initial_post_requested_and_unknown_close() {
+        let socket = OwnedInitialLoopbackFixture::bind().unwrap();
+        let observer = socket.observer();
+        let mut fixture = PrivateProjectInitialFixture::new(&socket).unwrap();
+        let lease = fixture.take_runtime_lease().unwrap();
+        assert!(fixture.take_runtime_lease().is_err());
+        let mut worker = PrivateInitialFixtureWorker::activate(lease, timeouts()).unwrap();
+        let revision = worker.revision();
+        let ticket = worker.run(socket, revision).unwrap();
+        assert_eq!(ticket.revision, revision + 2);
+        let key = ticket.key;
+        let read = ticket.wait(Duration::from_secs(10)).unwrap();
+        assert_eq!(read.verified_posts, Some(1));
+        assert_eq!(
+            observer.observation(),
+            InitialFixtureObservation::OnePostVerified
+        );
+        assert_eq!(read.outcome.key, key);
+        assert_eq!(read.outcome.requested_revision, Some(revision + 3));
+        assert_eq!(read.outcome.closed_revision, revision + 4);
+        assert!(read.outcome.call_sha256.is_some());
+        assert_eq!(
+            read.outcome.termination,
+            pixh_store::ModelEndReason::RemoteOutcomeUnknown
+        );
+        worker.shutdown().unwrap();
+        fixture.verify_closed(read.outcome).unwrap();
+        fixture.finish().unwrap();
+    }
+
+    #[test]
+    fn actual_delayed_missing_ack_retires_owned_preparation_without_a_post() {
+        // Distinguish an unpolled buffered reply, a received ticket without
+        // positive ACK, a held receiver through timeout, and worker stop.
+        for disposition in 0..4 {
+            let socket = OwnedInitialLoopbackFixture::bind().unwrap();
+            let observer = socket.observer();
+            let mut fixture = PrivateProjectInitialFixture::new(&socket).unwrap();
+            let lease = fixture.take_runtime_lease().unwrap();
+            let mut worker = PrivateInitialFixtureWorker::activate(lease, timeouts()).unwrap();
+            let revision = worker.revision();
+            worker.started = true;
+            let mut reply = Some(
+                worker
+                    .worker
+                    .as_ref()
+                    .unwrap()
+                    .handle()
+                    .project_initial_fixture_reply_for_test(socket, worker.setup, revision)
+                    .unwrap(),
+            );
+            let mut worker = Some(worker);
+            // Actual durable arm has happened, but the caller still has not
+            // polled the buffered reply or sent its independent ACK.
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while fixture.current_revision().unwrap() < revision + 2
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(fixture.current_revision().unwrap(), revision + 2);
+            assert_eq!(
+                observer.observation(),
+                InitialFixtureObservation::Unobserved
+            );
+            match disposition {
+                0 => drop(reply.take()), // caller disappeared before receiving
+                1 => {
+                    let ticket = reply
+                        .as_ref()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(ticket.revision, revision + 2);
+                    assert_eq!(
+                        observer.observation(),
+                        InitialFixtureObservation::Unobserved
+                    );
+                    drop(ticket); // received but never sent positive ACK
+                    drop(reply.take());
+                }
+                2 => {} // held unpolled receiver until bounded ACK timeout
+                3 => worker.take().unwrap().shutdown().unwrap(), // stop cannot block on receiver
+                _ => unreachable!(),
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while observer.observation() == InitialFixtureObservation::Unobserved
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                observer.observation(),
+                InitialFixtureObservation::UntouchedVerified
+            );
+            drop(reply);
+            if let Some(worker) = worker.take() {
+                worker.shutdown().unwrap();
+            }
+            let read = fixture.read_closed().unwrap();
+            assert!(read.requested_revision.is_none() && read.call_sha256.is_none());
+            assert_eq!(read.closed_revision, revision + 4);
+            assert_eq!(
+                read.termination,
+                pixh_store::ModelEndReason::RemoteOutcomeUnknown
+            );
+            fixture.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn actual_owned_worker_stale_revision_refused_without_dispatch() {
+        let socket = OwnedInitialLoopbackFixture::bind().unwrap();
+        let observer = socket.observer();
+        let mut fixture = PrivateProjectInitialFixture::new(&socket).unwrap();
+        let lease = fixture.take_runtime_lease().unwrap();
+        let mut worker = PrivateInitialFixtureWorker::activate(lease, timeouts()).unwrap();
+        let revision = worker.revision();
+        assert!(worker.run(socket, revision - 1).is_err());
+        assert_eq!(
+            observer.observation(),
+            InitialFixtureObservation::UntouchedVerified
+        );
+        // No automatic retry or second fixture action.
+        let another = OwnedInitialLoopbackFixture::bind().unwrap();
+        let another_observer = another.observer();
+        assert!(matches!(
+            worker.run(another, revision),
+            Err(WorkerError::Inactive)
+        ));
+        assert_eq!(
+            another_observer.observation(),
+            InitialFixtureObservation::UntouchedVerified
+        );
+        worker.shutdown().unwrap();
+        fixture.finish().unwrap();
+    }
+}

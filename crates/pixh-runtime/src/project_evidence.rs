@@ -1,7 +1,7 @@
-//! Read-only same-CatalogActor verification for a future team project-tool
-//! Requested record. No mutation, tool access, transport, native capability,
-//! or continuation approval. Existing ordinary v5 team requests contain no
-//! generated tool definitions and therefore cannot pass this boundary.
+//! Read-only same-CatalogActor verification for the future team project-tool
+//! initial arm and Requested records. No mutation, tool access, transport,
+//! native capability, or continuation approval. Existing ordinary v5 team
+//! requests contain no generated tools and cannot pass exact reconstruction.
 use crate::{
     RuntimeError,
     team_rehearsal::{Context, context},
@@ -13,8 +13,8 @@ use pixh_provider::{
     registry::{
         ModelId, ProfileId, ProfileSetupTransport, ProfileVersion, ProviderRegistry,
         project_evidence::{
-            InitialBinding, InitialToolRequestEvidence, NativeProjectAuthority,
-            ProjectProviderRequirement, VerifiedInitialToolRequest,
+            InitialBinding, InitialToolRequestEvidence, NativeProjectAuthority, PreparedInitial,
+            ProjectProviderRequirement, VerifiedInitialPreparation, VerifiedInitialToolRequest,
         },
     },
 };
@@ -25,6 +25,8 @@ use pixh_store::{
     team_request_context_digest,
 };
 use serde_json::json;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
+pub mod initial_fixture;
 
 /// Owned only by the original persisted native worker after its exact
 /// activation commit/readback with explicitly selected product transport.
@@ -164,21 +166,55 @@ fn rederive_initial(
     Ok(initial)
 }
 
-/// The trusted existing worker supplies actual move-only registry evidence.
-/// Resolve current selected scope, immutable task/member/dependency context
-/// and actual provider generation from the same sole actor; compare exact
-/// historical wire bytes AND context SHA through the issuing registry.
-/// The future v7 actor must atomically commit Requested before any prompt
-/// or local read. This feature has no ability to mint production evidence.
-pub fn verify_team_initial_tool_request(
+/// Read-only exact run and preparation comparison. This does not attest
+/// project mode, a positive arm receipt, the live grant, or a dispatch permit.
+/// Future native owner must independently check all those facts and consume
+/// a unique actual admitted run; this object cannot call the transport.
+pub struct VerifiedTeamInitialPreparation {
+    key: RunKey,
+    fence: DispatchFence,
+    task: TaskId,
+    revision: u64,
+    preparation: VerifiedInitialPreparation,
+}
+impl VerifiedTeamInitialPreparation {
+    pub fn key(&self) -> RunKey {
+        self.key
+    }
+    pub fn fence(&self) -> DispatchFence {
+        self.fence
+    }
+    pub fn task(&self) -> TaskId {
+        self.task
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn preparation(&self) -> &VerifiedInitialPreparation {
+        &self.preparation
+    }
+}
+
+struct CurrentInitial {
+    key: RunKey,
+    fence: DispatchFence,
+    initial: InitialProjectRequest,
+    expected: InitialBinding,
+    metadata: ApprovedProviderMetadata,
+    profile: ProfileVersion,
+    model: ModelId,
+}
+
+// Shared read-only rederivation for both pre-dispatch comparison and later
+// actual transport evidence. No registry or synthetic hash can substitute
+// for the existing actor's selected exact run/task/member/provider state.
+fn current_initial(
     actor: &CatalogActor,
-    registry: &ProviderRegistry,
     authority: &ProjectProviderAuthority,
     scope: Scope,
     task: TaskId,
     expected_revision: u64,
-    evidence: InitialToolRequestEvidence,
-) -> Result<VerifiedTeamInitialRequest, RuntimeError> {
+) -> Result<CurrentInitial, RuntimeError> {
     let readback = actor
         .read_team_execution(scope, expected_revision, task)?
         .ok_or(RuntimeError::BindingMismatch)?;
@@ -188,6 +224,7 @@ pub fn verify_team_initial_tool_request(
         || binding.task.scope != scope
         || binding.task.task != task
         || run.key != binding.key
+        || binding.authorized_revision >= expected_revision
         || run.phase != RunPhase::DispatchUncertain
         || run.cancel_requested
         || run.result_id.is_some()
@@ -225,13 +262,88 @@ pub fn verify_team_initial_tool_request(
     }
     let profile = profile_version(durable_profile)?;
     let model = ModelId::new(&selection.model)?;
-    let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
     let expected = InitialBinding {
         profile,
         model: model.clone(),
         context_sha256: selection.context_sha256,
         request_sha256: binding.request_sha256,
     };
+    Ok(CurrentInitial {
+        key: binding.key,
+        fence,
+        initial,
+        expected,
+        metadata,
+        profile,
+        model,
+    })
+}
+
+/// Native-confirmed preparation comparison only. Even a successful result
+/// cannot establish a real v7 project arm while non-test actor admission is
+/// absent; later actual owner must check project mode and committed arm.
+pub fn verify_team_initial_preparation(
+    actor: &CatalogActor,
+    registry: &ProviderRegistry,
+    authority: &ProjectProviderAuthority,
+    scope: Scope,
+    task: TaskId,
+    expected_revision: u64,
+    prepared: PreparedInitial,
+) -> Result<VerifiedTeamInitialPreparation, RuntimeError> {
+    let CurrentInitial {
+        key,
+        fence,
+        initial,
+        expected,
+        metadata,
+        profile,
+        model,
+    } = current_initial(actor, authority, scope, task, expected_revision)?;
+    let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
+    let preparation = registry
+        .verify_native_project_initial_preparation(
+            &authority.provider,
+            &required,
+            prepared,
+            initial,
+            expected,
+        )
+        .map_err(|_| RuntimeError::BindingMismatch)?;
+    Ok(VerifiedTeamInitialPreparation {
+        key,
+        fence,
+        task,
+        revision: expected_revision,
+        preparation,
+    })
+}
+
+/// The trusted existing worker supplies actual move-only registry evidence.
+/// Resolve current selected scope, immutable task/member/dependency context
+/// and actual provider generation from the same sole actor; compare exact
+/// historical wire bytes AND context SHA through the issuing registry.
+/// The future v7 actor must atomically commit Requested before any prompt
+/// or local read. This feature has no reachable production evidence issuer.
+pub fn verify_team_initial_tool_request(
+    actor: &CatalogActor,
+    registry: &ProviderRegistry,
+    authority: &ProjectProviderAuthority,
+    scope: Scope,
+    task: TaskId,
+    expected_revision: u64,
+    evidence: InitialToolRequestEvidence,
+) -> Result<VerifiedTeamInitialRequest, RuntimeError> {
+    let CurrentInitial {
+        key,
+        fence,
+        initial,
+        expected,
+        metadata,
+        profile,
+        model,
+    } = current_initial(actor, authority, scope, task, expected_revision)?;
+    let required = provider_requirement(&metadata, profile, &model, authority.transport)?;
     let evidence = registry
         .verify_native_project_authorized_evidence(
             &authority.provider,
@@ -242,7 +354,7 @@ pub fn verify_team_initial_tool_request(
         )
         .map_err(|_| RuntimeError::BindingMismatch)?;
     Ok(VerifiedTeamInitialRequest {
-        key: binding.key,
+        key,
         fence,
         task,
         evidence,

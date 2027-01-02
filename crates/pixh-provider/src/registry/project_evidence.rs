@@ -1,12 +1,14 @@
-//! Feature-only native project-model evidence boundary. No production
-//! dispatch or continuation approval method. Actual initial evidence is
-//! minted only by the private literal-loopback test path after clean HTTP
-//! completion. A future same-actor v7 admission must precede real effects.
+//! Feature-only native project-model evidence boundary. Actual anonymous
+//! loopback body driver is compiled privately, but only fixtures can reach
+//! it until the same-actor v7 arm receipt and owner permit are connected.
+//! No reachable production dispatch or continuation approval method.
 use super::{CredentialStatus, Entry, ModelId, ProfileVersion, ProviderRegistry, RegistryError};
 use crate::project_tool::{
     ContinuationPreparation, Error as PreparationError, InitialProjectRequest, ParsedCall,
 };
 use std::sync::Arc;
+#[cfg(all(feature = "project-initial-e2e-rehearsal", target_os = "linux"))]
+pub mod owned_loopback_fixture;
 #[cfg(feature = "persisted-activation")]
 use {
     super::{ProfileSetupTransport, protocol::Protocol},
@@ -18,7 +20,7 @@ pub enum Error {
     Registry(RegistryError),
     Preparation(PreparationError),
     BindingMismatch,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "persisted-activation"))]
     Transport(crate::transport::Failure),
 }
 impl From<RegistryError> for Error {
@@ -74,9 +76,11 @@ pub struct NativeProjectAuthority {
 }
 
 /// Move-only initial preparation after affirmative native host consent.
-/// No production transport method consumes it until the v7 owner exists.
+/// No reachable production transport consumes it until the v7 owner exists.
 pub struct PreparedInitial {
     incarnation: Arc<()>,
+    #[cfg(feature = "persisted-activation")]
+    request_identity: Arc<()>,
     profile: ProfileVersion,
     model: ModelId,
     request: InitialProjectRequest,
@@ -90,6 +94,73 @@ impl PreparedInitial {
             request_sha256: self.request.request_sha256(),
         }
     }
+}
+
+/// Opaque comparison witness for one exact native-confirmed preparation.
+/// No caller construction, clone, dispatch or admission authority.
+#[cfg(feature = "persisted-activation")]
+pub struct InitialPreparationWitness {
+    incarnation: Arc<()>,
+    request_identity: Arc<()>,
+    binding: InitialBinding,
+}
+
+/// Move-only preparation checked against the exact live provider authority
+/// and rederived historical bytes. Comparison data only, never a durable
+/// admission, native grant, or dispatch permit.
+#[cfg(feature = "persisted-activation")]
+pub struct VerifiedInitialPreparation {
+    prepared: PreparedInitial,
+    historical: InitialProjectRequest,
+    expected: InitialBinding,
+    protocol: Protocol,
+    authentication: AuthenticationMode,
+    transport: ProfileSetupTransport,
+    canonical_destination: String,
+}
+#[cfg(feature = "persisted-activation")]
+impl VerifiedInitialPreparation {
+    pub fn binding(&self) -> &InitialBinding {
+        &self.expected
+    }
+    pub fn witness(&self) -> InitialPreparationWitness {
+        InitialPreparationWitness {
+            incarnation: Arc::clone(&self.prepared.incarnation),
+            request_identity: Arc::clone(&self.prepared.request_identity),
+            binding: self.expected.clone(),
+        }
+    }
+
+    /// The sole actor may independently compare the exact durable provider
+    /// metadata and reconstructed task bytes with this held preparation.
+    /// No secret accessor and no dispatch or live registry authority: the
+    /// worker must still recheck its actual registry incarnation at send.
+    pub fn verify_actor_requirement(
+        &self,
+        required: &ProjectProviderRequirement<'_>,
+        historical: &InitialProjectRequest,
+    ) -> Result<(), Error> {
+        if self.expected.profile != required.profile
+            || &self.expected.model != required.model
+            || self.protocol != required.protocol
+            || self.authentication != required.authentication
+            || self.transport != required.transport
+            || self.canonical_destination != required.canonical_destination
+        {
+            return Err(Error::BindingMismatch);
+        }
+        verify_historical_initial(&self.prepared, historical, &self.expected)
+    }
+}
+
+/// The private executor has NO production constructor or public transport
+/// method. Tests construct this only after the real registry comparison;
+/// it is not an actor commit receipt. Future runtime integration must
+/// introduce a real one-time admitted owner proof, not export this seal.
+#[cfg(feature = "persisted-activation")]
+#[allow(dead_code)] // compiled private boundary; fixture-only issuer until durable v7 arm integration
+struct PrivateInitialLoopbackDispatch {
+    verified: VerifiedInitialPreparation,
 }
 
 /// Opaque move-only prompt; never deserialize or IPC-expose as approval.
@@ -175,6 +246,17 @@ impl VerifiedInitialToolRequest {
     }
     pub fn call(&self) -> &ParsedCall {
         self.evidence.call()
+    }
+    /// Compare actual transport evidence with the exact single preparation
+    /// retained by the actor, not just equal context/model/request hashes.
+    #[cfg(feature = "persisted-activation")]
+    pub fn matches_preparation_witness(&self, witness: &InitialPreparationWitness) -> bool {
+        Arc::ptr_eq(&self.evidence.prepared.incarnation, &witness.incarnation)
+            && Arc::ptr_eq(
+                &self.evidence.prepared.request_identity,
+                &witness.request_identity,
+            )
+            && self.binding() == witness.binding
     }
 
     /// Read-only comparison for future actor verified durable continuation
@@ -334,6 +416,55 @@ impl ProviderRegistry {
         verify_historical_initial(prepared, historical, expected)
     }
 
+    /// Consume native-confirmed preparation into an exact comparison object.
+    /// A caller cannot use it to execute; the durable arm is a distinct
+    /// future owner boundary.
+    #[cfg(feature = "persisted-activation")]
+    pub fn verify_native_project_initial_preparation(
+        &self,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+        prepared: PreparedInitial,
+        historical: InitialProjectRequest,
+        expected: InitialBinding,
+    ) -> Result<VerifiedInitialPreparation, Error> {
+        self.verify_native_project_prepared(
+            authority,
+            required,
+            &prepared,
+            &historical,
+            &expected,
+        )?;
+        Ok(VerifiedInitialPreparation {
+            prepared,
+            historical,
+            expected,
+            protocol: required.protocol,
+            authentication: required.authentication,
+            transport: required.transport,
+            canonical_destination: required.canonical_destination.to_owned(),
+        })
+    }
+
+    /// Recheck the returned actor-owned comparison against the same live
+    /// registry and exact historical request. Not permission to dispatch.
+    #[cfg(feature = "persisted-activation")]
+    pub fn verify_native_project_initial_comparison(
+        &self,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+        verified: &VerifiedInitialPreparation,
+    ) -> Result<(), Error> {
+        verified.verify_actor_requirement(required, &verified.historical)?;
+        self.verify_native_project_prepared(
+            authority,
+            required,
+            &verified.prepared,
+            &verified.historical,
+            &verified.expected,
+        )
+    }
+
     /// Provider/team evidence comparison only; still no actual local grant,
     /// native IO/disclosure approval, dispatch, or durable receipt.
     #[cfg(feature = "persisted-activation")]
@@ -399,6 +530,8 @@ impl ProviderRegistry {
         let challenge = InitialConsentChallenge {
             prepared: PreparedInitial {
                 incarnation: Arc::clone(&self.incarnation),
+                #[cfg(feature = "persisted-activation")]
+                request_identity: Arc::new(()),
                 profile,
                 model,
                 request,
@@ -449,11 +582,46 @@ impl ProviderRegistry {
         })
     }
 
-    /// Only private synthetic actual loopback proof. Production has no
-    /// method that can mint InitialToolRequestEvidence; the future v7 actor
-    /// must positively commit the initial admission before a real POST.
+    /// Compile-ready private one-shot path: recheck same live authority
+    /// and exact immutable prepared bytes immediately before any POST. The
+    /// fixture-only seal is not a durable actor arm, and cannot be issued
+    /// by production code. This deliberately remains literal-loopback only.
+    #[cfg(feature = "persisted-activation")]
+    #[allow(dead_code)] // no public production issuer or caller
+    async fn execute_native_initial_loopback_once(
+        &self,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+        dispatch: PrivateInitialLoopbackDispatch,
+        transport: &crate::transport::Transport,
+        cancellation: &crate::transport::Cancellation,
+    ) -> Result<InitialToolRequestEvidence, Error> {
+        self.verify_native_project_initial_comparison(authority, required, &dispatch.verified)?;
+        let VerifiedInitialPreparation { prepared, .. } = dispatch.verified;
+        if required.transport != ProfileSetupTransport::LocalLoopbackAnonymous
+            || required.authentication != AuthenticationMode::Anonymous
+        {
+            return Err(Error::BindingMismatch);
+        }
+        self.execute_initial_project_tool_loopback(prepared, transport, cancellation)
+            .await
+    }
+
+    /// Legacy private synthetic fixture remains compatible when the provider
+    /// feature is tested alone, without a persisted-activation registry.
     #[cfg(test)]
     async fn execute_initial_project_tool_fixture(
+        &self,
+        prepared: PreparedInitial,
+        transport: &crate::transport::Transport,
+        cancellation: &crate::transport::Cancellation,
+    ) -> Result<InitialToolRequestEvidence, Error> {
+        self.execute_initial_project_tool_loopback(prepared, transport, cancellation)
+            .await
+    }
+
+    #[cfg(any(test, feature = "persisted-activation"))]
+    async fn execute_initial_project_tool_loopback(
         &self,
         prepared: PreparedInitial,
         transport: &crate::transport::Transport,
@@ -464,7 +632,7 @@ impl ProviderRegistry {
             return Err(Error::BindingMismatch);
         }
         let call = transport
-            .stream_project_tool_prepared_fixture(
+            .stream_project_tool_prepared_loopback(
                 entry.profile.endpoint(),
                 &prepared.request,
                 cancellation,
@@ -839,6 +1007,221 @@ mod tests {
             .unwrap();
         server.join().unwrap();
         (registry, binding, evidence)
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    fn local_requirement<'a>(
+        profile: ProfileVersion,
+        model: &'a ModelId,
+        destination: &'a str,
+    ) -> ProjectProviderRequirement<'a> {
+        ProjectProviderRequirement {
+            profile,
+            model,
+            protocol: Protocol::OpenAiChatCompletions,
+            authentication: AuthenticationMode::Anonymous,
+            transport: ProfileSetupTransport::LocalLoopbackAnonymous,
+            canonical_destination: destination,
+        }
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    fn private_seal(
+        registry: &ProviderRegistry,
+        authority: &NativeProjectAuthority,
+        required: &ProjectProviderRequirement<'_>,
+    ) -> PrivateInitialLoopbackDispatch {
+        // Synthetic native-consent seam, no actor arm or product authority.
+        // Only this module's test can construct the deliberately unreachable seal.
+        let prepared = challenge(registry, required.profile, [1; 32]);
+        let expected = prepared.binding();
+        let verified = registry
+            .verify_native_project_initial_preparation(
+                authority,
+                required,
+                prepared,
+                initial([1; 32]),
+                expected,
+            )
+            .unwrap();
+        PrivateInitialLoopbackDispatch { verified }
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    #[tokio::test]
+    async fn private_native_locked_initial_path_posts_exactly_once_and_requires_clean_completion() {
+        for done in [true, false] {
+            let expected = initial([1; 32]).request().clone();
+            // Existing fixture explicitly rejects another connection after the
+            // single POST and uses Connection: close (no pooled second write).
+            let (endpoint, server) = serve(move |mut socket| {
+                let (header, request) = read_request(&mut socket);
+                assert!(header.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                assert!(!header.to_ascii_lowercase().contains("authorization:"));
+                assert_eq!(request, expected);
+                let body = stream(done);
+                headers(&mut socket, "text/event-stream", body.len());
+                for chunk in body.chunks(3) {
+                    socket.write_all(chunk).unwrap();
+                }
+            });
+            let destination = endpoint.canonical_url().as_str().to_owned();
+            let model = ModelId::new("fixture").unwrap();
+            let profile =
+                ProfileVersion::new(super::super::ProfileId::from_raw(7).unwrap(), 9).unwrap();
+            let registry =
+                locked_project_registry(endpoint, profile, AuthenticationMode::Anonymous);
+            let required = local_requirement(profile, &model, &destination);
+            let authority = registry.bind_native_project_authority(&required).unwrap();
+            let sealed = private_seal(&registry, &authority, &required);
+            let expected = sealed.verified.binding().clone();
+            let result = registry
+                .execute_native_initial_loopback_once(
+                    &authority,
+                    &required,
+                    sealed,
+                    &normal_transport(),
+                    &Cancellation::new(),
+                )
+                .await;
+            server.join().unwrap();
+            if done {
+                let evidence = result.unwrap();
+                assert!(evidence.belongs_to(&registry) && evidence.binding() == expected);
+                let verified = registry
+                    .verify_native_project_authorized_evidence(
+                        &authority,
+                        &required,
+                        evidence,
+                        initial([1; 32]),
+                        expected,
+                    )
+                    .unwrap();
+                assert_eq!(verified.call().id(), "fixture-call");
+                // No continuation, local IO or store mutation is called.
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(Error::Transport(crate::transport::Failure {
+                        kind: FailureKind::ProjectToolDecode(PreparationError::Incomplete),
+                        delivery: Delivery::MayHaveReachedProvider
+                    }))
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "persisted-activation")]
+    #[tokio::test]
+    async fn private_native_initial_rechecks_incarnation_generation_policy_and_cancel_before_network()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let destination = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let model = ModelId::new("fixture").unwrap();
+        let profile =
+            ProfileVersion::new(super::super::ProfileId::from_raw(7).unwrap(), 9).unwrap();
+        let registry = locked_project_registry(
+            Endpoint::local_model_http(&destination).unwrap(),
+            profile,
+            AuthenticationMode::Anonymous,
+        );
+        let foreign = locked_project_registry(
+            Endpoint::local_model_http(&destination).unwrap(),
+            profile,
+            AuthenticationMode::Anonymous,
+        );
+        let required = local_requirement(profile, &model, &destination);
+        let authority = registry.bind_native_project_authority(&required).unwrap();
+        let foreign_authority = foreign.bind_native_project_authority(&required).unwrap();
+        let transport = normal_transport();
+        let prepared = challenge(&registry, profile, [1; 32]);
+        let expected = prepared.binding();
+        assert_eq!(
+            registry
+                .verify_native_project_initial_preparation(
+                    &authority,
+                    &required,
+                    prepared,
+                    initial([2; 32]),
+                    expected
+                )
+                .err(),
+            Some(Error::BindingMismatch)
+        );
+        let sealed = private_seal(&registry, &authority, &required);
+        assert_eq!(
+            foreign
+                .execute_native_initial_loopback_once(
+                    &foreign_authority,
+                    &required,
+                    sealed,
+                    &transport,
+                    &Cancellation::new()
+                )
+                .await
+                .err(),
+            Some(Error::Registry(RegistryError::WrongRegistry))
+        );
+        for wrong in [
+            ProjectProviderRequirement {
+                profile: ProfileVersion::new(profile.id(), 10).unwrap(),
+                ..required
+            },
+            ProjectProviderRequirement {
+                transport: ProfileSetupTransport::PublicHttps,
+                ..required
+            },
+            ProjectProviderRequirement {
+                authentication: AuthenticationMode::BearerRequired,
+                ..required
+            },
+            ProjectProviderRequirement {
+                protocol: Protocol::AnthropicMessages,
+                ..required
+            },
+        ] {
+            let sealed = private_seal(&registry, &authority, &required);
+            assert!(
+                registry
+                    .execute_native_initial_loopback_once(
+                        &authority,
+                        &wrong,
+                        sealed,
+                        &transport,
+                        &Cancellation::new()
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        // The locked registry cannot rotate behind this held owner; equal
+        // IDs in a second registry and stale required versions are refused.
+        let sealed = private_seal(&registry, &authority, &required);
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        assert_eq!(
+            registry
+                .execute_native_initial_loopback_once(
+                    &authority,
+                    &required,
+                    sealed,
+                    &transport,
+                    &cancellation
+                )
+                .await
+                .err(),
+            Some(Error::Transport(crate::transport::Failure {
+                kind: FailureKind::Cancelled,
+                delivery: Delivery::NotAttempted
+            }))
+        );
+        assert!(
+            matches!(listener.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock)
+        );
     }
 
     #[tokio::test]

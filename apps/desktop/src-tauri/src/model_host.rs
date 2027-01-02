@@ -1,9 +1,13 @@
 //! Explicit product-only model setup and execution adapter. One catalog actor
 //! owns the whole profile; secrets are move-only and volatile. No automatic
 //! activation, migration, retries, or renderer-supplied consent.
+// Explicit file-relative paths keep this same module usable by the
+// ordinary product and by the separately scoped private native rehearsal.
 #[cfg(feature = "native-team-execution-product")]
+#[path = "model_host/team_execution_host.rs"]
 pub(crate) mod team_execution_host;
 #[cfg(feature = "native-team-product")]
+#[path = "model_host/team_host.rs"]
 pub(crate) mod team_host;
 
 use crate::{
@@ -96,8 +100,37 @@ impl ModelHost {
         }
         Ok(state)
     }
+    /// Reject new native work and late consent before requesting UI exit.
+    /// This only marks closing: the run-loop owner still joins the worker
+    /// and catalog outside the native UI callback.
+    pub(crate) fn begin_shutdown(&self) -> bool {
+        !self.closing.swap(true, Ordering::AcqRel)
+    }
+
+    fn require_open(&self) -> Result<(), &'static str> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
+    }
+
+    /// A positive dialog reply may have arrived just before the renderer
+    /// closed. Recheck at the handoff to admission, so a newly closed
+    /// owner uses the existing prompt-dismissal path instead. This isn't
+    /// an atomic dispatch fence: previously accepted work can still settle.
+    fn affirmative_while_open(
+        &self,
+        decision: Result<bool, &'static str>,
+    ) -> Result<bool, &'static str> {
+        let approved = decision?;
+        if approved {
+            self.require_open()?;
+        }
+        Ok(approved)
+    }
+
     pub(crate) fn shutdown(&self) -> Result<(), &'static str> {
-        self.closing.store(true, Ordering::Release);
+        self.begin_shutdown();
         let mut session = self.session.lock().map_err(|_| UNAVAILABLE)?;
         session.active_ticket = None;
         let worker_closed = session
@@ -207,6 +240,7 @@ impl ModelHost {
                 json!({"status":"denied","revision":before.revision,"transcriptBody":before.body_storage}),
             );
         }
+        self.require_open()?;
         let after = actor.enable_model_runtime(expected).map_err(|_| UNKNOWN)?;
         if after.revision != expected || !after.runtime_enabled || !after.body_storage {
             return Err(UNKNOWN);
@@ -439,7 +473,9 @@ impl ModelHost {
         }
         .map_err(|_| REFUSED)?;
         let (_, credential) = approved.into_activation_parts();
+        self.require_open()?;
         Self::stop_worker(&mut session)?;
+        self.require_open()?;
         let created = actor
             .create_provider_profile(expected, metadata)
             .map_err(|error| {
@@ -526,7 +562,9 @@ impl ModelHost {
         let (_, credential) = draft
             .into_parts_after_native_approval()
             .into_activation_parts();
+        self.require_open()?;
         Self::stop_worker(&mut session)?;
+        self.require_open()?;
         Self::activate(
             actor,
             &mut session,
@@ -606,6 +644,7 @@ impl ModelHost {
         if !self.decision(window, text)? {
             return Ok(json!({"status":"denied"}));
         }
+        self.require_open()?;
         Self::disconnect_after_approval(actor, &mut session, expected, version, &model)
     }
 
@@ -681,6 +720,7 @@ impl ModelHost {
         // Every durable profile change advances the catalog generation. Even
         // an unrelated profile invalidates the active worker's exact catalog
         // fence. Retire/join it and drop its credential before the mutation.
+        self.require_open()?;
         Self::stop_worker(&mut session)?;
         if self.closing.load(Ordering::Acquire)
             || !Self::profile_state_scope(actor, &session, expected)
@@ -689,6 +729,7 @@ impl ModelHost {
             session.uncertain = true;
             return Err(UNKNOWN);
         }
+        self.require_open()?;
         let receipt = actor.set_provider_profile_state(expected, version, next);
         match receipt {
             Err(
@@ -781,9 +822,10 @@ impl ModelHost {
                 policy,
             )
         };
-        let decision = text
-            .ok_or(REFUSED)
-            .and_then(|text| self.decision(window, text));
+        let decision = self.affirmative_while_open(
+            text.ok_or(REFUSED)
+                .and_then(|text| self.decision(window, text)),
+        );
         if !matches!(decision, Ok(true)) {
             handle.dismiss_consent(prompt).map_err(|_| UNKNOWN)?;
             return decision.map(|_| json!({"status":"denied"}));
@@ -902,6 +944,7 @@ impl ModelHost {
         if !current.contains(&prior) {
             return Err(REFUSED);
         }
+        self.require_open()?;
         let receipt = match actor.reconcile_prior_model(scope, prior.revision, run, user) {
             Ok(receipt) => receipt,
             // These actor replies are explicit precondition refusals.
@@ -951,22 +994,19 @@ impl ModelHost {
         let mut preview_session = self.lock().ok();
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
-        let snapshot = actor.snapshot().map_err(|_| UNAVAILABLE)?;
-        if snapshot.revision != payload.expected_revision
-            || snapshot.selected_workspace_id.as_deref() != Some(payload.workspace_id.as_str())
-            || !snapshot.workspaces.iter().any(|w| {
-                w.id == payload.workspace_id && w.workspace_epoch == payload.workspace_epoch
-            })
-        {
-            return Err(REFUSED);
-        }
+        // One authoritative actor read validates selected scope and revision
+        // and returns only this model status. Do not project every retained
+        // workspace/run on each streaming poll.
         let Some(read) = actor
-            .read_model_for_user(
+            .read_selected_model_for_user(
                 TranscriptScope { workspace, epoch },
                 user,
                 payload.expected_revision,
             )
-            .map_err(|_| UNAVAILABLE)?
+            .map_err(|error| match error {
+                StoreError::RevisionConflict => REFUSED,
+                _ => UNAVAILABLE,
+            })?
         else {
             return Ok(Value::Null);
         };
@@ -1776,6 +1816,72 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn renderer_shutdown_mark_is_nonblocking_and_revokes_native_access() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let host = NativeHost::open(&app).unwrap();
+        let before = host.snapshot_wire().unwrap();
+        // Hold both ordinary locks while marking. A renderer callback must
+        // not synchronously join a worker or wait for a UI-dependent lock.
+        let session = host.model.session.lock().unwrap();
+        let actor = host.model.actor.read().unwrap();
+        assert_eq!(host.model.affirmative_while_open(Ok(true)), Ok(true));
+        assert!(host.model.begin_shutdown());
+        assert!(!host.model.begin_shutdown());
+        assert_eq!(
+            host.model.affirmative_while_open(Ok(true)),
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(host.model.affirmative_while_open(Ok(false)), Ok(false));
+        assert_eq!(
+            host.model.affirmative_while_open(Err(REFUSED)),
+            Err(REFUSED)
+        );
+        drop(actor);
+        drop(session);
+        assert!(host.model.lock().is_err());
+        assert!(host.model.actor().is_err());
+        assert!(
+            host.model
+                .with_catalog::<()>(|_| panic!("closed owner used catalog"))
+                .is_err()
+        );
+        host.model.shutdown().unwrap();
+        drop(host);
+        let reopened = NativeHost::open(&app).unwrap();
+        assert_eq!(reopened.snapshot_wire().unwrap(), before);
+        reopened.model.shutdown().unwrap();
+    }
+
+    #[cfg(feature = "native-team-product")]
+    #[test]
+    fn team_setup_refuses_affirmative_if_renderer_closed_before_mutation() {
+        let scratch = Scratch::new();
+        let app = scratch.0.join("app");
+        let host = NativeHost::open(&app).unwrap();
+        let result = host.model.enable_team_with_decision(2, |_| {
+            assert!(host.model.begin_shutdown());
+            Ok(true)
+        });
+        assert_eq!(result, Err(UNAVAILABLE));
+        host.model.shutdown().unwrap();
+        drop(host);
+        let reopened = NativeHost::open(&app).unwrap();
+        assert_eq!(
+            reopened.model.team_setup().unwrap(),
+            json!({
+                "revision":2,"bodyStorage":false,"teamStorage":false,
+                "teamEnabled":false,"runtimeEnabled":false
+            })
+        );
+        assert!(
+            !app.join("profile-v1/catalog-v2.pre-team-backup.sqlite3")
+                .exists()
+        );
+        reopened.model.shutdown().unwrap();
+    }
+
     #[cfg(feature = "native-team-product")]
     #[test]
     fn native_team_product_explicit_local_consent_and_same_actor_readback() {
@@ -2156,6 +2262,32 @@ mod tests {
         assert_eq!(status["phase"], "closed");
         assert_eq!(status["termination"], "remote-outcome-unknown");
         assert!(status["resultMessageId"].is_null());
+        // Preserve the native UI's exact refusal/unavailability distinction.
+        // Scope and revision are now checked in the same actor read as status.
+        for (workspace_id, workspace_epoch, revision) in [
+            ("1", "1", closed.revision - 1),
+            ("1", "2", closed.revision),
+            ("2", "1", closed.revision),
+        ] {
+            assert_eq!(
+                host.model.status(StatusPayload {
+                    workspace_id: workspace_id.into(),
+                    workspace_epoch: workspace_epoch.into(),
+                    user_message_id: user.request_id.get().to_string(),
+                    expected_revision: revision,
+                }),
+                Err(REFUSED)
+            );
+        }
+        assert_eq!(
+            host.model.status(StatusPayload {
+                workspace_id: "1".into(),
+                workspace_epoch: "1".into(),
+                user_message_id: "999999".into(),
+                expected_revision: closed.revision,
+            }),
+            Err(UNAVAILABLE)
+        );
         assert_eq!(
             host.read_transcript("1", "1", closed.revision, 0, 10)
                 .unwrap()

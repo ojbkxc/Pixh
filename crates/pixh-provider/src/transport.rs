@@ -74,7 +74,10 @@ pub enum FailureKind {
     Decode(DecodeError),
     #[cfg(test)]
     AnthropicDecode(crate::anthropic::Error),
-    #[cfg(all(test, feature = "project-tool-response"))]
+    #[cfg(all(
+        feature = "project-tool-response",
+        any(test, feature = "persisted-activation")
+    ))]
     ProjectToolDecode(crate::project_tool::Error),
 }
 
@@ -216,10 +219,37 @@ impl io::Write for Limited {
     }
 }
 
+// Only the actual validated streaming serializer can construct this
+// move-only payload; no public byte constructor or request accessor.
+pub(crate) struct PreparedRequestBody(Vec<u8>);
+
+impl PreparedRequestBody {
+    pub(crate) fn from_request(request: &Value) -> Result<Self, Failure> {
+        request_bytes(request).map(Self)
+    }
+
+    pub(crate) fn sha256(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&self.0).into()
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static REQUEST_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_request_serializations() -> usize {
+    REQUEST_SERIALIZATIONS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn request_bytes(request: &Value) -> Result<Vec<u8>, Failure> {
     if !request.is_object() || request.get("stream").and_then(Value::as_bool) != Some(true) {
         return Err(Failure::before(FailureKind::InvalidRequest));
     }
+    #[cfg(test)]
+    REQUEST_SERIALIZATIONS.with(|n| n.set(n.get() + 1));
     let mut body = Limited(Vec::new());
     serde_json::to_writer(&mut body, request)
         .map_err(|_| Failure::before(FailureKind::InvalidRequest))?;
@@ -289,7 +319,10 @@ impl BodyDecoder for crate::anthropic::StreamingDecoder {
     }
 }
 
-#[cfg(all(test, feature = "project-tool-response"))]
+#[cfg(all(
+    feature = "project-tool-response",
+    any(test, feature = "persisted-activation")
+))]
 impl BodyDecoder for crate::project_tool::ProjectToolDecoder {
     type Event = ();
     fn feed_body(&mut self, chunk: &[u8], _emit: impl FnMut(())) -> Result<(), FailureKind> {
@@ -365,6 +398,35 @@ impl Transport {
             return Err(Failure::before(FailureKind::Cancelled));
         }
         let body = request_bytes(request)?;
+        self.stream_serialized(endpoint, key, body, cancellation, emit)
+            .await
+    }
+
+    /// Only internal text PreparedExecution callers may move the original
+    /// approved bytes. Public direct streams keep their existing serializer.
+    pub(crate) async fn stream_prepared(
+        &self,
+        endpoint: &Endpoint,
+        key: Option<&str>,
+        prepared: PreparedRequestBody,
+        cancellation: &Cancellation,
+        emit: impl FnMut(Event),
+    ) -> Result<(), Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        self.stream_serialized(endpoint, key, prepared.0, cancellation, emit)
+            .await
+    }
+
+    async fn stream_serialized(
+        &self,
+        endpoint: &Endpoint,
+        key: Option<&str>,
+        body: Vec<u8>,
+        cancellation: &Cancellation,
+        emit: impl FnMut(Event),
+    ) -> Result<(), Failure> {
         let auth = auth_header(key)?;
         let mut builder = self.post_sse(endpoint, body);
         if let Some(auth) = auth {
@@ -439,7 +501,7 @@ impl Transport {
         endpoint: &Endpoint,
         cancellation: &Cancellation,
     ) -> Result<crate::project_tool::ParsedCall, Failure> {
-        self.stream_project_tool_prepared_fixture(
+        self.stream_project_tool_prepared_loopback(
             endpoint,
             &project_tool_fixture_request(),
             cancellation,
@@ -447,11 +509,14 @@ impl Transport {
         .await
     }
 
-    /// Same actual framer/HTTP lifecycle, but the exact immutable request
-    /// supplied by the private registry consent fixture. No key or public
-    /// endpoint can be used; absent from production even under the feature.
-    #[cfg(all(test, feature = "project-tool-response"))]
-    pub(crate) async fn stream_project_tool_prepared_fixture(
+    /// Private exact anonymous loopback body driver. Compiled for the
+    /// private registry proof boundary, not exposed to runtime/renderer;
+    /// no arbitrary endpoint, credential, public HTTPS or continuation.
+    #[cfg(all(
+        feature = "project-tool-response",
+        any(test, feature = "persisted-activation")
+    ))]
+    pub(crate) async fn stream_project_tool_prepared_loopback(
         &self,
         endpoint: &Endpoint,
         prepared: &crate::project_tool::InitialProjectRequest,
@@ -622,8 +687,8 @@ pub(crate) mod tests {
             let n = socket.read(&mut buf).unwrap();
             assert!(n > 0);
             data.extend_from_slice(&buf[..n]);
-            assert!(data.len() < 4096);
             if let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                assert!(header_end < 4096);
                 let header = String::from_utf8(data[..header_end].to_vec()).unwrap();
                 let len: usize = header
                     .lines()
@@ -633,10 +698,18 @@ pub(crate) mod tests {
                             .then(|| val.trim().parse().unwrap())
                     })
                     .unwrap();
-                if data.len() >= header_end + 4 + len {
-                    return (header, data[header_end + 4..header_end + 4 + len].to_vec());
-                }
+                // Test fixture only: exact bounded body read, not a
+                // quadratic rescan of the header or a 4KiB body limit.
+                assert!(len <= MAX_REQUEST_BYTES);
+                let initial = &data[header_end + 4..];
+                assert!(initial.len() <= len);
+                let mut body = Vec::with_capacity(len);
+                body.extend_from_slice(initial);
+                body.resize(len, 0);
+                socket.read_exact(&mut body[initial.len()..]).unwrap();
+                return (header, body);
             }
+            assert!(data.len() < 4096);
         }
     }
     pub(crate) fn serve(

@@ -1428,7 +1428,13 @@ function createTranscriptView(){
     if(box.pending?.receipt){
       const found=entries.find(e=>e.id===box.pending.receipt.messageId);
       if(found&&(found.revision!==box.pending.receipt.revision||found.role!=="user"||found.replyTo!==null||found.text!==box.pending.text))throw Error("stored message receipt mismatch");
-      if(found){box.pending=null;box.text=""}
+      if(found){
+        box.pending=null;box.text="";
+        // A positively read-back new user record is not the previous model
+        // request. Retire only its terminal presentation, never an admitted,
+        // uncertain or verifying run, and never alter historical rows.
+        if(!waiting(box.model))box.model=null;
+      }
     }
     loaded={key,revision:s.revision,entries,next:page.nextAfterRevision};
   }
@@ -1808,9 +1814,19 @@ function createTeamCatalogView(){
       (snapshot.capabilities.teamCatalog===true&&snapshot.capabilities.teamManualLifecycle===true);
   const setupLocked=()=>bridgeBusy||bridgeUncertain||setupUnknown||teamMutationUnknown||actionUnknown||sessionUncertain()||
     !setupFresh()||teamSetup.teamEnabled||teamSetup.runtimeEnabled||durableBusy()||!!transcriptView?.hasActiveModel();
+  // Initial setup belongs before the potentially long run history. Keep
+  // existing enabled-team layout and real DOM/keyboard order, without any
+  // implicit read or enable. Move only when the authoritative state changes.
+  function placeSetup(first){
+    const heading=$("runs-heading"),runs=$("native-teams");
+    if(first?setupPanel.nextElementSibling===heading:runs.nextElementSibling===setupPanel)return;
+    const active=setupPanel.contains(document.activeElement)?document.activeElement:null;
+    if(first)heading.before(setupPanel);else runs.after(setupPanel);
+    if(active&&!active.hidden&&!active.disabled)active.focus({preventScroll:true});
+  }
   function updateSetup(){
     setupPanel.hidden=!ordinary();
-    if(!ordinary()){setupEnable.hidden=true;setupEnable.disabled=true;return}
+    if(!ordinary()){setupEnable.hidden=true;setupEnable.disabled=true;placeSetup(false);return}
     setupPanel.setAttribute("aria-busy",String(bridgeBusy));
     setupRefresh.disabled=bridgeBusy;
     setupEnable.hidden=!setupFresh()||teamSetup.teamEnabled;
@@ -1820,6 +1836,7 @@ function createTeamCatalogView(){
       !setupFresh()?"请读取当前原生团队设置。":teamSetup.teamEnabled?(setupMessage||"团队目录已启用。不会自动启动智能体。"):
       teamSetup.runtimeEnabled?"模型服务已启用。请重启应用并先启用团队，再启用模型服务。":
       durableBusy()?"仍有未结束的原生任务，请核对后再启用团队。":setupMessage||"需要原生确认后启用团队目录。";
+    placeSetup(snapshot.capabilities.teamCatalog!==true||!manualEnabled());
   }
   setupRefresh.onclick=()=>{
     if(!ordinary()||bridgeBusy)return;

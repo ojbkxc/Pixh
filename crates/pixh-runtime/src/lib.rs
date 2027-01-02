@@ -6,6 +6,7 @@ mod execution_binding;
 pub mod profile_activation;
 #[cfg(feature = "native-project-tool-evidence")]
 pub mod project_evidence;
+mod request_body;
 #[cfg(feature = "native-team-execution-product")]
 pub mod team_product;
 #[cfg(feature = "native-team-execution-rehearsal")]
@@ -27,7 +28,7 @@ use pixh_store::{
     ModelReadback, ModelSelection, RequestId, StoreError, TranscriptRead, TranscriptScope,
     purge::{self, PurgeSettings},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 // Text budget before provider's existing bounded actual JSON serializer.
@@ -209,7 +210,7 @@ impl<'a> RuntimeOwner<'a> {
                     return Err(RuntimeError::ContextBound);
                 }
                 tail = Some((entry.id, entry.role));
-                messages.push(json!({"role":entry.role,"content":entry.text}));
+                messages.push(request_body::message(entry.role, entry.text));
             }
             match page.next_after_revision {
                 Some(next) if next == prior && next > cursor => cursor = next,
@@ -254,8 +255,7 @@ impl<'a> RuntimeOwner<'a> {
             approved.user_message,
             approved.expected_revision,
         )?;
-        let request =
-            json!({"model":profile.model.as_str(),"messages":messages,"stream":true,"n":1});
+        let request = request_body::chat(profile.model.as_str(), messages);
         let prepared = self.registry.prepare_execution(
             approved.approval,
             context.sha256,
@@ -427,8 +427,7 @@ impl<'a> RuntimeOwner<'a> {
             return Err(RuntimeError::CredentialMissing);
         }
         let messages = self.messages(scope, user_message, revision)?;
-        let request =
-            json!({"model":profile.model.as_str(),"messages":messages,"stream":true,"n":1});
+        let request = request_body::chat(profile.model.as_str(), messages);
         let challenge = self.registry.dispatch_consent_challenge(
             version,
             context_sha256,

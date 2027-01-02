@@ -9,6 +9,8 @@ license.workspace = true
 [features]
 persisted-activation = []
 project-tool-response = ["dep:serde"]
+# Explicit Linux-only owned synthetic listener; no default/native product dispatch.
+project-initial-e2e-rehearsal = ["project-tool-response", "persisted-activation"]
 
 [dependencies]
 serde = { workspace = true, optional = true }

@@ -16,9 +16,11 @@ DENIAL_SCRIPT=Path(__file__).with_name("team_execution_windows_uia_denial.ps1")
 DENIAL_PHASES=frozenset(("bootstrap","common-load","compile-helper","startup","team-nav","team-refresh","team-enable","modal","deny","readback","complete"))
 DENIAL_REASONS=frozenset(("process","window","uia-root","tree","control","control-owner","control-pattern","changed",
                          "dialog","dialog-body","dialog-control","dialog-focus","dialog-uncertain","action","denial-readback","uia-unavailable","probe-timeout","probe-invalid",
-                         "control-missing","control-duplicate","control-offscreen","control-disabled","control-root","control-name"))
+                         "control-missing","control-duplicate","control-offscreen","control-disabled","control-root","control-name",
+                         "control-scroll-pattern","control-scroll-action"))
 REFRESH_TARGET_REASONS=frozenset(("control-missing","control-duplicate","control-offscreen","control-disabled","control-root","control-name",
-                 "control-owner","control-pattern","changed","window","uia-root","process","uia-unavailable"))
+                 "control-owner","control-pattern","changed","window","uia-root","process","uia-unavailable",
+                 "control-scroll-pattern","control-scroll-action"))
 REFRESH_MARKERS=frozenset(("TEAM_HEADING","RUNS_HEADING","SETUP_HEADING","CONNECTION_NATIVE","CONNECTION_UNCONFIRMED","CONNECTION_LOCAL",
                           "SETUP_NEEDS_READ","SETUP_BUSY","SETUP_INITIAL"))
 REFRESH_MARKER_VALUES=frozenset(("MISSING","DUPLICATE","UNOWNED","OFFSCREEN","VISIBLE","UNAVAILABLE"))

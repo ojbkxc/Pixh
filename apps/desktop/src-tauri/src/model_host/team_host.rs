@@ -127,6 +127,7 @@ impl ModelHost {
         {
             return Err(REFUSED);
         }
+        self.require_open()?;
         let after = match actor.enable_team_catalog(expected) {
             Ok(state) => state,
             Err(

@@ -2443,6 +2443,7 @@ dependencies = [
  "pixh-runtime",
  "pixh-store",
  "pixh-team",
+ "pixh-tool-broker",
  "serde",
  "serde_json",
  "tauri",

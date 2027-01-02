@@ -550,6 +550,44 @@ try{
     assert.deepEqual(errs,[]);assert.equal(await page.evaluate(()=>window.__teamMock.s.runs.length),0);await context.close();
     console.log("PIXH synthetic native team catalog PASS (not native execution)",width);
   }
+  // Native setup should be discoverable before retained run history without
+  // scrolling or implicitly invoking any native setup operation.
+  for(const [width,height] of [[900,520],[390,700],[320,480]]){
+    const context=await browser.newContext({viewport:{width,height}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Synthetic team"}],selectedWorkspaceId:"1",runs:[{id:"2",workspaceId:"1",workspaceEpoch:"7",phase:"closed",cancelRequested:false,resultState:"none"}],capabilities:{runtime:false,teams:true,transcript:true,workspaces:true,modelSetup:true,modelDisconnect:true,teamSetup:true}};
+      const calls=[];window.__entryTeam={s,calls};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:s.capabilities.teamCatalog===true,sessionUncertain:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="get_team_catalog_setup")return {revision:s.revision,bodyStorage:s.capabilities.teamCatalog===true,teamStorage:s.capabilities.teamCatalog===true,teamEnabled:s.capabilities.teamCatalog===true,runtimeEnabled:false};
+        if(c==="enable_team_catalog"&&p.expectedRevision===s.revision&&Object.keys(p).length===1&&!s.capabilities.teamCatalog){s.capabilities.teamCatalog=true;s.capabilities.teamManualLifecycle=true;return {status:"enabled",revision:s.revision,bodyStorage:true,teamStorage:true,teamEnabled:true}}
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:s.revision,entries:[],nextAfterRevision:null};
+        throw Error("unexpected fixture command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));
+    await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    const rect=await page.locator("#team-setup-refresh").boundingBox();
+    assert.ok(rect&&rect.y>=0&&rect.y+rect.height<=height,"initial team setup read action in viewport");
+    assert.equal(await page.locator("#team-setup").evaluate(e=>e.nextElementSibling.id),"runs-heading");
+    assert.equal(await page.locator("#native-teams .task").count(),1);
+    assert.equal(await page.locator("#team-setup-enable").isVisible(),false);
+    assert.deepEqual(await page.evaluate(()=>window.__entryTeam.calls.filter(x=>["get_team_catalog_setup","enable_team_catalog"].includes(x.c))),[]);
+    await page.locator("#team-setup-refresh").focus();await page.keyboard.press("Enter");await page.locator("#team-setup-enable").waitFor();
+    await page.locator("#team-setup-enable").focus();await page.keyboard.press("Enter");
+    await page.getByText("原生团队目录已启用。请读取所选工作区目录。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#native-teams").evaluate(e=>e.nextElementSibling.id),"team-setup");
+    assert.equal(await page.locator("#native-teams .task").count(),1);
+    assert.equal(await page.locator("#team-setup-enable").isVisible(),false);
+    assert.deepEqual(await page.evaluate(()=>window.__entryTeam.calls.filter(x=>x.c==="enable_team_catalog")),[{c:"enable_team_catalog",p:{expectedRevision:8}}]);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);
+    await context.close();console.log("PIXH native team setup discoverability PASS (synthetic)",width,height);
+  }
   // Ordinary team opt-in fixture: real renderer and keyboard, synthetic IPC
   // only. No native migration/dialog, provider request or worker execution.
   for(const width of [1280,390,320]){
@@ -1328,7 +1366,8 @@ try{
           return {text:p.text,rewrites:0,presetInjected:false};
         }
         if(c==="append_user_message"){
-          check(p);if(p.text!=="Continue from verified newest window")throw Error("wrong draft");
+          check(p);const expected=run?.phase==="closed"?"Saved note after verified reply":"Continue from verified newest window";
+          if(p.text!==expected)throw Error("wrong draft");
           snap.revision++;const id=String(snap.revision);
           rows.push({id,revision:snap.revision,role:"user",replyTo:null,text:p.text});
           return {...scope(),messageId:id};
@@ -1375,6 +1414,16 @@ try{
     assert.equal(await page.locator("#transcript-entries article").last().evaluate(e=>e.firstChild.textContent),"Actual fixture tail reply");
     assert.equal(await page.locator("#transcript-entries article").count(),100);
     assert.equal(await page.locator("#transcript-input").inputValue(),"");
+    // A later saved-only user row is not the previous verified reply.
+    await page.locator("#transcript-input").fill("Saved note after verified reply");
+    await page.locator("#transcript-save").click();
+    await page.locator("#model-status").getByText("当前模型：fixture-model · 发送前需要原生确认。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#transcript-input").inputValue(),"");
+    const latestRows=page.locator("#transcript-entries article");
+    assert.equal(await latestRows.count(),100);
+    assert.equal(await latestRows.last().evaluate(e=>e.firstChild.textContent),"Saved note after verified reply");
+    assert.equal(await latestRows.nth(98).evaluate(e=>e.firstChild.textContent),"Actual fixture tail reply");
+    assert.equal(await page.locator("#live-reply").isHidden(),true);
     await page.locator("#model-open-settings").click();
     await page.locator("#purge-preview-section > summary").click();
     await page.locator("#purge-sample").fill("Fixture sample");
@@ -1386,7 +1435,7 @@ try{
     assert.equal(await page.locator("#purge-preview-output").isHidden(),true);
     assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("Fixture sample")||JSON.stringify(localStorage).includes("Provisional only")),false);
     const calls=await page.evaluate(()=>window.__tail.calls);
-    assert.deepEqual(calls.filter(({c})=>["append_user_message","send_model_message"].includes(c)).map(({c})=>c),["append_user_message","send_model_message"]);
+    assert.deepEqual(calls.filter(({c})=>["append_user_message","send_model_message"].includes(c)).map(({c})=>c),["append_user_message","send_model_message","append_user_message"]);
     assert.equal(calls.filter(({c})=>c==="preview_purge_settings").length,1);
     assert.equal(calls.some(({c})=>c==="set_purge_settings"),false);
     assert.equal(calls.some(({c})=>c==="read_transcript"),false);

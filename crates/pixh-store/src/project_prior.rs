@@ -499,7 +499,10 @@ impl Captured {
             revision,
         }
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn observation_record(
         &self,
         state: &Catalog,
@@ -513,14 +516,20 @@ impl Captured {
             _ => return Err(StoreError::CorruptState),
         })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn observed_stop_record(&self, state: &Catalog) -> Result<Write, StoreError> {
         match self.record(state)? {
             Write::Armed(a) if self.run.cancel_requested => Ok(Write::ObservedStop(a)),
             _ => Err(StoreError::InvalidInput),
         }
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn record(&self, state: &Catalog) -> Result<Write, StoreError> {
         let expected = state.revision;
         if state.selected != Some(self.binding.key.workspace)

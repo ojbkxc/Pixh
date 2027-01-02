@@ -11,6 +11,10 @@ team-execution-product = ["team-execution-rehearsal", "provider-profile-metadata
 team-execution-rehearsal = []
 tool-execution-rehearsal = ["team-execution-rehearsal", "dep:pixh-tool-broker"]
 project-tool-product = ["team-execution-product", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol"]
+# Only cfg(test) actor issuance; still no non-test v7 open or transport.
+project-initial-arm-rehearsal = ["project-tool-product", "pixh-provider/persisted-activation"]
+# Linux-only, store-owned disposable fixture; ordinary v7 startup remains refused.
+project-initial-e2e-rehearsal = ["project-initial-arm-rehearsal", "pixh-provider/project-initial-e2e-rehearsal"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

@@ -123,7 +123,7 @@ impl CatalogActor {
         self.send(Message::ProjectStorageSetupFixture(scope, expected, tx))?;
         receive(rx)
     }
-    fn enable_project_storage_fixture(
+    pub(super) fn enable_project_storage_fixture(
         &self,
         scope: Scope,
         expected: u64,
@@ -134,7 +134,7 @@ impl CatalogActor {
     }
 }
 
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::{
         path::PathBuf,
@@ -142,9 +142,9 @@ mod tests {
     };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Scratch(PathBuf);
+    pub(in crate::service) struct Scratch(PathBuf);
     impl Scratch {
-        fn new() -> Self {
+        pub(in crate::service) fn new() -> Self {
             let temp = std::env::temp_dir().canonicalize().unwrap();
             loop {
                 let path = temp.join(format!(
@@ -166,10 +166,10 @@ mod tests {
                 }
             }
         }
-        fn profile(&self) -> HostProfile {
+        pub(in crate::service) fn profile(&self) -> HostProfile {
             HostProfile::open(&self.0).unwrap()
         }
-        fn actor(&self) -> CatalogActor {
+        pub(in crate::service) fn actor(&self) -> CatalogActor {
             CatalogActor::open(self.profile(), HostCapabilities::default()).unwrap()
         }
         fn root(&self) -> PathBuf {
@@ -187,7 +187,7 @@ mod tests {
             epoch: WorkspaceEpoch::new(epoch).unwrap(),
         }
     }
-    fn initialize(s: &Scratch, version: i64) -> (CatalogActor, Scope, u64) {
+    pub(in crate::service) fn initialize(s: &Scratch, version: i64) -> (CatalogActor, Scope, u64) {
         let a = s.actor();
         let selected = scope(1, 1);
         a.create_workspace(0, selected.workspace, selected.epoch, "Fixture desk", 2)

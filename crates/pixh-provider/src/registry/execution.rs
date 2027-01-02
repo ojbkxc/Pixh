@@ -7,9 +7,10 @@ use super::{Approval, ModelId, Operation, ProfileVersion, ProviderRegistry, Regi
 use crate::{
     Event, FinishReason,
     profile::ProfileError,
-    transport::{Cancellation, Delivery, Failure, Transport, request_bytes},
+    transport::{Cancellation, Delivery, Failure, PreparedRequestBody, Transport},
 };
 use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -81,7 +82,7 @@ pub struct PreparedExecution {
     model: ModelId,
     context_sha256: [u8; 32],
     request_sha256: [u8; 32],
-    request: Value,
+    body: PreparedRequestBody,
 }
 impl PreparedExecution {
     pub fn profile_version(&self) -> ProfileVersion {
@@ -396,21 +397,21 @@ impl ProviderRegistry {
         {
             return Err(ExecutionFailure::before(ExecutionErrorKind::InvalidRequest));
         }
-        // Reuse exact bounded HTTP serialization; no alternative JSON order/
-        // normalization. Future transport may consume prepared bytes directly
-        // to avoid the second serialization at dispatch.
-        let bytes = request_bytes(&request).map_err(|failure| ExecutionFailure {
-            kind: ExecutionErrorKind::Transport(failure),
-            delivery: failure.delivery,
-        })?;
-        let request_sha256 = Sha256::digest(bytes).into();
+        // Hash the exact validated bytes once and retain that move-only
+        // buffer through native consent. Dispatch uses these very bytes.
+        let body =
+            PreparedRequestBody::from_request(&request).map_err(|failure| ExecutionFailure {
+                kind: ExecutionErrorKind::Transport(failure),
+                delivery: failure.delivery,
+            })?;
+        let request_sha256 = body.sha256();
         Ok(PreparedExecution {
             incarnation: Arc::clone(&self.incarnation),
             scope,
             model,
             context_sha256,
             request_sha256,
-            request,
+            body,
         })
     }
 
@@ -497,6 +498,30 @@ impl ProviderRegistry {
             .await
     }
 
+    async fn stream_prepared_text(
+        &self,
+        approval: Approval,
+        transport: &Transport,
+        model: &ModelId,
+        body: PreparedRequestBody,
+        cancellation: &Cancellation,
+        emit: impl FnMut(Event),
+    ) -> Result<(), RegistryError> {
+        // Same registry authorization as public direct stream; the model
+        // was matched to the exact body before serialization and is still
+        // separately checked against the current scoped profile revision.
+        let id = self.checked(approval, Operation::Dispatch)?;
+        let entry = self.entries.get(&id).ok_or(RegistryError::MissingProfile)?;
+        if model != &entry.model {
+            return Err(RegistryError::ModelMismatch);
+        }
+        entry
+            .profile
+            .stream_prepared(transport, body, cancellation, emit)
+            .await
+            .map_err(RegistryError::Profile)
+    }
+
     /// Report only newly accepted assistant text. These fragments carry no
     /// completion authority. Never persist them or use them as context.
     pub async fn execute_observed(
@@ -520,13 +545,13 @@ impl ProviderRegistry {
             model,
             context_sha256,
             request_sha256,
-            request,
+            body,
         } = prepared;
         let inner = Cancellation::new();
         let mut collector = Collector::default();
         let mut rejected = None;
-        // Revalidation through registry.stream rejects stale profile revision
-        // or model at dispatch. Use an internal cancellation signal for
+        // Revalidation through the private registry prepared stream rejects
+        // stale profile revision or model at dispatch. Use an internal cancellation signal for
         // protocol faults so the caller's user-cancel token is not mutated.
         let result = tokio::select! {
             biased;
@@ -534,9 +559,9 @@ impl ProviderRegistry {
                 inner.cancel();
                 return Err(ExecutionFailure::after(ExecutionErrorKind::Cancelled));
             }
-            result=self.stream(
+            result=self.stream_prepared_text(
                 Approval{scope,operation:Operation::Dispatch,incarnation: Arc::clone(&incarnation)},
-                transport,&request,&inner,
+                transport,&model,body,&inner,
                 |event|{
                     if rejected.is_some() { return; }
                     let offset = collector.body.len();
@@ -580,8 +605,8 @@ mod tests {
         profile::AuthenticationMode,
         registry::{ApprovedProfile, ProfileSummary},
         transport::{
-            Endpoint, Timeouts,
-            tests::{headers, normal_transport, read_request, serve},
+            Endpoint, Timeouts, request_bytes, test_request_serializations,
+            tests::{headers, normal_transport, read_request, read_request_bytes, serve},
         },
     };
     use std::io::Write;
@@ -890,6 +915,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approved_large_body_is_serialized_once_and_exact_bytes_reach_one_http_post() {
+        let request = serde_json::json!({
+            "model":"fixture","stream":true,"n":1,
+            "messages":[{"role":"user","content":"x".repeat(1024 * 1024)}]
+        });
+        // Independent old serializer expectation; start the counter AFTER
+        // computing expected bytes. Actual preparation and transport must
+        // add exactly one serialization total.
+        let expected = request_bytes(&request).unwrap();
+        let expected_digest: [u8; 32] = Sha256::digest(&expected).into();
+        let before = test_request_serializations();
+        let reply = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (endpoint, thread) = serve(move |mut socket| {
+            let (header, actual) = read_request_bytes(&mut socket);
+            assert!(header.starts_with("POST /v1/chat/completions "));
+            assert_eq!(actual, expected);
+            headers(&mut socket, "text/event-stream", reply.len());
+            socket.write_all(reply.as_bytes()).unwrap();
+        });
+        let (registry, profile) = registry(endpoint);
+        let challenge = registry
+            .dispatch_consent_challenge(profile.version, [9; 32], profile.model.clone(), request)
+            .unwrap();
+        assert_eq!(test_request_serializations(), before + 1);
+        let consent = registry.dispatch_consent_view(&challenge).unwrap();
+        assert_eq!(consent.request_sha256(), expected_digest);
+        assert_eq!(consent.content_bytes(), 1024 * 1024);
+        let prepared = registry.confirm_dispatch_by_host(challenge).unwrap();
+        assert_eq!(prepared.request_sha256(), expected_digest);
+        let evidence = registry
+            .execute(prepared, &normal_transport(), &Cancellation::new())
+            .await
+            .unwrap();
+        assert_eq!(test_request_serializations(), before + 1);
+        assert_eq!(evidence.request_sha256(), expected_digest);
+        assert_eq!(evidence.into_body(), "ok");
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn no_durable_evidence_for_incomplete_or_nonstop_stream() {
         for (body, expected) in [
             (
@@ -1073,6 +1138,7 @@ mod tests {
                 request(),
             )
             .unwrap();
+        let after_preparation = test_request_serializations();
         let transport = Transport::new(Timeouts::default()).unwrap();
         let updated = registry
             .clear_bearer(registry.confirmed_approval(profile.version, Operation::ClearBearer))
@@ -1086,6 +1152,7 @@ mod tests {
                 delivery: Delivery::NotAttempted
             })
         ));
+        assert_eq!(test_request_serializations(), after_preparation);
         let cancelled = registry
             .prepare_execution(
                 approved(&registry, &updated),
@@ -1094,6 +1161,7 @@ mod tests {
                 request(),
             )
             .unwrap();
+        let after_cancel_preparation = test_request_serializations();
         let cancel = Cancellation::new();
         cancel.cancel();
         assert!(matches!(
@@ -1103,6 +1171,7 @@ mod tests {
                 delivery: Delivery::NotAttempted
             })
         ));
+        assert_eq!(test_request_serializations(), after_cancel_preparation);
         assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
     }
 }

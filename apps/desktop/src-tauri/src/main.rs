@@ -1,6 +1,24 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod host;
+#[cfg(any(
+    test,
+    all(
+        target_os = "macos",
+        feature = "native-model-runtime",
+        not(feature = "native-smoke")
+    )
+))]
+mod macos_menu;
+#[cfg(any(
+    test,
+    all(
+        target_os = "macos",
+        feature = "native-model-runtime",
+        not(feature = "native-smoke")
+    )
+))]
+mod macos_renderer;
 #[cfg(feature = "native-model-runtime")]
 mod model_host;
 #[cfg(feature = "native-model-runtime")]
@@ -358,7 +376,10 @@ fn main() {
 fn main() {
     // The private team WebView feature belongs only to its distinct binary.
     // Never open even an isolated app-local normal profile from this binary.
-    if cfg!(feature = "native-team-webview-smoke") {
+    if cfg!(any(
+        feature = "native-team-webview-smoke",
+        feature = "native-macos-quit-rehearsal"
+    )) {
         std::process::exit(2);
     }
     if std::env::args_os().skip(1).any(|arg| {
@@ -366,10 +387,15 @@ fn main() {
             || arg == "--pixh-native-transcript-smoke"
             || arg == "--pixh-native-runtime-smoke"
             || arg == "--pixh-native-team-catalog-smoke"
+            || arg == "--pixh-native-macos-quit-rehearsal"
     }) {
         std::process::exit(2);
     }
     let builder = tauri::Builder::default();
+    #[cfg(all(target_os = "macos", feature = "native-model-runtime"))]
+    let builder = macos_menu::configure(builder);
+    #[cfg(all(target_os = "macos", feature = "native-model-runtime"))]
+    let builder = macos_renderer::configure(builder);
     #[cfg(feature = "native-model-runtime")]
     macro_rules! model_native_handlers {
         ($($extra:path),*) => {
@@ -526,9 +552,12 @@ fn main() {
             let project_closed = true;
             let retained = owner.lock().ok().and_then(|mut slot| slot.take());
             let closed = retained.is_some_and(|owner| owner.shutdown().is_ok()) && project_closed;
-            if status != 0 || !closed {
+            if !closed {
                 eprintln!("Pixh model runtime shutdown not confirmed");
                 std::process::exit(1);
+            }
+            if status != 0 {
+                std::process::exit(status);
             }
             Ok(())
         }

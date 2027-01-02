@@ -86,7 +86,10 @@ impl RequestRecord {
             body,
         })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
     pub(super) fn from_call(header: Header, parsed: &ParsedCall) -> Result<Self, StoreError> {
         let bytes = serde_json::to_vec(&CallBody {
             id: parsed.id().to_owned(),

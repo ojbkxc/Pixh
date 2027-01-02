@@ -4,6 +4,7 @@ fn main() {
     let runtime_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME_SMOKE").is_some();
     let team_webview_smoke = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WEBVIEW_SMOKE").is_some();
     let model_runtime = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_RUNTIME").is_some();
+    let quit_rehearsal = std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_QUIT_REHEARSAL").is_some();
     let team_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_PRODUCT").is_some();
     let team_execution_product =
         std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_EXECUTION_PRODUCT").is_some();
@@ -28,6 +29,16 @@ fn main() {
         !team_product || model_runtime,
         "native-team-product requires native-model-runtime"
     );
+    assert!(
+        !quit_rehearsal
+            || (model_runtime
+                && !team_product
+                && !team_execution_product
+                && !project_product
+                && !project_rehearsal
+                && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("macos")),
+        "private Mac Quit rehearsal requires native-model-runtime only on macOS"
+    );
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
     if model_runtime {
         assert!(
@@ -38,7 +49,9 @@ fn main() {
                 && std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_CATALOG_SMOKE").is_none(),
             "native-model-runtime must not be combined with private smoke features"
         );
-        let expected_overlay = if project_product {
+        let expected_overlay = if quit_rehearsal {
+            include_str!("tauri.macos-quit-rehearsal-overlay.json")
+        } else if project_product {
             include_str!("tauri.project-product-overlay.json")
         } else if team_execution_product {
             include_str!("tauri.team-execution-product-overlay.json")
@@ -57,7 +70,9 @@ fn main() {
             !overlay.contains("pixh-model")
                 && !overlay.contains("pixh-team-product")
                 && !overlay.contains("pixh-team-execution-product")
-                && !overlay.contains("pixh-project-product"),
+                && !overlay.contains("pixh-project-product")
+                && !overlay.contains("pixh-macos-quit-rehearsal")
+                && !overlay.contains("com.ojbkxc.pixh.macos-quit-rehearsal"),
             "model runtime capability requires native-model-runtime"
         );
     }
@@ -106,6 +121,7 @@ fn main() {
             "smoke overlay is invalid without the native-smoke feature"
         );
     }
+    println!("cargo:rerun-if-changed=tauri.macos-quit-rehearsal-overlay.json");
     println!("cargo:rerun-if-changed=tauri.model-runtime-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-execution-product-overlay.json");

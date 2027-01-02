@@ -9,8 +9,12 @@ description = "Read-only, scope-bound native project grants with handle-relative
 
 [features]
 private-windows-project-rehearsal = []
+private-macos-project-rehearsal = []
 live-grant-observation = ["dep:sha2"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.192"
 sha2 = { version = "=0.10.9", optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc = "=0.2.192"

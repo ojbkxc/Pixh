@@ -5,7 +5,9 @@ pub use crate::custody::{AuthenticationMode, CredentialError, CredentialStatus};
 use crate::{
     Event,
     custody::Credentials,
-    transport::{Cancellation, Delivery, Endpoint, Failure, FailureKind, Transport},
+    transport::{
+        Cancellation, Delivery, Endpoint, Failure, FailureKind, PreparedRequestBody, Transport,
+    },
 };
 use serde_json::Value;
 
@@ -80,20 +82,37 @@ impl ProviderProfile {
         cancellation: &Cancellation,
         emit: impl FnMut(Event),
     ) -> Result<(), ProfileError> {
+        let key = self.request_key(cancellation)?;
+        transport
+            .stream(&self.endpoint, key, request, cancellation, emit)
+            .await
+            .map_err(ProfileError::Transport)
+    }
+
+    pub(crate) async fn stream_prepared(
+        &self,
+        transport: &Transport,
+        request: PreparedRequestBody,
+        cancellation: &Cancellation,
+        emit: impl FnMut(Event),
+    ) -> Result<(), ProfileError> {
+        let key = self.request_key(cancellation)?;
+        transport
+            .stream_prepared(&self.endpoint, key, request, cancellation, emit)
+            .await
+            .map_err(ProfileError::Transport)
+    }
+
+    fn request_key(&self, cancellation: &Cancellation) -> Result<Option<&str>, ProfileError> {
         if cancellation.is_cancelled() {
             return Err(ProfileError::Transport(Failure {
                 kind: FailureKind::Cancelled,
                 delivery: Delivery::NotAttempted,
             }));
         }
-        let key = self
-            .credentials
+        self.credentials
             .for_request()
-            .map_err(ProfileError::Credential)?;
-        transport
-            .stream(&self.endpoint, key, request, cancellation, emit)
-            .await
-            .map_err(ProfileError::Transport)
+            .map_err(ProfileError::Credential)
     }
 }
 

@@ -5,12 +5,31 @@ use super::*;
 use pixh_core::Review;
 use serde::Serialize;
 use std::sync::Arc;
+mod selected_model_status;
 #[cfg(feature = "tool-execution-rehearsal")]
 mod tool_fixture_actor;
 #[cfg(feature = "tool-execution-rehearsal")]
 pub use tool_fixture_actor::{SyntheticFixtureDecision, ToolFixtureReadback};
+#[cfg(any(
+    all(test, feature = "project-initial-arm-rehearsal"),
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+))]
+mod project_initial_actor;
+#[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+mod project_initial_fixture;
 #[cfg(all(test, feature = "project-tool-product"))]
 mod project_migration;
+#[cfg(all(test, feature = "project-tool-product"))]
+mod project_ordinary_compat;
+#[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+pub use project_initial_actor::{
+    ConsumedProjectInitialArm, FreshProjectInitialArm, ProjectInitialFixtureOutcome,
+    ProjectInitialFixtureTicket,
+};
+#[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+pub use project_initial_fixture::{
+    PrivateProjectFixtureRuntimeLease, PrivateProjectFixtureSetup, PrivateProjectInitialFixture,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct HostCapabilities {
@@ -192,6 +211,13 @@ pub struct HostService {
     prior_team_recovery: Option<BTreeMap<RunKey, TeamExecutionBinding>>,
     #[cfg(all(test, feature = "project-tool-product"))]
     prior_project_recovery: Option<BTreeMap<RunKey, project_prior::Captured>>,
+    #[cfg(any(
+        all(test, feature = "project-tool-product"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
+    ordinary_v7_fixture: bool,
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    live_project_initial_fixture: Option<project_initial_actor::LiveProjectInitialFixture>,
     #[cfg(feature = "tool-execution-rehearsal")]
     prior_tool_fixtures: BTreeMap<RunKey, tool_fixture::Binding>,
     /// Only admissions reconstructed at ordinary startup with runtime off.
@@ -226,7 +252,10 @@ impl HostService {
             OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
             #[cfg(feature = "tool-execution-rehearsal")]
             OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
-            #[cfg(all(test, feature = "project-tool-product"))]
+            #[cfg(any(
+                all(test, feature = "project-tool-product"),
+                all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            ))]
             OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
         };
         #[cfg(all(test, feature = "project-tool-product"))]
@@ -287,9 +316,18 @@ impl HostService {
         #[cfg(feature = "team-execution-product")]
         let prior_team_recovery = if mode == OpenMode::Ordinary && !capabilities.runtime {
             let mut captured = BTreeMap::new();
-            let is_team_queue = schema_version(&store.conn)? == TEAM_QUEUE_VERSION;
+            let version = schema_version(&store.conn)?;
+            let is_team_queue = version == TEAM_QUEUE_VERSION;
+            #[cfg(all(test, feature = "project-tool-product"))]
+            let is_team_queue = is_team_queue || version == PRODUCT_TOOL_VERSION;
             for desk in store.state.desks.values().filter(|_| is_team_queue) {
                 for binding in desk.team_runs.bindings() {
+                    #[cfg(all(test, feature = "project-tool-product"))]
+                    if version == PRODUCT_TOOL_VERSION
+                        && desk.project_runs.contains_key(&binding.key.run)
+                    {
+                        continue;
+                    }
                     let run = desk.workspace.get(binding.key)?;
                     if matches!(run.phase, RunPhase::Queued | RunPhase::DispatchUncertain)
                         && (run.result_id.is_some()
@@ -332,6 +370,13 @@ impl HostService {
                 prior_team_recovery,
                 #[cfg(all(test, feature = "project-tool-product"))]
                 prior_project_recovery,
+                #[cfg(any(
+                    all(test, feature = "project-tool-product"),
+                    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+                ))]
+                ordinary_v7_fixture: false,
+                #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+                live_project_initial_fixture: None,
                 #[cfg(feature = "tool-execution-rehearsal")]
                 prior_tool_fixtures,
                 #[cfg(feature = "provider-profile-metadata")]
@@ -383,8 +428,11 @@ impl HostService {
         expected: u64,
     ) -> Result<ModelRuntimeSetupState, StoreError> {
         self.verify_authority(auth)?;
-        #[cfg(all(test, feature = "project-tool-product"))]
-        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION {
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        ))]
+        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION && !self.ordinary_v7_fixture {
             return Err(StoreError::CapabilitiesDisabled);
         }
         #[cfg(feature = "tool-execution-rehearsal")]
@@ -584,8 +632,11 @@ impl HostService {
         expected: u64,
     ) -> Result<TeamCatalogSetupState, StoreError> {
         self.verify_authority(auth)?;
-        #[cfg(all(test, feature = "project-tool-product"))]
-        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION {
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        ))]
+        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION && !self.ordinary_v7_fixture {
             return Err(StoreError::CapabilitiesDisabled);
         }
         self.teams()?;
@@ -626,6 +677,19 @@ impl HostService {
         }
         Ok(())
     }
+    // Product stays exactly v5. Only the explicitly admitted disposable
+    // ordinary compatibility fixture may exercise v7 nonproject routes.
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn ordinary_team_storage(&self, version: i64) -> bool {
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        ))]
+        if version == PRODUCT_TOOL_VERSION && self.ordinary_v7_fixture {
+            return true;
+        }
+        version == TEAM_QUEUE_VERSION
+    }
     #[cfg(feature = "team-execution-product")]
     fn team_execution_setup_state(
         &self,
@@ -637,14 +701,14 @@ impl HostService {
         if metadata(&self.store.conn)? != self.store.head
             || self.store.state.revision != self.store.head.revision
             || (self.team_execution_enabled
-                && (!self.team_enabled || version != TEAM_QUEUE_VERSION))
+                && (!self.team_enabled || !self.ordinary_team_storage(version)))
         {
             return Err(StoreError::CorruptState);
         }
         Ok(TeamExecutionSetupState {
             revision: self.store.state.revision,
             team_enabled: self.team_enabled,
-            execution_storage: version == TEAM_QUEUE_VERSION,
+            execution_storage: self.ordinary_team_storage(version),
             execution_enabled: self.team_execution_enabled,
             runtime_enabled: self.capabilities.runtime,
         })
@@ -659,6 +723,22 @@ impl HostService {
         if self.capabilities.runtime || self.team_execution_enabled {
             return Err(StoreError::CapabilitiesDisabled);
         }
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        ))]
+        if self.ordinary_v7_fixture && schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION {
+            // No downgrade or schema mutation. Reuse the existing exact
+            // body-storage no-op transaction, including idle/head CAS.
+            self.store.enable_catalog_schema(expected, OpenMode::Body)?;
+        } else {
+            self.store
+                .enable_catalog_schema(expected, OpenMode::TeamQueue)?;
+        }
+        #[cfg(not(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        )))]
         self.store
             .enable_catalog_schema(expected, OpenMode::TeamQueue)?;
         let after = self.team_execution_setup_state(auth)?;
@@ -679,7 +759,9 @@ impl HostService {
         expected: u64,
     ) -> Result<Vec<TeamMemberProfileBinding>, StoreError> {
         self.team_authority(auth)?;
-        if !self.team_execution_enabled || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+        if !self.team_execution_enabled
+            || !self.ordinary_team_storage(schema_version(&self.store.conn)?)
+        {
             return Err(StoreError::CapabilitiesDisabled);
         }
         team_member_profile::read(&self.store.state, scope, expected)
@@ -702,7 +784,7 @@ impl HostService {
         self.team_authority(auth)?;
         if !self.team_execution_enabled
             || !self.capabilities.runtime
-            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+            || !self.ordinary_team_storage(schema_version(&self.store.conn)?)
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -810,7 +892,7 @@ impl HostService {
         self.model_runtime_authority(auth)?;
         if !self.team_execution_enabled
             || self.live_team_target.is_some()
-            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+            || !self.ordinary_team_storage(schema_version(&self.store.conn)?)
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -845,7 +927,7 @@ impl HostService {
         let (queued, binding) =
             self.team_queue_owned(auth, expected, task, selection, request_sha256)?;
         let queued_state = self
-            .team_execution_read_fixture(auth, scope, queued.revision, binding.task.task)
+            .team_execution_read_owned(auth, scope, queued.revision, binding.task.task)
             .map_err(|_| StoreError::OutcomeUnknown)?
             .ok_or(StoreError::OutcomeUnknown)?;
         if queued_state.binding != binding || queued_state.run.phase != RunPhase::Queued {
@@ -873,7 +955,7 @@ impl HostService {
         let target = TeamFencedTarget::from_binding(&binding, fence);
         self.live_team_target = Some(target);
         let armed = self
-            .team_execution_read_fixture(auth, scope, receipt.revision, binding.task.task)
+            .team_execution_read_owned(auth, scope, receipt.revision, binding.task.task)
             .map_err(|_| StoreError::OutcomeUnknown)?
             .ok_or(StoreError::OutcomeUnknown)?;
         if armed.binding != binding
@@ -930,7 +1012,7 @@ impl HostService {
         expected: u64,
         task: pixh_team::TaskId,
     ) -> Result<Option<TeamExecutionReadback>, StoreError> {
-        self.team_execution_read_fixture(auth, scope, expected, task)
+        self.team_execution_read_owned(auth, scope, expected, task)
     }
 
     /// Trusted explicit result review after actual OS consent; the renderer
@@ -1019,7 +1101,26 @@ impl HostService {
         scope: pixh_team::Scope,
         expected: u64,
     ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
+        self.prior_team_candidates_at_version(auth, scope, expected, TEAM_QUEUE_VERSION)
+    }
+    #[cfg(feature = "team-execution-product")]
+    fn prior_team_candidates_at_version(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        version: i64,
+    ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(test, feature = "project-tool-product"))]
+        if version == PRODUCT_TOOL_VERSION
+            && (self.team_enabled
+                || self.team_execution_enabled
+                || self.ordinary_v7_fixture
+                || self.prior_project_recovery.is_none())
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if self.capabilities.runtime || self.live_team_target.is_some() {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -1035,9 +1136,7 @@ impl HostService {
             .desks
             .get(&scope.workspace)
             .ok_or(StoreError::WorkspaceNotFound)?;
-        if desk.workspace.epoch() != scope.epoch
-            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
-        {
+        if desk.workspace.epoch() != scope.epoch || schema_version(&self.store.conn)? != version {
             return Err(StoreError::InvalidInput);
         }
         let captured = self
@@ -1047,7 +1146,7 @@ impl HostService {
         let mut candidates = Vec::new();
         for binding in captured.values().filter(|b| b.task.scope == scope) {
             let read = self
-                .read_team_execution(auth, scope, expected, binding.task.task)?
+                .read_prior_team_at_version(auth, scope, expected, binding.task.task, version)?
                 .ok_or(StoreError::CorruptState)?;
             if &read.binding != binding
                 || !matches!(
@@ -1064,6 +1163,51 @@ impl HostService {
         Ok(candidates)
     }
 
+    #[cfg(feature = "team-execution-product")]
+    fn read_prior_team_at_version(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        version: i64,
+    ) -> Result<Option<TeamExecutionReadback>, StoreError> {
+        #[cfg(all(test, feature = "project-tool-product"))]
+        if version == PRODUCT_TOOL_VERSION {
+            self.verify_authority(auth)?;
+            self.teams()?;
+            if schema_version(&self.store.conn)? != version
+                || self.store.state.revision != expected
+                || self.store.state.selected != Some(scope.workspace)
+            {
+                return Err(StoreError::RevisionConflict);
+            }
+            let desk = self
+                .store
+                .state
+                .desks
+                .get(&scope.workspace)
+                .ok_or(StoreError::WorkspaceNotFound)?;
+            if desk.workspace.epoch() != scope.epoch {
+                return Err(StoreError::InvalidInput);
+            }
+            if desk
+                .team_runs
+                .get(task)
+                .is_some_and(|binding| desk.project_runs.contains_key(&binding.key.run))
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            return desk
+                .team_runs
+                .read_execution(&desk.workspace, expected, task);
+        }
+        if version != TEAM_QUEUE_VERSION {
+            return Err(StoreError::InvalidInput);
+        }
+        self.read_team_execution(auth, scope, expected, task)
+    }
+
     /// Prior lease local closure only. A queued task has never been armed;
     /// an armed task closes as RemoteOutcomeUnknown, never NotAttempted.
     #[cfg(feature = "team-execution-product")]
@@ -1075,8 +1219,20 @@ impl HostService {
         task: pixh_team::TaskId,
         key: RunKey,
     ) -> Result<CommitReceipt, StoreError> {
+        self.reconcile_prior_team_at_version(auth, scope, expected, task, key, TEAM_QUEUE_VERSION)
+    }
+    #[cfg(feature = "team-execution-product")]
+    fn reconcile_prior_team_at_version(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        key: RunKey,
+        version: i64,
+    ) -> Result<CommitReceipt, StoreError> {
         let prior = self
-            .prior_team_candidates(auth, scope, expected)?
+            .prior_team_candidates_at_version(auth, scope, expected, version)?
             .into_iter()
             .find(|r| r.binding.key == key && r.binding.task.task == task)
             .ok_or(StoreError::InvalidInput)?;
@@ -1098,7 +1254,7 @@ impl HostService {
         };
         let receipt = self.store.execute(None, expected, |_| Ok(record), true)?;
         let verified = self
-            .read_team_execution(auth, scope, receipt.revision, task)
+            .read_prior_team_at_version(auth, scope, receipt.revision, task, version)
             .is_ok_and(|after| {
                 after.is_some_and(|after| {
                     after.binding == prior.binding
@@ -1246,6 +1402,9 @@ impl HostService {
         if self.capabilities.runtime {
             return Err(StoreError::CapabilitiesDisabled);
         }
+        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::MigrationRequired);
+        }
         self.team_queue_owned(auth, expected, task, selection, request_sha256)
     }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -1257,7 +1416,7 @@ impl HostService {
         selection: ModelSelection,
         request_sha256: [u8; 32],
     ) -> Result<(CommitReceipt, TeamExecutionBinding), StoreError> {
-        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+        if !self.ordinary_team_storage(schema_version(&self.store.conn)?) {
             return Err(StoreError::MigrationRequired);
         }
         let scope = task.scope;
@@ -1279,7 +1438,7 @@ impl HostService {
         let binding = admitted.ok_or(StoreError::CorruptState)?;
         if receipt.disposition != Disposition::Committed
             || receipt.intent.is_some()
-            || self.team_queue_read_fixture(auth, scope, receipt.revision, binding.task.task)?
+            || self.team_queue_read_owned(auth, scope, receipt.revision, binding.task.task)?
                 != Some(binding.clone())
         {
             return Err(StoreError::OutcomeUnknown);
@@ -1358,11 +1517,26 @@ impl HostService {
         expected: u64,
         task: pixh_team::TaskId,
     ) -> Result<Option<team_dispatch::Binding>, StoreError> {
+        self.verify_authority(auth)?;
+        self.teams()?;
+        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::MigrationRequired);
+        }
+        self.team_queue_read_owned(auth, scope, expected, task)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn team_queue_read_owned(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<team_dispatch::Binding>, StoreError> {
         // Test-only prior queue read, deliberately available after a fresh
         // ordinary lease with no team/runtime reactivation. No remote effect.
         self.verify_authority(auth)?;
         self.teams()?;
-        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+        if !self.ordinary_team_storage(schema_version(&self.store.conn)?) {
             return Err(StoreError::MigrationRequired);
         }
         let state = &self.store.state;
@@ -1376,7 +1550,15 @@ impl HostService {
         if desk.workspace.epoch() != scope.epoch {
             return Err(StoreError::InvalidInput);
         }
-        Ok(desk.team_runs.get(task).cloned())
+        let binding = desk.team_runs.get(task);
+        #[cfg(any(
+            all(test, feature = "project-tool-product"),
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        ))]
+        if binding.is_some_and(|b| desk.project_runs.contains_key(&b.key.run)) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(binding.cloned())
     }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn team_execution_read_fixture(
@@ -1386,7 +1568,22 @@ impl HostService {
         expected: u64,
         task: pixh_team::TaskId,
     ) -> Result<Option<team_dispatch::ExecutionReadback>, StoreError> {
-        let binding = self.team_queue_read_fixture(auth, scope, expected, task)?;
+        self.verify_authority(auth)?;
+        self.teams()?;
+        if schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION {
+            return Err(StoreError::MigrationRequired);
+        }
+        self.team_execution_read_owned(auth, scope, expected, task)
+    }
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn team_execution_read_owned(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+    ) -> Result<Option<team_dispatch::ExecutionReadback>, StoreError> {
+        let binding = self.team_queue_read_owned(auth, scope, expected, task)?;
         let desk = self
             .store
             .state
@@ -1919,6 +2116,12 @@ enum Message {
         u64,
         SyncSender<Result<Option<ModelReadback>, StoreError>>,
     ),
+    SelectedModelReadback(
+        TranscriptScope,
+        RequestId,
+        u64,
+        SyncSender<Result<Option<ModelReadback>, StoreError>>,
+    ),
     ModelAdmit(
         u64,
         TranscriptScope,
@@ -2004,6 +2207,22 @@ enum Message {
         SyncSender<Result<CommitReceipt, StoreError>>,
     ),
     #[cfg(all(test, feature = "project-tool-product"))]
+    PriorOrdinaryV7Candidates(
+        pixh_team::Scope,
+        u64,
+        SyncSender<Result<Vec<TeamExecutionReadback>, StoreError>>,
+    ),
+    #[cfg(all(test, feature = "project-tool-product"))]
+    ReconcilePriorOrdinaryV7(
+        pixh_team::Scope,
+        u64,
+        pixh_team::TaskId,
+        RunKey,
+        SyncSender<Result<CommitReceipt, StoreError>>,
+    ),
+    #[cfg(all(test, feature = "project-tool-product"))]
+    AdmitOrdinaryV7Fixture(pixh_team::Scope, u64, SyncSender<Result<(), StoreError>>),
+    #[cfg(all(test, feature = "project-tool-product"))]
     ProjectStorageSetupFixture(
         pixh_team::Scope,
         u64,
@@ -2014,6 +2233,41 @@ enum Message {
         pixh_team::Scope,
         u64,
         SyncSender<Result<project_migration::ProjectStorageSetupState, StoreError>>,
+    ),
+    #[cfg(any(
+        all(test, feature = "project-initial-arm-rehearsal"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
+    AdmitProjectInitialFixture(
+        pixh_team::Scope,
+        pixh_team::TaskId,
+        u64,
+        Box<pixh_provider::registry::project_evidence::VerifiedInitialPreparation>,
+        SyncSender<Result<project_initial_actor::FreshProjectInitialArm, StoreError>>,
+    ),
+    #[cfg(any(
+        all(test, feature = "project-initial-arm-rehearsal"),
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    ))]
+    ConsumeProjectInitialFixture(
+        Box<project_initial_actor::FreshProjectInitialArm>,
+        SyncSender<Result<project_initial_actor::ConsumedProjectInitialArm, StoreError>>,
+    ),
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    FinishProjectInitialFixture(
+        Box<project_initial_actor::ProjectInitialFixtureTicket>,
+        Box<pixh_provider::registry::project_evidence::VerifiedInitialToolRequest>,
+        SyncSender<Result<project_initial_actor::ProjectInitialFixtureOutcome, StoreError>>,
+    ),
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    ReadProjectInitialFixtureOutcome(SyncSender<Result<project_initial_actor::ProjectInitialFixtureOutcome,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    VerifyProjectInitialFixtureOutcome(project_initial_actor::ProjectInitialFixtureOutcome,SyncSender<Result<(),StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
+    AbortProjectInitialFixture(
+        Box<project_initial_actor::ProjectInitialFixtureTicket>,
+        Box<pixh_provider::registry::project_evidence::owned_loopback_fixture::InitialFixtureStopEvidence>,
+        SyncSender<Result<project_initial_actor::ProjectInitialFixtureOutcome, StoreError>>,
     ),
     #[cfg(all(test, feature = "project-tool-product"))]
     PriorProjectCandidates(
@@ -2127,6 +2381,18 @@ impl CatalogActor {
         capabilities: HostCapabilities,
         mode: OpenMode,
     ) -> Result<Self, StoreError> {
+        Self::open_mode_with_bootstrap(profile, capabilities, mode, false, |_, _| Ok(()))
+    }
+
+    fn open_mode_with_bootstrap(
+        profile: HostProfile,
+        capabilities: HostCapabilities,
+        mode: OpenMode,
+        join_startup_failure: bool,
+        bootstrap: impl FnOnce(&mut HostService, &HostAuthority) -> Result<(), StoreError>
+        + Send
+        + 'static,
+    ) -> Result<Self, StoreError> {
         let (sender, receiver) = mpsc::sync_channel(MAILBOX);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -2134,6 +2400,10 @@ impl CatalogActor {
             .spawn(
                 move || match HostService::open_mode(profile, capabilities, mode) {
                     Ok((mut service, auth)) => {
+                        if let Err(error) = bootstrap(&mut service, &auth) {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
                         if ready_tx.send(Ok(())).is_err() {
                             return;
                         }
@@ -2252,6 +2522,38 @@ impl CatalogActor {
                                         ));
                                 }
                                 #[cfg(all(test, feature = "project-tool-product"))]
+                                Message::PriorOrdinaryV7Candidates(scope, expected, reply) => {
+                                    let _ = reply.send(service.prior_team_candidates_at_version(
+                                        &auth,
+                                        scope,
+                                        expected,
+                                        PRODUCT_TOOL_VERSION,
+                                    ));
+                                }
+                                #[cfg(all(test, feature = "project-tool-product"))]
+                                Message::ReconcilePriorOrdinaryV7(
+                                    scope,
+                                    expected,
+                                    task,
+                                    key,
+                                    reply,
+                                ) => {
+                                    let _ = reply.send(service.reconcile_prior_team_at_version(
+                                        &auth,
+                                        scope,
+                                        expected,
+                                        task,
+                                        key,
+                                        PRODUCT_TOOL_VERSION,
+                                    ));
+                                }
+                                #[cfg(all(test, feature = "project-tool-product"))]
+                                Message::AdmitOrdinaryV7Fixture(scope, expected, reply) => {
+                                    let _ = reply.send(
+                                        service.admit_ordinary_v7_fixture(&auth, scope, expected),
+                                    );
+                                }
+                                #[cfg(all(test, feature = "project-tool-product"))]
                                 Message::ProjectStorageSetupFixture(scope, expected, reply) => {
                                     let _ = reply.send(
                                         service
@@ -2264,6 +2566,78 @@ impl CatalogActor {
                                         .send(service.enable_project_storage_fixture(
                                             &auth, scope, expected,
                                         ));
+                                }
+                                #[cfg(any(
+                                    all(test, feature = "project-initial-arm-rehearsal"),
+                                    all(
+                                        target_os = "linux",
+                                        feature = "project-initial-e2e-rehearsal"
+                                    )
+                                ))]
+                                Message::AdmitProjectInitialFixture(
+                                    scope,
+                                    task,
+                                    expected,
+                                    preparation,
+                                    reply,
+                                ) => {
+                                    let _ = reply.send(service.admit_project_initial_fixture(
+                                        &auth,
+                                        scope,
+                                        task,
+                                        expected,
+                                        *preparation,
+                                    ));
+                                }
+                                #[cfg(any(
+                                    all(test, feature = "project-initial-arm-rehearsal"),
+                                    all(
+                                        target_os = "linux",
+                                        feature = "project-initial-e2e-rehearsal"
+                                    )
+                                ))]
+                                Message::ConsumeProjectInitialFixture(arm, reply) => {
+                                    let _ = reply.send(
+                                        service.consume_project_initial_arm_fixture(&auth, *arm),
+                                    );
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-initial-e2e-rehearsal"
+                                ))]
+                                Message::FinishProjectInitialFixture(ticket, evidence, reply) => {
+                                    let _ =
+                                        reply.send(service.finish_project_initial_fixture(
+                                            &auth, *ticket, *evidence,
+                                        ));
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-initial-e2e-rehearsal"
+                                ))]
+                                Message::ReadProjectInitialFixtureOutcome(reply) => {
+                                    let _ = reply
+                                        .send(service.read_project_initial_fixture_outcome(&auth));
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-initial-e2e-rehearsal"
+                                ))]
+                                Message::VerifyProjectInitialFixtureOutcome(outcome, reply) => {
+                                    let _ = reply
+                                        .send(service.verify_project_initial_fixture_outcome(
+                                            &auth, outcome,
+                                        ));
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-initial-e2e-rehearsal"
+                                ))]
+                                Message::AbortProjectInitialFixture(ticket, stop, reply) => {
+                                    let _ = reply.send(
+                                        service
+                                            .abort_project_initial_fixture(&auth, *ticket, *stop),
+                                    );
                                 }
                                 #[cfg(all(test, feature = "project-tool-product"))]
                                 Message::PriorProjectCandidates(scope, expected, reply) => {
@@ -2434,6 +2808,11 @@ impl CatalogActor {
                                     let _ =
                                         reply.send(service.model_readback(&auth, scope, user, rev));
                                 }
+                                Message::SelectedModelReadback(scope, user, rev, reply) => {
+                                    let _ = reply.send(
+                                        service.selected_model_readback(&auth, scope, user, rev),
+                                    );
+                                }
                                 Message::ModelAdmit(rev, scope, user, selection, reply) => {
                                     let _ = reply.send(
                                         service.admit_model(&auth, rev, scope, user, selection),
@@ -2464,7 +2843,13 @@ impl CatalogActor {
                     }
                 },
             )?;
-        receive(ready_rx)?;
+        if let Err(error) = receive(ready_rx) {
+            if join_startup_failure {
+                drop(sender);
+                worker.join().map_err(|_| StoreError::Unavailable)?;
+            }
+            return Err(error);
+        }
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -2785,6 +3170,30 @@ impl CatalogActor {
     ) -> Result<CommitReceipt, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::ReconcilePriorTeam(scope, expected, task, key, tx))?;
+        receive(rx)
+    }
+    #[cfg(all(test, feature = "project-tool-product"))]
+    pub(super) fn prior_ordinary_v7_candidates_fixture(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+    ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::PriorOrdinaryV7Candidates(scope, expected, tx))?;
+        receive(rx)
+    }
+    #[cfg(all(test, feature = "project-tool-product"))]
+    pub(super) fn reconcile_prior_ordinary_v7_fixture(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        task: pixh_team::TaskId,
+        key: RunKey,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::ReconcilePriorOrdinaryV7(
+            scope, expected, task, key, tx,
+        ))?;
         receive(rx)
     }
     #[cfg(all(test, feature = "project-tool-product"))]
