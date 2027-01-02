@@ -99,14 +99,14 @@ class PublisherTests(unittest.TestCase):
             collector.artifact_bindings({"total_count":5,"artifacts":rows},CTX,records,m)
 
     def test_new_signed_ciphertext_and_artifacts_are_version_bound(self):
-        intent="publish-new-v1.0.2"
-        version="1.0.2"
+        intent="publish-new-v1.0.3"
+        version="1.0.3"
         e={**envelope(),"ciphertext":gate.signed_cipher(version)}
-        m={**marker(e),"artifactName":"pixh-signed-encrypted-v1.0.2-11-1"}
+        m={**marker(e),"artifactName":"pixh-signed-encrypted-v1.0.3-11-1"}
         self.assertEqual(gate.validate_signed_envelope(e,CTX,recipient_sha256=RECIPIENT,
             encrypt_age_sha256=AGE,version=version),e)
         self.assertEqual(gate.validate_artifact_marker(m,e,CTX,version=version),m)
-        for rejected in ("1.0.1","1.0.3","../1.0.2"):
+        for rejected in ("1.0.1","1.0.4","../1.0.3"):
             with self.subTest(version=rejected),self.assertRaises(ValueError):
                 gate.validate_signed_envelope(e,CTX,recipient_sha256=RECIPIENT,
                     encrypt_age_sha256=AGE,version=rejected)
@@ -114,8 +114,8 @@ class PublisherTests(unittest.TestCase):
             gate.validate_artifact_marker(m,e,CTX)
         names=gate.expected_members(version)
         self.assertEqual(len(names),21)
-        self.assertIn("windows-x64/Pixh-1.0.2-windows-x64.exe",names)
-        self.assertIn("macos-arm64/Pixh-1.0.2-macos-arm64.dmg.sig",names)
+        self.assertIn("windows-x64/Pixh-1.0.3-windows-x64.exe",names)
+        self.assertIn("macos-arm64/Pixh-1.0.3-macos-arm64.dmg.sig",names)
         self.assertFalse(any("1.0.1" in name for name in names))
         records={t:{"artifactName":actions.expected_name(CTX,t,intent=intent),
                     "artifactId":i,"artifactSha256":"4"*64}
@@ -131,7 +131,7 @@ class PublisherTests(unittest.TestCase):
             collector.artifact_bindings({"total_count":5,"artifacts":rows},CTX,records,m)
 
     def test_new_signer_exact_workflow_and_absence_reservation(self):
-        intent="publish-new-v1.0.2"
+        intent="publish-new-v1.0.3"
         j=signer()
         j.update(name="Verify and sign encrypted new release candidate",
                  workflow_name="Pixh protected new release")
@@ -152,14 +152,14 @@ class PublisherTests(unittest.TestCase):
             tools=temp/"pixh-publisher-tools"
             for path in (incoming,dest,tools,dest/"targets"):
                 path.mkdir()
-            manifest={"schema":"pixh-private-signed-set-v1",**CTX,"version":"1.0.2",
+            manifest={"schema":"pixh-private-signed-set-v1",**CTX,"version":"1.0.3",
                       "targets":[{"target":t} for t in actions.TARGETS],
                       "detachedSignaturesVerified":True,"osCodeSigningVerified":False,
                       "automaticUpdaterVerified":False,"publicationAuthorized":False}
             raw=canonical(manifest)
             signed_sha=hashlib.sha256(raw).hexdigest()
             (dest/"signed-set.json").write_bytes(raw)
-            cipher=incoming/gate.signed_cipher("1.0.2")
+            cipher=incoming/gate.signed_cipher("1.0.3")
             cipher.write_bytes(b"synthetic encrypted bytes")
             e={**envelope(),"ciphertext":cipher.name,"signedSetSha256":signed_sha,
                "ciphertextBytes":cipher.stat().st_size,"ciphertextSha256":hashlib.sha256(cipher.read_bytes()).hexdigest(),
@@ -175,7 +175,7 @@ class PublisherTests(unittest.TestCase):
                      "handoffDigestsSha256":hashlib.sha256(hraw).hexdigest(),"publicationAuthorized":False}
             (incoming/"intake.json").write_bytes(canonical(receipt))
             output=temp/"github_output"
-            env={"PIXH_SIGNING_INTENT":"publish-new-v1.0.2","PIXH_CI_RECIPIENT_SHA256":"4"*64,
+            env={"PIXH_SIGNING_INTENT":"publish-new-v1.0.3","PIXH_CI_RECIPIENT_SHA256":"4"*64,
                  "PIXH_PUBLISH_RECIPIENT_SHA256":RECIPIENT,"PIXH_UPDATER_KEY_FINGERPRINT":"5"*64,
                  "GITHUB_OUTPUT":str(output),"GITHUB_WORKSPACE":str(temp)}
             # Test the actual entrypoint, real file hashes and manifest identity.
@@ -187,7 +187,7 @@ class PublisherTests(unittest.TestCase):
                     patch.object(driver,"verify_new_notices") as notices:
                 driver.run("verify-new",env)
                 self.assertEqual(output.read_text(),f"signed_set_sha256={signed_sha}\n")
-                self.assertEqual(crypto.call_args.kwargs["version"],"1.0.2")
+                self.assertEqual(crypto.call_args.kwargs["version"],"1.0.3")
                 old.assert_not_called()
                 notices.assert_called_once_with(temp,temp,manifest)
                 self.assertEqual(driver.verify_new_signed_set(temp,CTX,env,
@@ -254,7 +254,7 @@ class PublisherTests(unittest.TestCase):
                 driver.verify_new_notices(temp,source,verified)
 
     def test_new_mode_rejects_old_rollback_and_old_mode_rejects_new_proof(self):
-        for intent,mode in (("publish-new-v1.0.2","rollback-plan"),
+        for intent,mode in (("publish-new-v1.0.3","rollback-plan"),
                             (actions.INTENT,"verify-new")):
             with self.subTest(intent=intent,mode=mode),self.assertRaisesRegex(ValueError,"publisher-mode-version"):
                 driver.context({"PIXH_SIGNING_INTENT":intent},mode)

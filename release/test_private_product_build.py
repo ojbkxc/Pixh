@@ -52,7 +52,7 @@ class ProductBuildTests(unittest.TestCase):
             source = git("rev-parse", "HEAD").decode().strip()
             env = hosted_product_env(source, git("rev-parse", "HEAD^{tree}").decode().strip())
             (root / "release").mkdir()
-            (root / "release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.2"}), encoding="utf-8")
+            (root / "release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.3"}), encoding="utf-8")
             with patch.object(product, "ROOT", root), patch.dict(os.environ, env, clear=False):
                 self.assertEqual(product.read_overlay(), (raw.decode("utf-8"), file_digest(overlay)[1]))
                 self.assertEqual(exporter.trusted_product_context(root)["overlaySha256"], file_digest(overlay)[1])

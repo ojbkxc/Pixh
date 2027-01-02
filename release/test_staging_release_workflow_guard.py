@@ -15,8 +15,8 @@ import release_verify_only as guard
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
 C = "a" * 40
 T = "b" * 40
-REF = "refs/tags/v1.0.2"
-TAG = "v1.0.2"
+REF = "refs/tags/v1.0.3"
+TAG = "v1.0.3"
 
 
 class ReleaseWorkflowGuardTests(unittest.TestCase):

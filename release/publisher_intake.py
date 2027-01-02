@@ -105,7 +105,7 @@ def _verify_plaintext(root, manifest, envelope, context, trusted_handoffs,
     require(hashlib.sha256(raw).hexdigest() == envelope["signedSetSha256"],
             "publisher-signed-set-hash")
     parsed = strict_json(raw)
-    if version == "1.0.2":
+    if version == "1.0.3":
         require(raw == canonical(parsed), "publisher-signed-set-canonical")
     verified = verify_signed_intake(root=root, trusted_digests=trusted_handoffs,
         expected_source=context["sourceCommit"], signer_sha256=signer_sha256,

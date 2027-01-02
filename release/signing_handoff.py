@@ -266,7 +266,7 @@ def main():
                     verifier=args.verifier, verifier_sha256=args.verifier_sha256)
             else:
                 result = verify_unsigned_intake(**common)
-        if args.mode == "verify-signed" and args.version == "1.0.2":
+        if args.mode == "verify-signed" and args.version == "1.0.3":
             # New release proofs bind the exact bytes, not merely an equal
             # JSON object. Bypass text newline conversion and emit one LF.
             sys.stdout.buffer.write(canonical(result))

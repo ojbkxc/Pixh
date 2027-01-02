@@ -2,12 +2,12 @@
 from target_policy import ARTIFACT_EXTENSIONS
 
 OLD_INTENT = "encrypt-replacement-v1.0.1"
-NEW_INTENT = "publish-new-v1.0.2"
+NEW_INTENT = "publish-new-v1.0.3"
 _MODES = {
     OLD_INTENT: ("1.0.1", "Pixh release candidate verification", ".github/workflows/release.yml"),
-    NEW_INTENT: ("1.0.2", "Pixh protected new release", ".github/workflows/new-release.yml"),
+    NEW_INTENT: ("1.0.3", "Pixh protected new release", ".github/workflows/new-release.yml"),
 }
-VERSIONS = ("1.0.1", "1.0.2")
+VERSIONS = ("1.0.1", "1.0.2", "1.0.3")
 
 
 def require_version(version):

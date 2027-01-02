@@ -237,14 +237,14 @@ def require_product_workflow_context(env, version, source, tree):
         require(env.get("GITHUB_WORKFLOW") == "Pixh release candidate verification"
                 and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main",
                 "release-product-legacy-workflow-context")
-    elif version == "1.0.2":
+    elif version == "1.0.3":
         require(env.get("GITHUB_WORKFLOW") == "Pixh protected new release"
                 and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main"
                 and env.get("GITHUB_ACTOR") == "ojbkxc"
                 and env.get("GITHUB_ACTOR_ID") == "48278853"
                 and env.get("GITHUB_TRIGGERING_ACTOR") == "ojbkxc"
                 and env.get("GITHUB_RUN_ATTEMPT") == "1"
-                and env.get("PIXH_SIGNING_INTENT") == "publish-new-v1.0.2"
+                and env.get("PIXH_SIGNING_INTENT") == "publish-new-v1.0.3"
                 and env.get("PIXH_EXPECTED_SOURCE") == source
                 and env.get("PIXH_EXPECTED_TREE") == tree,
                 "release-product-new-workflow-context")

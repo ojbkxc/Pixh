@@ -14,12 +14,12 @@ import tempfile
 import unittest
 
 import team_execution_acceptance as gate
-from product_build_policy import resolve_product_policy, RESET_V101_INTENT, NEW_V102_INTENT
+from product_build_policy import resolve_product_policy, RESET_V101_INTENT, NEW_V103_INTENT
 
 
 class Tests(unittest.TestCase):
     def context(self):
-        version="1.0.2";source="a"*40;tree="b"*40
+        version="1.0.3";source="a"*40;tree="b"*40
         policy=resolve_product_policy(version,gate.INTENT)
         raw=(Path(__file__).resolve().parents[1]/policy.overlay).read_bytes()
         env={"GITHUB_ACTIONS":"true","CI":"true","RUNNER_ENVIRONMENT":"github-hosted",
@@ -46,7 +46,7 @@ class Tests(unittest.TestCase):
         self.assertFalse(ctx["publicationAuthorized"])
         self.assertEqual(resolve_product_policy("1.0.1",RESET_V101_INTENT).features,
                          "native-team-product,tauri/custom-protocol")
-        self.assertEqual(resolve_product_policy("1.0.2",NEW_V102_INTENT).features,
+        self.assertEqual(resolve_product_policy("1.0.3",NEW_V103_INTENT).features,
                          "native-model-runtime,tauri/custom-protocol")
         for key,bad in (("GITHUB_WORKFLOW","Pixh fresh reset candidate verification"),
                         ("GITHUB_RUN_ATTEMPT","2"),("GITHUB_ACTOR","other"),
@@ -367,10 +367,10 @@ class Tests(unittest.TestCase):
         ctx=gate.admit(*self.context())
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve();native=root/"pixh";native.write_bytes(b"synthetic native")
-            installer=root/"Pixh-1.0.2-linux-x64.deb";installer.write_bytes(b"synthetic installer")
+            installer=root/"Pixh-1.0.3-linux-x64.deb";installer.write_bytes(b"synthetic installer")
             build=gate.build_record(ctx,"c"*64,native)
             size,checksum=gate.digest(installer,gate.MAX_ASSET)
-            record={"schemaVersion":1,"version":"1.0.2","tag":"v1.0.2","sourceCommit":ctx["sourceCommit"],
+            record={"schemaVersion":1,"version":"1.0.3","tag":"v1.0.3","sourceCommit":ctx["sourceCommit"],
                     "target":ctx["target"],"asset":installer.name,"bytes":size,"sha256":checksum}
             flags={flag:True for flag in gate.NORMAL_FLAGS}
             extracted={"candidate":record,"status":"verified-unsigned-candidate-byte-inspection",

@@ -88,9 +88,9 @@ class SignedManifestByteTests(unittest.TestCase):
             self.crypto_args["verifier_sha256"],version=version)
 
     def test_real_new_cli_emits_identical_lf_bytes_even_with_crlf_text_stdout(self):
-        value=manifest("1.0.2")
+        value=manifest("1.0.3")
         for newline in ("\n","\r\n"):
-            raw=self.invoke_cli("1.0.2",value,newline=newline)
+            raw=self.invoke_cli("1.0.3",value,newline=newline)
             self.assertEqual(raw,handoff.canonical(value))
             self.assertEqual(raw,actions.canonical(value))
             self.assertEqual(sha(raw),sha(actions.canonical(value)))
@@ -101,21 +101,21 @@ class SignedManifestByteTests(unittest.TestCase):
         self.assertEqual(self.invoke_cli("1.0.1",old),old_cli_bytes(old))
 
     def test_cli_bytes_survive_new_encrypt_and_publisher_hash_without_reserialization(self):
-        value=manifest("1.0.2")
-        raw=self.invoke_cli("1.0.2",value)
+        value=manifest("1.0.3")
+        raw=self.invoke_cli("1.0.3",value)
         self.path.write_bytes(raw)
         with patch.dict(os.environ,{},clear=True), \
                 patch.object(custody,"verify_signed_intake",return_value=value), \
                 patch.object(custody,"encrypt_files",return_value=(123,DIGEST)) as encrypt:
-            envelope=self.encrypt("1.0.2",value)
+            envelope=self.encrypt("1.0.3",value)
             self.assertEqual(envelope["signedSetSha256"],sha(raw))
             self.assertEqual(encrypt.call_args.kwargs["files"]["signed-set.json"],self.path)
             self.assertEqual(envelope["signedSetSha256"],sha(actions.canonical(value)))
         with patch.object(publisher,"verify_signed_intake",return_value=value):
-            self.assertEqual(self.verify("1.0.2",value,raw),value)
+            self.assertEqual(self.verify("1.0.3",value,raw),value)
 
     def test_new_noncanonical_and_malformed_bytes_refuse_before_encrypt_or_signature_replay(self):
-        value=manifest("1.0.2")
+        value=manifest("1.0.3")
         canonical=handoff.canonical(value)
         # All but duplicate and broken JSON can be semantically identical.
         for raw in (old_cli_bytes(value),canonical.replace(b"\n",b"\r\n"),
@@ -126,11 +126,11 @@ class SignedManifestByteTests(unittest.TestCase):
                     patch.object(custody,"verify_signed_intake",return_value=value), \
                     patch.object(custody,"encrypt_files") as encrypt:
                 with self.assertRaises(ValueError):
-                    self.encrypt("1.0.2",value)
+                    self.encrypt("1.0.3",value)
                 encrypt.assert_not_called()
             with patch.object(publisher,"verify_signed_intake",return_value=value) as crypto:
                 with self.assertRaises(ValueError):
-                    self.verify("1.0.2",value,raw)
+                    self.verify("1.0.3",value,raw)
                 crypto.assert_not_called()
 
     def test_old_semantically_equal_spaced_manifest_still_uses_exact_raw_hash(self):

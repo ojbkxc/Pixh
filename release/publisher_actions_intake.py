@@ -21,7 +21,7 @@ ARTIFACT="PIXH_SIGNED_CIPHERTEXT_ARTIFACT_V1 "
 def signer_job(obj,ctx,intent=intake.INTENT):
     version=version_for_intent(intent)
     workflow,_=workflow_for_intent(intent)
-    new=version=="1.0.2"
+    new=version=="1.0.3"
     job_name="Verify and sign encrypted new release candidate" if new else SIGN_JOB
     matches=[j for j in intake.exact_list(obj,"jobs") if j.get("name")==job_name]
     require(len(matches)==1,"publisher-signer-job-unique")

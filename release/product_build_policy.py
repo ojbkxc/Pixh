@@ -9,7 +9,7 @@ import hashlib
 import json
 
 OLD_REPLACEMENT_INTENT = "encrypt-replacement-v1.0.1"
-NEW_V102_INTENT = "publish-new-v1.0.2"
+NEW_V103_INTENT = "publish-new-v1.0.3"
 RESET_V101_INTENT = "new-reset-v1.0.1"
 TEAM_EXECUTION_ACCEPTANCE_INTENT = "verify-team-execution-product-v1"
 
@@ -58,9 +58,9 @@ def _execution(version):
 
 _POLICIES = {
     ("1.0.1", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.1"),
-    ("1.0.2", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.2"),
+    ("1.0.3", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.3"),
     ("1.0.1", OLD_REPLACEMENT_INTENT): _model("1.0.1", OLD_REPLACEMENT_INTENT),
-    ("1.0.2", NEW_V102_INTENT): _model("1.0.2", NEW_V102_INTENT),
+    ("1.0.3", NEW_V103_INTENT): _model("1.0.3", NEW_V103_INTENT),
     ("1.0.1", RESET_V101_INTENT): ProductPolicy(
         "1.0.1", RESET_V101_INTENT, "native-team-product,tauri/custom-protocol",
         "apps/desktop/src-tauri/tauri.team-product-overlay.json",

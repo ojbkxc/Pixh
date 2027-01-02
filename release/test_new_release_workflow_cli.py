@@ -16,7 +16,7 @@ from unittest.mock import patch
 WORKFLOW=Path(__file__).resolve().parents[1]/".github/workflows/new-release.yml"
 TARGETS=("linux-x64","windows-x64","macos-x64","macos-arm64")
 ENTRYPOINTS=frozenset((
-    "publish_v102","export_unsigned_release","native_smoke_ci",
+    "publish_v103","export_unsigned_release","native_smoke_ci",
     "private_product_build","private_candidate","hosted_encrypted_target",
     "hosted_protected_signer","actions_ciphertext_intake","encrypted_handoff",
     "signing_handoff","sign_verified_candidate","hosted_protected_publisher",
@@ -81,10 +81,10 @@ class NewReleaseWorkflowCliTests(unittest.TestCase):
                 seen.add(name)
                 count+=1
                 if name=="actions_ciphertext_intake":
-                    self.assertEqual(parsed.intent,"publish-new-v1.0.2")
+                    self.assertEqual(parsed.intent,"publish-new-v1.0.3")
                     self.assertNotIn("--version",args)
                 if name in ("encrypted_handoff","signing_handoff","sign_verified_candidate"):
-                    self.assertEqual(parsed.version,"1.0.2")
+                    self.assertEqual(parsed.version,"1.0.3")
         self.assertEqual(seen,ENTRYPOINTS)
         self.assertEqual(count,57,"explicit reviewed workflow argv coverage changed")
 
@@ -94,11 +94,11 @@ class NewReleaseWorkflowCliTests(unittest.TestCase):
                 "--recipient-sha256","c"*64,"--age-digests-json","/fixture/age.json",
                 "--output","/fixture/intake"]
         self.assertEqual(parse_actual_entrypoint(module,common).intent,"encrypt-replacement-v1.0.1")
-        self.assertEqual(parse_actual_entrypoint(module,common+["--intent","publish-new-v1.0.2"]).intent,
-                         "publish-new-v1.0.2")
+        self.assertEqual(parse_actual_entrypoint(module,common+["--intent","publish-new-v1.0.3"]).intent,
+                         "publish-new-v1.0.3")
         # The exact prior broken invocation must still fail closed.
         with patch.object(sys,"stderr"),self.assertRaises(SystemExit):
-            parse_actual_entrypoint(module,common+["--intent","publish-new-v1.0.2","--version","1.0.2"])
+            parse_actual_entrypoint(module,common+["--intent","publish-new-v1.0.3","--version","1.0.3"])
 
 
 if __name__=="__main__":

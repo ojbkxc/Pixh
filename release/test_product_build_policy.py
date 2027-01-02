@@ -3,7 +3,7 @@ import hashlib
 import json
 import unittest
 from product_build_policy import (
-    OLD_REPLACEMENT_INTENT, NEW_V102_INTENT, RESET_V101_INTENT,
+    OLD_REPLACEMENT_INTENT, NEW_V103_INTENT, RESET_V101_INTENT,
     resolve_product_policy, verified_overlay,
 )
 
@@ -15,7 +15,7 @@ def encoded(policy):
 class ProductBuildPolicyTests(unittest.TestCase):
     def test_existing_modes_preserve_exact_model_contract(self):
         for version, intent in (("1.0.1", OLD_REPLACEMENT_INTENT),
-                                ("1.0.2", NEW_V102_INTENT)):
+                                ("1.0.3", NEW_V103_INTENT)):
             with self.subTest(version=version):
                 policy = resolve_product_policy(version, intent)
                 self.assertEqual(policy.features, "native-model-runtime,tauri/custom-protocol")
@@ -46,10 +46,10 @@ class ProductBuildPolicyTests(unittest.TestCase):
                          (raw.decode(), hashlib.sha256(raw).hexdigest()))
 
     def test_no_inferred_or_unknown_release_scope(self):
-        for version, intent in (("1.0.1", ""), ("1.0.1", NEW_V102_INTENT),
-                                ("1.0.2", OLD_REPLACEMENT_INTENT),
-                                ("1.0.2", RESET_V101_INTENT),
+        for version, intent in (("1.0.1", ""), ("1.0.1", NEW_V103_INTENT),
+                                ("1.0.3", OLD_REPLACEMENT_INTENT),
                                 ("1.0.3", RESET_V101_INTENT),
+                                ("1.0.4", RESET_V101_INTENT),
                                 ("v1.0.1", RESET_V101_INTENT),
                                 ("1.0.1", "new-reset-v1.0.1 "),
                                 (None, RESET_V101_INTENT), ("1.0.1", None),

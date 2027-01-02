@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "product": "Pixh",
   "repository": "ojbkxc/Pixh",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "appIdentifier": "com.ojbkxc.pixh",
   "executable": "pixh",
   "dataNamespace": "Pixh",

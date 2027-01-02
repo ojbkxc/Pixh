@@ -47,7 +47,7 @@ def context(env,mode):
     version=version_for_intent(intent)
     workflow,workflow_path=workflow_for_intent(intent)
     require(not (mode=="rollback-plan" and version!="1.0.1")
-            and not (mode=="verify-new" and version!="1.0.2"),"publisher-mode-version")
+            and not (mode=="verify-new" and version!="1.0.3"),"publisher-mode-version")
     allowed={"collect":{"PIXH_ACTIONS_READ_TOKEN"},"decrypt":{PUBLISH_IDENTITY},
              "rollback-plan":{"GH_TOKEN"},"setup":set(),"inspect":set(),"verify-new":set()}[mode]
     restricted={"PIXH_ACTIONS_READ_TOKEN",PUBLISH_IDENTITY,INTAKE_IDENTITY,"GH_TOKEN","GITHUB_TOKEN",
@@ -83,7 +83,7 @@ def context(env,mode):
             and inputs.get("targets")=="all" and inputs.get("prepare_publication") in ("true",True)
             and inputs.get("sign_after_encryption") in ("true",True),"publisher-dispatch")
     require_publication_job(env,inputs)
-    if version=="1.0.2":
+    if version=="1.0.3":
         require(env.get("GITHUB_ACTOR")=="ojbkxc"
                 and env.get("GITHUB_ACTOR_ID")=="48278853"
                 and env.get("GITHUB_TRIGGERING_ACTOR")=="ojbkxc"
@@ -124,7 +124,7 @@ def trusted_local(temp,ctx,*,version="1.0.1"):
             and receipt.get("signedSetSha256")==envelope.get("signedSetSha256")
             and receipt.get("ciphertextSha256")==envelope.get("ciphertextSha256")
             and receipt.get("publicationAuthorized") is False,"publisher-trusted-intake")
-    if version=="1.0.2":
+    if version=="1.0.3":
         require(set(receipt)==set(ctx)|{"schema","signerJobId","artifactId","artifactSha256",
                     "artifactBytes","envelopeSha256","signedSetSha256","ciphertextSha256",
                     "handoffDigestsSha256","publicationAuthorized"}
@@ -141,7 +141,7 @@ def trusted_local(temp,ctx,*,version="1.0.1"):
     handoffs=strict_json(handoff_raw)
     require(type(handoffs) is dict and set(handoffs)==set(actions.TARGETS)
             and all(actions.sha(value) for value in handoffs.values()),"publisher-handoff-map")
-    if version=="1.0.2":
+    if version=="1.0.3":
         require(canonical(handoffs)==handoff_raw,"publisher-new-handoff-canonical")
     return incoming,envelope,handoffs
 
@@ -193,24 +193,24 @@ def verify_new_signed_set(temp,ctx,env,*,expected_signed_set_sha256=None):
     Only the separately reviewed new-release executor may publish. This
     helper proves bytes and returns the existing manifest, never authority.
     """
-    require(version_for_intent(env.get("PIXH_SIGNING_INTENT",""))=="1.0.2",
+    require(version_for_intent(env.get("PIXH_SIGNING_INTENT",""))=="1.0.3",
             "publisher-new-version-required")
     restricted={"PIXH_ACTIONS_READ_TOKEN",PUBLISH_IDENTITY,INTAKE_IDENTITY,"GH_TOKEN","GITHUB_TOKEN",
                 "PIXH_PUBLICATION_WRITE_TOKEN"}
     require(not any(k.upper().startswith("TAURI_SIGNING_") or k.upper() in restricted
                     for source in (env,os.environ) for k in source),"publisher-final-secret-scope")
-    incoming,envelope,handoffs=trusted_local(temp,ctx,version="1.0.2")
+    incoming,envelope,handoffs=trusted_local(temp,ctx,version="1.0.3")
     recipient=env["PIXH_PUBLISH_RECIPIENT_SHA256"]
     intake_recipient=env["PIXH_CI_RECIPIENT_SHA256"]
     require(actions.sha(intake_recipient) and intake_recipient!=recipient,
             "publisher-final-recipient-distinct")
     validate_signed_envelope(envelope,ctx,recipient_sha256=recipient,
-        encrypt_age_sha256=PIN["linux-x64"][4],version="1.0.2")
+        encrypt_age_sha256=PIN["linux-x64"][4],version="1.0.3")
     if expected_signed_set_sha256 is not None:
         require(actions.sha(expected_signed_set_sha256)
                 and expected_signed_set_sha256==envelope["signedSetSha256"],
                 "publisher-proof-signed-set-digest")
-    cipher=incoming/signed_cipher("1.0.2")
+    cipher=incoming/signed_cipher("1.0.3")
     require(digest(cipher,MAX_SIGNED+EXTRA_CIPHER)==(envelope["ciphertextBytes"],envelope["ciphertextSha256"]),
             "publisher-final-ciphertext-digest")
     dest=temp/"pixh-publisher-verified"
@@ -221,10 +221,10 @@ def verify_new_signed_set(temp,ctx,env,*,expected_signed_set_sha256=None):
             "publisher-final-inventory")
     verified=_verify_plaintext(dest/"targets",dest/SIGNED_MANIFEST,envelope,ctx,handoffs,
         TAURI_EXE,tools/"updater-public.key",env["PIXH_UPDATER_KEY_FINGERPRINT"],
-        tools/"minisign",MINISIGN_EXE,version="1.0.2")
+        tools/"minisign",MINISIGN_EXE,version="1.0.3")
     verify_new_notices(temp,Path(env["GITHUB_WORKSPACE"]).resolve(strict=True),verified)
     require(digest(cipher,MAX_SIGNED+EXTRA_CIPHER)==(envelope["ciphertextBytes"],envelope["ciphertextSha256"])
-            and trusted_local(temp,ctx,version="1.0.2")== (incoming,envelope,handoffs),
+            and trusted_local(temp,ctx,version="1.0.3")== (incoming,envelope,handoffs),
             "publisher-final-inputs-changed")
     return verified
 
@@ -270,7 +270,7 @@ def run(mode,env):
         return
     if mode=="verify-new":
         verified=verify_new_signed_set(temp,ctx,env)
-        require(verified.get("version")=="1.0.2"
+        require(verified.get("version")=="1.0.3"
                 and len(verified.get("targets",[]))==4
                 and hashlib.sha256(canonical(verified)).hexdigest()==envelope["signedSetSha256"],
                 "publisher-new-signed-set")

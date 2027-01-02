@@ -29,7 +29,7 @@ on:
         description: 'Exact tracked project version'
         required: true
         type: choice
-        options: ['1.0.1', '1.0.2']
+        options: ['1.0.1', '1.0.3']
       linux_loopback:
         description: 'Explicit Linux only ordinary installed UI controlled loopback proof'
         required: true
