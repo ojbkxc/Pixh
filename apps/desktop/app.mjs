@@ -140,6 +140,25 @@ function el(tag, content, cls) {
   return n;
 }
 
+function uiIcon(icon) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", "#" + icon + "-icon");
+  svg.append(use);
+  return svg;
+}
+
+function iconButton(icon, label, className) {
+  const button = el("button", undefined, className);
+  button.type = "button";
+  button.title = label;
+  button.append(uiIcon(icon), el("span", label, "sr-only"));
+  return button;
+}
+
 function copyMessageText(text, button) {
   const write = navigator.clipboard?.writeText;
   if (typeof write !== "function") {
@@ -151,10 +170,14 @@ function copyMessageText(text, button) {
   Promise.resolve()
     .then(() => write.call(navigator.clipboard, text))
     .then(() => {
-      button.textContent = "已复制";
+      const icon = button.querySelector("use");
+      if (icon) icon.setAttribute("href", "#check-icon");
+      else button.textContent = "已复制";
       notify("已复制消息内容。");
       setTimeout(() => {
-        if (button.isConnected) button.textContent = originalLabel;
+        if (!button.isConnected) return;
+        if (icon) icon.setAttribute("href", "#copy-icon");
+        else button.textContent = originalLabel;
       }, 1500);
     })
     .catch(() => {
@@ -194,12 +217,10 @@ function appendMessageMeta(article, label, text, onQuote) {
   // Plain-text messages keep article.firstChild as original text; keep <small> text
   // exact so native transcript observers match without DOM drift.
   const meta = el("div", undefined, "message-meta");
-  const copy = el("button", "复制", "copy-btn");
-  copy.type = "button";
+  const copy = iconButton("copy", "复制", "copy-btn");
   copy.setAttribute("aria-label", "复制消息");
   copy.onclick = () => copyMessageText(text, copy);
-  const quote = el("button", "引用", "copy-btn quote-btn");
-  quote.type = "button";
+  const quote = iconButton("quote", "引用", "copy-btn quote-btn");
   quote.title = "引用选中的文字或整条消息到输入框";
   // Keep a mouse selection intact until the click reads it.
   quote.onmousedown = event => event.preventDefault();
@@ -375,7 +396,6 @@ const syncMessageFind = setupMessageFind();
 function updateNavigationLabels(){
   const native=snapshot?.capabilities?.modelSetup===true;
   $("chat-label").textContent = native ? "本地笔记" : "对话";
-  $("native-label").textContent = native ? "对话" : "工作区对话";
   $("new-label").textContent = native ? "新建笔记" : "新对话";
   $("history-label").textContent = native ? "笔记历史" : "对话历史";
   $("search-label").textContent = $("history-search").placeholder = native ? "搜索笔记" : "搜索对话";
@@ -384,7 +404,7 @@ function updateNavigationLabels(){
   if (empty) {
     empty.textContent = native ? "没有匹配的笔记。" : "没有匹配的对话。";
   }
-  $("heading").textContent={chat:native?"本地笔记":"对话","native-chat":native?"对话":"工作区对话",team:"团队任务",settings:"设置"}[view];
+  $("heading").textContent={chat:native?"本地笔记":"对话","native-chat":$("native-label").textContent,team:"团队任务",settings:"设置"}[view];
 }
 function show(next, focus = true) {
   if(focus)viewTouched=true;
@@ -581,14 +601,14 @@ function renderHistory() {
 
       const openBtn = el("button", c.title, "history-select");
       openBtn.type = "button";
+      openBtn.title = c.title;
       openBtn.setAttribute("aria-label", "打开对话 " + accessibleTitle);
       if (c.id === state.active) openBtn.setAttribute("aria-current", "true");
       openBtn.onclick = () => {
         if (switchConversation(selectConversation(state, c.id))) show("chat");
       };
 
-      const pin = el("button", c.pinned ? "★" : "☆", "history-action history-pin");
-      pin.type = "button";
+      const pin = iconButton("pin", "置顶", "history-action history-pin");
       pin.title = c.pinned ? "取消置顶" : "置顶";
       pin.setAttribute("aria-label", "置顶对话 " + accessibleTitle);
       pin.setAttribute("aria-pressed", String(!!c.pinned));
@@ -596,16 +616,12 @@ function renderHistory() {
         if (commit(toggleConversationPin(state, c.id))) focusHistoryRow(c.id, ".history-pin");
       };
 
-      const rename = el("button", "✎", "history-action history-rename");
-      rename.type = "button";
-      rename.title = "重命名";
+      const rename = iconButton("pencil", "重命名", "history-action history-rename");
       rename.setAttribute("aria-label", "重命名对话 " + accessibleTitle);
       rename.onclick = () => editHistoryTitle(li, c, rename);
 
-      const delBtn = el("button", "×", "history-action history-delete");
-      delBtn.type = "button";
+      const delBtn = iconButton("trash", "删除对话", "history-action history-delete");
       delBtn.setAttribute("aria-label", "删除对话 " + accessibleTitle);
-      delBtn.title = "删除对话";
       delBtn.onclick = () => {
         if (!switchConversation(deleteConversation(state, c.id))) return;
         noteDrafts.delete(c.id);
@@ -616,7 +632,7 @@ function renderHistory() {
         (next ?? $("history-search")).focus();
       };
 
-      li.append(openBtn, pin, rename, delBtn);
+      li.append(openBtn, rename, delBtn, pin);
       history.append(li);
     }
   }
@@ -658,8 +674,7 @@ function render() {
       appendMessageMeta(item, "我的记录 · 未发送给模型", m.text, text => {
         if (view === "chat") insertQuote($("prompt"), text);
       });
-      const refillBtn = el("button", "填入重试", "copy-btn message-refill");
-      refillBtn.type = "button";
+      const refillBtn = iconButton("retry", "填入重试", "copy-btn message-refill");
       refillBtn.title = "填入输入框重新编辑或重发（不会自动提交）";
       refillBtn.setAttribute("aria-label", "填入重试第 " + (index + 1) + " 条消息");
       refillBtn.onclick = () => {
@@ -670,13 +685,11 @@ function render() {
         input.setSelectionRange(input.value.length, input.value.length);
         notify("已填入输入框，请核对后再提交。");
       };
-      const editBtn = el("button", "编辑", "copy-btn message-edit");
-      editBtn.type = "button";
+      const editBtn = iconButton("pencil", "编辑", "copy-btn message-edit");
       editBtn.title = "编辑这条本地记录";
       editBtn.setAttribute("aria-label", "编辑第 " + (index + 1) + " 条消息");
       editBtn.onclick = () => editLocalMessage(item, conversation.id, m, editBtn);
-      const delBtn = el("button", "删除", "copy-btn message-delete");
-      delBtn.type = "button";
+      const delBtn = iconButton("trash", "删除", "copy-btn message-delete");
       delBtn.title = "删除这条本地记录";
       delBtn.setAttribute("aria-label", "删除第 " + (index + 1) + " 条消息");
       delBtn.onclick = () => {
@@ -685,8 +698,7 @@ function render() {
         const next = remaining[Math.min(index, remaining.length - 1)];
         (next ?? $("prompt")).focus();
       };
-      const fork = el("button", "分支", "copy-btn");
-      fork.type = "button";
+      const fork = iconButton("branch", "分支", "copy-btn");
       fork.title = "复制到这条消息为止的记录，建立独立对话";
       fork.setAttribute("aria-label", "从第 " + (index + 1) + " 条消息创建分支");
       fork.onclick = () => {
@@ -729,10 +741,10 @@ function render() {
     }
   }
   const visibleTasks = taskFilter === "all" ? state.tasks : state.tasks.filter(t => t.status === taskFilter);
-  if (!state.tasks.length) {
-    list.append(el("p", "暂无任务", "section-hint"));
-  } else if (!visibleTasks.length) {
-    list.append(el("p", "当前筛选下暂无任务", "section-hint"));
+  if (!visibleTasks.length) {
+    const empty = el("p", state.tasks.length ? "当前筛选下暂无任务" : "暂无任务", "section-hint");
+    empty.prepend(uiIcon("checklist"));
+    list.append(empty);
   }
   const taskLabels = state.tasks.map((t) => t.title + " · " + (t.owner || "未分配"));
   const taskCounts = new Map();
@@ -771,8 +783,7 @@ function render() {
         (same ?? list.querySelector("select") ?? activeFilterBtn ?? $("task-title")).focus();
       }
     };
-    const delBtn = el("button", "删除", "task-delete");
-    delBtn.type = "button";
+    const delBtn = iconButton("trash", "删除任务", "task-delete icon-btn");
     delBtn.setAttribute("aria-label", "删除任务：" + accessibleLabel);
     delBtn.onclick = () => {
       if (!commit(deleteTask(state, t.id))) return;
@@ -934,7 +945,7 @@ function createNativeHistoryView(){
     if(!visible.length)list.append(el("li",search.value.trim()?"没有匹配的工作区名称。":"暂无工作区对话","history-empty"));
     for(const w of visible){
       const row=el("li",undefined,"history-row"),button=el("button",w.title,"history-select");
-      button.type="button";button.id="native-history-open-"+w.id;
+      button.type="button";button.id="native-history-open-"+w.id;button.title=w.title;
       button.setAttribute("aria-label","打开工作区对话 "+w.title+" · #"+w.id);
       if(w.id===s.selectedWorkspaceId&&view==="native-chat"){row.dataset.active="true";button.setAttribute("aria-current","true")}
       button.disabled=navigationLocked()||((c5Mode()||waveConflict()||c5Conflict())&&w.id!==s.selectedWorkspaceId);button.onclick=()=>open(w.id,w.workspaceEpoch);row.append(button);list.append(row);
@@ -1941,8 +1952,8 @@ function createTranscriptView(){
       providers?.sessionUncertain===true?"原生模型会话状态不确定。请重启应用并核对记录；不会重新发送。":
       c5Mode()?"当前为专用项目任务模式；原生对话仅供读取，不保存或发送普通模型消息。":waveConflict()?"团队批次尚未确认结束；暂不能保存或发送原生对话。":durableBusy?"仍有运行中或结果未确认的原生任务，暂不能发送模型消息。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":
       snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&!metadataConfirmed?
-        "模型配置尚未核验，请读取原生记录或模型配置。不会发送请求。":"未启用模型，仅保存记录。";
-    $("model-status").textContent=text;
+        "模型配置尚未核验，请读取原生记录或模型配置。不会发送请求。":null;
+    $("model-status").textContent=text??"未启用模型，仅保存记录。";
     // Tentative text only from the exact current active native run. Never
     // append, quote, copy into context, or reuse it as a transcript row.
     const provisional=modelState?.status;
@@ -1966,6 +1977,8 @@ function createTranscriptView(){
       profile?"当前模型："+profile.model+" · #"+profile.id+" / v"+profile.revision:
       "当前无已连接模型 · 仅保存记录";
     if(selection.textContent!==modelLabel)selection.textContent=modelLabel;
+    // Only the idle, verified save-only state is already shown by the selector.
+    $("model-status").hidden=metadataConfirmed&&!profile&&text===null;
     // This identity describes the read-back current profile, not the last
     // request's terminal result. Native confirmation still fences every send.
     openModelSettings.hidden=context.hidden;
@@ -4692,6 +4705,7 @@ function setupSettingsCategories() {
   for (const pill of pills) {
     pill.onclick = () => {
       applyFilter(pill.dataset.settingsFilter || "all");
+      panel.scrollTop = 0;
     };
   }
   applyFilter();

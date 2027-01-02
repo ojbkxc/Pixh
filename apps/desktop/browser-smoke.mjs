@@ -23,6 +23,10 @@ try{
     await page.goto(origin);await page.locator("#chat").getByText("今天想从哪里开始？").waitFor();
     assert.equal(await page.locator("#connection").textContent(),"本地模式");
     assert.equal(await page.title(),"Pixh");
+    assert.ok(await page.locator("#mode-strip").evaluate(strip => {
+      const bounds = strip.getBoundingClientRect();
+      return strip.scrollWidth <= strip.clientWidth && bounds.left >= 0 && bounds.right <= innerWidth;
+    }), "all four modes fit without horizontal scrolling");
     assert.equal((await page.locator(".brand-name").textContent()).trim(), "Pixh");
     const marks = page.locator(".brand-mark, .emblem");
     assert.equal(await marks.count(), 3);
@@ -426,7 +430,7 @@ try{
       for (const scale of [1, 1.3, 1.5]) {
         const problems = await page.evaluate(scale => {
           document.documentElement.style.fontSize = scale * 100 + "%";
-          const nodes = document.querySelectorAll("header, #chat, #composer, #prompt, .starters, #chat button");
+          const nodes = document.querySelectorAll("header, #mode-strip, .mode-tab, #chat, #composer, #prompt, .starters, #chat button");
           return [...nodes].filter(el => el.getClientRects().length).filter(el => el.scrollWidth > el.clientWidth + 1 ||
             (el.matches("button") && (el.offsetHeight < 48 || el.offsetWidth < 48)))
             .map(el => el.id || el.className);
