@@ -126,7 +126,7 @@ def hosted_context(env, expected_source, expected_tree, workspace, event, git, i
             [expected_source, expected_tree]
             and not git("status", "--porcelain", "--untracked-files=no"),
             "checkout-source-tree")
-    if version == "1.0.3":
+    if version == "1.0.4":
         _, overlay_sha = workspace_overlays(workspace, lambda path: git("show", f"HEAD:{path}").encode("ascii"))
     else:
         overlay = workspace / "apps/desktop/src-tauri/tauri.model-runtime-overlay.json"

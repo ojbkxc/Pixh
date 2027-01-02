@@ -352,7 +352,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pixh-bundle-config-", dir=os.environ["RUNNER_TEMP"]) as config_dir:
         config_root = Path(config_dir)
         notice_plan = prepare_notice_resources(ROOT,config_root/"notice-stage",host_os.lower())
-        if product is not None and product.get("workspaceVersion") == "1.0.3":
+        if product is not None and product.get("workspaceVersion") == "1.0.4":
             archive = config_root / PI_ARCHIVE
             subprocess.run([sys.executable, "-B", str(ROOT/"pi-runtime/scripts/portable.py"),
                             platform, str(archive)], cwd=ROOT, check=True,

@@ -12,7 +12,7 @@ import urllib.error
 import urllib.parse
 from unittest.mock import patch
 
-import publish_v103 as p
+import publish_v104 as p
 
 
 class Response(io.BytesIO):
@@ -329,11 +329,11 @@ class PublisherTests(unittest.TestCase):
 
     def test_cli_preflight_and_explicit_execute_scope(self):
         env=self.hosted_env();server=Server(self)
-        with patch.dict(os.environ,dict(env,GH_TOKEN="synthetic-read"),clear=True),patch.object(sys,"argv",["publish_v103.py","--preflight"]),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch("builtins.print"):
+        with patch.dict(os.environ,dict(env,GH_TOKEN="synthetic-read"),clear=True),patch.object(sys,"argv",["publish_v104.py","--preflight"]),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch("builtins.print"):
             self.assertEqual(p.main(),0)
         self.assertEqual(server.writes,[])
         # Require exact event authority before any request.
-        with patch.dict(os.environ,dict(env,GITHUB_ACTOR="foreign",GH_TOKEN="synthetic-read"),clear=True),patch.object(sys,"argv",["publish_v103.py","--preflight"]),patch.object(p.urllib.request,"build_opener") as opener,patch("builtins.print"):
+        with patch.dict(os.environ,dict(env,GITHUB_ACTOR="foreign",GH_TOKEN="synthetic-read"),clear=True),patch.object(sys,"argv",["publish_v104.py","--preflight"]),patch.object(p.urllib.request,"build_opener") as opener,patch("builtins.print"):
             self.assertEqual(p.main(),1);opener.assert_not_called()
         self.records[p.CHECKSUM].path.unlink();self.records[p.CHECKSUM].path.parent.rmdir()
         def verified(temp,ctx,actual_env,*,expected_signed_set_sha256):
@@ -348,7 +348,7 @@ class PublisherTests(unittest.TestCase):
         def factory(token,ctx,**kw):
             server.expected_body=kw.get("release_body",p.BODY)
             return real_backend(token,ctx,now=server.now,sleep=server.sleep,**kw)
-        with patch.dict(os.environ,dict(env,PIXH_PUBLICATION_WRITE_TOKEN="synthetic-write"),clear=True),patch.object(sys,"argv",["publish_v103.py","--execute-publication","--signed-set-sha256",self.manifest_sha]),patch.dict(sys.modules,{"hosted_protected_publisher":helper}),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch.object(p,"LiveBackend",side_effect=factory),patch("builtins.print"):
+        with patch.dict(os.environ,dict(env,PIXH_PUBLICATION_WRITE_TOKEN="synthetic-write"),clear=True),patch.object(sys,"argv",["publish_v104.py","--execute-publication","--signed-set-sha256",self.manifest_sha]),patch.dict(sys.modules,{"hosted_protected_publisher":helper}),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch.object(p,"LiveBackend",side_effect=factory),patch("builtins.print"):
             self.assertEqual(p.main(),0)
         self.assertEqual(server.writes[-1],("PATCH","/releases/333"))
 
@@ -358,7 +358,7 @@ class PublisherTests(unittest.TestCase):
             with self.subTest(job=job):
                 env=self.hosted_env();server=Server(self)
                 env.update(GITHUB_JOB=job,GH_TOKEN="synthetic-read")
-                with patch.dict(os.environ,env,clear=True),patch.object(sys,"argv",["publish_v103.py","--preflight"]),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch("builtins.print"):
+                with patch.dict(os.environ,env,clear=True),patch.object(sys,"argv",["publish_v104.py","--preflight"]),patch.object(p.urllib.request,"build_opener",return_value=SimpleNamespace(open=server.open)),patch("builtins.print"):
                     self.assertEqual(p.main(),0)
                 self.assertEqual(server.writes,[])
                 relative=[(path.removeprefix("/repos/"+p.REPO),auth) for _,path,auth in server.events]
@@ -499,7 +499,7 @@ class PublisherTests(unittest.TestCase):
 
     def test_no_old_release_mutation_paths(self):
         backend=p.LiveBackend("synthetic-token",self.ctx,progress=lambda _:None)
-        for tag,release_id in (("v1.0.1",505612377),("v1.0.2",506660190)):
+        for tag,release_id in (("v1.0.1",505612377),("v1.0.2",506660190),("v1.0.3",507608039)):
             backend.release_id=release_id
             with self.subTest(tag=tag),patch.object(backend.opener,"open") as open_:
                 for method,url in (("PATCH",p.API+f"/releases/{release_id}"),

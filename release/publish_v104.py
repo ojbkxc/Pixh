@@ -1,4 +1,4 @@
-"""Protected, create-only Pixh v1.0.3 publisher. Never touches v1.0.1 or v1.0.2.
+"""Protected, create-only Pixh v1.0.4 publisher. Never touches v1.0.1, v1.0.2 or v1.0.3.
 
 The only writes are creating the absent new tag, creating its new draft,
 uploading exactly nine approved bytes to that draft, and one publish PATCH.
@@ -23,9 +23,9 @@ from sign_verified_candidate import read_small, digest, MAX_ASSET
 REPO="ojbkxc/Pixh"
 REPO_ID=1519224815
 OWNER_ID=48278853
-TAG="v1.0.3"
-VERSION="1.0.3"
-INTENT="publish-new-v1.0.3"
+TAG="v1.0.4"
+VERSION="1.0.4"
+INTENT="publish-new-v1.0.4"
 WORKFLOW="Pixh protected new release"
 WORKFLOW_PATH=".github/workflows/new-release.yml"
 INITIAL_VERIFY_JOB="Verify absent new release and exact source"
@@ -33,7 +33,7 @@ INITIAL_VERIFY_STEPS=("Evaluate owner-only new-release trigger and exact intent"
                       "Verify exact new tag and release absence",
                       "Validate identity, exact source tree, and four-platform build matrix")
 OLD_RELEASE_ID=505612377
-PROTECTED_IDS=(OLD_RELEASE_ID,506660190)
+PROTECTED_IDS=(OLD_RELEASE_ID,506660190,507608039)
 API="https://api.github.com/repos/"+REPO
 UPLOAD="https://uploads.github.com/repos/"+REPO
 OID=re.compile(r"[0-9a-f]{40}\Z")
@@ -42,7 +42,7 @@ ID=re.compile(r"[1-9][0-9]{0,18}\Z")
 TARGETS={"linux-x64":"deb","windows-x64":"exe","macos-arm64":"dmg","macos-x64":"dmg"}
 NAMES={target:f"Pixh-{VERSION}-{target}.{ext}" for target,ext in TARGETS.items()}
 CHECKSUM="SHA256SUMS.txt"
-BODY=("Pixh v1.0.3\n\n"
+BODY=("Pixh v1.0.4\n\n"
       "Four desktop installers and detached Tauri updater-format signatures are provided. "
       "SHA256SUMS.txt contains installer and signature hashes. "
       "OS code signing, macOS notarization and automatic updater operation have not been verified.\n")
@@ -65,7 +65,7 @@ def sha(raw):return hashlib.sha256(raw).hexdigest()
 
 
 def emit(row):
-    print("PIXH_V103_PUBLICATION_V1 "+canonical(row).decode("ascii").strip(),flush=True)
+    print("PIXH_V104_PUBLICATION_V1 "+canonical(row).decode("ascii").strip(),flush=True)
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ def prepare_records(temp,context,verified,signed_set_sha256):
     require(seen==set(TARGETS),"SIGNED_TARGET_SET")
     # Deterministic checksum contains exactly the eight signed installer/sidecar digests.
     raw="".join(f"{records[n].sha256}  {n}\n" for n in sorted(records)).encode("ascii")
-    directory=temp/"pixh-v103-publication"
+    directory=temp/"pixh-v104-publication"
     directory.mkdir(mode=0o700)
     path=directory/CHECKSUM
     with path.open("xb") as f:f.write(raw)
@@ -227,7 +227,7 @@ class LiveBackend:
                     require(value=={"draft":False,"make_latest":"true"},"PUBLISH_SCOPE")
                 else:raise Refused("WRITE_SCOPE")
         h={"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2026-03-10",
-           "User-Agent":"Pixh-v103-protected-publisher","Cache-Control":"no-cache, no-store","Pragma":"no-cache"}
+           "User-Agent":"Pixh-v104-protected-publisher","Cache-Control":"no-cache, no-store","Pragma":"no-cache"}
         if auth:h["Authorization"]="Bearer "+self.token
         if headers:h.update(headers)
         if method=="GET" and u.hostname=="api.github.com" and deadline is not None:
@@ -244,7 +244,7 @@ class LiveBackend:
                 require(cdn(loc),"CDN_SCOPE")
                 # Never forward authorization to CDN.
                 try:return self.opener.open(urllib.request.Request(loc,method="GET",
-                          headers={"User-Agent":"Pixh-v103-protected-publisher"}),timeout=timeout)
+                          headers={"User-Agent":"Pixh-v104-protected-publisher"}),timeout=timeout)
                 except Exception:raise Refused("CDN_GET_REFUSED") from None
             self.log("HTTP_REFUSED",method=method,httpStatus=status if 100<=status<=599 else 0,
                      endpoint=endpoint_category(method,u),authenticated=auth,**rate)
@@ -615,7 +615,7 @@ def execute(backend,records,signed_set_sha256):
         backend.log("NEW_RELEASE_STOP",stage=stage,reason=(str(e) if isinstance(e,Refused) else "UNCLASSIFIED_REFUSAL"))
         result={"status":"new-release-not-verified","publicationVerified":False,
                 "publicDownloadVerified":False,"assetCount":len(assets)}
-    return {"schema":"pixh-v103-publication-result-v1",**backend.context,**result,
+    return {"schema":"pixh-v104-publication-result-v1",**backend.context,**result,
             "version":VERSION,"tag":TAG,"tagObjectSha":backend.tag_object,"releaseId":backend.release_id,"lastStage":stage,
             "publishAttempted":attempted,"signedSetSha256":signed_set_sha256,
             "osCodeSigningVerified":False,"automaticUpdaterVerified":False,

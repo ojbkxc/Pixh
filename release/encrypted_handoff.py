@@ -310,7 +310,7 @@ def encrypt_signed_set(*, root, trusted_digests, expected_source, signer_sha256,
         verifier=verifier, verifier_sha256=verifier_sha256, version=version)
     raw = read_small(signed_manifest, MAX_INFO)
     require(strict_json(raw) == verified, "signed aggregate manifest mismatch")
-    if version == "1.0.3":
+    if version == "1.0.4":
         require(raw == canonical(verified), "new signed aggregate manifest is not canonical")
     files = {"signed-set.json": signed_manifest}
     for target_record in verified["targets"]:

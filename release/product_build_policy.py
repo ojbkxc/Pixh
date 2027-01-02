@@ -9,7 +9,7 @@ import hashlib
 import json
 
 OLD_REPLACEMENT_INTENT = "encrypt-replacement-v1.0.1"
-NEW_V103_INTENT = "publish-new-v1.0.3"
+NEW_V104_INTENT = "publish-new-v1.0.4"
 RESET_V101_INTENT = "new-reset-v1.0.1"
 TEAM_EXECUTION_ACCEPTANCE_INTENT = "verify-team-execution-product-v1"
 
@@ -58,7 +58,7 @@ def _execution(version):
 
 _POLICIES = {
     ("1.0.1", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.1"),
-    ("1.0.3", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.3"),
+    ("1.0.4", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.4"),
     ("1.0.1", OLD_REPLACEMENT_INTENT): _model("1.0.1", OLD_REPLACEMENT_INTENT),
     ("1.0.1", RESET_V101_INTENT): ProductPolicy(
         "1.0.1", RESET_V101_INTENT, "native-team-product,tauri/custom-protocol",
@@ -72,7 +72,7 @@ def _workspace(os_name):
     plugins = ("pixh-plugin-management",) if os_name == "linux" else ()
     project = "pixh-macos-project-metadata" if os_name == "macos" else "pixh-project-product"
     return ProductPolicy(
-        "1.0.3", NEW_V103_INTENT, f"native-workspace-{os_name},tauri/custom-protocol",
+        "1.0.4", NEW_V104_INTENT, f"native-workspace-{os_name},tauri/custom-protocol",
         f"apps/desktop/src-tauri/tauri.workspace-{os_name}-overlay.json",
         "pixh-native-workspace-build-v1.json",
         (*_MODEL_CAPABILITIES, "pixh-model-discovery", *plugins, "pixh-team-product",
@@ -104,7 +104,7 @@ def workspace_overlays(root, tracked):
 def resolve_product_policy(version, intent, target=None):
     if type(version) is not str or type(intent) is not str:
         raise ValueError("product-policy-scope")
-    if version == "1.0.3" and intent == NEW_V103_INTENT and type(target) is str and target in _WORKSPACES:
+    if version == "1.0.4" and intent == NEW_V104_INTENT and type(target) is str and target in _WORKSPACES:
         return _WORKSPACES[target]
     if target is not None:
         raise ValueError("product-policy-scope")

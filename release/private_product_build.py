@@ -15,7 +15,7 @@ import subprocess
 from private_candidate import ROOT, assert_arch, command, file_digest, require
 from repo_identity import same_repository
 from target_policy import POLICY
-from product_build_policy import NEW_V103_INTENT, resolve_product_policy, verified_overlay, workspace_overlays
+from product_build_policy import NEW_V104_INTENT, resolve_product_policy, verified_overlay, workspace_overlays
 import team_execution_acceptance as execution
 from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
     WORKFLOW_PATH as RESET_WORKFLOW_PATH, candidate_context, pinned_baseline,
@@ -59,8 +59,8 @@ def reset_context(context):
 def policy_for_context(context):
     if type(context) is dict and "workspaceVersion" in context:
         require(set(context) == _BASE_CONTEXT | {"workspaceVersion"}
-                and context["workspaceVersion"] == "1.0.3", "product-workspace-context")
-        return resolve_product_policy(context["workspaceVersion"], NEW_V103_INTENT, context["target"])
+                and context["workspaceVersion"] == "1.0.4", "product-workspace-context")
+        return resolve_product_policy(context["workspaceVersion"], NEW_V104_INTENT, context["target"])
     if execution_context(context):
         execution._check_context(context)
         return resolve_product_policy(context["version"], execution.INTENT)
@@ -163,16 +163,16 @@ def source_context(platform):
         context.update({k:admission[k] for k in _RESET_CONTEXT})
         policy_for_context(context)
     elif os.environ.get("GITHUB_WORKFLOW") in ("Pixh protected new release", "PIXH native build"):
-        require(json.loads((ROOT / "release/identity.json").read_bytes())["version"] == "1.0.3",
+        require(json.loads((ROOT / "release/identity.json").read_bytes())["version"] == "1.0.4",
                 "product-workspace-version")
-        context["workspaceVersion"] = "1.0.3"
+        context["workspaceVersion"] = "1.0.4"
         policy_for_context(context)
     return context
 
 
 def read_overlay(context=None):
     policy=policy_for_context(context)
-    if policy and policy.intent == NEW_V103_INTENT:
+    if policy and policy.intent == NEW_V104_INTENT:
         texts, binding = workspace_overlays(ROOT, lambda path: command("git", "show", f"HEAD:{path}", cwd=ROOT))
         return texts[context["target"]], binding
     overlay_path=policy.overlay if policy else OVERLAY

@@ -28,7 +28,7 @@ class ProductBuildTests(unittest.TestCase):
     def test_overlay_checkout_must_match_git_blob_on_build_and_export(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            context = {**CONTEXT, "workspaceVersion": "1.0.3"}
+            context = {**CONTEXT, "workspaceVersion": "1.0.4"}
             _, digest = workspace_fixture(root)
             overlay = root / product.policy_for_context(context).overlay
             raw = overlay.read_bytes()
@@ -49,7 +49,7 @@ class ProductBuildTests(unittest.TestCase):
             source = git("rev-parse", "HEAD").decode().strip()
             env = hosted_product_env(source, git("rev-parse", "HEAD^{tree}").decode().strip())
             (root / "release").mkdir()
-            (root / "release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.3"}), encoding="utf-8")
+            (root / "release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.4"}), encoding="utf-8")
             with patch.object(product, "ROOT", root), patch.dict(os.environ, env, clear=False):
                 self.assertEqual(product.read_overlay(context), (raw.decode("utf-8"), digest))
                 self.assertEqual(exporter.trusted_product_context(root)["overlaySha256"], digest)

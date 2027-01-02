@@ -161,17 +161,17 @@ class HostedEncryptedTests(unittest.TestCase):
                    GITHUB_WORKFLOW_REF="ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main",
                    GITHUB_WORKFLOW_SHA=SOURCE,GITHUB_ACTOR="ojbkxc",GITHUB_ACTOR_ID="48278853",
                    GITHUB_TRIGGERING_ACTOR="ojbkxc",GITHUB_RUN_ATTEMPT="1",
-                   PIXH_HANDOFF_INTENT="publish-new-v1.0.3")
-        asset=Path("/tmp/staged-assets/Pixh-1.0.3-linux-x64.deb")
+                   PIXH_HANDOFF_INTENT="publish-new-v1.0.4")
+        asset=Path("/tmp/staged-assets/Pixh-1.0.4-linux-x64.deb")
         receipt=Path("/tmp/staged-receipts/linux-x64.receipt.json")
         def iterdir(path):
             return iter([asset] if path.name=="staged-assets" else [receipt])
         def actual_context(**kwargs):
-            require_product_workflow_context(os.environ,"1.0.3",SOURCE,TREE)
+            require_product_workflow_context(os.environ,"1.0.4",SOURCE,TREE)
             return target.scope(os.environ)
         for supplied,phase in (({}, "handoff-verification"),
                                ({"PIXH_SIGNING_INTENT":"encrypt-replacement-v1.0.1"},"handoff-verification"),
-                               ({"PIXH_SIGNING_INTENT":"publish-new-v1.0.3"},"recipient-policy")):
+                               ({"PIXH_SIGNING_INTENT":"publish-new-v1.0.4"},"recipient-policy")):
             with self.subTest(phase=phase),patch.dict(os.environ,dict(setup,**supplied),clear=True), \
                  patch.object(target,"owned_directory"),patch.object(Path,"iterdir",iterdir), \
                  patch.object(target,"make_handoff",side_effect=actual_context), \

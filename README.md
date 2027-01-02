@@ -47,6 +47,8 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 ## Development / 开发状态
 
+当前开发目标为 **v1.0.4**。上方下载仍指向已发布的 v1.0.3。
+
 The v1.0.3 installers above were built, verified and published by the protected four-platform GitHub Actions workflow. The earlier v1.0.2 and v1.0.1 releases remain available and were not modified.
 
 上述 v1.0.3 安装包由受保护的四平台 GitHub Actions 流程构建、校验并发布；旧版 v1.0.2 与 v1.0.1 保持可下载且未被修改。

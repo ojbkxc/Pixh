@@ -3,7 +3,7 @@ import hashlib
 import json
 import unittest
 from product_build_policy import (
-    OLD_REPLACEMENT_INTENT, NEW_V103_INTENT, RESET_V101_INTENT,
+    OLD_REPLACEMENT_INTENT, NEW_V104_INTENT, RESET_V101_INTENT,
     resolve_product_policy, verified_overlay,
 )
 
@@ -35,7 +35,7 @@ class ProductBuildPolicyTests(unittest.TestCase):
         self.assertEqual(len(digest), 64)
         self.assertEqual(sorted(texts), ["linux-x64", "macos-arm64", "macos-x64", "windows-x64"])
         for target in texts:
-            policy = resolve_product_policy("1.0.3", NEW_V103_INTENT, target)
+            policy = resolve_product_policy("1.0.4", NEW_V104_INTENT, target)
             self.assertEqual(policy.features, "native-workspace-" + target.split("-")[0] + ",tauri/custom-protocol")
             self.assertEqual(json.loads(texts[target]), policy.expected_overlay())
             self.assertEqual("pixh-plugin-management" in policy.capabilities, target == "linux-x64")
@@ -44,7 +44,7 @@ class ProductBuildPolicyTests(unittest.TestCase):
                 workspace_overlays(root, lambda path: tracked(path) + (b" " if path == policy.overlay else b""))
         for target in (None, "linux", "windows-arm64", "macos-x64 ", []):
             with self.assertRaises(ValueError):
-                resolve_product_policy("1.0.3", NEW_V103_INTENT, target)
+                resolve_product_policy("1.0.4", NEW_V104_INTENT, target)
 
     def test_reset_is_distinct_despite_same_version(self):
         old = resolve_product_policy("1.0.1", OLD_REPLACEMENT_INTENT)
@@ -65,10 +65,10 @@ class ProductBuildPolicyTests(unittest.TestCase):
                          (raw.decode(), hashlib.sha256(raw).hexdigest()))
 
     def test_no_inferred_or_unknown_release_scope(self):
-        for version, intent in (("1.0.1", ""), ("1.0.1", NEW_V103_INTENT),
-                                ("1.0.3", OLD_REPLACEMENT_INTENT),
-                                ("1.0.3", RESET_V101_INTENT),
+        for version, intent in (("1.0.1", ""), ("1.0.1", NEW_V104_INTENT),
+                                ("1.0.4", OLD_REPLACEMENT_INTENT),
                                 ("1.0.4", RESET_V101_INTENT),
+                                ("1.0.5", RESET_V101_INTENT),
                                 ("v1.0.1", RESET_V101_INTENT),
                                 ("1.0.1", "new-reset-v1.0.1 "),
                                 (None, RESET_V101_INTENT), ("1.0.1", None),

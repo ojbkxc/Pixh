@@ -45,7 +45,7 @@ class NewReleaseWorkflowTests(unittest.TestCase):
                           "v1.0.1", "rollback", "replacement_preflight",
                           "execute_v101_publication", "git push", "gh release"):
             self.assertNotIn(forbidden, s)
-        self.assertEqual(s.count("python release/publish_v103.py --execute-publication"), 1)
+        self.assertEqual(s.count("python release/publish_v104.py --execute-publication"), 1)
         self.assertIn("execute_publication:\n        description:", s)
         self.assertIn("default: false", s.split("      execute_publication:",1)[1].split("\npermissions:",1)[0])
 
@@ -61,7 +61,7 @@ class NewReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('test "$PROOF_SIGNED_SET_SHA256" = "$CURRENT_SIGNED_SET_SHA256"', final)
         self.assertIn('test "$GITHUB_RUN_ATTEMPT" = 1', final)
         self.assertLess(final.index("Require independently reconstructed signed set"),
-                        final.index("python release/publish_v103.py --execute-publication"))
+                        final.index("python release/publish_v104.py --execute-publication"))
         for other in ("verify", "build", "sign", "publish"):
             self.assertNotIn("contents: write", job(s, other))
             self.assertNotIn("PIXH_PUBLICATION_WRITE_TOKEN", job(s, other))
@@ -74,7 +74,7 @@ class NewReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(s.count("uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"), 2)
         build, sign = job(s, "build"), job(s, "sign")
         self.assertIn("path: ${{ runner.temp }}/pixh-encrypted-output/${{ matrix.platform }}.age", build)
-        self.assertIn("path: ${{ runner.temp }}/pixh-publishing-ciphertext/pixh-v1.0.3-signed.age", sign)
+        self.assertIn("path: ${{ runner.temp }}/pixh-publishing-ciphertext/pixh-v1.0.4-signed.age", sign)
         self.assertEqual(s.count("overwrite: false"), 2)
         self.assertNotIn("secrets.", job(s, "verify"))
         self.assertNotIn("secrets.", build)
@@ -99,10 +99,10 @@ class NewReleaseWorkflowTests(unittest.TestCase):
             self.assertIn(gate, build)
         self.assertLess(build.index("Build and verify unsigned installer"), build.index("Encrypt verified installer handoff"))
         for name in ("verify", "build", "sign", "publish", "execute_publication"):
-            self.assertIn("python release/publish_v103.py --preflight", job(s, name))
+            self.assertIn("python release/publish_v104.py --preflight", job(s, name))
         self.assertEqual(s.count("python release/hosted_protected_publisher.py verify-new"), 2)
-        self.assertIn("python release/signing_handoff.py verify-signed --version 1.0.3", s)
-        self.assertIn("python release/sign_verified_candidate.py --version 1.0.3", s)
+        self.assertIn("python release/signing_handoff.py verify-signed --version 1.0.4", s)
+        self.assertIn("python release/sign_verified_candidate.py --version 1.0.4", s)
 
     def test_ciphertext_stage_context_matches_strict_exporter_guard(self):
         # Encrypt calls the same product receipt validator as stage-asset.
@@ -110,7 +110,7 @@ class NewReleaseWorkflowTests(unittest.TestCase):
         # the env of the earlier Build and verify step.
         from export_unsigned_release import require_product_workflow_context
         source, tree = "a"*40, "b"*40
-        expected = {"PIXH_SIGNING_INTENT": "publish-new-v1.0.3",
+        expected = {"PIXH_SIGNING_INTENT": "publish-new-v1.0.4",
                     "PIXH_EXPECTED_SOURCE": source, "PIXH_EXPECTED_TREE": tree}
         expressions = {"needs.verify.outputs.intent": expected["PIXH_SIGNING_INTENT"],
                        "needs.verify.outputs.commit": source, "needs.verify.outputs.tree": tree}
@@ -130,10 +130,10 @@ class NewReleaseWorkflowTests(unittest.TestCase):
                 GITHUB_WORKFLOW_REF="ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main",
                 GITHUB_ACTOR="ojbkxc", GITHUB_ACTOR_ID="48278853",
                 GITHUB_TRIGGERING_ACTOR="ojbkxc", GITHUB_RUN_ATTEMPT="1", **actual)
-            require_product_workflow_context(env, "1.0.3", source, tree)
+            require_product_workflow_context(env, "1.0.4", source, tree)
             env.pop("PIXH_SIGNING_INTENT")
             with self.assertRaisesRegex(ValueError, "release-product-new-workflow-context"):
-                require_product_workflow_context(env, "1.0.3", source, tree)
+                require_product_workflow_context(env, "1.0.4", source, tree)
         build = job(self.source, "build")
         for step in ("Build and verify unsigned installer", "Encrypt verified installer handoff",
                      "Record ciphertext artifact identity"):
@@ -153,8 +153,8 @@ class NewReleaseWorkflowTests(unittest.TestCase):
             GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY="ojbkxc/Pixh",
             GITHUB_REPOSITORY_ID="1519224815", GITHUB_REF="refs/heads/main",
             GITHUB_ACTOR="ojbkxc", GITHUB_ACTOR_ID="48278853", GITHUB_TRIGGERING_ACTOR="ojbkxc",
-            GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="123", RELEASE_INTENT="publish-new-v1.0.3",
-            RELEASE_TAG="v1.0.3", TARGET_SELECTION="all", EXPECTED_COMMIT="a"*40, GITHUB_SHA="a"*40,
+            GITHUB_RUN_ATTEMPT="1", GITHUB_RUN_ID="123", RELEASE_INTENT="publish-new-v1.0.4",
+            RELEASE_TAG="v1.0.4", TARGET_SELECTION="all", EXPECTED_COMMIT="a"*40, GITHUB_SHA="a"*40,
             HANDOFF_TREE="b"*40, HANDOFF_RECIPIENT_SHA256="c"*64, PUBLISH_RECIPIENT_SHA256="d"*64,
             UPDATER_KEY_FINGERPRINT="e"*64, HANDOFF_READY="true", SIGNING_READY="true",
             SIGN_AFTER="true", PREPARE_PUBLICATION="true", EXECUTE_PUBLICATION="false")

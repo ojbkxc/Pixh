@@ -16,9 +16,9 @@ TAG = "v" + VERSION
 
 
 def workspace_fixture(root):
-    from product_build_policy import resolve_product_policy, NEW_V103_INTENT, workspace_overlays
+    from product_build_policy import resolve_product_policy, NEW_V104_INTENT, workspace_overlays
     for target in ("linux-x64", "windows-x64", "macos-x64"):
-        policy = resolve_product_policy("1.0.3", NEW_V103_INTENT, target)
+        policy = resolve_product_policy("1.0.4", NEW_V104_INTENT, target)
         path = root / policy.overlay
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((json.dumps(policy.expected_overlay(), indent=2) + "\n").encode())
@@ -38,7 +38,7 @@ def hosted_product_env(source, tree, **overrides):
             "GITHUB_WORKFLOW_REF":"ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main",
             "GITHUB_WORKFLOW_SHA":source, "GITHUB_SHA":source, "GITHUB_RUN_ID":"123",
             "GITHUB_RUN_ATTEMPT":"1", "GITHUB_ACTOR":"ojbkxc", "GITHUB_ACTOR_ID":"48278853",
-            "GITHUB_TRIGGERING_ACTOR":"ojbkxc", "PIXH_SIGNING_INTENT":"publish-new-v1.0.3",
+            "GITHUB_TRIGGERING_ACTOR":"ojbkxc", "PIXH_SIGNING_INTENT":"publish-new-v1.0.4",
             "PIXH_EXPECTED_SOURCE":source, "PIXH_EXPECTED_TREE":tree, **overrides}
 
 
@@ -111,7 +111,7 @@ class ProductReleaseProofTests(unittest.TestCase):
             blobs, digest = workspace_fixture(root)
             env=hosted_product_env(COMMIT, PRODUCT_CONTEXT["sourceTree"])
             (root/"release").mkdir()
-            (root/"release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.3"}),encoding="utf-8")
+            (root/"release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.4"}),encoding="utf-8")
             responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b"",*blobs]
             with patch.object(exporter.os,"environ",env),patch.object(exporter,"command",side_effect=responses):
                 actual=exporter.trusted_product_context(root)
@@ -127,7 +127,7 @@ class ProductReleaseProofTests(unittest.TestCase):
         source,tree=COMMIT,PRODUCT_CONTEXT["sourceTree"]
         env=hosted_product_env(source,tree)
         for job in ("build","sign","publish","execute_publication"):
-            exporter.require_product_workflow_context({**env,"GITHUB_JOB":job},"1.0.3",source,tree)
+            exporter.require_product_workflow_context({**env,"GITHUB_JOB":job},"1.0.4",source,tree)
         for key,value in {
             "GITHUB_EVENT_NAME":"push", "GITHUB_REF":"refs/heads/other", "GITHUB_JOB":"verify",
             "GITHUB_REPOSITORY":"ojbkxc/PIXH", "GITHUB_REPOSITORY_ID":"1",
@@ -139,15 +139,15 @@ class ProductReleaseProofTests(unittest.TestCase):
             "PIXH_EXPECTED_TREE":"a"*40,
         }.items():
             with self.subTest(key=key), self.assertRaises(ValueError):
-                exporter.require_product_workflow_context({**env,key:value},"1.0.3",source,tree)
+                exporter.require_product_workflow_context({**env,key:value},"1.0.4",source,tree)
         for key in ("PIXH_SIGNING_INTENT","PIXH_EXPECTED_SOURCE","PIXH_EXPECTED_TREE"):
             missing={k:v for k,v in env.items() if k!=key}
             with self.subTest(missing=key), self.assertRaises(ValueError):
-                exporter.require_product_workflow_context(missing,"1.0.3",source,tree)
+                exporter.require_product_workflow_context(missing,"1.0.4",source,tree)
         historical={**env,"GITHUB_WORKFLOW":"Pixh release candidate verification",
             "GITHUB_WORKFLOW_REF":"ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main"}
         exporter.require_product_workflow_context(historical,"1.0.1",source,tree)
-        for scope,version in ((env,"1.0.1"),(historical,"1.0.3"),(env,"1.0.4")):
+        for scope,version in ((env,"1.0.1"),(historical,"1.0.4"),(env,"1.0.5")):
             with self.assertRaises(ValueError):
                 exporter.require_product_workflow_context(scope,version,source,tree)
 

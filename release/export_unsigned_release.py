@@ -238,14 +238,14 @@ def require_product_workflow_context(env, version, source, tree):
         require(env.get("GITHUB_WORKFLOW") == "Pixh release candidate verification"
                 and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/release.yml@refs/heads/main",
                 "release-product-legacy-workflow-context")
-    elif version == "1.0.3":
+    elif version == "1.0.4":
         require(env.get("GITHUB_WORKFLOW") == "Pixh protected new release"
                 and env.get("GITHUB_WORKFLOW_REF") == "ojbkxc/Pixh/.github/workflows/new-release.yml@refs/heads/main"
                 and env.get("GITHUB_ACTOR") == "ojbkxc"
                 and env.get("GITHUB_ACTOR_ID") == "48278853"
                 and env.get("GITHUB_TRIGGERING_ACTOR") == "ojbkxc"
                 and env.get("GITHUB_RUN_ATTEMPT") == "1"
-                and env.get("PIXH_SIGNING_INTENT") == "publish-new-v1.0.3"
+                and env.get("PIXH_SIGNING_INTENT") == "publish-new-v1.0.4"
                 and env.get("PIXH_EXPECTED_SOURCE") == source
                 and env.get("PIXH_EXPECTED_TREE") == tree,
                 "release-product-new-workflow-context")
@@ -273,7 +273,7 @@ def trusted_product_context(root=ROOT):
         admission=reset_product_admission(root,source,tree,command_fn=command)
         return {k:admission[k] for k in ("sourceCommit","sourceTree","runId","runAttempt",
                   "target","overlaySha256","intent","version","baselineSha256","recipientSha256")}
-    if load_identity(root)["version"] == "1.0.3":
+    if load_identity(root)["version"] == "1.0.4":
         _, sha = workspace_overlays(Path(root), lambda path: command("git", "show", f"HEAD:{path}", cwd=root))
         return {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
                 "runAttempt": attempt, "overlaySha256": sha}
@@ -329,7 +329,7 @@ def validate_product_installed(identity, receipt, system, platform, context):
     job_context["target"] = platform
     if reset:
         job_context.update({k:context[k] for k in ("intent","version","baselineSha256","recipientSha256")})
-    if identity["version"] == "1.0.3":
+    if identity["version"] == "1.0.4":
         job_context["workspaceVersion"] = identity["version"]
     policy=policy_for_context(job_context)
     expected_build = build_record(job_context, context["overlaySha256"],
