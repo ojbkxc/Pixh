@@ -78,7 +78,14 @@ upstream line rather than copying the reference's older pin.
    The user-installed pi owns models, tools and version; v1.0.3 installers do
    not include this entry. The built-in native Rust model runtime remains the
    default for the packaged workbench.
-3. **Packaged closure.** Bundle the pinned Node runtime and pi package closure
-   into signed installers, then extend notice/provenance and installed-byte
-   audits before enabling the local pi entry inside public packages. The
-   lockstep pin lane is the version authority for that future closure.
+3. **Desktop session access.** The main WebView can request only read, send
+   or stop through the native adapter. The loopback peer must return the
+   expected session prefix on the same connection. The terminal confirms
+   sends and stops against the current model, tools, branch and turn.
+4. **Packaged runtime in development.** The four native jobs verify pinned
+   Node distributions, package the locked pi closure and extension, compare
+   extracted files, and exercise a local synthetic model with the extracted
+   CLI. Workspace installer jobs include the result as `Pixh-pi.zip` and
+   recheck its size and SHA-256 after extraction and during system-install
+   tests. The published v1.0.3 binaries predate these changes. See the
+   [desktop guide](pi-desktop.md) for setup and update behavior.
