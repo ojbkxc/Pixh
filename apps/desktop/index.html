@@ -150,6 +150,7 @@
                 <button type="button" data-insert="date"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#calendar-icon"/></svg>插入日期</button>
                 <button type="button" data-insert="todo"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#checklist-icon"/></svg>插入待办项</button>
                 <button type="button" data-insert="code"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>插入代码块</button>
+                <button id="preview-open" type="button" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>预览本地文件</button>
               </div>
             </div>
             <span class="mode">
@@ -171,6 +172,21 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
           内容仅保存在本地，不会发送给模型
         </p>
+        <input id="preview-picker" type="file" hidden aria-label="选择要预览的文件">
+        <dialog id="file-preview" aria-labelledby="preview-name" aria-describedby="preview-hint">
+          <div class="preview-title">
+            <h2 id="preview-name" dir="auto"></h2>
+            <button id="preview-close" class="icon-btn" type="button" aria-label="关闭文件预览" title="关闭预览 (Esc)" autofocus>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            </button>
+          </div>
+          <div class="preview-tools">
+            <span id="preview-info" role="status"></span>
+            <button id="preview-source" type="button" hidden>查看原文</button>
+          </div>
+          <div id="preview-body" tabindex="0" role="region" aria-label="文件内容"></div>
+          <p id="preview-hint">仅在当前窗口预览。文件不会加入对话、保存或发送给模型。</p>
+        </dialog>
       </section>
       <section id="native-chat" data-panel hidden aria-label="工作区原生对话">
         <div class="transcript-toolbar">
@@ -213,6 +229,10 @@
         <div id="transcript-entries" class="messages" role="log" aria-label="原生对话记录"></div>
         <button id="transcript-more" type="button" hidden>加载后续记录</button>
         <button id="transcript-latest" type="button" hidden>返回最新记录</button>
+        <div role="region" id="live-reply" hidden aria-label="尚未确认的模型输出">
+          <small>正在生成 · 尚未保存</small>
+          <div id="live-text" tabindex="0"></div>
+        </div>
         <form id="transcript-form">
           <div id="transcript-model-context" class="transcript-model-context" hidden>
             <span id="transcript-model-selection" role="status" aria-live="polite"></span>
@@ -364,6 +384,19 @@
             <textarea id="purge-preset" rows="6" maxlength="65536" spellcheck="false" placeholder="留空则不注入预设；只对发往模型的 user 消息生效。"></textarea>
             <label for="purge-rules">改写规则（每行一条：原文 =&gt; 改写；仅作用于 user 消息）</label>
             <textarea id="purge-rules" rows="4" spellcheck="false" placeholder="示例：&#10;敏感措辞 => 中性措辞"></textarea>
+          </details>
+          <details id="purge-preview-section">
+            <summary>预览当前草稿<svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></summary>
+            <p class="section-hint" id="purge-preview-hint">使用当前开关、预设和规则，在本机处理一条测试消息。预览不会保存设置、读取对话或调用模型。</p>
+            <label for="purge-sample">测试消息（最多 64 KiB）</label>
+            <textarea id="purge-sample" rows="3" maxlength="65536" autocomplete="off" spellcheck="false" placeholder="输入示例文本，不要填写密钥" aria-describedby="purge-preview-hint"></textarea>
+            <button type="button" id="purge-preview">预览效果</button>
+            <button type="button" id="purge-clear">清空测试</button>
+            <p id="purge-preview-status" role="status" aria-live="polite" hidden></p>
+            <div id="purge-preview-output" hidden>
+              <label for="purge-result">处理后的测试消息</label>
+              <textarea id="purge-result" rows="5" autocomplete="off" spellcheck="false" readonly></textarea>
+            </div>
           </details>
           <button class="primary" id="purge-save" type="button">保存破甲配置</button>
         </div>

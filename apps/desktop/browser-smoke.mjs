@@ -275,6 +275,83 @@ try{
     await page.close();
     console.log("PIXH local and synthetic transcript find PASS");
   }
+  // Exercise only explicit file choices, under the desktop content policy.
+  // The sample markup must never become a script, an image or an outbound link.
+  {
+    const page = await browser.newPage({viewport:{width:320, height:620}, colorScheme:"dark"});
+    const config = JSON.parse(await readFile(new URL("./src-tauri/tauri.conf.json", import.meta.url)));
+    // Test CSP containment without allowing a regression to reach a foreign host.
+    await page.route("**/*",route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    await page.route(origin + "/", async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, headers:{...response.headers(), "Content-Security-Policy":config.app.security.csp}});
+    });
+    await page.goto(origin, {waitUntil:"networkidle"});
+    const requests = [], errors = [];
+    page.on("request", r => { if (!r.url().startsWith("data:")) requests.push(r.url()); });
+    page.on("pageerror", e => errors.push(e.message));
+    const prompt = page.locator("#prompt"), dialog = page.locator("#file-preview");
+    const content = page.locator("#preview-body");
+    await prompt.fill("不要改动这段草稿");
+    const saved = await page.evaluate(() => JSON.stringify(localStorage));
+    async function choose(name, data, mimeType = "text/plain") {
+      await page.locator("#insert-toggle").click();
+      const request = page.waitForEvent("filechooser");
+      await page.locator("#preview-open").click();
+      await (await request).setFiles({name, mimeType, buffer:Buffer.from(data)});
+      await dialog.waitFor();
+      await content.waitFor();
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+      assert.equal(await page.locator("#preview-name").textContent(), name);
+    }
+    async function close() {
+      await page.locator("#preview-close").click();
+      await dialog.waitFor({state:"hidden"});
+      await page.waitForFunction(() => !document.getElementById("preview-body").childElementCount);
+    }
+    const markup = '<img src="https://invalid.example/pixel" onerror="alert(1)">';
+    const markdown = "# 笔记\n- 只在本机\n" + markup + "\n![x](https://invalid.example/img)\n~~~html\n" + markup + "\n~~~";
+    await choose("笔记.md", markdown);
+    assert.equal(await content.locator("h1").textContent(), "笔记");
+    assert.equal(await content.locator("li").textContent(), "只在本机");
+    assert.equal(await content.locator("pre").textContent(), markup);
+    assert.equal(await content.locator("img, a, script, iframe").count(), 0);
+    await page.locator("#preview-source").click();
+    assert.equal(await content.textContent(), markdown);
+    await page.keyboard.press("Escape");
+    await page.locator("#insert-toggle").waitFor();
+    await page.waitForFunction(() => document.activeElement.id === "insert-toggle");
+    await choose("source.html", markup, "text/html");
+    assert.equal(await content.locator("pre").textContent(), markup);
+    assert.equal(await content.locator("img").count(), 0);
+    await close();
+    await choose("fix.patch", "@@ -1 +1 @@\n-old\n+new");
+    assert.equal(await content.locator(".add").textContent(), "+new\n");
+    assert.equal(await content.locator(".remove").textContent(), "-old\n");
+    await close();
+    await page.setViewportSize({width:1024, height:768});
+    await choose("picture.png", await readFile(new URL("./pixh.png", import.meta.url)), "image/png");
+    await content.locator("img").evaluate(image => image.decode());
+    assert.ok((await content.locator("img").getAttribute("src")).startsWith("data:image/png;"));
+    await close();
+    // A short silent PCM WAV with controls only, never autoplay.
+    const wave = Buffer.from("524946466400000057415645666d74201000000001000100401f0000401f0000010008006461746140000000", "hex");
+    await choose("sample.wav", Buffer.concat([wave, Buffer.alloc(64, 128)]), "audio/wav");
+    await page.waitForFunction(() => document.querySelector("#preview-body audio")?.readyState >= 1);
+    assert.ok(await content.locator("audio").evaluate(a => a.controls && a.paused));
+    await close();
+    await choose("bytes.bin", [0, 255, 42]);
+    assert.equal(await content.locator("pre").textContent(), "00 ff 2a");
+    await close();
+    assert.equal(await prompt.inputValue(), "不要改动这段草稿");
+    assert.equal(await page.locator("#messages article").count(), 0);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage)), saved);
+    assert.equal(await page.locator("#preview-picker").inputValue(), "");
+    assert.deepEqual(requests, []);
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log("PIXH read-only local file preview PASS");
+  }
   // Exercise a long, unbroken note at the minimum supported desktop size.
   {
     const page = await browser.newPage({viewport: {width: 320, height: 480}});
@@ -1145,7 +1222,14 @@ try{
           if(window.__tail.stale&&p.beforeRevision!==null)value.revision++;
           return structuredClone(value);
         }
-        if(c==="read_model_run_status"){check(p);return run&&run.userMessageId===p.userMessageId?{...run,revision:snap.revision}:null}
+        if(c==="read_model_run_status"){
+          check(p);return run&&run.userMessageId===p.userMessageId?{...run,revision:snap.revision,
+            ...(run.phase==="dispatch-uncertain"?{preview:"<b>Provisional only</b> 你好"}:{})}:null;
+        }
+        if(c==="preview_purge_settings"){
+          if(p.text!=="Fixture sample"||p.settings.enabled!==false||Object.keys(p).length!==2)throw Error("wrong governance preview");
+          return {text:p.text,rewrites:0,presetInjected:false};
+        }
         if(c==="append_user_message"){
           check(p);if(p.text!=="Continue from verified newest window")throw Error("wrong draft");
           snap.revision++;const id=String(snap.revision);
@@ -1183,13 +1267,31 @@ try{
     await page.getByText("原生记录已核验。发送模型需原生确认。",{exact:true}).waitFor();
     assert.equal(await page.locator("#transcript-input").inputValue(),"Continue from verified newest window");
     await page.locator("#model-send").click();await page.getByText("已提交模型，等待真实回复…",{exact:true}).waitFor();
+    await page.locator("#live-reply").waitFor({state:"visible"});
+    assert.equal(await page.locator("#live-text").textContent(),"<b>Provisional only</b> 你好");
+    assert.equal(await page.locator("#live-text b").count(),0);
+    assert.equal(await page.locator("#transcript-entries").getByText("<b>Provisional only</b> 你好",{exact:true}).count(),0);
     await page.evaluate(()=>window.__tail.finish());
     await page.getByText("已核验原生模型回复。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#live-reply").isHidden(),true);
+    assert.equal(await page.locator("#live-text").textContent(),"");
     assert.equal(await page.locator("#transcript-entries article").last().evaluate(e=>e.firstChild.textContent),"Actual fixture tail reply");
     assert.equal(await page.locator("#transcript-entries article").count(),100);
     assert.equal(await page.locator("#transcript-input").inputValue(),"");
+    await page.locator("#model-open-settings").click();
+    await page.locator("#purge-preview-section > summary").click();
+    await page.locator("#purge-sample").fill("Fixture sample");
+    await page.locator("#purge-preview").click();
+    await page.locator("#purge-preview-output").waitFor({state:"visible"});
+    assert.equal(await page.locator("#purge-result").inputValue(),"Fixture sample");
+    await page.locator("#purge-clear").click();
+    assert.equal(await page.locator("#purge-result").inputValue(),"");
+    assert.equal(await page.locator("#purge-preview-output").isHidden(),true);
+    assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("Fixture sample")||JSON.stringify(localStorage).includes("Provisional only")),false);
     const calls=await page.evaluate(()=>window.__tail.calls);
     assert.deepEqual(calls.filter(({c})=>["append_user_message","send_model_message"].includes(c)).map(({c})=>c),["append_user_message","send_model_message"]);
+    assert.equal(calls.filter(({c})=>c==="preview_purge_settings").length,1);
+    assert.equal(calls.some(({c})=>c==="set_purge_settings"),false);
     assert.equal(calls.some(({c})=>c==="read_transcript"),false);
     assert.equal(calls.filter(({c,p})=>c==="read_transcript_window"&&p.beforeRevision!==null).length,1);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);

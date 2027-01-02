@@ -7,6 +7,7 @@
     "allow-get-provider-profiles",
     "allow-get-purge-settings",
     "allow-set-purge-settings",
+    "allow-preview-purge-settings",
     "allow-enable-model-runtime",
     "allow-create-provider-profile",
     "allow-activate-provider-profile",

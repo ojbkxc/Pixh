@@ -8,7 +8,7 @@ const read = path => readFileSync(new URL(path, native), "utf8");
 const json = path => JSON.parse(read(path));
 const commands = block => [...block.matchAll(/"([a-z][a-z0-9_]*)"/g)].map(match => match[1]);
 const permission = command => `allow-${command.replaceAll("_", "-")}`;
-const PRODUCT_ONLY = ["get_purge_settings", "set_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
+const PRODUCT_ONLY = ["get_purge_settings", "set_purge_settings", "preview_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
 
 test("normal, model, team, execution and Linux project product handlers, manifests, and capabilities agree", () => {
   const build = read("build.rs"), main = read("src/main.rs");
@@ -221,6 +221,15 @@ test("actual injected product bridges admit only exact lifecycle, disconnect, pu
       assert.deepEqual(variant.calls.slice(count),[[name,payload],[name,{...payload,transport:"public-https"}],[name,{...payload,transport:"local-loopback-anonymous"}]]);
       await assert.rejects(variant.bridge.invoke("forget_provider_credential",{...activate,transport:"public-https"}));
     }
+  }
+  const previewPayload={settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]},text:"fixture"};
+  await assert.rejects(normal.bridge.invoke("preview_purge_settings",previewPayload));
+  for(const variant of [product,team,execution,project]){
+    const count=variant.calls.length;
+    for(const invalid of [{settings:previewPayload.settings},{text:"fixture"},{...previewPayload,approved:true},{...previewPayload,credential:"fixture"},{...previewPayload,workspaceId:"1"}])
+      await assert.rejects(variant.bridge.invoke("preview_purge_settings",invalid));
+    await variant.bridge.invoke("preview_purge_settings",previewPayload);
+    assert.deepEqual(variant.calls.slice(count),[["preview_purge_settings",previewPayload]]);
   }
   const windowPayload={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2,beforeRevision:null,limit:100};
   await assert.rejects(normal.bridge.invoke("read_transcript_window",windowPayload));

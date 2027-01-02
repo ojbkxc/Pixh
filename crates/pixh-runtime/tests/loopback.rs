@@ -2313,3 +2313,111 @@ fn product_team_worker_dispatches_once_from_bound_active_seat() {
     worker.shutdown().unwrap();
     Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
 }
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn ticket_streams_only_visible_text_before_durable_completion() {
+    ticket_preview_fixture(true);
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
+fn ticket_discards_incomplete_preview_without_persisting_or_replay() {
+    ticket_preview_fixture(false);
+}
+
+#[cfg(feature = "native-worker")]
+fn ticket_preview_fixture(complete: bool) {
+    use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let actor = Arc::new(actor);
+    let listen = listener();
+    let (registry, profile) = profile(&listen);
+    let (go, resume) = mpsc::sync_channel(1);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        let head = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\",\"reasoning_content\":\"private\"}}]}\n\n";
+        let tail = full_response("，世界");
+        let tail = if complete {
+            tail.as_str()
+        } else {
+            tail.strip_suffix("data: [DONE]\n\n").unwrap()
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{head}", head.len()+tail.len()).unwrap();
+        socket.flush().unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        socket.write_all(tail.as_bytes()).unwrap();
+    });
+    let worker = NativeRuntimeWorker::start(actor.clone(), registry, worker_timeouts()).unwrap();
+    let handle = worker.handle();
+    let context = actor.read_model_context(scope(), user, 2).unwrap();
+    let ticket = handle
+        .start_run(handle.confirmed_by_host(scope(), user, 2, context.sha256, profile.version))
+        .unwrap();
+    let start = Instant::now();
+    while ticket.preview().is_none() && start.elapsed() < Duration::from_secs(4) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ticket.preview().as_deref(), Some("你好"));
+    assert_eq!(actor.snapshot().unwrap().revision, 3);
+    let before = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: 3,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(before.entries.len(), 1);
+    assert_eq!(before.entries[0].text, "fixed user question");
+    go.send(()).unwrap();
+    let start = Instant::now();
+    while ticket.preview().is_some() && start.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ticket.preview().is_none(),
+        "terminal preview must be cleared"
+    );
+    let outcome = ticket.wait(Duration::from_secs(10));
+    if complete {
+        outcome.unwrap();
+    } else {
+        assert!(matches!(
+            outcome,
+            Err(WorkerError::Runtime(RuntimeError::Ended {
+                reason: ModelEndReason::RemoteOutcomeUnknown,
+                ..
+            }))
+        ));
+    }
+    let page = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: 4,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), if complete { 2 } else { 1 });
+    if complete {
+        assert_eq!(page.entries[1].text, "你好，世界");
+    } else {
+        let stored = actor
+            .read_model_for_user(scope(), user, 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.run.phase, RunPhase::Closed);
+        assert_eq!(
+            stored.termination,
+            Some(ModelEndReason::RemoteOutcomeUnknown)
+        );
+        assert!(stored.run.result_id.is_none());
+    }
+    worker.shutdown().unwrap();
+    task.join().unwrap();
+    no_request(&listen);
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+}

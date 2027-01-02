@@ -113,9 +113,10 @@ function fakeNodes(){
   }
   return {make,get(id){if(!nodes.has(id))nodes.set(id,make());return nodes.get(id)}};
 }
-function modelWorkbench(scenario){
-  const restarted=scenario.startsWith("restart"),runtimeSnapshot=restarted?stopped:snap,metadata=restarted?{...disabled,transcriptBody:true}:ready;
-  let revision=restarted?4:2,rows=restarted?[user]:[],run=restarted?status:null,appendCount=0,sendCount=0,cancelCount=0;
+function modelWorkbench(scenario,windowed=false){
+  const restarted=scenario.startsWith("restart"),runtimeBase=restarted?stopped:snap,metadata=restarted?{...disabled,transcriptBody:true}:ready;
+  const runtimeSnapshot=revision=>{const s=runtimeBase(revision);return windowed?{...s,capabilities:{...s.capabilities,transcriptWindow:true}}:s};
+  let revision=restarted?4:2,rows=restarted?[user]:[],run=restarted?status:null,appendCount=0,sendCount=0,cancelCount=0,unavailable=false;
   const calls=[],nodes=fakeNodes(),notices=[];
   const bridge=createBridge({invoke:async(command,payload)=>{
     calls.push([command,payload]);
@@ -125,6 +126,13 @@ function modelWorkbench(scenario){
       assert.equal(payload.expectedRevision,revision);
       const entries=rows.filter(e=>e.revision>payload.afterRevision).slice(0,payload.limit);
       return {workspaceId:"1",workspaceEpoch:"7",revision,entries,nextAfterRevision:null};
+    }
+    if(command==="read_transcript_window"){
+      assert.equal(windowed,true);assert.equal(payload.expectedRevision,revision);
+      assert.equal(payload.beforeRevision,null);assert.equal(payload.limit,100);
+      const tail=rows.at(-1);
+      return {workspaceId:"1",workspaceEpoch:"7",revision,entries:rows.map(row=>({...row})),
+        previousBeforeRevision:null,tail:tail?{id:tail.id,revision:tail.revision}:null,priorUserRefs:[]};
     }
     if(command==="append_user_message"){
       assert.equal(payload.expectedRevision,revision);
@@ -142,7 +150,8 @@ function modelWorkbench(scenario){
     }
     if(command==="read_model_run_status"){
       assert.equal(payload.expectedRevision,revision);assert.equal(payload.userMessageId,"3");
-      if(scenario==="restart-unavailable")throw Error("synthetic unavailable readback");
+      if(scenario==="restart-unavailable"||unavailable)throw Error("synthetic unavailable readback");
+      if(scenario==="stream"&&run?.phase==="dispatch-uncertain"&&!run.cancelRequested)return {...run,revision,preview:"<partial> 你好"};
       return run?{...run,revision}:null;
     }
     if(command==="cancel_model_run"){
@@ -162,7 +171,7 @@ function modelWorkbench(scenario){
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createTranscriptView(){","/** Separate durable catalog UI.")+
     "\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
-  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],
+  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},
     async draftAndSend(){await nodes.get("transcript-refresh").onclick();nodes.get("transcript-input").value="Synthetic user";nodes.get("transcript-input").oninput();await nodes.get("model-send").onclick()},
     finish(){revision++;rows.push({id:String(revision),revision,role:"assistant",replyTo:"3",text:longBody});run={...run,revision,phase:"closed",resultMessageId:String(revision)}},
     finishCancelled(){revision++;run={...run,revision,phase:"closed",termination:"remote-outcome-unknown",resultMessageId:null}}
@@ -880,4 +889,29 @@ test("return from model settings opens only exact selected native workspace and 
   await button.onclick();assert.equal(reads,1);
   w.scope.snapshot=disconnectSnap;w.scope.bridgeBusy=true;w.render();assert.equal(button.disabled,true);
   await button.onclick();assert.equal(reads,1);
+});
+
+test("temporary model text stays outside both legacy and windowed transcript and clears at completion, cancel or lost readback",async()=>{
+  for(const windowed of [false,true])for(const outcome of ["complete","cancel","unavailable"]){
+    const w=modelWorkbench("stream",windowed),live=w.nodes.get("live-text"),region=w.nodes.get("live-reply");
+    await w.draftAndSend();await w.nodes.get("model-check").onclick();
+    assert.equal(region.hidden,false);assert.equal(live.textContent,"<partial> 你好");
+    assert.equal(w.nodes.get("transcript-entries").children.length,1);
+    w.scope.view="settings";vm.runInContext("renderNative()",w.scope);
+    assert.equal(region.hidden,true);assert.equal(live.textContent,"");
+    w.scope.view="native-chat";await w.nodes.get("model-check").onclick();
+    assert.equal(region.hidden,false);assert.equal(live.textContent,"<partial> 你好");
+    if(outcome==="complete"){w.finish();await w.nodes.get("model-check").onclick()}
+    else if(outcome==="cancel"){await w.nodes.get("model-cancel").onclick();assert.equal(region.hidden,true);w.finishCancelled();await w.nodes.get("model-check").onclick()}
+    else {w.loseReadback();await w.nodes.get("model-check").onclick();assert.match(w.nodes.get("model-status").textContent,/尚未确认/)}
+    assert.equal(live.textContent,"");assert.equal(region.hidden,true);
+    assert.equal(w.nodes.get("transcript-entries").children.length,outcome==="complete"?2:1);
+    assert.deepEqual(w.counts(),[1,1,outcome==="cancel"?1:0]);
+    if(windowed)assert.ok(w.calls.every(([c])=>c!=="read_transcript"));
+  }
+  assert.deepEqual(validateModelStatus({...status,preview:"  "},snap(4),"3"),{...status,preview:"  "});
+  for(const bad of [{cancelRequested:true},{phase:"closed",resultMessageId:"5"},{preview:"x".repeat(262145)},
+    {preview:"中".repeat(90000)},{preview:"a\0b"},{preview:"\ud800"},{preview:1},{workspaceEpoch:"8"},{revision:3},
+    {extra:"fixture"}])assert.throws(()=>validateModelStatus({...status,preview:"partial",...bad},snap(4),"3"));
+  assert.throws(()=>validateModelStatus({...status,preview:"partial"},stopped(4),"3"));
 });

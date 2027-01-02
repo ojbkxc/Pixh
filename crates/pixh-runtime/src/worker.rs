@@ -212,8 +212,15 @@ pub struct AdmissionReceipt {
 pub struct RunTicket {
     pub admission: AdmissionReceipt,
     completion: sync::Receiver<Result<RunCompletion, RuntimeError>>,
+    preview: Arc<RwLock<String>>,
 }
 impl RunTicket {
+    /// Tentative accepted text only; the worker clears this on every terminal outcome.
+    pub fn preview(&self) -> Option<String> {
+        let text = self.preview.read().ok()?;
+        (!text.is_empty()).then(|| text.clone())
+    }
+
     /// Native worker caller only, never UI event-loop blocking. Timeout is
     /// uncertainty, not a signal to retry or reconstruct the request.
     pub fn wait(self, timeout: Duration) -> Result<RunCompletion, WorkerError> {
@@ -901,7 +908,9 @@ async fn run_worker(
         };
         let key = run.key();
         let (completion_tx, completion) = sync::sync_channel(1);
+        let preview = Arc::new(RwLock::new(String::new()));
         let ticket = RunTicket {
+            preview: Arc::clone(&preview),
             admission: AdmissionReceipt {
                 key,
                 user_message: user,
@@ -927,7 +936,11 @@ async fn run_worker(
             continue;
         }
         let cancel = run.cancel_handle();
-        let execution = run.execute();
+        let execution = run.execute_observed(|text| {
+            if let Ok(mut buffer) = preview.write() {
+                buffer.push_str(text);
+            }
+        });
         tokio::pin!(execution);
         let mut closing = false;
         // Existing transport bounded overall/idle timeout protects
@@ -976,6 +989,9 @@ async fn run_worker(
                 }
             }
         };
+        if let Ok(mut buffer) = preview.write() {
+            buffer.clear();
+        }
         let _ = completion_tx.send(result);
         if closing {
             break;

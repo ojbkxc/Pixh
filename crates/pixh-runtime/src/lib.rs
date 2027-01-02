@@ -630,6 +630,12 @@ impl<'a> ActiveRun<'a> {
     /// Consumes the admitted request exactly once. The runtime owner must
     /// run this on its own worker, not a UI thread. No implicit retry.
     pub async fn execute(self) -> Result<RunCompletion, RuntimeError> {
+        self.execute_observed(|_| {}).await
+    }
+    async fn execute_observed(
+        self,
+        observe: impl FnMut(&str),
+    ) -> Result<RunCompletion, RuntimeError> {
         let Self {
             owner,
             prepared,
@@ -680,7 +686,7 @@ impl<'a> ActiveRun<'a> {
         }
         let evidence = match owner
             .registry
-            .execute(prepared, owner.transport, &cancellation)
+            .execute_observed(prepared, owner.transport, &cancellation, observe)
             .await
         {
             Ok(evidence) => evidence,

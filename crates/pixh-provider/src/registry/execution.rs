@@ -493,6 +493,19 @@ impl ProviderRegistry {
         transport: &Transport,
         cancellation: &Cancellation,
     ) -> Result<CompletionEvidence, ExecutionFailure> {
+        self.execute_observed(prepared, transport, cancellation, |_| {})
+            .await
+    }
+
+    /// Report only newly accepted assistant text. These fragments carry no
+    /// completion authority. Never persist them or use them as context.
+    pub async fn execute_observed(
+        &self,
+        prepared: PreparedExecution,
+        transport: &Transport,
+        cancellation: &Cancellation,
+        mut observe: impl FnMut(&str),
+    ) -> Result<CompletionEvidence, ExecutionFailure> {
         if !Arc::ptr_eq(&self.incarnation, &prepared.incarnation) {
             return Err(ExecutionFailure::before(ExecutionErrorKind::Registry(
                 RegistryError::WrongRegistry,
@@ -525,9 +538,13 @@ impl ProviderRegistry {
                 Approval{scope,operation:Operation::Dispatch,incarnation: Arc::clone(&incarnation)},
                 transport,&request,&inner,
                 |event|{
-                    if rejected.is_none() && let Err(err) = collector.accept(event) {
+                    if rejected.is_some() { return; }
+                    let offset = collector.body.len();
+                    if let Err(err) = collector.accept(event) {
                         rejected = Some(err);
                         inner.cancel();
+                    } else if !collector.refusal && !cancellation.is_cancelled() && collector.body.len() > offset {
+                        observe(&collector.body[offset..]);
                     }
                 }
             ) => result,

@@ -23,7 +23,7 @@ use pixh_runtime::{
         ActivatedProfileWorker, ActivationError,
         activate_current_profile_worker_for_transport_with_purge,
     },
-    worker::WorkerError,
+    worker::{RunTicket, WorkerError},
 };
 use pixh_store::{
     ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
@@ -56,6 +56,7 @@ const MAX_PURGE_FILE_BYTES: usize = 256 * 1024;
 #[derive(Default)]
 struct Session {
     worker: Option<ActivatedProfileWorker>,
+    active_ticket: Option<RunTicket>,
     // An unconfirmed admission/configuration must not be replaced/replayed
     // by a subsequent renderer operation in this session.
     uncertain: bool,
@@ -98,6 +99,7 @@ impl ModelHost {
     pub(crate) fn shutdown(&self) -> Result<(), &'static str> {
         self.closing.store(true, Ordering::Release);
         let mut session = self.session.lock().map_err(|_| UNAVAILABLE)?;
+        session.active_ticket = None;
         let worker_closed = session
             .worker
             .take()
@@ -329,6 +331,7 @@ impl ModelHost {
         Ok(snapshot)
     }
     fn stop_worker(session: &mut Session) -> Result<(), &'static str> {
+        session.active_ticket = None;
         if let Some(worker) = session.worker.take()
             && worker.shutdown().is_err()
         {
@@ -805,8 +808,9 @@ impl ModelHost {
             session.uncertain = true;
             return Err(UNKNOWN);
         }
-        // Actual durable actor readback via read_model_run_status, not a fake
-        // response. Dropping the completion ticket does not permit resending.
+        // Tentative text belongs solely to this exact, freshly admitted ticket.
+        // Durable actor readback remains the only completion authority.
+        session.active_ticket = Some(ticket);
         Ok(
             json!({"status":"admitted", "runId":admitted.key.run.get().to_string(),
             "userMessageId":user.get().to_string(), "revision":admitted.revision}),
@@ -942,6 +946,9 @@ impl ModelHost {
             payload.expected_revision,
         )?;
         let user = request_id(&payload.user_message_id)?;
+        // Optional readback text never changes the result of a durable status read.
+        // Keep the established Session-before-actor lock order, without waiting.
+        let mut preview_session = self.lock().ok();
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
         let snapshot = actor.snapshot().map_err(|_| UNAVAILABLE)?;
@@ -973,12 +980,24 @@ impl ModelHost {
             return Err(UNKNOWN);
         }
         safe_revision(b.selection.profile_revision)?;
-        Ok(
-            json!({"workspaceId":payload.workspace_id,"workspaceEpoch":payload.workspace_epoch,"userMessageId":payload.user_message_id,
+        let mut status = json!({"workspaceId":payload.workspace_id,"workspaceEpoch":payload.workspace_epoch,"userMessageId":payload.user_message_id,
             "runId":b.key.run.get().to_string(),"revision":read.revision,"phase":phase_name(read.run.phase),
             "cancelRequested":read.run.cancel_requested,"termination":read.termination.map(termination_name),
-            "resultMessageId":read.run.result_id.map(|id|id.get().to_string()),"profileId":b.selection.profile_id.to_string(),"profileRevision":b.selection.profile_revision}),
-        )
+            "resultMessageId":read.run.result_id.map(|id|id.get().to_string()),"profileId":b.selection.profile_id.to_string(),"profileRevision":b.selection.profile_revision});
+        if let Some(session) = &mut preview_session
+            && session.active_ticket.as_ref().is_some_and(|ticket| {
+                ticket.admission.key == b.key && ticket.admission.user_message == user
+            })
+        {
+            if read.run.phase != RunPhase::DispatchUncertain || read.run.cancel_requested {
+                session.active_ticket = None;
+            } else if !session.uncertain
+                && let Some(text) = session.active_ticket.as_ref().and_then(RunTicket::preview)
+            {
+                status["preview"] = Value::String(text);
+            }
+        }
+        Ok(status)
     }
     fn cancel(&self, payload: CancelPayload) -> Result<Value, &'static str> {
         let session = self.lock()?;
@@ -1411,6 +1430,33 @@ struct CancelPayload {
 struct PurgePayload {
     settings: PurgeSettings,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PurgePreviewPayload {
+    settings: PurgeSettings,
+    text: String,
+}
+
+// Only a single caller-provided test message. This path has no catalog,
+// worker, credentials or reference to the live settings.
+fn preview_purge(payload: PurgePreviewPayload) -> Result<Value, &'static str> {
+    if payload.text.len() > pixh_store::MAX_USER_BODY_BYTES
+        || payload.text.trim().is_empty()
+        || payload.text.contains('\0')
+    {
+        return Err(REFUSED);
+    }
+    let settings = payload.settings.normalized().map_err(|_| REFUSED)?;
+    let mut messages = [json!({"role":"user","content":payload.text})];
+    let applied =
+        pixh_store::purge::govern_messages(&mut messages, &settings).map_err(|_| REFUSED)?;
+    Ok(json!({
+        "text": messages[0]["content"],
+        "rewrites": applied.rewrites,
+        "presetInjected": applied.preset_injected,
+    }))
+}
+
 fn parse_value<T: serde::de::DeserializeOwned>(
     value: &Value,
     keys: &[&str],
@@ -1496,6 +1542,19 @@ pub(crate) async fn set_purge_settings(
     tauri::async_runtime::spawn_blocking(move || owner.set_purge(payload.settings))
         .await
         .map_err(|_| UNKNOWN)?
+}
+#[tauri::command]
+pub(crate) async fn preview_purge_settings(
+    window: WebviewWindow,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    if !allowed_main(&window) {
+        return Err(REFUSED);
+    }
+    let payload = parse(&request, &["settings", "text"])?;
+    tauri::async_runtime::spawn_blocking(move || preview_purge(payload))
+        .await
+        .map_err(|_| UNAVAILABLE)?
 }
 #[tauri::command]
 pub(crate) async fn enable_model_runtime(
@@ -2663,6 +2722,63 @@ mod tests {
         }
         assert_eq!(owner.profiles().unwrap()["sessionUncertain"], true);
         owner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn purge_preview_applies_draft_to_one_sample_only() {
+        let mut request = json!({
+            "text":"a a",
+            "settings":{
+                "enabled":true,
+                "presetText":"test",
+                "presetPosition":"tail",
+                "rewriteRules":[
+                    {"from":" a ","to":"b","enabled":true},
+                    {"from":"b","to":"c","enabled":false}
+                ]
+            }
+        });
+        let parse_preview =
+            |value: &Value| parse_value::<PurgePreviewPayload>(value, &["settings", "text"]);
+        assert_eq!(
+            preview_purge(parse_preview(&request).unwrap()).unwrap(),
+            json!({"text":"b b\n\ntest","rewrites":2,"presetInjected":true})
+        );
+        request["settings"]["enabled"] = false.into();
+        assert_eq!(
+            preview_purge(parse_preview(&request).unwrap()).unwrap(),
+            json!({"text":"a a","rewrites":0,"presetInjected":false})
+        );
+        request["workspaceId"] = "1".into();
+        assert!(parse_preview(&request).is_err());
+    }
+
+    #[test]
+    fn purge_preview_respects_native_text_and_settings_limits() {
+        for text in [
+            " ".into(),
+            "a\0b".into(),
+            "中".repeat(pixh_store::MAX_USER_BODY_BYTES / 3 + 1),
+        ] {
+            assert_eq!(
+                preview_purge(PurgePreviewPayload {
+                    settings: PurgeSettings::default(),
+                    text,
+                }),
+                Err(REFUSED)
+            );
+        }
+        let settings = PurgeSettings {
+            preset_text: "x".repeat(pixh_store::purge::MAX_PRESET_BYTES + 1),
+            ..PurgeSettings::default()
+        };
+        assert_eq!(
+            preview_purge(PurgePreviewPayload {
+                settings,
+                text: "sample".into(),
+            }),
+            Err(REFUSED)
+        );
     }
 
     #[test]

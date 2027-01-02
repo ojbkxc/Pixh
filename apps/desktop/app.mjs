@@ -1251,8 +1251,12 @@ function createProviderView(){
 function createPurgeView(){
   const enabled=$("purge-enabled"),position=$("purge-position"),preset=$("purge-preset"),
     rules=$("purge-rules"),save=$("purge-save"),status=$("purge-status");
+  const sample=$("purge-sample"),preview=$("purge-preview"),clear=$("purge-clear"),
+    previewStatus=$("purge-preview-status"),result=$("purge-result"),output=$("purge-preview-output");
+  let previewVersion=0,previewing=false;
   let loaded=null,message="",busy=false;
   const available=()=>!!bridge&&snapshot?.capabilities?.modelSetup===true;
+  const locked=()=>!available()||!loaded||busy||bridgeBusy||bridgeUncertain;
   const rulesText=list=>(list??[]).map(rule=>rule.from+" => "+rule.to).join("\n");
   function parseRules(text){
     const out=[];
@@ -1265,7 +1269,50 @@ function createPurgeView(){
     }
     return out;
   }
+  function draftSettings(){
+    const presetText=preset.value===loaded.preset?loaded.settings.presetText:preset.value;
+    const rewriteRules=rules.value===loaded.rules?loaded.settings.rewriteRules:parseRules(rules.value);
+    return {enabled:enabled.checked,presetText,presetPosition:position.value,rewriteRules};
+  }
+  function previewMessage(text){
+    previewStatus.textContent=text;
+    previewStatus.hidden=!text;
+  }
+  function invalidatePreview(){
+    previewVersion++;
+    result.value="";
+    output.hidden=true;
+    previewMessage("");
+  }
+  function clearSample(){
+    sample.value="";
+    invalidatePreview();
+  }
+  clear.onclick=()=>{clearSample();update();sample.focus()};
+  for(const field of [enabled,position,preset,rules,sample]){
+    field.oninput=()=>{invalidatePreview();update()};
+  }
+  preview.onclick=async()=>{
+    if(locked()||previewing||view!=="settings"||!sample.value.trim())return;
+    invalidatePreview();
+    let draft;
+    try{draft=draftSettings()}catch(error){previewMessage(error.message);return}
+    const version=previewVersion;
+    previewing=true;update();previewMessage("正在本机预览…");
+    try{
+      const response=await bridge.previewPurgeSettings(draft,sample.value);
+      if(version!==previewVersion||view!=="settings"||!available()||bridgeUncertain)return;
+      result.value=response.text;
+      output.hidden=false;
+      previewMessage(!draft.enabled?"请求治理已关闭，消息保持原样。":
+        "改写 "+response.rewrites+" 处 · "+(response.presetInjected?"已注入预设":"未注入预设")+
+        (response.text.trim()?"":" · 结果为空，请检查规则。"));
+    }catch{
+      if(version===previewVersion)previewMessage("无法预览，请检查规则和文本长度。未保存设置。");
+    }finally{previewing=false;update()}
+  };
   function show(next){
+    invalidatePreview();
     enabled.checked=next.enabled;position.value=next.presetPosition;
     preset.value=next.presetText;rules.value=rulesText(next.rewriteRules);
     // Textareas normalize line endings. The line editor also cannot represent
@@ -1274,11 +1321,15 @@ function createPurgeView(){
     loaded={settings:next,preset:preset.value,rules:rules.value};
   }
   function update(){
-    const disabled=!available()||!loaded||busy||bridgeBusy||bridgeUncertain;
-    for(const field of [enabled,position,preset,rules,save])field.disabled=disabled;
+    const disabled=locked();
+    if(view!=="settings"||!available()||bridgeUncertain)clearSample();
+    for(const field of [enabled,position,preset,rules,save,sample])field.disabled=disabled;
+    preview.disabled=disabled||previewing||!sample.value.trim();
+    clear.disabled=!sample.value;
     status.textContent=busy?"正在同步破甲配置…":message||(!bridge?"尚未连接原生服务。":!available()?"当前原生服务未提供模型配置，破甲控制台不可用。":loaded?"已读取破甲配置。启用后仅影响之后发起的模型请求。":"尚未读取破甲配置。");
   }
   async function refresh(){
+    invalidatePreview();
     if(!available()){loaded=null;update();return}
     busy=true;message="";update();
     try{show(await bridge.getPurgeSettings())}
@@ -1286,14 +1337,14 @@ function createPurgeView(){
     finally{busy=false;update()}
   }
   save.onclick=async()=>{
-    if(!available()||!loaded||busy||bridgeBusy||bridgeUncertain)return;
-    const presetText=preset.value===loaded.preset?loaded.settings.presetText:preset.value;
-    let list;
-    try{list=rules.value===loaded.rules?loaded.settings.rewriteRules:parseRules(rules.value)}
+    if(locked())return;
+    let draft;
+    try{draft=draftSettings()}
     catch(error){message=error.message;update();return}
+    invalidatePreview();
     busy=true;message="";update();
     try{
-      const next=await bridge.setPurgeSettings({enabled:enabled.checked,presetText,presetPosition:position.value,rewriteRules:list});
+      const next=await bridge.setPurgeSettings(draft);
       show(next);message="破甲配置已保存；仅影响之后发起的模型请求，不改写已有对话记录。";
     }catch{message="破甲配置保存失败或结果未确认，请重新读取核对。"}
     finally{busy=false;update()}
@@ -1430,6 +1481,21 @@ function createTranscriptView(){
       snapshot?.capabilities?.modelSetup===true&&snapshot.capabilities.runtime===true&&!metadataConfirmed?
         "模型配置尚未核验，请读取原生记录或模型配置。不会发送请求。":"未启用模型，仅保存记录。";
     $("model-status").textContent=text;
+    // Tentative text only from the exact current active native run. Never
+    // append, quote, copy into context, or reuse it as a transcript row.
+    const provisional=modelState?.status;
+    const fragment=active&&scope&&snapshot?.capabilities.runtime===true&&!bridgeUncertain&&
+      modelState?.state==="admitted"&&!modelState.cancelRequested&&!modelState.cancelUnknown&&
+      provisional?.phase==="dispatch-uncertain"&&provisional.cancelRequested===false&&
+      provisional.revision===snapshot.revision&&provisional.workspaceId===scope.id&&
+      provisional.workspaceEpoch===scope.workspaceEpoch ? provisional.preview : "";
+    const live=$("live-text");
+    $("live-reply").hidden=!fragment;
+    if(live.textContent!==(fragment||"")){
+      const follow=live.scrollHeight-live.scrollTop-live.clientHeight<32;
+      live.textContent=fragment||"";
+      if(follow)live.scrollTop=live.scrollHeight;
+    }
     const recoveryNavigation=renderRecovery(snapshot,scope,box);
     const context=$("transcript-model-context"),selection=$("transcript-model-selection");
     context.hidden=snapshot?.capabilities?.modelSetup!==true;
@@ -1485,8 +1551,8 @@ function createTranscriptView(){
   function scheduleModelCheck(){
     if(modelTimer!==null){clearTimeout(modelTimer);modelTimer=null}
     const scope=currentScope(),m=scope?draft(keyOf(scope)).model:null;
-    if(view!=="native-chat"||bridgeBusy||!waiting(m)||m.state==="requesting"||m.polls>=120)return;
-    modelTimer=setTimeout(()=>{modelTimer=null;void checkModel(true)},1000);
+    if(view!=="native-chat"||bridgeBusy||!waiting(m)||m.state==="requesting"||m.polls>=1200)return;
+    modelTimer=setTimeout(()=>{modelTimer=null;void checkModel(true)},m.state==="admitted"&&m.polls<600&&snapshot?.capabilities.runtime===true?250:1000);
   }
   function matchModel(m,status){
     if(status.userMessageId!==m.userMessageId||status.profileId!==m.profileId||status.profileRevision!==m.profileRevision||(m.runId&&m.runId!==status.runId))throw Error("model binding mismatch");
@@ -2220,6 +2286,182 @@ function dismissInsert(event) {
 }
 document.addEventListener("pointerdown", dismissInsert);
 document.addEventListener("focusin", dismissInsert);
+
+// Preview is local to the explicit file chooser. Markdown is intentionally
+// limited to blocks: HTML, links and embeds remain inert source text.
+function previewMarkdown(lines) {
+  const page = el("div", undefined, "preview-markdown");
+  let list, fence, code = [];
+  for (const line of lines) {
+    const marker = /^ {0,3}(\x60{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) {
+        page.append(el("pre", code.join("\n")));
+        fence = null;
+        code = [];
+      } else code.push(line);
+      continue;
+    }
+    if (marker) {
+      list = null;
+      fence = marker;
+      continue;
+    }
+    const bullet = /^\s*[-*+] (.*)$/.exec(line);
+    if (bullet) {
+      if (!list) page.append(list = el("ul"));
+      list.append(el("li", bullet[1]));
+      continue;
+    }
+    list = null;
+    const heading = /^(#{1,6}) +(.+)$/.exec(line);
+    if (heading) page.append(el("h" + heading[1].length, heading[2]));
+    else if (line.startsWith("> ")) page.append(el("blockquote", line.slice(2)));
+    else if (line.trim()) page.append(el("p", line));
+  }
+  if (fence) page.append(el("pre", code.join("\n")));
+  return page;
+}
+
+function previewDiff(lines) {
+  const diff = el("pre", undefined, "preview-diff");
+  for (const line of lines) {
+    const header = /^(diff |@@|--- |\+\+\+ )/.test(line);
+    const kind = header ? "heading" : line.startsWith("+") ? "add" : line.startsWith("-") ? "remove" : "";
+    diff.append(el("span", line + "\n", kind));
+  }
+  return diff;
+}
+
+// Never pass file.type or markup to a resource URL. Only known media
+// signatures are given a locally chosen MIME type, never SVG or playlists.
+function previewMediaType(bytes, name) {
+  const magic = String.fromCharCode(...bytes.subarray(0, 12));
+  if (magic.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
+  if (magic.startsWith("\xff\xd8\xff")) return "image/jpeg";
+  if (/^GIF8[79]a/.test(magic)) return "image/gif";
+  if (magic.startsWith("RIFF") && magic.endsWith("WEBP")) return "image/webp";
+  if (magic.startsWith("RIFF") && magic.endsWith("WAVE")) return "audio/wav";
+  if (magic.startsWith("OggS")) return "audio/ogg";
+  if (magic.startsWith("fLaC")) return "audio/flac";
+  if (/\.mp3$/i.test(name) && (magic.startsWith("ID3") || (bytes[0] === 255 && (bytes[1] & 224) === 224))) return "audio/mpeg";
+  if (/\.mp4$/i.test(name) && magic.slice(4, 8) === "ftyp") return "video/mp4";
+  if (/\.webm$/i.test(name) && magic.startsWith("\x1aE\xdf\xa3")) return "video/webm";
+}
+
+function setupFilePreview() {
+  const picker = $("preview-picker"), dialog = $("file-preview"), body = $("preview-body");
+  const info = $("preview-info"), source = $("preview-source");
+  const textLimit = 1024 * 1024;
+  let selected, reader;
+
+  function showMedia(file, mime) {
+    if (file.size > 12 * textLimit) {
+      info.textContent = "媒体预览仅支持 12 MiB 以内的文件。";
+      return;
+    }
+    const tag = mime.startsWith("image/") ? "img" : mime.split("/")[0];
+    const media = el(tag);
+    if (tag === "img") media.alt = file.name;
+    else {
+      media.controls = true;
+      media.disableRemotePlayback = true;
+      media.preload = "metadata";
+    }
+    const fail = () => {
+      if (selected !== file) return;
+      body.replaceChildren();
+      info.textContent = "文件损坏或当前窗口不支持此媒体格式。";
+    };
+    reader = new FileReader();
+    reader.onerror = media.onerror = fail;
+    reader.onload = () => {
+      if (selected !== file) return;
+      info.textContent = mime + " · " + file.size.toLocaleString() + " 字节";
+      body.replaceChildren(media);
+      media.src = reader.result;
+    };
+    reader.readAsDataURL(file.slice(0, file.size, mime));
+  }
+
+  function showText(file, bytes) {
+    const partial = file.size > bytes.length;
+    let text;
+    try {
+      text = new TextDecoder("utf-8", {fatal:true}).decode(bytes, {stream:partial});
+    } catch { /* Non-UTF-8 files fall back to bytes. */ }
+    if (text === undefined || text.includes("\0")) {
+      const prefix = bytes.subarray(0, 256);
+      info.textContent = "二进制或非 UTF-8 · 前 " + prefix.length + " 字节";
+      const hex = Array.from(prefix, b => b.toString(16).padStart(2, "0")).join(" ");
+      body.append(el("pre", hex));
+      return;
+    }
+    const format = /\.(md|markdown)$/i.test(file.name) ? "Markdown"
+      : /\.(diff|patch)$/i.test(file.name) ? "Diff" : "UTF-8";
+    // Bound the number of DOM elements even for newline-heavy inputs.
+    const lines = format === "UTF-8" || partial ? null : text.split(/\r\n?|\n/, 5001);
+    const canFormat = lines && lines.length <= 5000;
+    const size = partial ? "仅显示前 1 MiB" : file.size.toLocaleString() + " 字节";
+    let raw = !canFormat;
+    const render = () => {
+      info.textContent = (raw ? "UTF-8" : format) + " · " + size;
+      source.hidden = !canFormat;
+      source.textContent = raw ? "返回预览" : "查看原文";
+      body.replaceChildren(raw ? el("pre", text) : format === "Diff" ? previewDiff(lines) : previewMarkdown(lines));
+      body.scrollTop = 0;
+    };
+    source.onclick = () => { raw = !raw; render(); };
+    render();
+  }
+
+  $("preview-open").onclick = () => {
+    viewTouched = true;
+    toggleInsert(false);
+    insertToggle.focus();
+    picker.click();
+  };
+  picker.onchange = async () => {
+    const file = picker.files[0];
+    picker.value = "";
+    if (!file || view !== "chat" || dialog.open) return;
+    selected = file;
+    $("preview-name").textContent = file.name;
+    info.textContent = "正在读取…";
+    dialog.showModal();
+    if (!file.size) {
+      info.textContent = "空文件";
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.slice(0, textLimit).arrayBuffer());
+      if (selected !== file) return;
+      const mime = previewMediaType(bytes, file.name);
+      if (mime) showMedia(file, mime);
+      else showText(file, bytes);
+    } catch {
+      if (selected === file) info.textContent = "无法读取文件，请重新选择。";
+    }
+  };
+  $("preview-close").onclick = () => dialog.close();
+  dialog.onkeydown = event => event.stopPropagation();
+  dialog.onclose = () => {
+    selected = null;
+    reader?.abort();
+    reader = null;
+    const media = body.querySelector("audio,video");
+    if (media) {
+      media.removeAttribute("src");
+      media.load();
+    }
+    body.replaceChildren();
+    source.onclick = null;
+    source.hidden = true;
+    $("preview-name").textContent = info.textContent = "";
+    insertToggle.focus();
+  };
+}
+setupFilePreview();
 
 const snippets = {
   idea: "灵感：\n应用场景：\n下一步：",

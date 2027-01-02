@@ -474,7 +474,16 @@ export function validateModelStatus(value,s,userMessageId){
   const scope=modelScope(s,false);
   if(!validId(userMessageId))modelError();
   if(value===null)return null;
-  if(!exact(value,["workspaceId","workspaceEpoch","userMessageId","runId","revision","phase","cancelRequested","termination","resultMessageId","profileId","profileRevision"])||
+  const fields=["workspaceId","workspaceEpoch","userMessageId","runId","revision","phase","cancelRequested","termination","resultMessageId","profileId","profileRevision"];
+  if(record(value)&&Object.hasOwn(value,"preview")){
+    if(value.phase!=="dispatch-uncertain"||value.cancelRequested!==false||s.capabilities.runtime!==true)modelError();
+    // Whitespace is valid provisional text; keep the same well-formed UTF-8
+    // and byte bound as verified transcript replies, including old WebViews.
+    if(typeof value.preview!=="string"||value.preview.length>262144||value.preview.includes("\0")||
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value.preview)||transcriptTextBytes(value.preview)>262144)modelError();
+    fields.push("preview");
+  }
+  if(!exact(value,fields)||
     value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.userMessageId!==userMessageId||!validId(value.runId)||value.revision!==scope.expectedRevision||
     !["dispatch-uncertain","closed"].includes(value.phase)||typeof value.cancelRequested!=="boolean"||![null,"not-attempted","remote-outcome-unknown"].includes(value.termination)||
     !(value.resultMessageId===null||validId(value.resultMessageId))||!validId(value.profileId)||!positiveRevision(value.profileRevision))modelError();
@@ -673,6 +682,16 @@ export function createBridge(host){
       const value=await invoke("get_purge_settings",{});
       if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
       return validatePurgeSettings(value.settings);
+    },
+    async previewPurgeSettings(settings,text){
+      const result=await invoke("preview_purge_settings",{
+        settings:validatePurgeSettings(settings),text:transcriptText(text,true)
+      });
+      if(!exact(result,["text","rewrites","presetInjected"])||
+         typeof result.text!=="string"||/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(result.text)||
+         result.text.includes("\0")||transcriptTextBytes(result.text)>1048576||
+         !validRevision(result.rewrites)||typeof result.presetInjected!=="boolean")modelError();
+      return {text:result.text,rewrites:result.rewrites,presetInjected:result.presetInjected};
     },
     async setPurgeSettings(settings){
       const normalized=validatePurgeSettings(settings),value=await invoke("set_purge_settings",{settings:normalized});
