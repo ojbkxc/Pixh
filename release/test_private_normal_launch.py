@@ -76,12 +76,35 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 proc.wait.return_value=0
                 proc.poll.return_value=0
                 with patch.object(normal.subprocess,"Popen",return_value=proc), \
+                     patch("windows_webview_process_wait.capture_owned_browser") as capture, \
                      patch.object(normal.subprocess,"run",return_value=Mock(stdout=b"native-window-close-requested")) as run:
                     normal.launch_once(work/"pixh",platform,work,{},"Pixh")
                     argv=run.call_args.args[0]
                     self.assertEqual(argv[0],tool)
                     self.assertEqual(argv[-2:],["7","Pixh"])
                     self.assertIn(expected_code,(work/script_name).read_text())
+                    if platform=="windows-x64":
+                        capture.assert_called_once_with(proc,work/"pixh",work)
+                        capture.return_value.wait_natural_exit.assert_called_once_with()
+                        capture.return_value.close.assert_called_once_with()
+                    else:
+                        capture.assert_not_called()
+    def test_windows_browser_timeout_after_app_exit_refuses_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work=Path(tmp)
+            proc=Mock(pid=7)
+            proc.wait.return_value=0
+            proc.poll.return_value=0
+            with patch.object(normal.subprocess,"Popen",return_value=proc), \
+                 patch("windows_webview_process_wait.capture_owned_browser") as capture, \
+                 patch.object(normal.subprocess,"run",return_value=Mock(stdout=b"native-window-close-requested")):
+                capture.return_value.wait_natural_exit.side_effect=ValueError("windows-webview-child-exit-unconfirmed")
+                with self.assertRaisesRegex(ValueError,"windows-webview-child-exit-unconfirmed"):
+                    normal.launch_once(work/"pixh","windows-x64",work,{},"Pixh")
+                proc.wait.assert_called_once_with(timeout=20)
+                proc.kill.assert_not_called()
+                capture.return_value.close.assert_called_once_with()
+
     def test_windows_cleanup_sharing_violation_then_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp).resolve()/"owned"
