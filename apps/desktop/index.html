@@ -390,6 +390,17 @@
               </div>
               <label id="provider-endpoint-label" for="provider-endpoint">完整 HTTPS Chat Completions 地址（不含 API Key，不自动追加路径）</label>
               <input id="provider-endpoint" type="url" maxlength="4096" autocomplete="off" required placeholder="https://api.example.com/v1/chat/completions">
+              <details id="model-listing" hidden>
+                <summary>查询可用模型</summary>
+                <p class="section-hint">填写与上方对话接口同一服务的完整 /models 地址。每次查询均需原生确认，不会发送对话或自动创建配置。</p>
+                <label for="listing-url">模型列表地址</label>
+                <input form="listing-form" id="listing-url" type="url" maxlength="4096" autocomplete="off" placeholder="https://api.example.com/v1/models">
+                <label id="listing-key-label" for="listing-key">本次查询的 API Key（可选，查询后清空）</label>
+                <input form="listing-form" id="listing-key" type="password" maxlength="8192" autocomplete="off">
+                <button form="listing-form" id="listing-request" type="submit">查询一次</button>
+                <p id="listing-status" class="section-hint" role="status"></p>
+                <select id="listing-results" aria-label="选择模型并填入模型 ID" hidden></select>
+              </details>
               <label for="provider-model">模型 ID</label>
               <input id="provider-model" maxlength="128" autocomplete="off" required>
               <label id="provider-mode-label" for="provider-mode">认证方式</label>
@@ -398,6 +409,7 @@
               <input id="provider-key" type="password" maxlength="8192" autocomplete="off" required>
               <button id="provider-create-submit" type="submit">确认并创建模型配置</button>
             </form>
+            <form id="listing-form" hidden></form>
             <form id="provider-activate">
               <label for="provider-choice">启用已有模型配置</label>
               <select id="provider-choice"></select>

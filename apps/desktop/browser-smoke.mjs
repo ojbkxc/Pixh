@@ -1837,7 +1837,7 @@ try{
         selectedWorkspaceId: "1", runs: [],
         capabilities: {
           runtime: true, teams: false, transcript: true,
-          modelSetup: true, modelDisconnect: true, modelLocalTransport: localEnabled,
+          modelSetup: true, modelDisconnect: true, modelLocalTransport: localEnabled, modelListing: localEnabled,
         },
       };
       const data = {
@@ -1854,6 +1854,7 @@ try{
           if (c === "get_provider_profiles") return structuredClone(data);
           if (c === "get_purge_settings") return {settings: {enabled: false, presetPosition: "head", presetText: "", rewriteRules: []}};
           if (c === "read_transcript") return {workspaceId: "1", workspaceEpoch: "7", revision: 2, entries: [], nextAfterRevision: null};
+          if (c === "list_provider_models") return {status:"listed",models:["fixture-one","fixture-two"]};
           if (c === "create_provider_profile") {
             data.catalogRevision += 3;
             const row = {
@@ -1900,8 +1901,25 @@ try{
     assert.equal(await page.locator("#provider-key").inputValue(), "");
     assert.equal(await page.evaluate(() => document.activeElement?.id), "provider-key");
     assert.equal(await page.evaluate(() => window.__presetFixture.calls.length), callsBefore);
+    assert.equal(await page.locator("#model-listing").isVisible(),localEnabled);
     if (localEnabled) {
+      await page.locator("#model-listing summary").click();
+      await page.locator("#listing-url").fill("https://api.deepseek.com/v1/models");
+      await page.locator("#listing-key").fill("synthetic-once");
+      await page.locator("#listing-request").click();
+      await page.locator("#listing-results").waitFor();
+      assert.equal(await page.locator("#listing-key").inputValue(),"");
+      assert.equal(await page.locator("#provider-model").inputValue(),"deepseek-chat");
+      await page.locator("#listing-results").selectOption("fixture-two");
+      assert.equal(await page.locator("#provider-model").inputValue(),"fixture-two");
+      assert.deepEqual(await page.evaluate(()=>window.__presetFixture.calls.filter(x=>x.c==="list_provider_models").map(x=>x.p)),
+        [{expectedCatalogRevision:1,endpoint:"https://api.deepseek.com/v1/chat/completions",listing:"https://api.deepseek.com/v1/models",transport:"public-https",credential:"synthetic-once"}]);
+      assert.equal(await page.evaluate(()=>window.__presetFixture.calls.some(x=>x.c==="create_provider_profile")),false);
+      assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("synthetic-once")),false);
       await page.locator('[data-provider-preset="ollama"]').click();
+      assert.equal(await page.locator("#listing-results").isHidden(),true);
+      assert.equal(await page.locator("#listing-url").inputValue(),"");
+      assert.equal(await page.locator("#listing-key").isHidden(),true);
       assert.equal(await page.locator("#provider-transport").inputValue(), "local-loopback-anonymous");
       assert.equal(await page.locator("#provider-key").isHidden(), true);
       assert.equal(await page.locator("#provider-endpoint").inputValue(), "http://127.0.0.1:11434/v1/chat/completions");

@@ -1492,3 +1492,14 @@ details[open] summary svg { transform: rotate(180deg); }
   color: var(--text);
   text-overflow: ellipsis;
 }
+
+#model-listing {
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--side);
+  border-radius: 12px;
+}
+#model-listing summary { cursor: pointer; font-weight: 500; }
+#model-listing label:not([hidden]) { display: block; }
+#model-listing input, #model-listing select { width: 100%; min-width: 0; margin-block: 6px; }
+#model-listing button { margin-top: 6px; }

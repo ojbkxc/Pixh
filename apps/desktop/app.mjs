@@ -368,6 +368,7 @@ function updateNavigationLabels(){
 function show(next, focus = true) {
   if(focus)viewTouched=true;
   const previousView = view;
+  if(previousView==="settings"&&next!=="settings")providerView?.discardQuery();
   const promptInput = $("prompt");
   if (previousView === "chat" && next !== "chat" && promptInput) {
     if (promptInput.value) {
@@ -1251,6 +1252,71 @@ function createProviderView(){
     ((snapshot.capabilities.modelDisconnect===true)===(typeof providers.sessionUncertain==="boolean"));
   const lifecycleAvailable=()=>confirmed()&&snapshot.capabilities.modelProfileLifecycle===true;
   const locked=()=>bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||!providers.runtimeEnabled||sessionUncertain()||durableBusy()||!!transcriptView?.hasActiveModel();
+  const listingPanel=$("model-listing"),listingUrl=$("listing-url"),listingKey=$("listing-key"),
+    listingStatus=$("listing-status"),listingResults=$("listing-results"),listingRequest=$("listing-request");
+  let listingGeneration=0,listingOwner=null;
+  function resetListing(clearUrl=true){
+    listingGeneration++;
+    listingKey.value="";
+    if(clearUrl)listingUrl.value="";
+    listingStatus.textContent="";
+    listingResults.replaceChildren();
+    listingResults.hidden=true;
+  }
+  function updateListing(){
+    const visible=snapshot?.capabilities?.modelListing===true && confirmed() && providers.runtimeEnabled &&
+      !sessionUncertain() && !bridgeUncertain;
+    if(!visible||listingOwner!==providers)resetListing();
+    listingOwner=providers;
+    listingPanel.hidden=!visible;
+    listingKey.hidden=$("listing-key-label").hidden=localChoice();
+    if(localChoice())listingKey.value="";
+    for(const field of [listingUrl,listingKey,listingResults,listingRequest])
+      field.disabled=!visible||locked()||(field===listingKey&&localChoice());
+  }
+  listingUrl.oninput=()=>resetListing(false);
+  listingPanel.ontoggle=()=>{if(!listingPanel.open)resetListing()};
+  listingResults.onchange=()=>{
+    if(locked()||listingResults.hidden||!listingResults.value)return;
+    model.value=listingResults.value;
+    model.focus();
+  };
+  $("listing-form").onsubmit=event=>{
+    event.preventDefault();
+    if(locked()||listingPanel.hidden||!listingPanel.open||listingRequest.disabled)return;
+    const url=endpoint.value,listUrl=listingUrl.value,kind=chosenTransport(),before=snapshot,known=providers;
+    let secret=localChoice()?null:listingKey.value||null;
+    resetListing(false);
+    const generation=listingGeneration;
+    if(!url.endsWith("/chat/completions")||listUrl!==url.slice(0,-"/chat/completions".length)+"/models"||
+       providerInputIssue(url,"listing",secret===null?"anonymous":"bearer-required",secret,kind)){
+      listingStatus.textContent="请核对两个接口地址和查询密钥。地址应仅在末尾的 /chat/completions 和 /models 处不同。";
+      return;
+    }
+    listingStatus.textContent="等待原生确认和查询结果…";
+    return nativeOperation(async()=>{
+      try{
+        const pending=bridge.listProviderModels(before,known,url,listUrl,kind,secret);
+        secret=null;
+        const result=await pending;
+        if(generation!==listingGeneration||!listingPanel.open||endpoint.value!==url||listingUrl.value!==listUrl||
+           chosenTransport()!==kind||providers!==known)return before;
+        if(result.status==="denied")listingStatus.textContent="未批准查询。";
+        else if(!result.models.length)listingStatus.textContent="没有可用的模型 ID，请手动填写。";
+        else{
+          const empty=el("option","选择模型 ID");empty.value="";listingResults.append(empty);
+          for(const id of result.models){
+            const option=el("option",id);option.value=id;listingResults.append(option);
+          }
+          listingResults.hidden=false;
+          listingStatus.textContent="已读取 "+result.models.length+" 个模型。选择后仍需确认创建配置。";
+        }
+      }catch{
+        if(generation===listingGeneration)listingStatus.textContent="查询失败，请检查服务地址和认证信息，或手动填写模型 ID。";
+      }
+      return before;
+    });
+  };
   function keys(){
     const disabled=locked(),profile=selected();
     const local=localChoice();
@@ -1339,6 +1405,7 @@ function createProviderView(){
     disconnect.disabled=locked()||disconnect.hidden;
     $("provider-disconnect-hint").hidden=disconnect.hidden;
     keys();
+    updateListing();
   }
   async function refreshStatus(){
     if(!bridge||bridgeBusy||transcriptView?.hasActiveModel())return;
@@ -1426,10 +1493,10 @@ function createProviderView(){
     },{mutation:true,label:"启用模型服务"});
   };
   // A draft key belongs to the destination where it was entered.
-  endpoint.oninput=()=>{keyInput.value=""};
+  endpoint.oninput=()=>{keyInput.value="";resetListing()};
   transport.onchange=()=>{
     // No automatic inference or reuse of an address/key across transport modes.
-    endpoint.value="";keyInput.value="";mode.value=localChoice()?"anonymous":"bearer-required";
+    resetListing();endpoint.value="";keyInput.value="";mode.value=localChoice()?"anonymous":"bearer-required";
     message="";update();
   };
   mode.onchange=keys;
@@ -1493,7 +1560,7 @@ function createProviderView(){
       return next;
     },{mutation:true,label:"断开模型连接"});
   };
-  return {update,refresh:refreshStatus};
+  return {update,refresh:refreshStatus,discardQuery:resetListing};
 }
 
 /** Built-in request governance settings. This only changes the outbound
@@ -3131,6 +3198,7 @@ function setupProviderPresets() {
         transport.dispatchEvent(new Event("change"));
       }
       $("provider-endpoint").value = preset.endpoint;
+      $("provider-endpoint").dispatchEvent(new Event("input"));
       $("provider-model").value = preset.model;
       if (preset.transport !== "local-loopback-anonymous") {
         const mode = $("provider-mode");
@@ -3324,6 +3392,7 @@ function setupSettingsCategories() {
   for (const pill of pills) {
     pill.onclick = () => {
       activeFilter = pill.dataset.settingsFilter || "all";
+      if(activeFilter!=="providers"&&activeFilter!=="all")providerView?.discardQuery();
       applyFilter();
     };
   }

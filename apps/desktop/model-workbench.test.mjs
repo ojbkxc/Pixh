@@ -1042,3 +1042,52 @@ test("model setup guide follows verified progress and hides during uncertain cha
   assert.equal(guide.textContent,"");
   assert.deepEqual(w.calls,[]);
 });
+
+const listingSnapshot={...snapshot,capabilities:{...snapshot.capabilities,modelDisconnect:true,modelLocalTransport:true,modelListing:true}};
+const listingCatalog={...enabledEmpty,sessionUncertain:false};
+const chatUrl="https://api.example.com/v1/chat/completions";
+const modelsUrl="https://api.example.com/v1/models";
+test("listing rejects mismatched destinations, stale capability, local keys and malformed replies",async()=>{
+  const calls=[];
+  let response={status:"denied"};
+  const bridge=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return response}});
+  const request=(changes={})=>bridge.listProviderModels(...Object.values({
+    snapshot:listingSnapshot,catalog:listingCatalog,endpoint:chatUrl,listing:modelsUrl,
+    transport:"public-https",credential:null,...changes
+  }));
+  for(const bad of [
+    {snapshot},{catalog:{...listingCatalog,sessionUncertain:true}},
+    {listing:"https://other.example.com/v1/models"},{listing:modelsUrl+"?key=x"},
+    {endpoint:"http://127.0.0.1:11434/v1/chat/completions",listing:"http://127.0.0.1:11434/v1/models",
+      transport:"local-loopback-anonymous",credential:"fixture"}
+  ])await assert.rejects(request(bad));
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(await request(),{status:"denied"});
+  assert.deepEqual(calls,[["list_provider_models",{expectedCatalogRevision:0,endpoint:chatUrl,listing:modelsUrl,transport:"public-https",credential:null}]]);
+  for(response of [{status:"listed",models:["a","a"]},{status:"listed",models:["<b>"]},
+    {status:"listed",models:Array.from({length:513},(_,i)=>String(i))},{status:"denied",models:[]},
+    {status:"listed",models:["id"],endpoint:chatUrl}])await assert.rejects(request());
+  response={status:"listed",models:["example/a:1","example-b"]};
+  assert.deepEqual(await request(),response);
+});
+
+test("a late model list cannot repopulate the form after the user edits the endpoint",async()=>{
+  const w=providerWorkbench(listingSnapshot,listingCatalog,"denied");
+  let resolve;
+  w.scope.bridge={listProviderModels:()=>new Promise(done=>{resolve=done})};
+  const node=id=>w.nodes.get(id);
+  node("model-listing").open=true;
+  node("provider-transport").value="public-https";
+  node("provider-endpoint").value=chatUrl;
+  node("listing-url").value=modelsUrl;
+  node("listing-key").value="synthetic";
+  const pending=node("listing-form").onsubmit({preventDefault(){}});
+  assert.equal(node("listing-key").value,"");
+  node("provider-endpoint").value="https://other.example.com/v1/chat/completions";
+  node("provider-endpoint").oninput();
+  resolve({status:"listed",models:["stale"]});
+  await pending;
+  assert.equal(node("listing-results").hidden,true);
+  assert.equal(node("listing-results").children.length,0);
+  assert.equal(node("listing-url").value,"");
+});

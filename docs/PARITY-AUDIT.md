@@ -70,7 +70,7 @@
 | OpenAI 兼容 SSE 流式协议与传输 | 已实现 | `crates/pixh-provider/src/lib.rs`、`sse.rs`、`transport.rs`、`endpoint_admission.rs` | `lib/rpc-manager.ts` | `crates/hint-core/src/llm.rs` | 有界 SSE 解码 + DNS 端点准入 |
 | Anthropic Messages 流式协议 | 部分实现 | `crates/pixh-provider/src/anthropic.rs`（纯协议层已完成；注释注明尚未接入原生密钥头策略与主 UI 调度） | `lib/deferred-provider-models.ts` | `crates/hint-core/src/llm.rs` | 公开基线均支持多协议；本地未克隆 |
 | 多 Profile 配置、内存凭据托管与激活 | 部分实现 | `crates/pixh-provider/src/custody.rs`、`profile.rs`、`registry.rs`、`crates/pixh-store/src/provider_profiles.rs`、`crates/pixh-runtime/src/profile_activation.rs`；但 `docs/architecture.md` 明确默认启动仍禁用运行时 | `lib/enabled-models-runtime.ts`、`lib/model-discovery.ts` | `src/settings/ModelCard.tsx`、`src/settings/ModelNamePicker.tsx` | 待 Wave 2 在默认桌面启动中打通向导与首启体验 |
-| 模型列表自动发现 / Fallback 链 | 待实现（主路径） | `crates/pixh-provider/src/models.rs` 已有基础模型结构，但缺自动发现与团队 fallback 运行时 | `lib/model-discovery.ts`、`lib/agent-teams-model-fallback-runtime.ts` | `src/settings/useModelManager.ts` | 公开基线支持模型发现；本地未克隆 |
+| 模型列表自动发现 / Fallback 链 | 部分实现 | 桌面设置已接入用户确认的单次模型查询，支持 HTTPS 和本机匿名服务。尚缺团队 fallback 运行时 | `lib/model-discovery.ts`、`lib/agent-teams-model-fallback-runtime.ts` | `src/settings/useModelManager.ts` | 公开基线支持模型发现；本地未克隆 |
 | 凭据不明文落盘与原生确认 | 有意替代（含理由） | `crates/pixh-provider/src/custody.rs`、`crates/pixh-host/src/credentials.rs`、`apps/desktop/src-tauri/src/native_consent.rs`（内存托管 + 每次请求 hash 绑定原生同意） | `lib/rpc-manager-model-config.integration.test.mjs` | `crates/hint-core/src/secret.rs` | 降低凭据泄露与静默外发面 |
 
 ### 5. Agent 工具 (Agent Tools)
