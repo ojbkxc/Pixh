@@ -1,0 +1,12 @@
+{
+  "identifier": "pixh-plugin-management",
+  "description": "Explicit Linux native reviewed local signed plugin management. No execution, network, renderer path or approval.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-plugin-inventory",
+    "allow-open-plugin-management",
+    "allow-import-plugin-offer",
+    "allow-review-plugin-change",
+    "allow-close-plugin-management"
+  ]
+}

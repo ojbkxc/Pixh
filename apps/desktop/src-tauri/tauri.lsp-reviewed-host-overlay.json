@@ -1,0 +1,7 @@
+{
+  "app": {
+    "security": {
+      "capabilities": ["pixh-main", "pixh-transcript", "pixh-model", "pixh-lsp-reviewed-host"]
+    }
+  }
+}

@@ -1,6 +1,6 @@
-//! Private native candidate, not an IPC registration or ordinary grant.
-//! An actual retained native owner must allocate a unique id, serialize
-//! use/revocation and close it on owner shutdown. No renderer path is
+//! Nondefault Mac metadata authority; only the exact feature overlay may register it.
+//! A retained metadata owner allocates unique IDs, serializes
+//! use/revocation and closes on owner shutdown. No renderer path is
 //! accepted and NSOpenPanel URLs are not treated as open file descriptors.
 use super::{
     Completion, ConsentKind, ConsentText, DIALOG_OPEN, DecisionSink, NativeDecision,
@@ -12,16 +12,21 @@ use objc2_app_kit::{
     NSModalResponse, NSModalResponseCancel, NSModalResponseOK, NSOpenPanel, NSWindow,
 };
 use objc2_foundation::{NSString, NSURL};
+pub(crate) use pixh_project::DarwinMetadataDescriptor as MetadataDescriptor;
 use pixh_project::{
-    AccessRequest, CurrentWorkspace, DarwinProjectCandidate, DarwinProjectGrant,
-    DarwinProtectedRootPolicy, DirectoryListing, Error, TextFile,
+    AccessRequest, CurrentWorkspace, DarwinMetadataSession, DarwinProjectCandidate,
+    DarwinProjectGrant, DarwinProtectedRootPolicy, DirectoryListing, Error, TextFile,
 };
-use pixh_store::{CatalogActor, HostSnapshot};
+use pixh_store::HostSnapshot;
 use std::{
     fs::File,
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use tauri::WebviewWindow;
@@ -171,8 +176,10 @@ fn scope_matches(actual: &HostSnapshot, requested: CurrentWorkspace) -> Result<(
     Ok(())
 }
 
-fn current(actor: &CatalogActor, expected: CurrentWorkspace) -> Result<(), Error> {
-    scope_matches(&actor.snapshot().map_err(|_| Error::Unavailable)?, expected)
+pub(crate) type ReadSnapshot = dyn Fn() -> Result<HostSnapshot, Error> + Send + Sync;
+
+fn current(snapshot: &ReadSnapshot, expected: CurrentWorkspace) -> Result<(), Error> {
+    scope_matches(&snapshot()?, expected)
 }
 
 fn wait<T>(
@@ -202,7 +209,7 @@ fn consent_text(path: &Path, scope: CurrentWorkspace) -> Result<ConsentText, Err
     }
     Ok(ConsentText(
         format!(
-            "Allow Pixh to list this selected local folder and read supported text only from separately verified native file handles?\n\nFolder: {path}\nWorkspace: {} (epoch {}, revision {})\n\nRead-only for this workspace and session. No file changes, command execution, background indexing or upload to a model. Revoke access or close Pixh to end the grant.",
+            "Allow Pixh to list filenames and sizes in this selected local folder?\n\nFolder: {path}\nWorkspace: {} (epoch {}, revision {})\n\nMetadata-only for this workspace and session. File content preview is unavailable on this Mac. No file changes, command execution, background indexing or upload to a model. Revoke access or close Pixh to end the grant.",
             scope.workspace_id, scope.workspace_epoch, scope.revision
         ),
         ConsentKind::ProjectReadOnly,
@@ -212,8 +219,8 @@ fn consent_text(path: &Path, scope: CurrentWorkspace) -> Result<ConsentText, Err
 // Only test compilation currently. Future native owner must call off main
 // thread, retain actor and unique volatile grant, and reject closing state.
 #[allow(dead_code)]
-pub(super) fn choose_confirmed_folder(
-    actor: &CatalogActor,
+fn choose_confirmed_folder(
+    snapshot: &ReadSnapshot,
     policy: Arc<DarwinProtectedRootPolicy>,
     window: &WebviewWindow,
     validate_parent: ParentValidator,
@@ -225,7 +232,7 @@ pub(super) fn choose_confirmed_folder(
     {
         return Err(Error::Unavailable);
     }
-    current(actor, expected)?;
+    current(snapshot, expected)?;
     let (tx, rx) = mpsc::sync_channel(1);
     request_folder(
         window,
@@ -235,13 +242,13 @@ pub(super) fn choose_confirmed_folder(
         }),
     );
     let picked = wait(rx, window, validate_parent, &is_open)??;
-    current(actor, expected)?;
+    current(snapshot, expected)?;
     let Some(path) = picked else { return Ok(None) };
     // Actual root handle BEFORE confirmation, but no list/read granted yet.
     let candidate =
         DarwinProjectCandidate::from_native_selection(grant_id, expected, &path, policy)?;
     let text = consent_text(&path, expected)?;
-    current(actor, expected)?;
+    current(snapshot, expected)?;
     if !is_open() || !validate_parent(window) {
         return Err(Error::Unavailable);
     }
@@ -255,11 +262,11 @@ pub(super) fn choose_confirmed_folder(
         }),
     );
     let decision = wait(rx, window, validate_parent, &is_open)?;
-    current(actor, expected)?;
+    current(snapshot, expected)?;
     match decision {
         NativeDecision::Approved => {
             let grant = candidate.approve_after_native_confirmation(expected)?;
-            current(actor, expected)?;
+            current(snapshot, expected)?;
             if !is_open() || !validate_parent(window) {
                 return Err(Error::Unavailable);
             }
@@ -278,33 +285,13 @@ fn expected(request: AccessRequest) -> CurrentWorkspace {
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn list_confirmed_folder(
-    actor: &CatalogActor,
-    grant: &DarwinProjectGrant,
-    is_open: impl Fn() -> bool,
-    request: AccessRequest,
-    components: &[String],
-) -> Result<DirectoryListing, Error> {
-    if !is_open() {
-        return Err(Error::Unavailable);
-    }
-    let scope = expected(request);
-    current(actor, scope)?;
-    let result = grant.list(scope, request, components)?;
-    current(actor, scope)?;
-    if !is_open() {
-        return Err(Error::Unavailable);
-    }
-    Ok(result)
-}
-
 // NSOpenPanel only returns a URL. A future trusted native owner must
-// separately provide an already-held regular File; this never opens a
+// separately approve and provide an already-held regular File. The metadata
+// owner below does not call this function or authorize bytes. It never opens a
 // path from a picker/renderer and never attempts to read a foreign inode.
 #[allow(dead_code)]
-pub(super) fn read_confirmed_held_file(
-    actor: &CatalogActor,
+pub(crate) fn read_confirmed_held_file(
+    snapshot: &ReadSnapshot,
     grant: &DarwinProjectGrant,
     is_open: impl Fn() -> bool,
     request: AccessRequest,
@@ -315,9 +302,9 @@ pub(super) fn read_confirmed_held_file(
         return Err(Error::Unavailable);
     }
     let scope = expected(request);
-    current(actor, scope)?;
+    current(snapshot, scope)?;
     let result = grant.read_held_text(scope, request, components, held)?;
-    current(actor, scope)?;
+    current(snapshot, scope)?;
     if !is_open() {
         return Err(Error::Unavailable);
     }
@@ -352,7 +339,193 @@ fn exact_native_scope_and_consent_refuse_stale_or_invisible_destination() {
     assert_eq!(scope_matches(&actual, scope), Err(Error::ScopeMismatch));
     assert!(consent_text(Path::new("/Users/fixture/Bad\u{202e}name"), scope).is_err());
     let text = consent_text(Path::new("/Users/fixture/Project"), scope).unwrap();
-    assert!(text.0.contains("separately verified native file handles"));
+    assert!(
+        text.0
+            .contains("File content preview is unavailable on this Mac")
+    );
     assert!(text.0.contains("Workspace: 1 (epoch 2, revision 3)"));
     assert!(!text.0.contains("automatic"));
+}
+
+// Native owner serializes the single core metadata session. Only this
+// native adapter checks actual CatalogActor snapshots and owns real dialogs.
+#[cfg_attr(not(feature = "native-macos-project-metadata"), allow(dead_code))]
+pub(crate) struct MacMetadataOwner {
+    snapshot: Arc<ReadSnapshot>,
+    policy: Arc<DarwinProtectedRootPolicy>,
+    session: Mutex<DarwinMetadataSession>,
+    closing: AtomicBool,
+}
+
+#[cfg_attr(not(feature = "native-macos-project-metadata"), allow(dead_code))]
+impl MacMetadataOwner {
+    // Actual app-local profile, only when explicit candidate feature is
+    // selected. Never call this during ordinary Mac startup.
+    pub(crate) fn open(snapshot: Arc<ReadSnapshot>, app_root: &Path) -> Result<Self, Error> {
+        let policy = Arc::new(DarwinProtectedRootPolicy::current_user(app_root)?);
+        Ok(Self {
+            snapshot,
+            policy,
+            session: Mutex::new(DarwinMetadataSession::new()?),
+            closing: AtomicBool::new(false),
+        })
+    }
+
+    fn is_open(&self) -> bool {
+        !self.closing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.is_open() && self.policy.available()
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    fn ensure_open(&self) -> Result<(), Error> {
+        if self.is_open() {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, DarwinMetadataSession>, Error> {
+        self.ensure_open()?;
+        // Never wait on competing project operation or native prompt.
+        let guard = self.session.try_lock().map_err(|_| Error::Unavailable)?;
+        self.ensure_open()?;
+        Ok(guard)
+    }
+
+    pub(crate) fn choose(
+        &self,
+        window: &WebviewWindow,
+        validate_parent: ParentValidator,
+        scope: CurrentWorkspace,
+    ) -> Result<Option<MetadataDescriptor>, Error> {
+        let mut session = self.lock()?;
+        current(self.snapshot.as_ref(), scope)?;
+        if !self.policy.available() {
+            return Err(Error::Unavailable);
+        }
+        // IDs are never recycled even failed or denied choices.
+        let id = session.reserve()?;
+        let picked = choose_confirmed_folder(
+            self.snapshot.as_ref(),
+            self.policy.clone(),
+            window,
+            validate_parent,
+            || self.is_open(),
+            id,
+            scope,
+        );
+        // Never leave a reusable pending authorization after a denied,
+        // unavailable or stale selection. The core consumes the ID.
+        let grant = match picked {
+            Ok(Some(grant)) => grant,
+            Ok(None) => {
+                session.abandon(id)?;
+                current(self.snapshot.as_ref(), scope)?;
+                self.ensure_open()?;
+                return Ok(None);
+            }
+            Err(error) => {
+                session.abandon(id)?;
+                return Err(error);
+            }
+        };
+        let receipt = session.install(id, grant, scope, || {
+            current(self.snapshot.as_ref(), scope)?;
+            self.ensure_open()?;
+            if !validate_parent(window) {
+                return Err(Error::Unavailable);
+            }
+            Ok(())
+        })?;
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn current(
+        &self,
+        scope: CurrentWorkspace,
+    ) -> Result<Option<MetadataDescriptor>, Error> {
+        let session = self.lock()?;
+        current(self.snapshot.as_ref(), scope)?;
+        let receipt = session.current(scope)?;
+        current(self.snapshot.as_ref(), scope)?;
+        self.ensure_open()?;
+        Ok(receipt)
+    }
+
+    pub(crate) fn list(
+        &self,
+        request: AccessRequest,
+        components: &[String],
+    ) -> Result<DirectoryListing, Error> {
+        let session = self.lock()?;
+        current(self.snapshot.as_ref(), expected(request))?;
+        let result = session.list(expected(request), request, components)?;
+        current(self.snapshot.as_ref(), expected(request))?;
+        self.ensure_open()?;
+        Ok(result)
+    }
+
+    // Intentionally no path-based or held-content operation in this owner.
+    // Renderer must hide/disable file preview; an accidental caller can't
+    // invoke a bytes reader. No model disclosure or provider request either.
+    #[allow(dead_code)] // Explicit defensive refusal, never a registered command.
+    pub(crate) fn read_text(
+        &self,
+        _request: AccessRequest,
+        _components: &[String],
+    ) -> Result<TextFile, Error> {
+        Err(Error::UnsupportedPlatform)
+    }
+
+    pub(crate) fn revoke(&self, request: AccessRequest) -> Result<(), Error> {
+        let mut session = self.lock()?;
+        let scope = expected(request);
+        current(self.snapshot.as_ref(), scope)?;
+        session.revoke(scope, request, || {
+            current(self.snapshot.as_ref(), scope)?;
+            self.ensure_open()
+        })?;
+        current(self.snapshot.as_ref(), scope)?;
+        self.ensure_open()
+    }
+
+    /// After the real native run loop has returned; never a UI callback.
+    /// Closing prevents late affirmative choice or stale metadata publication.
+    pub(crate) fn shutdown(&self) -> Result<(), Error> {
+        self.begin_shutdown();
+        // Called by actual run-loop owner only AFTER run_return. There is
+        // no UI event loop to block; pending waits observe closing and exit.
+        let mut guard = self.session.lock().map_err(|_| Error::Unavailable)?;
+        guard.close();
+        Ok(())
+    }
+}
+
+// The standalone native-conformance target intentionally cannot open the
+// production account's app root or drive NSOpenPanel. Compile-check the
+// exact native owner entrypoints here, and exercise a real early refusal
+// without creating an app root, obtaining a grant or invoking a dialog.
+// Actual held-root/session fixtures live in pixh-project; this is not a
+// functional native picker acceptance receipt.
+#[cfg(all(test, feature = "native-macos-project-metadata"))]
+#[test]
+fn production_metadata_owner_contract_refuses_impossible_root_without_snapshot() {
+    let _open: fn(Arc<ReadSnapshot>, &Path) -> Result<MacMetadataOwner, Error> =
+        MacMetadataOwner::open;
+    let _ready: fn(&MacMetadataOwner) -> bool = MacMetadataOwner::ready;
+    let _close: fn(&MacMetadataOwner) = MacMetadataOwner::begin_shutdown;
+    let _choose = MacMetadataOwner::choose;
+    let _current = MacMetadataOwner::current;
+    let _list = MacMetadataOwner::list;
+    let _revoke = MacMetadataOwner::revoke;
+    let _shutdown = MacMetadataOwner::shutdown;
+    let snapshot: Arc<ReadSnapshot> = Arc::new(|| panic!("invalid root must not access snapshot"));
+    assert!(MacMetadataOwner::open(snapshot, Path::new("/")).is_err());
 }

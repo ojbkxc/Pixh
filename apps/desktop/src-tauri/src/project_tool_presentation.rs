@@ -239,6 +239,148 @@ pub(crate) fn disclose(
         ConsentKind::ProjectToolDisclosure,
     ))
 }
+/// Real C5 native review presentation. No renderer-supplied bytes or
+/// destination; source is the move-only reviewed actor candidate. The
+/// caller still owns the native OS decision and actual grant recheck.
+#[cfg(feature = "native-project-local-product")]
+pub(crate) fn disclose_product(
+    selected: CurrentWorkspace,
+    review: &pixh_store::ProjectDisclosureProductReview,
+) -> Option<ConsentText> {
+    let view = review.view();
+    let (admission, local, disclosure) = review.native_records();
+    let (call, prepared, actual_body) = review.native_payload()?;
+    let policy = match review.native_transport() {
+        pixh_store::ProviderTransport::PublicHttps => DestinationPolicy::HttpsOnly,
+        pixh_store::ProviderTransport::LocalLoopbackAnonymous => {
+            DestinationPolicy::LocalLoopbackOnly
+        }
+        pixh_store::ProviderTransport::Unavailable => return None,
+    };
+    let turn = disclosure.header.turn;
+    let profile = ProfileVersion::new(
+        pixh_provider::registry::ProfileId::from_raw(turn.profile_id).ok()?,
+        turn.profile_revision,
+    )
+    .ok()?;
+    let model = ModelId::new(&view.model).ok()?;
+    if view.scope.workspace != turn.key.workspace
+        || view.scope.epoch != turn.key.epoch
+        || view.key != turn.key
+        || view.fence != turn.fence
+        || view.revision != disclosure.header.expected_revision
+        || view.body != disclosure.output
+        || view.context_sha256 != disclosure.continuation_context_sha256
+        || view.request_sha256 != disclosure.continuation_request_sha256
+        || view.tool != call.tool()
+        || view.components.as_slice() != call.components()
+    {
+        return None;
+    }
+    disclose(
+        selected,
+        admission,
+        call,
+        local,
+        disclosure,
+        prepared,
+        actual_body,
+        Destination {
+            canonical_url: &view.destination,
+            model: &model,
+            profile,
+            policy,
+        },
+    )
+}
+
+/// C5 first provider round. Exact selected task/destination and digest,
+/// no local file bytes in this request. Later native dialogs separately
+/// approve any actual protected read and complete result disclosure.
+#[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+pub(crate) fn initial_product(
+    selected: CurrentWorkspace,
+    view: &pixh_runtime::project_evidence::NativeProjectInitialDisplay,
+    task_title: &str,
+    member_name: &str,
+    member: u64,
+    dependencies: usize,
+) -> Option<ConsentText> {
+    use pixh_provider::{profile::CredentialStatus, registry::ProfileSetupTransport};
+    let valid_label = |text: &str| {
+        !text.trim().is_empty() && text.encode_utf16().count() <= 160
+        && !text.chars().any(|c| c.is_control() || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+    };
+    if selected.workspace_id != view.scope.workspace.get()
+        || selected.workspace_epoch != view.scope.epoch.get()
+        || selected.revision != view.revision
+        || ![
+            selected.workspace_id,
+            selected.workspace_epoch,
+            selected.revision,
+            view.task.get(),
+            member,
+            view.profile.id().get(),
+            view.profile.revision(),
+        ]
+        .into_iter()
+        .all(safe_id)
+        || !valid_label(task_title)
+        || !valid_label(member_name)
+        || view.message_count != 1
+        || !(1..=1024 * 1024).contains(&view.content_bytes)
+        || !valid_model(&view.model)
+        || view.credential_status == CredentialStatus::Missing
+    {
+        return None;
+    }
+    let policy = match view.transport {
+        ProfileSetupTransport::PublicHttps => DestinationPolicy::HttpsOnly,
+        ProfileSetupTransport::LocalLoopbackAnonymous
+            if view.credential_status == CredentialStatus::Anonymous =>
+        {
+            DestinationPolicy::LocalLoopbackOnly
+        }
+        ProfileSetupTransport::LocalLoopbackAnonymous => return None,
+    };
+    let (host, _) = canonical_host(&view.host)?;
+    if !destination_policy_allows(policy, &view.scheme, &view.host, view.port, &view.path) {
+        return None;
+    }
+    let context = digest(view.context_sha256)?;
+    let request = digest(view.request_sha256)?;
+    let notice = if policy == DestinationPolicy::LocalLoopbackOnly {
+        LOCAL_TRANSPORT_NOTICE
+    } else {
+        "This may use provider quota."
+    };
+    Some(ConsentText(
+        format!(
+            "Send this selected project-enabled team task to the model once?\n\nTask: {} / id {}\nMember: {} / id {}\nWorkspace: {} / epoch {} / revision {}\nDestination: {}://{}:{}{}\nModel: {} / profile {} revision {}\nContext: task description, member role and {} dependency records; {} bytes\nContext SHA-256: {}\nRequest SHA-256: {}\n\nNo project file bytes are sent now. The provider may request one read-only directory list or text read. Any local operation and any later result disclosure require separate native confirmation. {} No automatic resend.",
+            task_title,
+            view.task.get(),
+            member_name,
+            member,
+            selected.workspace_id,
+            selected.workspace_epoch,
+            selected.revision,
+            view.scheme,
+            host,
+            view.port,
+            view.path,
+            view.model,
+            view.profile.id().get(),
+            view.profile.revision(),
+            dependencies,
+            view.content_bytes,
+            context,
+            request,
+            notice
+        ),
+        ConsentKind::ProjectToolInitial,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +456,64 @@ mod tests {
             profile,
             policy: DestinationPolicy::HttpsOnly,
         }
+    }
+
+    #[cfg(feature = "native-project-worker-product")]
+    #[test]
+    fn project_initial_presentation_is_separate_and_exact() {
+        use pixh_provider::{profile::CredentialStatus, registry::ProfileSetupTransport};
+        use pixh_runtime::project_evidence::NativeProjectInitialDisplay;
+        let selection = selected(13);
+        let mut view = NativeProjectInitialDisplay {
+            scope: pixh_store::team_domain::Scope {
+                workspace: WorkspaceId::new(4).unwrap(),
+                epoch: WorkspaceEpoch::new(7).unwrap(),
+            },
+            task: pixh_store::team_domain::TaskId::new(3).unwrap(),
+            revision: 13,
+            profile: ProfileVersion::new(ProfileId::from_raw(8).unwrap(), 9).unwrap(),
+            model: "fixture".into(),
+            scheme: "https".into(),
+            host: "fixture.invalid".into(),
+            port: 443,
+            path: "/v1/chat/completions".into(),
+            context_sha256: [1; 32],
+            request_sha256: [2; 32],
+            message_count: 1,
+            content_bytes: 42,
+            credential_status: CredentialStatus::Ready,
+            transport: ProfileSetupTransport::PublicHttps,
+        };
+        let shown = initial_product(selection, &view, "Task", "Member", 5, 2).unwrap();
+        assert_eq!(
+            shown.1.title(),
+            "Pixh - Confirm project task initial request"
+        );
+        assert_eq!(shown.1.affirmative(), "Send initial task once");
+        assert!(
+            shown
+                .0
+                .contains("https://fixture.invalid:443/v1/chat/completions")
+        );
+        assert!(shown.0.contains("No project file bytes are sent now"));
+        assert!(shown.0.contains("require separate native confirmation"));
+        assert!(shown.0.contains("No automatic resend"));
+        assert!(initial_product(selected(14), &view, "Task", "Member", 5, 2).is_none());
+        assert!(initial_product(selection, &view, "Task\nSpoof", "Member", 5, 2).is_none());
+        assert!(initial_product(selection, &view, "Task", "Member", 0, 2).is_none());
+        view.request_sha256 = [0; 32];
+        assert!(initial_product(selection, &view, "Task", "Member", 5, 2).is_none());
+        view.request_sha256 = [2; 32];
+        view.transport = ProfileSetupTransport::LocalLoopbackAnonymous;
+        view.scheme = "http".into();
+        view.host = "127.0.0.1".into();
+        view.port = 11434;
+        assert!(initial_product(selection, &view, "Task", "Member", 5, 2).is_none());
+        view.credential_status = CredentialStatus::Anonymous;
+        let local = initial_product(selection, &view, "Task", "Member", 5, 2).unwrap();
+        assert!(local.0.contains(LOCAL_TRANSPORT_NOTICE));
+        view.host = "192.0.2.1".into();
+        assert!(initial_product(selection, &view, "Task", "Member", 5, 2).is_none());
     }
 
     #[test]

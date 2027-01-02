@@ -72,7 +72,7 @@ test("manual lifecycle bridge checks global and scoped capabilities, exact CAS, 
 });
 
 const source=readFileSync(new URL("./app.mjs",import.meta.url),"utf8");
-function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);assert.ok(a>=0&&b>a);return source.slice(a,b)}
+function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);assert.ok(a>=0&&b>a);return (start==="async function nativeOperation("?source.slice(source.indexOf("function waveConflict("),source.indexOf("async function readProviders(")):"")+source.slice(a,b)}
 function fakeDOM(){
   const nodes=new Map();
   // The three real sibling nodes in the team view; emulate only actual

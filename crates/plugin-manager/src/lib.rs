@@ -5,6 +5,9 @@
 //! `Activate` operation. On non-Linux platforms, opening the manager or
 //! confirming on a terminal returns `ManagerError::UnsupportedPlatform`.
 
+#[cfg(feature = "native-reviewed-management")]
+pub mod native_management;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 

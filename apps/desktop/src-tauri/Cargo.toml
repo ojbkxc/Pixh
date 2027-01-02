@@ -28,22 +28,54 @@ path = "src/bin/macos-quit-rehearsal.rs"
 required-features = ["native-macos-quit-rehearsal"]
 
 [features]
+# Explicit combined native candidate. The marker is never valid by itself.
+native-workspace-combined = []
+native-workspace-linux = ["native-workspace-combined", "native-model-discovery", "native-plugin-management", "native-team-wave-product", "native-project-product"]
+native-workspace-windows = ["native-workspace-combined", "native-model-discovery", "native-team-wave-product", "native-windows-project-product"]
+native-workspace-macos = ["native-workspace-combined", "native-model-discovery", "native-team-wave-product", "native-macos-project-metadata"]
+# Linux-only explicitly reviewed trusted language server candidate.
+native-lsp-reviewed-host = ["native-model-runtime", "dep:language-service", "language-service/native-reviewed-host"]
+# Explicit isolated model-only candidates; never enabled by base model runtime.
+native-model-discovery = ["native-model-runtime", "pixh-runtime/native-model-discovery"]
+# Linux-only signed plugin management candidate; no execution.
+native-plugin-management = ["native-model-runtime", "dep:plugin-manager", "plugin-manager/native-reviewed-management", "dep:libc"]
+native-windows-project-product = ["native-team-execution-product", "native-windows-project-chooser-rehearsal"]
+native-macos-project-metadata = ["native-team-execution-product", "native-macos-project-chooser-rehearsal"]
+native-windows-project-chooser-rehearsal = ["native-os-consent", "dep:pixh-project", "pixh-project/private-windows-project-rehearsal", "windows/Win32_System_Com", "windows/Win32_UI_Shell"]
 native-macos-project-chooser-rehearsal = ["native-os-consent", "dep:pixh-project", "pixh-project/native-macos-project-core", "objc2-app-kit/NSOpenPanel", "objc2-app-kit/NSSavePanel"]
 native-macos-quit-rehearsal = ["native-model-runtime", "objc2-app-kit/NSMenu", "objc2-app-kit/NSMenuItem", "objc2-app-kit/NSEvent"]
 native-project-product = ["native-team-execution-product", "dep:pixh-project"]
 native-project-live-grant-observation = ["native-project-product", "pixh-project/live-grant-observation"]
 native-project-local-tool-boundary = ["native-project-live-grant-observation", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol", "pixh-provider/project-tool-response"]
+# Explicit Linux project tool owner, no renderer registration or default build activation.
+native-project-local-product = ["native-project-local-tool-boundary", "pixh-store/project-storage-project-initial"]
+# Explicit native C5 worker custody/consent; no new default registration.
+native-project-worker-product = ["native-project-local-product", "pixh-runtime/native-project-initial-product"]
 native-project-grant-rehearsal = ["dep:pixh-project"]
 native-project-storage-migration = ["native-team-execution-product", "pixh-store/project-storage-migration"]
+# Explicit Linux same-lease validated native startup, not default activation.
+native-compatible-v7-startup = ["native-team-execution-product", "pixh-runtime/native-project-storage-ordinary-team"]
+# Distinct C5 startup mode; no ordinary dispatch or tool permission from this approval.
+native-compatible-v7-project-startup = ["native-compatible-v7-startup", "native-project-worker-product"]
+# Explicit same-executable maintenance invocation; no ordinary window or IPC.
+native-project-recovery = ["native-compatible-v7-project-startup", "pixh-runtime/native-project-recovery"]
 native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
+# Explicit native wave acceptance overlay; never enabled by default.
+native-team-wave-product = ["native-team-execution-product", "pixh-runtime/native-team-wave-rehearsal"]
 native-smoke = []
 native-transcript-smoke = ["native-smoke"]
 native-team-catalog-smoke = ["dep:pixh-team"]
 native-team-webview-smoke = ["dep:pixh-team"]
 native-team-product = ["native-model-runtime", "dep:pixh-team"]
 native-runtime-smoke = ["dep:pixh-provider", "dep:pixh-runtime"]
+# Explicit protocol-v8 model-only candidate; not any workspace/team/C5 overlay.
+native-anthropic-model-runtime = ["native-model-runtime", "pixh-runtime/native-protocol-worker"]
 native-model-runtime = ["native-os-consent", "dep:pixh-provider", "dep:pixh-runtime", "pixh-runtime/native-profile-activation", "pixh-store/provider-profile-metadata"]
 native-os-consent = ["dep:windows", "dep:gtk", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:block2"]
+
+[[test]]
+name = "workspace_feature_policy"
+path = "workspace_feature_policy.rs"
 
 [[test]]
 name = "native_project_grant"
@@ -56,6 +88,8 @@ path = "tests/native_team_catalog.rs"
 required-features = ["native-team-catalog-smoke"]
 
 [dependencies]
+language-service = { path = "../../../crates/language-service", optional = true }
+plugin-manager = { path = "../../../crates/plugin-manager", optional = true }
 pixh-project = { path = "../../../crates/pixh-project", optional = true }
 pixh-tool-broker = { path = "../../../crates/pixh-tool-broker", optional = true }
 pixh-host = { path = "../../../crates/pixh-host" }
@@ -80,6 +114,7 @@ required-features = ["native-os-consent"]
 windows = { version = "=0.62.2", optional = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "=0.2.192", optional = true }
 gtk = { version = "=0.18.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

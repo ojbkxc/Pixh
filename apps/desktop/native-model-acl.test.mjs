@@ -10,28 +10,56 @@ const commands = block => [...block.matchAll(/"([a-z][a-z0-9_]*)"/g)].map(match 
 const permission = command => `allow-${command.replaceAll("_", "-")}`;
 const PRODUCT_ONLY = ["list_provider_models", "get_purge_settings", "set_purge_settings", "preview_purge_settings", "forget_provider_credential", "set_provider_profile_state", "read_transcript_window"];
 
-test("normal, model, team, execution and Linux project product handlers, manifests, and capabilities agree", () => {
+test("team wave is exact isolated native handler, manifest and main-window ACL",()=>{
+  const build=read("build.rs"),main=read("src/main.rs");
+  const names=["send_team_wave","read_team_wave"];
+  const manifest=build.match(/else if team_wave_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\}/);
+  const handler=main.match(/#\[cfg\(all\(\s*feature = "native-team-wave-product",\s*not\(feature = "native-workspace-combined"\)\s*\)\)\]\s*let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
+  assert.ok(manifest&&handler);
+  assert.deepEqual(commands(manifest[1]),names);
+  assert.deepEqual(handler[1].split(",").map(x=>x.trim()).filter(Boolean).map(x=>x.replace("model_host::team_execution_host::team_wave_host::","")),names);
+  const base=json("tauri.team-execution-product-overlay.json"),wave=json("tauri.team-wave-product-overlay.json");
+  assert.deepEqual(wave.build,base.build);
+  assert.deepEqual(wave.app.security.capabilities,[...base.app.security.capabilities,"pixh-team-wave-product"]);
+  const acl=json("capabilities/pixh-team-wave-product.json");
+  assert.deepEqual(acl.windows,["main"]);
+  assert.deepEqual(acl.permissions,names.map(permission));
+  for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-team-wave-product.json"){
+    for(const command of names)assert.equal(json("capabilities/"+name).permissions.includes(permission(command)),false,name);
+  }
+  assert.match(build,/native team wave requires its exclusive team execution overlay/);
+});
+
+test("normal, model, team, execution and explicit Linux/Windows project product handlers, manifests, and capabilities agree", () => {
   const build = read("build.rs"), main = read("src/main.rs");
   const manifest = build.match(/macro_rules! model_manifest_commands[\s\S]*?=> \{\s*&\[([\s\S]*?)\]\s*\};\s*\}/);
   const normalArm = build.match(/let commands: &'static \[&'static str\] = if model_runtime \{([\s\S]*?)\} else if team_webview_smoke/);
   const teamArm = build.match(/macro_rules! team_manifest_commands[\s\S]*?=> \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
   const executionArm=build.match(/macro_rules! execution_manifest_commands[\s\S]*?=> \{\s*team_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
-  const projectArm=normalArm?.[1].match(/if project_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\} else if team_execution_product \{\s*execution_manifest_commands!\(\)\s*\} else if team_product \{\s*team_manifest_commands!\(\)\s*\} else \{\s*model_manifest_commands!\(\)\s*\}/);
+  const projectArm=normalArm?.[1].match(/if project_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\} else if mac_metadata \{\s*execution_manifest_commands!\([\s\S]*?\)\s*\} else if team_wave_product \{\s*execution_manifest_commands!\([\s\S]*?\)\s*\} else if team_execution_product \{\s*execution_manifest_commands!\(\)\s*\} else if team_product \{\s*team_manifest_commands!\(\)\s*\} else if anthropic_runtime \{\s*model_manifest_commands!\([\s\S]*?\)\s*\} else if model_discovery \{\s*model_manifest_commands!\("discover_provider_models"\)\s*\} else if lsp_reviewed \{\s*model_manifest_commands!\([\s\S]*?\)\s*\} else \{\s*model_manifest_commands!\(\)\s*\}/);
   const normalManifest=build.match(/\} else \{\s*&\[([^\]]+)\]\s*\}\s*;/);
   assert.ok(manifest && normalArm && teamArm && executionArm && projectArm && normalManifest,"exact model/team/execution/project manifest missing");
   const normalCommands=commands(normalManifest[1]),modelCommands=commands(manifest[1]),extraTeamCommands=commands(teamArm[1]),executionCommands=commands(executionArm[1]),projectCommands=commands(projectArm[1]);
   const handler=main.match(/macro_rules! model_native_handlers[\s\S]*?=> \{\s*tauri::generate_handler!\[([\s\S]*?)\]\s*\};\s*\}/);
   const teamHandlers=main.match(/macro_rules! team_native_handlers[\s\S]*?=> \{\s*model_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
   const executionHandlers=main.match(/macro_rules! execution_native_handlers[\s\S]*?=> \{\s*team_native_handlers!\(([\s\S]*?)\)\s*\};\s*\}/);
-  const projectHandlers=main.match(/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
+  const projectHandlers=main.match(/#\[cfg\(all\(\s*not\(feature = "native-project-worker-product"\),\s*not\(feature = "native-workspace-combined"\),\s*any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-windows-project-product", target_os = "windows"\)\s*\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
   const normalHandlers=main.match(/#\[cfg\(not\(feature = "native-model-runtime"\)\)\]\s+let builder = builder\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\);/);
   assert.ok(handler && teamHandlers && executionHandlers && projectHandlers && normalHandlers,"exact shared and project handler registry missing");
-  assert.match(main,/#\[cfg\(all\(\s*feature = "native-team-execution-product",\s*not\(feature = "native-project-product"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(\)\);/);
-  assert.match(build,/!project_product\s*\|\| \(team_execution_product\s*&& std::env::var\("CARGO_CFG_TARGET_OS"\)\.ok\(\)\.as_deref\(\) == Some\("linux"\)\)/);
+  assert.match(main,/#\[cfg\(all\(\s*feature = "native-team-execution-product",\s*not\(feature = "native-project-product"\),\s*not\(feature = "native-windows-project-product"\),\s*not\(feature = "native-macos-project-metadata"\),\s*not\(feature = "native-team-wave-product"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(\)\);/);
+  assert.match(build,/!linux_project\s*\|\| \(team_execution_product\s*&& target.as_deref\(\) == Some\("linux"\)\)/);
+  assert.match(build,/!windows_project\s*\|\| \(team_execution_product\s*&& target.as_deref\(\) == Some\("windows"\)\)/);
+  assert.match(build,/!linux_project \|\| !windows_project/);
+  assert.match(build,/let project_product = linux_project \|\| windows_project;/);
+  assert.match(build,/!mac_metadata\s*\|\| \(!project_product/);
+  assert.match(read("Cargo.toml"),/^native-windows-project-product = \["native-team-execution-product", "native-windows-project-chooser-rehearsal"\]$/m);
+  assert.match(main,/let project_ready = project.is_some_and\(\|owner\| owner.ready\(\)\);\s*if project_ready \{[\s\S]*?#\[cfg\(any\(target_os = "linux", target_os = "windows"\)\)\]\s*caps.insert\("projectReadOnly".into\(\), true.into\(\)\);\s*#\[cfg\(all\(feature = "native-windows-project-product", target_os = "windows"\)\)\]\s*caps.insert\("projectOwnedArea".into\(\), true.into\(\)\);\s*#\[cfg\(target_os = "macos"\)\]\s*caps.insert\("projectMetadata".into\(\), true.into\(\)\);/);
+  assert.match(main,/if !project_ready \{[\s\S]*?for key in \[\s*"projectTaskExecution",\s*"projectTaskSetupAllowed",\s*"projectTaskRunIdle",\s*"projectTaskMutationBlocked",\s*"projectTaskReactivationAllowed"\s*,?\s*\][\s\S]*?caps.remove\(key\)/);
+  assert.equal(main.match(/"projectOwnedArea"/g)?.length,1);
   assert.match(build,/!project_product \|\| !project_rehearsal/);
   assert.match(read("Cargo.toml"),/^native-project-product = \["native-team-execution-product", "dep:pixh-project"\]$/m);
   assert.match(main,/#\[cfg\(all\([\s\S]*?feature = "native-team-product",[\s\S]*?not\(feature = "native-team-execution-product"\)[\s\S]*?\)\)\]\s+let builder = builder\.invoke_handler\(team_native_handlers!\(\)\);/);
-  assert.match(main,/#\[cfg\(all\(feature = "native-model-runtime", not\(feature = "native-team-product"\)\)\)\]\s+let builder = builder\.invoke_handler\(model_native_handlers!\(\)\);/);
+  assert.match(main,/#\[cfg\(all\(\s*feature = "native-model-runtime",\s*not\(feature = "native-team-product"\),\s*not\(feature = "native-model-discovery"\),\s*not\(feature = "native-plugin-management"\),\s*not\(feature = "native-lsp-reviewed-host"\),\s*not\(feature = "native-anthropic-model-runtime"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(model_native_handlers!\(\)\);/);
   const names=block=>block.replace(/\$\(\$extra\),\*/g,"").replace(/\$\(,\$extra\)\*/g,"").split(",").map(name=>name.trim()).filter(Boolean).map(name=>name.replace(/^(?:model_host::(?:team_host::|team_execution_host::)?|native_project::)/,""));
   const nativeCommands=names(handler[1]), nativeTeam=names(teamHandlers[1]);
   const teamExpected=["get_team_catalog_setup","enable_team_catalog","get_team_catalog_capabilities","read_team_catalog","edit_team_catalog"];
@@ -82,8 +110,10 @@ test("normal, model, team, execution and Linux project product handlers, manifes
   assert.deepEqual(json("capabilities/pixh-project-product.json").permissions,projectExpected.map(permission));
   for(const command of projectExpected){
     assert.equal(commands(build.slice(normalArm.index+normalArm[0].length)).includes(command),false);
-    for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-project-product.json")
-      assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),false,name);
+    for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-project-product.json") {
+      const expectedMacMetadata = name==="pixh-macos-project-metadata.json" && command!=="read_project_text";
+      assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),expectedMacMetadata,name);
+    }
   }
   assert.match(build,/if project_product \{\s*include_str!\("tauri.project-product-overlay.json"\)/);
   assert.match(build,/!overlay.contains\("pixh-project-product"\)/);
@@ -181,12 +211,25 @@ test("actual injected product bridges admit only exact lifecycle, disconnect, pu
     await execution.bridge.invoke(name,payload);
   }
   assert.deepEqual(execution.calls,executionPayloads);
+  const waveReplacement=main.match(/fn team_wave_bridge\(script: String\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  assert.ok(waveReplacement);
+  const wave=instantiate(executionScript.replace(" : null;",waveReplacement));
+  const wavePayloads=[
+    ["send_team_wave",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,tasks:[{taskId:"3",bindingRevision:2}]}],
+    ["read_team_wave",{workspaceId:"1",workspaceEpoch:"1",expectedRevision:2,taskIds:["3"]}]
+  ];
+  for(const [name,payload] of wavePayloads){
+    await assert.rejects(execution.bridge.invoke(name,payload));
+    await assert.rejects(wave.bridge.invoke(name,{...payload,approved:true}));
+    await wave.bridge.invoke(name,payload);
+  }
+  assert.deepEqual(wave.calls,wavePayloads);
   assert.equal(normal.calls.length,0);
   assert.equal(product.calls.length,4);
-  const projectReplacement=main.match(/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s*fn project_bridge\(script: String\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  const projectReplacement=main.match(/#\[cfg\(any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-windows-project-product", target_os = "windows"\),\s*all\(feature = "native-macos-project-metadata", target_os = "macos"\)\s*\)\)\]\s*fn project_bridge\(script: String\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
   assert.ok(projectReplacement);
   assert.equal(executionScript.split(" : null;").length,2);
-  assert.match(main,/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s*let script = project_bridge\(script\);/);
+  assert.match(main,/#\[cfg\(any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-windows-project-product", target_os = "windows"\),\s*all\(feature = "native-macos-project-metadata", target_os = "macos"\)\s*\)\)\]\s*let script = project_bridge\(script\);/);
   const project=instantiate(executionScript.replace(" : null;",projectReplacement));
   const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2},grant={...scope,grantId:"22"},path={...grant,components:["src","main.rs"]};
   const projectPayloads=[["choose_project_root",scope],["get_project_grant",scope],["list_project_directory",path],["read_project_text",path],["revoke_project_grant",grant]];
@@ -250,4 +293,85 @@ test("actual injected product bridges admit only exact lifecycle, disconnect, pu
     assert.deepEqual(variant.calls.slice(count),[["read_transcript_window",windowPayload],["read_transcript_window",{...windowPayload,beforeRevision:1}]]);
   }
   assert.equal(normal.calls.length,0);
+});
+
+test("isolated discovery command uses only exact feature overlay and four renderer input keys", async () => {
+  const build=read("build.rs"), main=read("src/main.rs");
+  assert.match(build,/if model_discovery \{\s*include_str!\("tauri.model-discovery-overlay.json"\)/);
+  assert.match(build,/!model_discovery[\s\S]*?native model discovery requires its isolated model-only configuration/);
+  assert.match(build,/else if model_discovery \{\s*model_manifest_commands!\("discover_provider_models"\)/);
+  assert.match(main,/#\[cfg\(all\(\s*feature = "native-model-discovery",\s*not\(feature = "native-workspace-combined"\)\s*\)\)\]\s*let builder = builder.invoke_handler\(model_native_handlers!\(\s*model_host::discovery::discover_provider_models\s*\)\);/);
+  assert.match(read("Cargo.toml"),/^native-model-discovery = \["native-model-runtime", "pixh-runtime\/native-model-discovery"\]$/m);
+  assert.deepEqual(json("tauri.model-discovery-overlay.json").app.security.capabilities,
+    [...json("tauri.model-runtime-overlay.json").app.security.capabilities,"pixh-model-discovery"]);
+  assert.deepEqual(json("capabilities/pixh-model-discovery.json").permissions,["allow-discover-provider-models"]);
+  assert.deepEqual(json("capabilities/pixh-model-discovery.json").windows,["main"]);
+  for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-model-discovery.json")
+    assert.equal(json("capabilities/"+name).permissions.includes("allow-discover-provider-models"),false);
+  const base=main.match(/const BRIDGE: &str = r#"([\s\S]+?)"#;/)?.[1];
+  const model=main.match(/fn model_bridge\(\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  const discovery=main.match(/let discovery_replacement\s*=\s*r#"([\s\S]+?)"#;/)?.[1];
+  assert.ok(base&&model&&discovery);
+  const tail="command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;";
+  const modelScript=base.replace(tail,model);
+  const calls=[];
+  const make=script=>{
+    const window={__TAURI__:{core:{invoke:(command,payload)=>{calls.push([command,payload]);return Promise.resolve({});}}}};window.top=window;
+    runInNewContext(script,{window});return window.pixhHost;
+  };
+  const normal=make(base),product=make(modelScript),isolated=make(modelScript.replace(" : null;",discovery));
+  const payload={expectedCatalogRevision:3,profileId:"1",profileRevision:3,destination:"https://example.invalid/models"};
+  await assert.rejects(normal.invoke("discover_provider_models",payload));
+  await assert.rejects(product.invoke("discover_provider_models",payload));
+  for(const extra of [{approved:true},{credential:"synthetic"},{model:"fixture"}])
+    await assert.rejects(isolated.invoke("discover_provider_models",{...payload,...extra}));
+  assert.equal(calls.length,0);
+  await isolated.invoke("discover_provider_models",payload);
+  assert.deepEqual(calls,[["discover_provider_models",payload]]);
+});
+
+test("explicit Anthropic native bridge, manifest and permissions admit only exact separate protocol commands", async () => {
+  const build=read("build.rs"), main=read("src/main.rs");
+  const names=["get_protocol_model_setup","migrate_protocol_model_storage","enable_protocol_model_runtime",
+    "get_protocol_provider_profiles","migrate_protocol_provider_profiles","create_protocol_provider_profile",
+    "set_protocol_provider_state","activate_protocol_provider_profile","disconnect_protocol_provider_profile",
+    "send_protocol_model_message","read_protocol_model_run_status","cancel_protocol_model_run","close_prior_protocol_model_run"];
+  const manifest=build.match(/else if anthropic_runtime \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\}/);
+  const handler=main.match(/#\[cfg\(feature = "native-anthropic-model-runtime"\)\]\s*let builder = builder\.invoke_handler\(model_native_handlers!\(([\s\S]*?)\)\);/);
+  assert.ok(manifest&&handler);
+  assert.deepEqual(commands(manifest[1]),names);
+  assert.deepEqual(handler[1].split(",").map(x=>x.trim()).filter(Boolean).map(x=>x.replace("model_host::protocol_host::","")),names);
+  assert.deepEqual(json("tauri.model-protocol-overlay.json").app.security.capabilities,[...json("tauri.model-runtime-overlay.json").app.security.capabilities,"pixh-model-protocol"]);
+  const acl=json("capabilities/pixh-model-protocol.json");
+  assert.deepEqual(acl.windows,["main"]);
+  assert.deepEqual(acl.permissions,names.map(permission));
+  for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-model-protocol.json"){
+    for(const command of names) assert.equal(json("capabilities/"+name).permissions.includes(permission(command)),false,name);
+  }
+  const base=main.match(/const BRIDGE: &str = r#"([\s\S]+?)"#;/)?.[1];
+  const model=main.match(/fn model_bridge\(\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  const protocol=main.match(/fn model_protocol_bridge[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  assert.ok(base&&model&&protocol);
+  const tail="command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;";
+  const modelScript=base.replace(tail,model);
+  const calls=[];
+  const make=script=>{
+    const window={__TAURI__:{core:{invoke:(command,payload)=>{calls.push([command,payload]);return Promise.resolve({});}}}};
+    window.top=window; runInNewContext(script,{window}); return window.pixhHost;
+  };
+  const normal=make(base),product=make(modelScript),isolated=make(modelScript.replace(" : null;",protocol));
+  const expectedRevision=3,expectedCatalogRevision=4,profileId="1",profileRevision=2;
+  const ver={expectedRevision,expectedCatalogRevision,profileId,profileRevision};
+  const scope={expectedRevision,workspaceId:"1",workspaceEpoch:"2"};
+  const payloads=[{}, {expectedRevision}, {expectedRevision},{expectedRevision},{expectedRevision,expectedCatalogRevision},
+    {expectedRevision,expectedCatalogRevision,destination:"https://example.invalid/v1/messages",model:"fixture"},
+    {...ver,state:"enabled"},{...ver,credential:"fixture"},{...ver},
+    {...scope,...ver,userMessageId:"3",maxTokens:128},{...scope,userMessageId:"3"},{...scope,runId:"4"},{...scope,runId:"4",userMessageId:"3"}];
+  for(let i=0;i<names.length;i++){
+    await assert.rejects(normal.invoke(names[i],payloads[i]));
+    await assert.rejects(product.invoke(names[i],payloads[i]));
+    await assert.rejects(isolated.invoke(names[i],{...payloads[i],approved:true}));
+    await isolated.invoke(names[i],payloads[i]);
+  }
+  assert.deepEqual(calls,names.map((name,i)=>[name,payloads[i]]));
 });

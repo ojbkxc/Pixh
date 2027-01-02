@@ -16,15 +16,38 @@ export function validateSnapshot(s){
   if(s?.capabilities && Object.hasOwn(s.capabilities,"modelListing") &&
     (typeof s.capabilities.modelListing!=="boolean" ||
       (s.capabilities.modelListing && s.capabilities.modelLocalTransport!==true)))invalid();
-  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("transcriptWindow" in s.capabilities&&typeof s.capabilities.transcriptWindow!=="boolean")||(s.capabilities.transcriptWindow===true&&(s.capabilities.transcript!==true||s.capabilities.modelSetup!==true))||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelLocalTransport" in s.capabilities&&typeof s.capabilities.modelLocalTransport!=="boolean")||(s.capabilities.modelLocalTransport===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("projectReadOnly" in s.capabilities&&typeof s.capabilities.projectReadOnly!=="boolean")||("teamExecutionActions" in s.capabilities&&typeof s.capabilities.teamExecutionActions!=="boolean")||(s.capabilities.teamExecutionActions===true&&s.capabilities.teamExecutionSetup!==true)||("teamExecutionSetup" in s.capabilities&&typeof s.capabilities.teamExecutionSetup!=="boolean")||(s.capabilities.teamExecutionSetup===true&&(s.capabilities.teamSetup!==true||s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
+  if(!record(s)||s.schema!==1||!Number.isSafeInteger(s.revision)||s.revision<0||!Array.isArray(s.workspaces)||s.workspaces.length>1000||!Array.isArray(s.runs)||s.runs.length>10000||!record(s.capabilities)||typeof s.capabilities.runtime!=="boolean"||typeof s.capabilities.teams!=="boolean"||("workspaces" in s.capabilities&&typeof s.capabilities.workspaces!=="boolean")||("transcript" in s.capabilities&&typeof s.capabilities.transcript!=="boolean")||("transcriptWindow" in s.capabilities&&typeof s.capabilities.transcriptWindow!=="boolean")||(s.capabilities.transcriptWindow===true&&(s.capabilities.transcript!==true||s.capabilities.modelSetup!==true))||("teamCatalog" in s.capabilities&&typeof s.capabilities.teamCatalog!=="boolean")||("modelSetup" in s.capabilities&&typeof s.capabilities.modelSetup!=="boolean")||("modelRecovery" in s.capabilities&&typeof s.capabilities.modelRecovery!=="boolean")||("modelLocalTransport" in s.capabilities&&typeof s.capabilities.modelLocalTransport!=="boolean")||(s.capabilities.modelLocalTransport===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("modelDisconnect" in s.capabilities&&typeof s.capabilities.modelDisconnect!=="boolean")||("modelDiscovery" in s.capabilities&&typeof s.capabilities.modelDiscovery!=="boolean")||(s.capabilities.modelDiscovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true||s.capabilities.modelLocalTransport!==true))||("modelProfileLifecycle" in s.capabilities&&typeof s.capabilities.modelProfileLifecycle!=="boolean")||(s.capabilities.modelProfileLifecycle===true&&(s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("projectReadOnly" in s.capabilities&&typeof s.capabilities.projectReadOnly!=="boolean")||("projectMetadata" in s.capabilities&&typeof s.capabilities.projectMetadata!=="boolean")||(s.capabilities.projectReadOnly===true&&s.capabilities.projectMetadata===true)||("projectOwnedArea" in s.capabilities&&typeof s.capabilities.projectOwnedArea!=="boolean")||(s.capabilities.projectOwnedArea===true&&(s.capabilities.projectReadOnly!==true||s.capabilities.projectMetadata===true))||("teamExecutionActions" in s.capabilities&&typeof s.capabilities.teamExecutionActions!=="boolean")||(s.capabilities.teamExecutionActions===true&&s.capabilities.teamExecutionSetup!==true)||("pluginManagement" in s.capabilities&&typeof s.capabilities.pluginManagement!=="boolean")||("teamExecutionWave" in s.capabilities&&typeof s.capabilities.teamExecutionWave!=="boolean")||(s.capabilities.teamExecutionWave===true&&(s.capabilities.teamExecutionActions!==true||s.capabilities.teamExecutionSetup!==true))||("teamExecutionSetup" in s.capabilities&&typeof s.capabilities.teamExecutionSetup!=="boolean")||(s.capabilities.teamExecutionSetup===true&&(s.capabilities.teamSetup!==true||s.capabilities.modelSetup!==true||s.capabilities.modelDisconnect!==true))||("teamSetup" in s.capabilities&&typeof s.capabilities.teamSetup!=="boolean")||("teamManualLifecycle" in s.capabilities&&typeof s.capabilities.teamManualLifecycle!=="boolean")||(s.capabilities.teamManualLifecycle===true&&s.capabilities.teamCatalog!==true)||(s.capabilities.teamSetup===true&&s.capabilities.modelSetup!==true)||(s.capabilities.teamSetup===true&&s.capabilities.teamCatalog===true&&s.capabilities.teamManualLifecycle!==true)||(s.capabilities.modelDisconnect===true&&s.capabilities.modelSetup!==true)||(s.capabilities.modelRecovery===true&&(s.capabilities.modelSetup!==true||s.capabilities.transcript!==true)))invalid();
+  // This dynamic status is actor-owned, not inferred from generic run phases.
+  if(s.capabilities.teamExecutionWave===true?
+    typeof s.capabilities.teamWaveMutationBlocked!=="boolean":
+    "teamWaveMutationBlocked" in s.capabilities)invalid();
+  const c=s.capabilities;
+  if("nativeLsp" in c&&typeof c.nativeLsp!=="boolean")invalid();
+  for(const key of ["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"])
+    if(key in c&&typeof c[key]!=="boolean")invalid();
+  if(c.storageCompatibleV7Team===true&&c.storageCompatibleV7ProjectInitial===true)invalid();
+  if(c.storageCompatibleV7ProjectInitial===true&&c.teamExecutionWave===true)invalid();
+  if(c.projectTaskExecution===true){
+    if(c.storageCompatibleV7ProjectInitial!==true||c.projectReadOnly!==true||c.projectOwnedArea===true||c.projectMetadata===true||
+      c.teamExecutionSetup!==true||c.modelSetup!==true||typeof c.projectTaskMutationBlocked!=="boolean"||
+      typeof c.projectTaskSetupAllowed!=="boolean"||typeof c.projectTaskRunIdle!=="boolean"||typeof c.projectTaskReactivationAllowed!=="boolean"||
+      c.projectTaskSetupAllowed&&!c.projectTaskRunIdle||c.projectTaskReactivationAllowed&&(c.projectTaskSetupAllowed||!c.projectTaskRunIdle||c.projectTaskMutationBlocked))invalid();
+  }else if("projectTaskMutationBlocked" in c||"projectTaskSetupAllowed" in c||"projectTaskRunIdle" in c||"projectTaskReactivationAllowed" in c)invalid();
   const workspaceIds=new Map(),runIds=new Set();
   for(const w of s.workspaces){if(!record(w)||!validId(w.id)||workspaceIds.has(w.id)||!validId(w.workspaceEpoch)||!validTitle(w.title))invalid();workspaceIds.set(w.id,w.workspaceEpoch)}
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("transcriptWindow" in s.capabilities?{transcriptWindow:s.capabilities.transcriptWindow}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelListing" in s.capabilities?{modelListing:s.capabilities.modelListing}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("projectReadOnly" in s.capabilities?{projectReadOnly:s.capabilities.projectReadOnly}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("transcriptWindow" in s.capabilities?{transcriptWindow:s.capabilities.transcriptWindow}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelListing" in s.capabilities?{modelListing:s.capabilities.modelListing}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelDiscovery" in s.capabilities?{modelDiscovery:s.capabilities.modelDiscovery}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("projectReadOnly" in s.capabilities?{projectReadOnly:s.capabilities.projectReadOnly}:{}),...("projectMetadata" in s.capabilities?{projectMetadata:s.capabilities.projectMetadata}:{}),...("projectOwnedArea" in s.capabilities?{projectOwnedArea:s.capabilities.projectOwnedArea}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("pluginManagement" in s.capabilities?{pluginManagement:s.capabilities.pluginManagement}:{}),...("nativeLsp" in s.capabilities?{nativeLsp:s.capabilities.nativeLsp}:{}),...("teamExecutionWave" in s.capabilities?{teamExecutionWave:s.capabilities.teamExecutionWave}:{}),...("teamWaveMutationBlocked" in s.capabilities?{teamWaveMutationBlocked:s.capabilities.teamWaveMutationBlocked}:{}),...Object.fromEntries(["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"].filter(key=>key in s.capabilities).map(key=>[key,s.capabilities[key]])),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
 }
-export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true;
+export const waveMutationBlocked=s=>s?.capabilities?.teamWaveMutationBlocked===true;
+export const projectInitialMode=s=>s?.capabilities?.storageCompatibleV7ProjectInitial===true;
+export const projectTaskMutationBlocked=s=>s?.capabilities?.projectTaskMutationBlocked===true;
+export const projectSetupBlocked=s=>projectInitialMode(s)&&s?.capabilities?.projectTaskSetupAllowed!==true;
+export const projectReactivationAllowed=s=>projectInitialMode(s)&&s?.capabilities?.projectTaskReactivationAllowed===true&&!projectTaskMutationBlocked(s);
+const projectProviderReadBlocked=s=>projectSetupBlocked(s)&&!projectReactivationAllowed(s);
+export const projectRunBlocked=s=>projectInitialMode(s)&&s?.capabilities?.projectTaskRunIdle!==true;
+export const workspaceManagementAllowed=s=>s?.capabilities?.workspaces===true&&!projectInitialMode(s);
 export function workspaceTitle(value){
   if(typeof value!=="string")throw Error("invalid workspace title");
   // Rust trim also includes U+0085; use both sets before host validation.
@@ -32,9 +55,9 @@ export function workspaceTitle(value){
   if(!title||title.length>256||/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(title))throw Error("invalid workspace title");
   return title;
 }
-export function selectAllowed(s,id){return workspaceManagementAllowed(s)&&id!==s.selectedWorkspaceId&&s.workspaces.some(w=>w.id===id)}
-export function queueAllowed(s){return s?.capabilities?.teams===true&&s.workspaces.some(w=>w.id===s.selectedWorkspaceId)}
-export function cancellationAllowed(s,r){return s.capabilities.teams===true&&!r.cancelRequested&&r.phase==="queued"&&s.runs.some(item=>item.id===r.id&&item.workspaceId===r.workspaceId&&item.workspaceEpoch===r.workspaceEpoch&&item.phase===r.phase&&item.cancelRequested===r.cancelRequested)}
+export function selectAllowed(s,id){return !waveMutationBlocked(s)&&workspaceManagementAllowed(s)&&id!==s.selectedWorkspaceId&&s.workspaces.some(w=>w.id===id)}
+export function queueAllowed(s){return !projectInitialMode(s)&&!waveMutationBlocked(s)&&s?.capabilities?.teams===true&&s.workspaces.some(w=>w.id===s.selectedWorkspaceId)}
+export function cancellationAllowed(s,r){return !projectInitialMode(s)&&!waveMutationBlocked(s)&&s.capabilities.teams===true&&!r.cancelRequested&&r.phase==="queued"&&s.runs.some(item=>item.id===r.id&&item.workspaceId===r.workspaceId&&item.workspaceEpoch===r.workspaceEpoch&&item.phase===r.phase&&item.cancelRequested===r.cancelRequested)}
 const utf8=new TextEncoder();
 export const transcriptTextBytes=value=>utf8.encode(value).length;
 export function transcriptText(value,body=false,role="user"){
@@ -281,9 +304,16 @@ export function teamMemberBindingReadback(before,after,receipt){
 }
 // Read-only retained task scope also exists before catalog activation after restart.
 export function teamActionScope(s){
-  if(s?.capabilities?.teamExecutionActions!==true)return null;
+  if(s?.capabilities?.teamExecutionActions!==true||projectInitialMode(s))return null;
   const w=s.workspaces.find(x=>x.id===s.selectedWorkspaceId);
   return w?{workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,expectedRevision:s.revision}:null;
+}
+export function teamWaveScope(s){
+  return s?.capabilities?.teamExecutionWave===true&&s.capabilities.teamExecutionActions===true&&s.capabilities.teamExecutionSetup===true?teamActionScope(s):null;
+}
+function waveIds(ids){
+  if(!Array.isArray(ids)||ids.length<1||ids.length>6||ids.some(id=>!validId(id))||new Set(ids).size!==ids.length)teamError();
+  return [...ids];
 }
 export function validateTeamExecution(value,s,taskId){
   s=validateSnapshot(s);const scope=teamActionScope(s);
@@ -301,6 +331,25 @@ export function validateTeamExecution(value,s,taskId){
       value.phase!=="closed"||value.termination!==null||run.resultState!==result.review)teamError();
   }else if(run.resultState!=="none"||(value.phase==="closed"?!["not-attempted","remote-outcome-unknown","cancelled-before-dispatch"].includes(value.termination):value.termination!==null))teamError();
   return {...value,result:result===null?null:{...result}};
+}
+/** Continuity of already validated observations of one retained native run.
+ * The initial result is trusted native readback. Once observed, immutable
+ * terminal identity/body/reason cannot silently change on later reads. */
+export function teamRunContinuity(prior,next){
+  if(prior===null)return true;
+  if(!prior||!next||next.revision<prior.revision||
+    ["workspaceId","workspaceEpoch","taskId","runId","profileId","profileRevision","model"].some(key=>prior[key]!==next[key]))return false;
+  const phaseOrder=["queued","dispatch-uncertain","closed"];
+  if(!phaseOrder.includes(prior.phase)||!phaseOrder.includes(next.phase)||phaseOrder.indexOf(next.phase)<phaseOrder.indexOf(prior.phase)||
+    prior.cancelRequested&&!next.cancelRequested)return false;
+  const sameResult=(a,b)=>a===null?b===null:!!b&&a.id===b.id&&a.body===b.body&&a.review===b.review;
+  if(next.revision===prior.revision)return next.phase===prior.phase&&next.cancelRequested===prior.cancelRequested&&
+    next.termination===prior.termination&&sameResult(prior.result,next.result);
+  if(prior.phase!=="closed")return true;
+  if(next.phase!=="closed"||next.cancelRequested!==prior.cancelRequested||next.termination!==prior.termination)return false;
+  if(prior.result===null)return next.result===null;
+  return !!next.result&&next.result.id===prior.result.id&&next.result.body===prior.result.body&&
+    (prior.result.review===next.result.review||prior.result.review==="unreviewed"&&["accepted","rejected"].includes(next.result.review));
 }
 export function validatePriorTeamCandidates(value,s){
   const scope=teamActionScope(s);
@@ -323,11 +372,117 @@ function taskDenied(value,s){return exact(value,["status","revision"])&&value.st
 // workspace and epoch. No raw root path or network operation is accepted;
 // only explicitly requested validated relative names and bounded text return.
 const projectError=()=>{throw Error("invalid native project state")};
+export function projectAccessMode(s){
+  const caps=s?.capabilities;
+  if(!caps||["projectReadOnly","projectMetadata","projectOwnedArea"].some(flag=>Object.hasOwn(caps,flag)&&typeof caps[flag]!=="boolean"))return null;
+  const full=caps.projectReadOnly===true,metadata=caps.projectMetadata===true,owned=caps.projectOwnedArea===true;
+  // The owned Windows area is a strictly narrower read-only companion, not
+  // an independent authority or a metadata capability. No implied grant.
+  if(full===metadata||owned&&!full)return null;
+  return metadata?"metadata":owned?"owned-area":"text";
+}
 export function projectScope(s){
-  if(s?.capabilities?.projectReadOnly!==true)return null;
+  if(!projectAccessMode(s))return null;
   const w=s.workspaces.find(x=>x.id===s.selectedWorkspaceId);
   return w?{workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,expectedRevision:s.revision}:null;
 }
+// Distinct explicitly opened ProjectInitial storage / native worker path.
+export function projectTaskScope(s){
+  if(!projectInitialMode(s)||s?.capabilities?.projectTaskExecution!==true||projectAccessMode(s)!=="text")return null;
+  return projectScope(s);
+}
+const c5Error=()=>{throw Error("invalid native project task")};
+export function validateProjectTaskSetup(value,s){
+  const scope=projectTaskScope(s);
+  if(!scope||!exact(value,["revision","projectExecution","grantReady"])||value.revision!==scope.expectedRevision||
+    typeof value.projectExecution!=="boolean"||typeof value.grantReady!=="boolean"||
+    value.grantReady&&!value.projectExecution||
+    value.projectExecution&&(s.capabilities.runtime!==true||s.capabilities.teamCatalog!==true||projectTaskMutationBlocked(s)||projectRunBlocked(s)))c5Error();
+  return {...value};
+}
+const projectStages=["queued-recorded","initial-armed-unsettled","tool-request-recorded","local-read-admitted","local-result-recorded","disclosure-armed","completed","closed-unknown"];
+export function validateProjectTaskStatus(value,s,runId){
+  const scope=projectTaskScope(s);
+  if(!scope||!validId(runId)||
+    !exact(value,["workspaceId","workspaceEpoch","runId","revision","stage","cancelObserved","revocationObserved","resultId","review","reviewId"])||
+    !teamScopeMatch(value,scope)||value.runId!==runId||!projectStages.includes(value.stage)||
+    typeof value.cancelObserved!=="boolean"||typeof value.revocationObserved!=="boolean"||
+    !["unreviewed","accepted","rejected"].includes(value.review)||(value.review==="unreviewed"?value.reviewId!==null:!validId(value.reviewId))||
+    (value.stage==="completed"?!validId(value.resultId):value.resultId!==null||value.review!=="unreviewed"))c5Error();
+  const run=s.runs.find(row=>row.id===runId);
+  if(!run||run.workspaceId!==scope.workspaceId||run.workspaceEpoch!==scope.workspaceEpoch||
+    (value.stage==="queued-recorded"?run.phase!=="queued":
+      ["completed","closed-unknown"].includes(value.stage)?run.phase!=="closed":!["dispatch-uncertain","stopping"].includes(run.phase))||
+    (value.stage==="completed"?run.resultState!==value.review:run.resultState!=="none"))c5Error();
+  return {...value};
+}
+export function validateProjectTaskLink(value,s,taskId){
+  const scope=projectTaskScope(s);
+  if(!scope||!validId(taskId)||!exact(value,["workspaceId","workspaceEpoch","taskId","revision","run"])||
+    !teamScopeMatch(value,scope)||value.taskId!==taskId)c5Error();
+  return {...value,run:value.run===null?null:validateProjectTaskStatus(value.run,s,value.run?.runId)};
+}
+export function validateProjectTaskResult(value,s,status){
+  const known=validateProjectTaskStatus(status,s,status?.runId),scope=projectTaskScope(s);
+  if(known.stage!=="completed"||
+    !exact(value,["workspaceId","workspaceEpoch","runId","revision","resultId","text"])||!teamScopeMatch(value,scope)||
+    value.runId!==known.runId||value.resultId!==known.resultId)c5Error();
+  try{transcriptText(value.text,true,"assistant")}catch{c5Error()}
+  return {...value};
+}
+function projectTaskReceipt(value,s,taskId){
+  const scope=projectTaskScope(s);
+  if(!scope||!validId(taskId)||!record(value)||value.taskId!==taskId||!validRevision(value.revision)||
+    value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch)c5Error();
+  const common=["status","workspaceId","workspaceEpoch","taskId","revision"];
+  if(["denied-before-admission","cancelled-before-admission"].includes(value.status)){
+    if(!exact(value,common)||value.revision!==s.revision)c5Error();
+  }else if(["closed-unknown","completed"].includes(value.status)){
+    if(!exact(value,[...common,"runId",...(value.status==="completed"?["resultId"]:[])])||
+      value.revision<=s.revision||!validId(value.runId)||s.runs.some(run=>run.id===value.runId)||
+      value.status==="completed"&&!validId(value.resultId))c5Error();
+  }else c5Error();
+  return {...value};
+}
+// Native LSP is an explicitly reviewed, local process owner (not a
+// renderer-addressable shell or a sandbox). No commands, paths, documents,
+// approval booleans or model requests are sent through this adapter.
+const lspError=()=>{throw Error("invalid native language-service state")};
+export function nativeLspScope(s){
+  if(s?.capabilities?.nativeLsp!==true)return null;
+  const w=s.workspaces.find(row=>row.id===s.selectedWorkspaceId);
+  return w?{workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,expectedRevision:s.revision}:null;
+}
+const lspPhases=["idle","unknown","selecting","active","document_review","document_ready","querying","stopping"];
+function lspText(value,max){
+  return typeof value==="string"&&transcriptTextBytes(value)<=max&&
+    !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
+}
+function lspRelative(value){
+  return lspText(value,1024)&&value.length>0&&!/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value)&&
+    value.split("/").every(part=>part.length>0&&part!=="."&&part!=="..");
+}
+export function validateNativeLspStatus(value,s){
+  if(s?.capabilities?.nativeLsp!==true||
+    !exact(value,["phase","sessionId","workspaceId","workspaceEpoch","revision","document","hoverSupported"])||
+    !lspPhases.includes(value.phase)||typeof value.hoverSupported!=="boolean")lspError();
+  if(["idle","unknown"].includes(value.phase)){
+    if(value.sessionId!==null||value.workspaceId!==null||value.workspaceEpoch!==null||value.revision!==null||value.document!==null||value.hoverSupported)lspError();
+  }else{
+    const scope=nativeLspScope(s);
+    if(!scope||!teamScopeMatch(value,scope)||!validId(value.sessionId)||
+      value.document!==null&&!lspRelative(value.document)||
+      ["selecting","active","document_review"].includes(value.phase)&&value.document!==null||
+      ["selecting","document_review","querying","stopping"].includes(value.phase)&&value.hoverSupported)lspError();
+  }
+  return {...value};
+}
+function lspSessionPayload(s,known,phase){
+  known=validateNativeLspStatus(known,s);const scope=nativeLspScope(s);
+  if(!scope||!validId(known.sessionId)||(phase&&known.phase!==phase))lspError();
+  return {sessionId:known.sessionId,...scope};
+}
+const lspPosition=x=>Number.isInteger(x)&&x>=0&&x<=2147483647;
 const projectStem=new Set(["con","prn","aux","nul","conin$","conout$","credentials","credential","secrets","secret","passwords","password","id_rsa","id_dsa","id_ed25519","id_ecdsa","auth","token","tokens","apikey","api-key","api_key","api_keys","api-keys","private_key","private-key","service-account","service_account"]);
 const projectExt=new Set(["pem","key","p12","pfx","kdbx","ppk"]);
 function projectName(name){
@@ -379,7 +534,7 @@ function validateProjectText(value,s,grant){
 }
 const modelName=x=>typeof x==="string"&&/^[A-Za-z0-9._:/-]{1,128}$/.test(x);
 const profileMode=x=>["anonymous","bearer-required"].includes(x);
-export function validateProviderProfiles(value,requireSessionUncertain,requireTransport){
+export function validateProviderProfiles(value,requireSessionUncertain,requireTransport,requireReactivation=false){
   const hasSession=record(value)&&Object.hasOwn(value,"sessionUncertain");
   if((requireSessionUncertain!==undefined&&hasSession!==requireSessionUncertain)||
     (hasSession&&typeof value.sessionUncertain!=="boolean")||
@@ -391,8 +546,9 @@ export function validateProviderProfiles(value,requireSessionUncertain,requireTr
   const ids=new Set();
   const hasTransport=requireTransport??value.profiles.some(p=>record(p)&&Object.hasOwn(p,"transport"));
   const profiles=value.profiles.map(p=>{
-    if(!exact(p,["id","revision","model","mode","state","credentialStatus",...(hasTransport?["transport"]:[])])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
+    if(!exact(p,["id","revision","model","mode","state","credentialStatus",...(hasTransport?["transport"]:[]),...(requireReactivation?["projectReactivationEligible"]:[])])||!validId(p.id)||ids.has(p.id)||!positiveRevision(p.revision)||!modelName(p.model)||!profileMode(p.mode)||
       !["enabled","disabled","removed"].includes(p.state)||!["anonymous","missing","ready"].includes(p.credentialStatus)||
+      (requireReactivation&&(typeof p.projectReactivationEligible!=="boolean"||p.projectReactivationEligible&&(p.state!=="enabled"||p.transport==="unavailable")))||
       (hasTransport&&(!["public-https","local-loopback-anonymous","unavailable"].includes(p.transport)||
         (p.transport==="local-loopback-anonymous"&&p.mode!=="anonymous")||
         (p.state==="removed"&&p.transport!=="unavailable"))))modelError();
@@ -517,6 +673,122 @@ export function validatePurgeSettings(value){
   return {enabled:value.enabled,presetText:value.presetText,presetPosition:value.presetPosition,rewriteRules};
 }
 
+// Native signed-package management only. No renderer-held trust keys,
+// file paths, approval tokens, package bytes, or executable plugin access.
+const pluginError=()=>{throw Error("invalid native plugin management")};
+const pluginHash=x=>typeof x==="string"&&/^[0-9a-f]{64}$/.test(x);
+const pluginOpaque=x=>typeof x==="string"&&/^[0-9a-f]{32}$/.test(x)&&/[^0]/.test(x);
+const pluginSource=x=>typeof x==="string"&&/^[a-z0-9_-]{1,64}$/.test(x);
+const pluginId=x=>typeof x==="string"&&x.length<=64&&x.split(".").every(p=>/^[a-z](?:[a-z0-9-]*[a-z0-9])?$/.test(p));
+const pluginVersion=x=>typeof x==="string"&&/^(0|[1-9][0-9]{0,9})(\.(0|[1-9][0-9]{0,9})){2}$/.test(x)&&x.split(".").every(p=>Number(p)<=4294967295);
+const pluginCapabilities=["format_tool_output","propose_review_findings","redact_context"];
+const pluginSorted=(rows,key)=>rows.every((row,i)=>i===0||key(rows[i-1])<key(row));
+const pluginEqual=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function pluginVersionCompare(a,b){
+  const aa=a.split(".").map(Number),bb=b.split(".").map(Number);
+  for(let i=0;i<3;i++)if(aa[i]!==bb[i])return aa[i]-bb[i];return 0;
+}
+function pluginStamp(value){
+  if(!exact(value,["revision","stateSha256"])||!u64(value.revision)||!pluginHash(value.stateSha256))pluginError();
+  return {revision:value.revision,stateSha256:value.stateSha256};
+}
+function pluginMetadata(value,offer=false){
+  const keys=["plugin_id","kind","abi","version","source_id","signer_id","signer_key_sha256","state","pack_sha256","manifest_sha256","payload_sha256","pack_bytes","required_capabilities","optional_capabilities"];
+  if(!exact(value,keys)||!pluginId(value.plugin_id)||!pluginVersion(value.version)||!pluginSource(value.source_id)||!pluginSource(value.signer_id)||
+    ![value.signer_key_sha256,value.pack_sha256,value.manifest_sha256,value.payload_sha256].every(pluginHash)||
+    (offer?value.state!==null:!["installed_inactive","disabled"].includes(value.state))||
+    !((value.kind==="core_wasm"&&value.abi==="core1_v1")||(value.kind==="data_pack"&&value.abi==="data_v1"))||
+    !Number.isSafeInteger(value.pack_bytes)||value.pack_bytes<=80||value.pack_bytes>80+65536+(value.kind==="core_wasm"?2:16)*1024*1024)pluginError();
+  const caps=xs=>Array.isArray(xs)&&xs.length<=3&&xs.every(x=>pluginCapabilities.includes(x))&&pluginSorted(xs,x=>x);
+  if(!caps(value.required_capabilities)||!caps(value.optional_capabilities)||value.required_capabilities.some(x=>value.optional_capabilities.includes(x))||
+    (value.kind==="data_pack"?value.required_capabilities.length+value.optional_capabilities.length!==0:value.required_capabilities.length+value.optional_capabilities.length===0))pluginError();
+  return Object.fromEntries(keys.map(k=>[k,Array.isArray(value[k])?[...value[k]]:value[k]]));
+}
+const pluginSameIdentity=(a,b)=>!!a&&!!b&&["plugin_id","kind","abi","source_id","signer_id","signer_key_sha256"].every(k=>a[k]===b[k]);
+export function validatePluginInventory(value){
+  if(!exact(value,["managementOnly","sessionId","status","stamp","installed","offers","rollbackCandidates","trustedSources"])||
+    value.managementOnly!==true||!pluginOpaque(value.sessionId)||!["ready","needs_recovery"].includes(value.status)||
+    !Array.isArray(value.trustedSources)||value.trustedSources.length<1||value.trustedSources.length>8||
+    !Array.isArray(value.installed)||value.installed.length>128||!Array.isArray(value.offers)||value.offers.length>64||
+    !Array.isArray(value.rollbackCandidates)||value.rollbackCandidates.length>128)pluginError();
+  const trustedSources=value.trustedSources.map(row=>{
+    if(!exact(row,["sourceId","signerId","signerKeySha256","pluginIds"])||!pluginSource(row.sourceId)||!pluginSource(row.signerId)||!pluginHash(row.signerKeySha256)||
+      !Array.isArray(row.pluginIds)||row.pluginIds.length<1||row.pluginIds.length>32||row.pluginIds.some(id=>!pluginId(id))||!pluginSorted(row.pluginIds,x=>x))pluginError();
+    return {sourceId:row.sourceId,signerId:row.signerId,signerKeySha256:row.signerKeySha256,pluginIds:[...row.pluginIds]};
+  });
+  if(!pluginSorted(trustedSources,x=>x.sourceId)||trustedSources.reduce((n,row)=>n+row.pluginIds.length,0)>32)pluginError();
+  if(value.status==="needs_recovery"&&(value.stamp!==null||value.installed.length||value.offers.length||value.rollbackCandidates.length))pluginError();
+  const stamp=value.status==="ready"?pluginStamp(value.stamp):null;
+  const installed=value.installed.map(row=>pluginMetadata(row)),offers=value.offers.map(row=>pluginMetadata(row,true)),rollbackCandidates=value.rollbackCandidates.map(row=>pluginMetadata(row));
+  for(const rows of [installed,offers,rollbackCandidates]){
+    if(!pluginSorted(rows,row=>row.plugin_id)||rows.some(row=>!trustedSources.some(source=>source.sourceId===row.source_id&&source.signerId===row.signer_id&&source.signerKeySha256===row.signer_key_sha256&&source.pluginIds.includes(row.plugin_id))))pluginError();
+  }
+  for(const row of rollbackCandidates){
+    const current=installed.find(item=>item.plugin_id===row.plugin_id);
+    if(!pluginSameIdentity(current,row)||current.state!==row.state||pluginVersionCompare(row.version,current.version)>=0||row.pack_sha256===current.pack_sha256)pluginError();
+  }
+  return {managementOnly:true,sessionId:value.sessionId,status:value.status,stamp,installed,offers,rollbackCandidates,trustedSources};
+}
+export function pluginChangeSpec(known,action,id){
+  known=validatePluginInventory(known);
+  if(known.status!=="ready"||!pluginId(id))pluginError();
+  const current=known.installed.find(row=>row.plugin_id===id)??null,
+    offer=known.offers.find(row=>row.plugin_id===id)??null,rollback=known.rollbackCandidates.find(row=>row.plugin_id===id)??null;
+  let expectedAfter=null,expectedRollback=null,next=null;
+  if(action==="install"&&!current&&offer){expectedAfter={...offer,state:"installed_inactive"};next=offer.pack_sha256}
+  else if(action==="update"&&pluginSameIdentity(current,offer)&&pluginVersionCompare(offer.version,current.version)>0&&offer.pack_sha256!==current.pack_sha256){
+    expectedAfter={...offer,state:current.state};expectedRollback=current;next=offer.pack_sha256;
+  }else if(action==="disable"&&current?.state==="installed_inactive"){
+    expectedAfter={...current,state:"disabled"};expectedRollback=rollback?{...rollback,state:"disabled"}:null;
+  }else if(action==="reopen_inactive"&&current?.state==="disabled"){
+    expectedAfter={...current,state:"installed_inactive"};expectedRollback=rollback?{...rollback,state:"installed_inactive"}:null;
+  }else if(action==="remove"&&current){/* native confirmation drops current and retained refs */}
+  else if(action==="rollback"&&current&&rollback){expectedAfter=rollback;next=rollback.pack_sha256}
+  else pluginError();
+  return {action,pluginId:id,expectedPreviousPackSha256:current?.pack_sha256??null,proposedNextPackSha256:next,expectedAfter,expectedRollback};
+}
+function pluginActionReceipt(value,known,spec,requestId){
+  if(!exact(value,["managementOnly","outcome","requestId","action","pluginId","beforeStamp","afterStamp","verifiedAfter"])||
+    value.managementOnly!==true||!["applied","unknown"].includes(value.outcome)||value.requestId!==requestId||value.action!==spec.action||value.pluginId!==spec.pluginId||
+    !pluginEqual(pluginStamp(value.beforeStamp),known.stamp))pluginError();
+  const afterStamp=value.afterStamp===null?null:pluginStamp(value.afterStamp);
+  if(value.outcome==="unknown"){if(value.verifiedAfter!==null)pluginError();return {...value,beforeStamp:known.stamp,afterStamp};}
+  const verifiedAfter=value.verifiedAfter===null?null:pluginMetadata(value.verifiedAfter);
+  if(!afterStamp||BigInt(afterStamp.revision)!==BigInt(known.stamp.revision)+1n||afterStamp.stateSha256===known.stamp.stateSha256||!pluginEqual(verifiedAfter,spec.expectedAfter))pluginError();
+  return {...value,beforeStamp:known.stamp,afterStamp,verifiedAfter};
+}
+function pluginRowsAfter(rows,id,replacement){
+  const next=rows.filter(row=>row.plugin_id!==id);
+  if(replacement)next.push(replacement);
+  return next.sort((a,b)=>a.plugin_id<b.plugin_id?-1:a.plugin_id>b.plugin_id?1:0);
+}
+export function pluginApplyReadback(before,after,spec,receipt){
+  try{
+    before=validatePluginInventory(before);after=validatePluginInventory(after);
+    return receipt.outcome==="applied"&&after.status==="ready"&&after.sessionId===before.sessionId&&pluginEqual(after.stamp,receipt.afterStamp)&&
+      pluginEqual(after.trustedSources,before.trustedSources)&&pluginEqual(after.offers,before.offers)&&
+      pluginEqual(after.installed,pluginRowsAfter(before.installed,spec.pluginId,spec.expectedAfter))&&
+      pluginEqual(after.rollbackCandidates,pluginRowsAfter(before.rollbackCandidates,spec.pluginId,spec.expectedRollback));
+  }catch{return false}
+}
+export function pluginErrorKind(error){
+  const name=typeof error==="string"?error:error instanceof Error?error.message:"";
+  const kinds={
+    "native plugin session not opened":"not-open",
+    "native plugin file selection canceled":"canceled",
+    "native plugin trust not approved":"denied",
+    "native plugin review denied":"denied",
+    "native plugin state changed; refresh":"stale",
+    "native plugin review expired; refresh":"stale",
+    "native plugin package or trust unverified":"unverified",
+    "native plugin recovery required; management refused":"recovery",
+    "native plugin capacity exceeded":"capacity",
+    "native plugin management busy":"busy",
+  };
+  return Object.hasOwn(kinds,name)?kinds[name]:"unknown";
+}
+function pluginCap(s){s=validateSnapshot(s);if(s.capabilities.pluginManagement!==true)pluginError();return s;}
+
 /** Construct adapter only for a genuine injected native bridge. Never substitute a local fake. */
 export function createBridge(host){
   if(!host||typeof host.invoke!=="function")return null;
@@ -538,7 +810,7 @@ export function createBridge(host){
     },
     async enableTeamCatalog(s,known){
       s=validateSnapshot(s);known=validateTeamSetup(known,s);
-      if(known.teamEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectRunBlocked(s)||known.teamEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
       return teamEnableReceipt(await invoke("enable_team_catalog",{expectedRevision:s.revision}),known);
     },
     async teamExecutionSetup(s){
@@ -547,7 +819,7 @@ export function createBridge(host){
     },
     async enableTeamExecutionSetup(s,known){
       s=validateSnapshot(s);known=validateTeamExecutionSetup(known,s);
-      if(!known.teamEnabled||known.executionSetupEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectRunBlocked(s)||!known.teamEnabled||known.executionSetupEnabled||known.runtimeEnabled||s.runs.some(r=>r.phase!=="closed"))teamError();
       return executionSetupReceipt(await invoke("enable_team_execution_setup",{expectedRevision:s.revision}),known);
     },
     async readTeamMemberProfiles(s,setup){
@@ -557,14 +829,17 @@ export function createBridge(host){
     },
     async bindTeamMemberProfile(s,setup,catalog,bindings,known,memberId,profileId){
       s=validateSnapshot(s);setup=validateTeamExecutionSetup(setup,s);
-      const scope=teamCatalogScope(s);
-      if(!scope||!setup.executionSetupEnabled||!setup.runtimeEnabled||s.runs.some(r=>r.phase!=="closed")||!validRevision(s.revision+1))teamError();
+      const scope=teamCatalogScope(s),reactivate=projectReactivationAllowed(s);
+      if(!scope||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s)||!setup.executionSetupEnabled||!setup.runtimeEnabled||s.runs.some(r=>r.phase!=="closed")||!validRevision(s.revision+1))teamError();
       catalog=validateTeamCatalog(catalog,scope,scope.expectedRevision,true);
       bindings=validateTeamMemberProfiles(bindings,scope);
-      known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true);
+      known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true,reactivate);
       const member=catalog.members.find(m=>m.id===memberId&&m.kind==="agent-seat"),
         profile=known.profiles.find(p=>p.id===profileId&&p.state==="enabled"&&p.transport!=="unavailable"),prior=bindings.bindings.find(row=>row.memberId===memberId);
       if(!known.runtimeEnabled||known.sessionUncertain||!positiveRevision(known.catalogRevision)||!member||!profile||
+        reactivate&&(!prior||prior.memberRevision!==member.configRevision||prior.profileId!==profile.id||prior.model!==profile.model||
+          prior.profileRevision>=profile.revision||prior.providerCatalogRevision>known.catalogRevision||
+          profile.projectReactivationEligible!==true||activeModelProfile(known)?.id!==profile.id||known.activeProfileRevision!==profile.revision)||
         (prior&&prior.memberRevision===member.configRevision&&prior.providerCatalogRevision===known.catalogRevision&&prior.profileId===profile.id&&prior.profileRevision===profile.revision&&prior.model===profile.model))teamError();
       const payload={...scope,memberId,memberRevision:member.configRevision,expectedBindingRevision:prior?.bindingRevision??null,
         expectedProviderCatalogRevision:known.catalogRevision,profileId,profileRevision:profile.revision};
@@ -580,9 +855,160 @@ export function createBridge(host){
       s=validateSnapshot(s);const scope=teamActionScope(s);if(!scope||!validId(taskId))teamError();
       return validateTeamExecution(await invoke("read_team_execution",{...scope,taskId}),s,taskId);
     },
+    async pluginInventory(s){pluginCap(s);return validatePluginInventory(await invoke("get_plugin_inventory",{}));},
+    async openPluginManagement(s){pluginCap(s);return validatePluginInventory(await invoke("open_plugin_management",{}));},
+    async importPluginOffer(s,known,sourceId){
+      pluginCap(s);known=validatePluginInventory(known);
+      if(known.status!=="ready"||!known.trustedSources.some(source=>source.sourceId===sourceId))pluginError();
+      const actual=validatePluginInventory(await invoke("import_plugin_offer",{sessionId:known.sessionId,sourceId}));
+      if(actual.sessionId!==known.sessionId||!pluginEqual(actual.trustedSources,known.trustedSources))pluginError();
+      if(actual.status==="needs_recovery")return actual;
+      if(!pluginEqual(actual.stamp,known.stamp)||!pluginEqual(actual.installed,known.installed)||!pluginEqual(actual.rollbackCandidates,known.rollbackCandidates))pluginError();
+      const before=new Map(known.offers.map(row=>[row.plugin_id,row])),after=new Map(actual.offers.map(row=>[row.plugin_id,row]));
+      const changed=actual.offers.filter(row=>!pluginEqual(row,before.get(row.plugin_id)));
+      if(!actual.offers.some(row=>row.source_id===sourceId)||known.offers.some(row=>!after.has(row.plugin_id))||changed.length>1||changed.some(row=>row.source_id!==sourceId))pluginError();
+      return actual;
+    },
+    async reviewPluginChange(s,known,action,id,requestId){
+      pluginCap(s);known=validatePluginInventory(known);
+      if(!pluginOpaque(requestId))pluginError();
+      const spec=pluginChangeSpec(known,action,id);
+      const value=await invoke("review_plugin_change",{sessionId:known.sessionId,requestId,revision:known.stamp.revision,stateSha256:known.stamp.stateSha256,
+        action,pluginId:id,expectedPreviousPackSha256:spec.expectedPreviousPackSha256,proposedNextPackSha256:spec.proposedNextPackSha256});
+      return pluginActionReceipt(value,known,spec,requestId);
+    },
+    async closePluginManagement(s,known){
+      pluginCap(s);known=validatePluginInventory(known);
+      const value=await invoke("close_plugin_management",{sessionId:known.sessionId});
+      if(!exact(value,["managementOnly","sessionClosed"])||value.managementOnly!==true||value.sessionClosed!==true)pluginError();
+      return {...value};
+    },
+    async nativeLspStatus(s){
+      s=validateSnapshot(s);if(s.capabilities.nativeLsp!==true)lspError();
+      return validateNativeLspStatus(await invoke("get_native_lsp_status",{}),s);
+    },
+    async startNativeLsp(s,known){
+      s=validateSnapshot(s);const scope=nativeLspScope(s);
+      if(!scope||validateNativeLspStatus(known,s).phase!=="idle")lspError();
+      const value=validateNativeLspStatus(await invoke("start_native_lsp",scope),s);
+      if(value.phase!=="active"||value.document!==null)lspError();
+      return value;
+    },
+    async chooseNativeLspDocument(s,known){
+      s=validateSnapshot(s);const payload=lspSessionPayload(s,known,"active");
+      const value=validateNativeLspStatus(await invoke("choose_native_lsp_document",payload),s);
+      if(value.phase!=="document_ready"||value.sessionId!==known.sessionId||!value.document)lspError();
+      return value;
+    },
+    async queryNativeLspHover(s,known,line,character){
+      s=validateSnapshot(s);const payload=lspSessionPayload(s,known,"document_ready");
+      if(!known.document||!known.hoverSupported||!lspPosition(line)||!lspPosition(character))lspError();
+      const value=await invoke("query_native_lsp_hover",{...payload,line,character});
+      const scope=nativeLspScope(s);
+      if(!exact(value,["sessionId","workspaceId","workspaceEpoch","revision","line","character","text"])||
+        !teamScopeMatch(value,scope)||value.sessionId!==known.sessionId||value.line!==line||value.character!==character||
+        value.text!==null&&!lspText(value.text,32768))lspError();
+      return {...value};
+    },
+    async stopNativeLsp(s,origin,known){
+      s=validateSnapshot(s);origin=validateSnapshot(origin);
+      const current=nativeLspScope(s),payload=lspSessionPayload(origin,known);
+      if(!current||current.workspaceId!==payload.workspaceId||current.workspaceEpoch!==payload.workspaceEpoch||known.phase==="stopping")lspError();
+      // Native stop uses the original retained session fence, not a new
+      // catalog revision guessed by the renderer.
+      const value=await invoke("stop_native_lsp",payload);
+      if(!exact(value,["phase","stoppedSessionId","workspaceId","workspaceEpoch","revision","cleanupConfirmed"])||
+        value.phase!=="idle"||value.stoppedSessionId!==payload.sessionId||value.workspaceId!==payload.workspaceId||
+        value.workspaceEpoch!==payload.workspaceEpoch||value.revision!==payload.expectedRevision||value.cleanupConfirmed!==true)lspError();
+      return {...value};
+    },
+    async projectTaskSetup(s){
+      s=validateSnapshot(s);const scope=projectTaskScope(s);if(!scope)c5Error();
+      return validateProjectTaskSetup(await invoke("get_project_task_setup",scope),s);
+    },
+    async readProjectTaskLink(s,taskId){
+      s=validateSnapshot(s);const scope=projectTaskScope(s);
+      if(!scope||!validId(taskId))c5Error();
+      return validateProjectTaskLink(await invoke("read_project_task_link",{...scope,taskId}),s,taskId);
+    },
+    async reviewProjectTaskResult(s,known,decision){
+      s=validateSnapshot(s);const scope=projectTaskScope(s),link=validateProjectTaskLink(known,s,known?.taskId),run=link.run;
+      if(!scope||!run||run.stage!=="completed"||run.review!=="unreviewed"||!["accept","reject"].includes(decision)||
+        projectTaskMutationBlocked(s)||projectRunBlocked(s)||!validRevision(s.revision+1))c5Error();
+      const value=await invoke("review_project_task_result",{...scope,taskId:link.taskId,runId:run.runId,resultId:run.resultId,decision});
+      if(!exact(value,["status","workspaceId","workspaceEpoch","taskId","runId","resultId","revision","review","reviewId"])||
+        value.taskId!==link.taskId||value.runId!==run.runId||value.resultId!==run.resultId)c5Error();
+      if(value.status==="denied"){
+        if(!teamScopeMatch(value,scope)||value.review!=="unreviewed"||value.reviewId!==null)c5Error();
+      }else if(value.status==="reviewed"){
+        if(!teamScopeMatch(value,scope,s.revision+1)||value.review!==(decision==="accept"?"accepted":"rejected")||!validId(value.reviewId))c5Error();
+      }else c5Error();
+      return {...value};
+    },
+    async sendProjectTask(s,known,taskId,knownLink){
+      s=validateSnapshot(s);const scope=projectTaskScope(s),setup=validateProjectTaskSetup(known,s),link=validateProjectTaskLink(knownLink,s,taskId);
+      if(!scope||!setup.projectExecution||!setup.grantReady||projectTaskMutationBlocked(s)||projectRunBlocked(s)||
+        !validId(taskId)||link.run!==null||s.runs.some(run=>run.phase!=="closed"))c5Error();
+      return projectTaskReceipt(await invoke("send_project_task",{...scope,taskId}),s,taskId);
+    },
+    async cancelProjectTask(s,taskId){
+      s=validateSnapshot(s);const scope=projectTaskScope(s);
+      if(!scope||!validId(taskId))c5Error();
+      const value=await invoke("cancel_project_task",{...scope,taskId});
+      if(exact(value,["status","workspaceId","workspaceEpoch","taskId","expectedRevision","revision"])&&value.status==="stale-no-request"){
+        if(value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.taskId!==taskId||
+          value.expectedRevision!==s.revision||!validRevision(value.revision)||value.revision<=s.revision)c5Error();
+        return {...value};
+      }
+      if(!exact(value,["status","workspaceId","workspaceEpoch","taskId","revision"])||
+        value.status!=="local-cancellation-requested"||!teamScopeMatch(value,scope)||value.taskId!==taskId)c5Error();
+      return {...value};
+    },
+    async readProjectTaskStatus(s,runId){
+      s=validateSnapshot(s);const scope=projectTaskScope(s);
+      if(!scope||!validId(runId)||!s.runs.some(run=>run.id===runId&&run.workspaceId===scope.workspaceId&&run.workspaceEpoch===scope.workspaceEpoch))c5Error();
+      return validateProjectTaskStatus(await invoke("read_project_task_status",{...scope,runId}),s,runId);
+    },
+    async readProjectTaskResult(s,status){
+      s=validateSnapshot(s);const scope=projectTaskScope(s),known=validateProjectTaskStatus(status,s,status?.runId);
+      if(!scope||known.stage!=="completed")c5Error();
+      return validateProjectTaskResult(await invoke("read_project_task_result",{...scope,runId:known.runId}),s,known);
+    },
+    async readTeamWave(s,taskIds){
+      s=validateSnapshot(s);const scope=teamWaveScope(s),ids=waveIds(taskIds);
+      if(!scope)teamError();
+      const value=await invoke("read_team_wave",{...scope,taskIds:ids});
+      if(!exact(value,["workspaceId","workspaceEpoch","revision","rows"])||!teamScopeMatch(value,scope)||!Array.isArray(value.rows)||value.rows.length!==ids.length)teamError();
+      const runs=new Set(),rows=value.rows.map((row,i)=>{
+        if(!exact(row,["taskId","execution"])||row.taskId!==ids[i])teamError();
+        const execution=validateTeamExecution(row.execution,s,ids[i]);
+        if(execution&&runs.has(execution.runId))teamError();
+        if(execution)runs.add(execution.runId);
+        return {taskId:ids[i],execution};
+      });
+      return {...value,rows};
+    },
+    async sendTeamWave(s,tasks){
+      s=validateSnapshot(s);const scope=teamWaveScope(s);
+      if(!scope||waveMutationBlocked(s)||s.capabilities.runtime!==true||s.capabilities.teamCatalog!==true||s.runs.some(r=>r.phase!=="closed")||!Array.isArray(tasks)||tasks.length<1||tasks.length>6)teamError();
+      const ids=waveIds(tasks.map(task=>task?.taskId)),items=tasks.map((task,i)=>{
+        if(!exact(task,["taskId","bindingRevision"])||task.taskId!==ids[i]||!positiveRevision(task.bindingRevision)||task.bindingRevision>s.revision)teamError();
+        return {taskId:task.taskId,bindingRevision:task.bindingRevision};
+      });
+      const revision=s.revision+2*items.length;
+      if(!validRevision(revision))teamError();
+      const value=await invoke("send_team_wave",{...scope,tasks:items});
+      if(taskDenied(value,s))return {...value};
+      if(!exact(value,["status","workspaceId","workspaceEpoch","revision","runs"])||value.status!=="admitted"||!teamScopeMatch(value,scope,revision)||!Array.isArray(value.runs)||value.runs.length!==ids.length)teamError();
+      const runs=new Set(),rows=value.runs.map((run,i)=>{
+        if(!exact(run,["taskId","runId","armRevision"])||run.taskId!==ids[i]||!validId(run.runId)||runs.has(run.runId)||s.runs.some(r=>r.id===run.runId)||run.armRevision!==s.revision+2*(i+1))teamError();
+        runs.add(run.runId);return {...run};
+      });
+      return {...value,runs:rows};
+    },
     async sendTeamTask(s,taskId,bindingRevision){
       s=validateSnapshot(s);const scope=teamActionScope(s);
-      if(!scope||!s.capabilities.runtime||s.capabilities.teamCatalog!==true||!validId(taskId)||!positiveRevision(bindingRevision)||bindingRevision>s.revision||s.runs.some(r=>r.phase!=="closed"))teamError();
+      if(!scope||waveMutationBlocked(s)||!s.capabilities.runtime||s.capabilities.teamCatalog!==true||!validId(taskId)||!positiveRevision(bindingRevision)||bindingRevision>s.revision||s.runs.some(r=>r.phase!=="closed"))teamError();
       const value=await invoke("send_team_task",{...scope,taskId,bindingRevision});
       if(taskDenied(value,s))return {...value};
       const receipt=taskReceipt(value,s,"admitted",["taskId","runId"],2);
@@ -592,11 +1018,14 @@ export function createBridge(host){
     async cancelTeamTask(s,known){
       s=validateSnapshot(s);const scope=teamActionScope(s),row=validateTeamExecution(known,s,known?.taskId);
       if(!scope||!s.capabilities.runtime||!row||row.phase!=="dispatch-uncertain"||row.cancelRequested)teamError();
-      return taskReceipt(await invoke("cancel_team_task",{...scope,taskId:row.taskId,runId:row.runId}),s,"requested",[],1);
+      const value=await invoke("cancel_team_task",{...scope,taskId:row.taskId,runId:row.runId});
+      // A definite native no-write refusal is not a lost acknowledgement.
+      if(exact(value,["status","expectedRevision"])&&value.status==="stale"&&value.expectedRevision===s.revision)return {...value};
+      return taskReceipt(value,s,"requested",[],1);
     },
     async reviewTeamResult(s,known,accept){
       s=validateSnapshot(s);const scope=teamActionScope(s),row=validateTeamExecution(known,s,known?.taskId);
-      if(!scope||!row||row.phase!=="closed"||row.cancelRequested||row.result?.review!=="unreviewed"||typeof accept!=="boolean"||s.runs.some(r=>r.phase!=="closed"))teamError();
+      if(!scope||waveMutationBlocked(s)||!row||row.phase!=="closed"||row.cancelRequested||row.result?.review!=="unreviewed"||typeof accept!=="boolean"||s.runs.some(r=>r.phase!=="closed"))teamError();
       const value=await invoke("review_team_result",{...scope,taskId:row.taskId,runId:row.runId,resultId:row.result.id,accept});
       if(taskDenied(value,s))return {...value};
       const receipt=taskReceipt(value,s,"reviewed",["resultId","accepted"],1);
@@ -633,6 +1062,7 @@ export function createBridge(host){
       return validateProjectListing(await invoke("list_project_directory",payload),s,grant);
     },
     async readProjectText(s,grant,components){
+      s=validateSnapshot(s);if(!["text","owned-area"].includes(projectAccessMode(s)))projectError();
       const payload=projectPayload(s,grant,projectComponents(components,false),false);
       return validateProjectText(await invoke("read_project_text",payload),s,grant);
     },
@@ -649,7 +1079,7 @@ export function createBridge(host){
       return validateTeamCatalog(await invoke("read_team_catalog",scope),scope,scope.expectedRevision,manual);
     },
     async editTeamCatalog(s,view,edit){
-      s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope||
+      s=validateSnapshot(s);const scope=teamCatalogScope(s);if(!scope||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectRunBlocked(s)||
         (s.capabilities.teamSetup===true&&s.runs.some(r=>r.phase!=="closed")))teamError();
       const manual=s.capabilities.teamManualLifecycle===true;
       const known=validateTeamCatalog(view,scope,scope.expectedRevision,manual),payload=teamEditPayload(edit,known,manual);
@@ -671,13 +1101,13 @@ export function createBridge(host){
     },
     async appendUserMessage(s,text,body=false){
       s=validateSnapshot(s);const scope=transcriptScope(s);
-      if(!scope)throw Error("transcript append unavailable");
+      if(!scope||waveMutationBlocked(s)||projectInitialMode(s))throw Error("transcript append unavailable");
       const receipt=await invoke("append_user_message",{workspaceId:scope.id,workspaceEpoch:scope.workspaceEpoch,expectedRevision:s.revision,text:transcriptText(text,body)});
       return validateTranscriptReceipt(receipt,s);
     },
     async providerProfiles(s){
-      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
-      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true);
+      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s))modelError();
+      const actual=validateProviderProfiles(await invoke("get_provider_profiles",{}),s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true,projectReactivationAllowed(s));
       if(actual.runtimeEnabled!==s.capabilities.runtime)modelError();
       return actual;
     },
@@ -701,8 +1131,12 @@ export function createBridge(host){
       if(!record(value)||Object.keys(value).length!==1||!Object.hasOwn(value,"settings"))modelError();
       return validatePurgeSettings(value.settings);
     },
-    async enableModelRuntime(s){
-      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true)modelError();
+    async enableModelRuntime(s,teamSetup){
+      s=validateSnapshot(s);if(s.capabilities.modelSetup!==true||waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s))modelError();
+      if(projectInitialMode(s)){
+        const actual=validateTeamExecutionSetup(teamSetup,s);
+        if(!actual.teamEnabled||!actual.executionSetupEnabled||actual.runtimeEnabled)modelError();
+      }
       return enableReceipt(await invoke("enable_model_runtime",{expectedRevision:s.revision}),s);
     },
     async listProviderModels(s,known,endpoint,listing,transport,credential){
@@ -722,6 +1156,7 @@ export function createBridge(host){
       return {status:"listed",models:result.models.filter(modelName)};
     },
     async createProviderProfile(known,endpoint,model,mode,credential,transport,s){
+      if(s!==undefined&&(waveMutationBlocked(validateSnapshot(s))||projectTaskMutationBlocked(s)||projectSetupBlocked(s)))modelError();
       const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true;
       if((supported&&transport===undefined)||(!supported&&transport!==undefined))modelError();
       known=validateProviderProfiles(known,supported?true:undefined,supported);
@@ -729,16 +1164,18 @@ export function createBridge(host){
       return activationReceipt(await invoke("create_provider_profile",{expectedCatalogRevision:known.catalogRevision,endpoint,model,mode,credential,...(supported?{transport}:{})}),known);
     },
     async activateProviderProfile(known,profileId,profileRevision,credential,s){
-      const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true;
-      known=validateProviderProfiles(known,supported?true:undefined,supported);
+      if(s!==undefined&&(waveMutationBlocked(validateSnapshot(s))||projectTaskMutationBlocked(s)||projectProviderReadBlocked(s)))modelError();
+      const supported=s!==undefined&&validateSnapshot(s).capabilities.modelLocalTransport===true,reactivate=projectReactivationAllowed(s);
+      known=validateProviderProfiles(known,supported?true:undefined,supported,reactivate);
       const profile=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision&&p.state==="enabled");
-      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||profile.transport==="unavailable"||providerCredentialIssue(profile.mode,credential))modelError();
+      if(!known.runtimeEnabled||known.sessionUncertain===true||!profile||profile.transport==="unavailable"||
+        reactivate&&profile.projectReactivationEligible!==true||providerCredentialIssue(profile.mode,credential))modelError();
       return activationReceipt(await invoke("activate_provider_profile",{expectedCatalogRevision:known.catalogRevision,profileId,profileRevision,credential,...(supported?{transport:profile.transport}:{})}),known,profile);
     },
     async setProviderProfileState(s,known,profileId,profileRevision,state){
       s=validateSnapshot(s);known=validateProviderProfiles(known,true,s.capabilities.modelLocalTransport===true);
       const p=known.profiles.find(p=>p.id===profileId&&p.revision===profileRevision);
-      if(s.capabilities.modelProfileLifecycle!==true||!s.capabilities.runtime||!known.runtimeEnabled||known.sessionUncertain||
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s)||s.capabilities.modelProfileLifecycle!==true||!s.capabilities.runtime||!known.runtimeEnabled||known.sessionUncertain||
         s.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase))||
         !p||p.state==="removed"||p.state===state||!["enabled","disabled","removed"].includes(state)||
         !validRevision(known.catalogRevision+1)||!positiveRevision(p.revision+1))modelError();
@@ -748,10 +1185,28 @@ export function createBridge(host){
         value.catalogRevision!==known.catalogRevision+1||value.profileId!==profileId||value.profileRevision!==profileRevision+1||value.state!==state)modelError();
       return {...value};
     },
+    async discoverProviderModels(s,known,destination){
+      s=validateSnapshot(s);
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s)||s.capabilities.modelDiscovery!==true||s.capabilities.runtime!==true||s.runs.some(r=>["dispatch-uncertain","running","stopping"].includes(r.phase)))modelError();
+      known=validateProviderProfiles(known,true,true);
+      const profile=activeModelProfile(known);
+      if(!profile||profile.mode!=="anonymous"||profile.credentialStatus!=="anonymous"||typeof destination!=="string"||destination.length>2048||
+        providerInputIssue(destination,profile.model,"anonymous",null,profile.transport))modelError();
+      const payload={expectedCatalogRevision:known.catalogRevision,profileId:profile.id,profileRevision:profile.revision,destination};
+      const value=await invoke("discover_provider_models",payload);
+      const fields=["status","catalogRevision","profileId","profileRevision"];
+      if(!record(value)||value.catalogRevision!==known.catalogRevision||value.profileId!==profile.id||value.profileRevision!==profile.revision)modelError();
+      if(value.status==="denied"&&exact(value,fields))return {...value};
+      if(value.status==="unsupported-or-empty"&&exact(value,[...fields,"httpStatus"])&&Number.isInteger(value.httpStatus)&&
+        ((value.httpStatus>=200&&value.httpStatus<300)||[404,405,501].includes(value.httpStatus)))return {...value};
+      if(value.status!=="listed"||!exact(value,[...fields,"modelIds"])||!Array.isArray(value.modelIds)||value.modelIds.length===0||value.modelIds.length>512||
+        value.modelIds.some(id=>typeof id!=="string"||!/^[A-Za-z0-9._:/@+-]{1,128}$/.test(id))||new Set(value.modelIds).size!==value.modelIds.length)modelError();
+      return {...value,modelIds:[...value.modelIds]};
+    },
     async disconnectProvider(s,known){
       s=validateSnapshot(s);known=validateProviderProfiles(known,s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true);
       const profile=activeModelProfile(known);
-      if(s.capabilities.modelSetup!==true||s.capabilities.runtime!==true||s.capabilities.modelDisconnect!==true||!profile)modelError();
+      if(waveMutationBlocked(s)||projectTaskMutationBlocked(s)||projectSetupBlocked(s)||s.capabilities.modelSetup!==true||s.capabilities.runtime!==true||s.capabilities.modelDisconnect!==true||!profile)modelError();
       const value=await invoke("forget_provider_credential",{expectedCatalogRevision:known.catalogRevision,profileId:profile.id,profileRevision:profile.revision});
       if(exact(value,["status"])&&value.status==="denied")return {status:"denied"};
       if(!exact(value,["status","catalogRevision","profileId","profileRevision"])||value.status!=="disconnected"||
@@ -760,7 +1215,7 @@ export function createBridge(host){
     },
     async sendModelMessage(s,userMessageId,known){
       s=validateSnapshot(s);const scope=modelScope(s),profile=activeModelProfile(validateProviderProfiles(known,s.capabilities.modelDisconnect===true,s.capabilities.modelLocalTransport===true));
-      if(!validId(userMessageId)||!profile)modelError();
+      if(projectInitialMode(s)||waveMutationBlocked(s)||!validId(userMessageId)||!profile)modelError();
       return admissionReceipt(await invoke("send_model_message",{...scope,userMessageId,profileId:profile.id,profileRevision:profile.revision}),s,userMessageId);
     },
     async readModelRunStatus(s,userMessageId){
@@ -786,14 +1241,14 @@ export function createBridge(host){
     },
     async createWorkspace(s,value){
       s=validateSnapshot(s);
-      if(!workspaceManagementAllowed(s))throw Error("workspace creation unavailable");
+      if(waveMutationBlocked(s)||!workspaceManagementAllowed(s))throw Error("workspace creation unavailable");
       const title=workspaceTitle(value),known=new Set(s.workspaces.map(w=>w.id));
       return mutate(s,"create_workspace",{title},next=>next.workspaces.some(w=>!known.has(w.id)&&w.title===title));
     },
     // Sidebar create+open needs a unique actual new scope, not a title guess.
     async createWorkspaceForChat(s,value){
       s=validateSnapshot(s);
-      if(!workspaceManagementAllowed(s)||s.capabilities.modelSetup!==true||s.capabilities.transcript!==true||s.runs.some(r=>r.phase!=="closed")||s.workspaces.length>=1000||s.revision>=Number.MAX_SAFE_INTEGER)throw Error("workspace chat unavailable");
+      if(waveMutationBlocked(s)||!workspaceManagementAllowed(s)||s.capabilities.modelSetup!==true||s.capabilities.transcript!==true||s.runs.some(r=>r.phase!=="closed")||s.workspaces.length>=1000||s.revision>=Number.MAX_SAFE_INTEGER)throw Error("workspace chat unavailable");
       const title=workspaceTitle(value),known=new Map(s.workspaces.map(w=>[w.id,w]));
       await invoke("create_workspace",{title,expectedRevision:s.revision});
       const next=await snapshot(),added=next.workspaces.filter(w=>!known.has(w.id));

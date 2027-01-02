@@ -1,0 +1,14 @@
+{
+  "identifier": "pixh-lsp-reviewed-host",
+  "description": "Explicit Linux trusted language-server owner. Native selection and consent only; no renderer commands, path or automatic launch.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-native-lsp-status",
+    "allow-start-native-lsp",
+    "allow-choose-native-lsp-document",
+    "allow-query-native-lsp-hover",
+    "allow-stop-native-lsp"
+  ]
+}

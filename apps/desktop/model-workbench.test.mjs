@@ -101,7 +101,7 @@ const app=readFileSync(new URL("./app.mjs",import.meta.url),"utf8");
 function section(start,end){
   const a=app.indexOf(start),b=app.indexOf(end,a);
   assert.ok(a>=0&&b>a,"real workbench source");
-  return app.slice(a,b);
+  return (start==="async function nativeOperation("?app.slice(app.indexOf("function waveConflict("),app.indexOf("async function readProviders("))+app.slice(app.indexOf("function nativeActionFocus("),app.indexOf("async function nativeOperation(")):"")+app.slice(a,b);
 }
 function fakeNodes(){
   const nodes=new Map();
@@ -170,11 +170,11 @@ function modelWorkbench(scenario,windowed=false){
     notify:message=>notices.push(message),
     async readProviders(s){scope.providers=await bridge.providerProfiles(s);return scope.providers}
   };
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createTranscriptView(){","/** Separate durable catalog UI.")+
     "\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
-  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},mismatchReadback(value){wrongReadback=value},
+  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},mismatchReadback(value){wrongReadback=value},existingBinding(){run={...status,revision,phase:"closed",termination:"remote-outcome-unknown",resultMessageId:null,userMessageId:rows.at(-1).id}},
     async submit(text,toModel){nodes.get("transcript-input").value=text;nodes.get("transcript-input").oninput();return toModel?nodes.get("model-send").onclick():nodes.get("transcript-form").onsubmit({preventDefault(){}})},
     async draftAndSend(){await nodes.get("transcript-refresh").onclick();await this.submit("Synthetic user",true)},
     finish(){revision++;rows.push({id:String(revision),revision,role:"assistant",replyTo:run.userMessageId,text:longBody});run={...run,revision,phase:"closed",resultMessageId:String(revision)}},
@@ -224,7 +224,7 @@ test("invalid provider inputs stay editable without IPC; a lost native acknowled
   const scope={snapshot,providers:ready,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,
     providerInputIssue,providerCredentialIssue,transcriptView:{hasActiveModel:()=>false},$:id=>nodes.get(id),el:nodes.make,
     notify:message=>notices.push(message)};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createProviderView(){","/** Authoritative native records;")+
     "\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
@@ -278,7 +278,7 @@ test("actual provider form clears transient credential before native call and va
     providerInputIssue,providerCredentialIssue,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(s=scope.snapshot){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createProviderView(){","/** Authoritative native records;")+
     "\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
@@ -299,7 +299,7 @@ test("model-capable startup opens genuine workspace chat only when untouched; le
       bridge:{snapshot:async()=>current},async nativeOperation(work){scope.snapshot=await work()},
       show(next,focus){opens.push([next,focus]);scope.view=next},
       transcriptView:{async refresh(){opens.push("read-only-refresh")}}};
-    vm.createContext(scope);
+    scope.document??={activeElement:null};vm.createContext(scope);
     vm.runInContext(section("async function refreshNative(","/** Actual native provider configuration."),scope);
     await vm.runInContext("refreshNative(true)",scope);
     if(expected)assert.deepEqual(opens,[["native-chat",false],"read-only-refresh"]);
@@ -337,7 +337,7 @@ test("actual runtime enable denial preserves pre-state, remains an explicit choi
     const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
       $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
       async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
-    vm.createContext(scope);
+    scope.document??={activeElement:null};vm.createContext(scope);
     vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
     await nodes.get("provider-enable").onclick();
     assert.equal(attempts,1);assert.equal(scope.bridgeUncertain,false);assert.equal(scope.providers.runtimeEnabled,false);
@@ -396,7 +396,7 @@ function recoveryWorkbench(scenario,other=false){
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),appendMessageMeta(){},renderMarkdown,copyMessageText(){},activeModelProfile,transcriptScope,transcriptText,transcriptTextBytes,
     document:{activeElement:null,body:{}},setTimeout:()=>1,clearTimeout(){},notify(){},
     async readProviders(s){scope.providers=await bridge.providerProfiles(s);return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createTranscriptView(){","/** Separate durable catalog UI.")+"\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
   const flatten=n=>[n,...n.children.flatMap(flatten)];
   const contents=()=>flatten(nodes.get("model-recovery"));
@@ -439,7 +439,7 @@ test("global nonclosed task prevents runtime enable despite selected recovery li
   const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){scope.providers=await bridge.providerProfiles(next);return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   assert.equal(nodes.get("provider-enable").disabled,true);
   assert.match(nodes.get("provider-status").textContent,/仍有未结束/);
@@ -477,7 +477,7 @@ function providerWorkbench(initialSnapshot,initialMetadata,scenario){
   const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   const render=()=>vm.runInContext("renderNative()",scope);
   const create=async()=>{
@@ -500,6 +500,19 @@ test("editing a provider URL discards its draft key without changing the activat
   assert.equal(key.value,"");
   assert.equal(activation.value,"synthetic-existing");
   assert.deepEqual(calls,[]);
+});
+
+test("editing the create destination discards only the previous destination credential draft without IPC",()=>{
+  const w=providerWorkbench(snapshot,ready,"denied"),endpoint=w.nodes.get("provider-endpoint"),
+    key=w.nodes.get("provider-key"),activateKey=w.nodes.get("provider-activate-key");
+  endpoint.value="https://first.invalid/v1/chat/completions";key.value="synthetic-old-key";
+  activateKey.value="synthetic-saved-profile-draft";
+  endpoint.value="https://second.invalid/v1/chat/completions";endpoint.oninput();
+  assert.equal(key.value,"");
+  assert.equal(activateKey.value,"synthetic-saved-profile-draft");
+  assert.match(w.nodes.get("provider-status").textContent,/服务地址已变更/);
+  assert.deepEqual(w.calls,[]);
+  assert.equal(endpoint.value,"https://second.invalid/v1/chat/completions");
 });
 
 test("settings never permits profile changes from cached active metadata with unavailable or stopped snapshot",async()=>{
@@ -620,7 +633,7 @@ function disconnectWorkbench(scenario,metadata=readySession,s=disconnectSnap){
   const scope={snapshot:s,providers:metadata,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,providerInputIssue,providerCredentialIssue,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   return {nodes,scope,calls,count:()=>count,render:()=>vm.runInContext("renderNative()",scope)};
 }
@@ -777,7 +790,7 @@ function nativeHistoryFixture(scenario){
   const scope={snapshot:structuredClone(current),bridge,bridgeBusy:false,bridgeUncertain:false,view:"chat",document:{activeElement:null},
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},workspaceTitle,workspaceManagementAllowed,
     show(next){scope.view=next;views.push(next)},transcriptView:{hasActiveModel:()=>false,async refresh(){refreshes++}}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","/** Native sidebar:")+section("function createNativeHistoryView(){","function mutateNative(")+"\nconst fixtureHistory=createNativeHistoryView();function renderNative(){fixtureHistory.update()}renderNative();",scope);
   const row=id=>nodes.get("native-history-list").children.flatMap(r=>r.children).find(b=>b.id==="native-history-open-"+id);
   return {scope,nodes,calls,views,row,counts:()=>[creates,selects,refreshes],async create(){nodes.get("native-history-title").value="Same name";nodes.get("native-history-title").oninput();await nodes.get("native-history-create").onsubmit({preventDefault(){}})},refresh:()=>nodes.get("native-history-refresh").onclick()};
@@ -845,7 +858,7 @@ function lifecycleFixture(scenario,s=lifecycleSnap){
   const scope={snapshot:s,providers:lifecycleKnown,bridge,bridgeBusy:false,bridgeUncertain:false,activeModelProfile,transcriptView:null,
     $:id=>nodes.get(id),el:(_,text)=>({...nodes.make(),textContent:text??""}),notify(){},
     async readProviders(next=scope.snapshot){try{scope.providers=await bridge.providerProfiles(next)}catch{scope.providers=null}return scope.providers}};
-  vm.createContext(scope);
+  scope.document??={activeElement:null};vm.createContext(scope);
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+section("function createProviderView(){","/** Authoritative native records;")+"\nconst fixtureProvider=createProviderView();function renderNative(){fixtureProvider.update()}renderNative();",scope);
   const button=id=>nodes.get("provider-list").children.flatMap(r=>r.children.flatMap(c=>c.children??[])).find(b=>b.id===id);
   const count=()=>calls.filter(([c])=>c==="set_provider_profile_state").length;
@@ -901,7 +914,7 @@ test("native chat onboarding directs focus to verified enable, new profile, or s
   const w=modelWorkbench("success"),button=w.nodes.get("model-open-settings");let opened=null,focused=null;
   let category=null;
   w.scope.show=x=>{opened=x;category=null};
-  w.nodes.get("settings-providers").onclick=()=>{category="providers"};
+  w.scope.syncSettingsStatus=filter=>{category=filter};
   for(const id of ["provider-enable","provider-endpoint","provider-choice","provider-refresh"])w.nodes.get(id).focus=()=>{focused=id};
   const set=(s,metadata)=>{
     w.scope.snapshot=s;w.scope.providers=metadata;
@@ -993,6 +1006,48 @@ test("verified save-only record retires prior terminal model status without alte
     await w.nodes.get("transcript-refresh").onclick();
     assert.match(w.nodes.get("model-status").textContent,/当前模型：fixture-model/);
     assert.deepEqual(w.counts(),[2,1,outcome==="cancel"?1:0]);
+  }
+});
+
+test("explicit send of a verified saved tail dispatches its existing ID exactly once without another append",async()=>{
+  for(const windowed of [false,true]){
+    const w=modelWorkbench("success",windowed),saved=w.nodes.get("model-send-saved");
+    await w.nodes.get("transcript-refresh").onclick();await w.submit("Saved, now send explicitly",false);
+    assert.deepEqual(w.counts(),[1,0,0]);assert.equal(saved.hidden,false);
+    assert.match(saved.textContent,/#3/);
+    await saved.onclick();
+    assert.deepEqual(w.counts(),[1,1,0]);assert.equal(saved.hidden,true);
+    const sendAt=w.calls.findIndex(([c])=>c==="send_model_message");
+    assert.ok(w.calls.slice(0,sendAt).some(([c,p])=>c==="read_model_run_status"&&p.userMessageId==="3"));
+    assert.equal(w.calls[sendAt][1].userMessageId,"3");
+    await saved.onclick();assert.deepEqual(w.counts(),[1,1,0]);
+    w.finish();await w.nodes.get("model-check").onclick();
+    assert.equal(w.nodes.get("transcript-entries").children.length,2);
+    assert.equal(saved.hidden,true);
+  }
+});
+
+test("saved-tail preflight refuses changed text, unavailable status, existing binding and unknown prior admission",async()=>{
+  for(const windowed of [false,true]){
+    for(const reason of ["changed","unavailable","bound"]){
+      const w=modelWorkbench("success",windowed),saved=w.nodes.get("model-send-saved");
+      await w.nodes.get("transcript-refresh").onclick();await w.submit("Saved only",false);
+      if(reason==="changed")w.mismatchReadback(true);
+      else if(reason==="unavailable")w.loseReadback();
+      else w.existingBinding();
+      await saved.onclick();assert.deepEqual(w.counts(),[1,0,0]);
+      assert.equal(saved.hidden,true);await saved.onclick();assert.deepEqual(w.counts(),[1,0,0]);
+      assert.match(w.nodes.get("model-saved-hint").textContent,reason==="bound"?/已有原生运行记录/:/本次未发送/);
+    }
+    const uncertain=modelWorkbench("unknown",windowed);
+    await uncertain.draftAndSend();
+    const saved=uncertain.nodes.get("model-send-saved");assert.equal(saved.hidden,true);
+    await saved.onclick();assert.deepEqual(uncertain.counts(),[1,1,0]);
+    const denied=modelWorkbench("denied",windowed);await denied.draftAndSend();
+    const deniedSaved=denied.nodes.get("model-send-saved");
+    assert.equal(deniedSaved.hidden,false);await deniedSaved.onclick();
+    assert.deepEqual(denied.counts(),[1,2,0]); // explicit second native consent, not duplicate append or auto retry
+    assert.match(denied.nodes.get("model-status").textContent,/未批准发送/);
   }
 });
 
@@ -1090,4 +1145,37 @@ test("a late model list cannot repopulate the form after the user edits the endp
   assert.equal(node("listing-results").hidden,true);
   assert.equal(node("listing-results").children.length,0);
   assert.equal(node("listing-url").value,"");
+});
+
+test("discovery bridge requires actual anonymous capability, exact bounded model IDs and current readback",async()=>{
+  const s={...snapshot,capabilities:{...snapshot.capabilities,modelDiscovery:true,modelDisconnect:true,modelLocalTransport:true}};
+  const anonymous={...ready,sessionUncertain:false,profiles:[{...profile,mode:"anonymous",credentialStatus:"anonymous",transport:"local-loopback-anonymous"}]};
+  const target="http://127.0.0.1:4446/explicit/models";
+  const receipt={catalogRevision:3,profileId:"10",profileRevision:3};
+  let reply={status:"listed",...receipt,modelIds:["fixture-model","other/model+v1"]};
+  const calls=[],b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return reply}});
+  assert.equal(validateSnapshot(s).capabilities.modelDiscovery,true);
+  assert.throws(()=>validateSnapshot({...s,capabilities:{...s.capabilities,modelDiscovery:"yes"}}));
+  assert.throws(()=>validateSnapshot({...s,capabilities:{...s.capabilities,modelDisconnect:false}}));
+  for(const [state,p,url] of [
+    [snapshot,anonymous,target],
+    [s,{...anonymous,profiles:[{...profile,transport:"public-https"}]},"https://example.invalid/models"],
+    [s,anonymous,"http://localhost:4446/models"],
+    [s,anonymous,"http://127.0.0.1:4446/models?key=x"],
+    [s,{...anonymous,sessionUncertain:true},target]
+  ])await assert.rejects(b.discoverProviderModels(state,p,url));
+  assert.equal(calls.length,0);
+  assert.deepEqual(await b.discoverProviderModels(s,anonymous,target),reply);
+  assert.deepEqual(calls,[["discover_provider_models",{expectedCatalogRevision:3,profileId:"10",profileRevision:3,destination:target}]]);
+  for(const bad of [
+    {...reply,modelIds:["x","x"]},
+    {...reply,modelIds:["<script>"]},
+    {...reply,modelIds:Array.from({length:513},(_,i)=>"m"+i)},
+    {...reply,profileRevision:2},
+    {...reply,credential:"never"},
+    {...reply,modelIds:[]}
+  ]){reply=bad;await assert.rejects(b.discoverProviderModels(s,anonymous,target))}
+  reply={status:"denied",...receipt};assert.deepEqual(await b.discoverProviderModels(s,anonymous,target),reply);
+  reply={status:"unsupported-or-empty",...receipt,httpStatus:404};assert.deepEqual(await b.discoverProviderModels(s,anonymous,target),reply);
+  reply={...reply,httpStatus:401};await assert.rejects(b.discoverProviderModels(s,anonymous,target));
 });

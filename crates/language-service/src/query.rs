@@ -469,11 +469,10 @@ fn verify_source(
     }
     Ok(())
 }
-fn hover(
-    raw: &RawValue,
-    context: &QueryContext,
-    documents: &Documents,
-) -> Result<QueryResult, QueryError> {
+pub(crate) fn parse_hover_text(raw: &RawValue) -> Result<HoverText, QueryError> {
+    if raw.get().len() > MAX_QUERY_RESULT_BYTES {
+        return Err(QueryError::TooLarge);
+    }
     let value = Object::parse(raw).map_err(QueryError::Schema)?;
     value
         .only(&["contents", "range"])
@@ -515,10 +514,18 @@ fn hover(
         .field("range")
         .map(|raw| range(raw).map_err(QueryError::Schema).and_then(ordered))
         .transpose()?;
-    if let Some(value) = range {
+    Ok(HoverText { kind, text, range })
+}
+fn hover(
+    raw: &RawValue,
+    context: &QueryContext,
+    documents: &Documents,
+) -> Result<QueryResult, QueryError> {
+    let result = parse_hover_text(raw)?;
+    if let Some(value) = result.range {
         verify_source(value, context, documents)?;
     }
-    Ok(QueryResult::Hover(HoverText { kind, text, range }))
+    Ok(QueryResult::Hover(result))
 }
 struct LocationList<'a>(Vec<&'a RawValue>);
 impl<'de> Deserialize<'de> for LocationList<'de> {

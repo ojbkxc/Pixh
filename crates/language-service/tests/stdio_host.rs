@@ -1,9 +1,10 @@
 #![cfg(feature = "synthetic-stdio")]
 
+use language_service::stdio_host::{HostError, LspClient, LspServerSpec};
+#[cfg(target_os = "linux")]
 use language_service::{
     documents::PositionEncoding,
     lifecycle::Phase,
-    stdio_host::{HostError, LspClient, LspServerSpec},
     synthetic_stdio::{OPEN_TEXT, URI},
 };
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ fn fixture_spec(timeout: Duration) -> LspServerSpec {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn real_stdio_host_full_lifecycle_and_diagnostics() {
     let mut client =
@@ -146,6 +148,7 @@ fn real_stdio_host_full_lifecycle_and_diagnostics() {
     assert!(matches!(client.shutdown_and_exit(), Err(HostError::Closed)));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn abnormal_drop_kills_and_reaps_child_without_zombie() {
     let mut client =
@@ -174,12 +177,19 @@ fn abnormal_drop_kills_and_reaps_child_without_zombie() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn invalid_initialize_reports_disconnect_and_reaps_child() {
     let mut client =
         LspClient::spawn(fixture_spec(Duration::from_secs(5))).expect("spawn LSP fixture");
     let result = client.initialize_raw(r#"{"processId":null,"rootUri":null,"capabilities":{}}"#);
     assert!(matches!(result, Err(HostError::Disconnected)));
+    assert_eq!(client.terminal_error(), Some(&HostError::Disconnected));
+    assert_eq!(client.phase(), Phase::TransportClosed);
+    assert_eq!(
+        client.initialize_raw("{}").unwrap_err(),
+        HostError::Disconnected
+    );
     // Wait briefly for OS process exit after fixture rejects unexpected frame.
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while client.is_alive() && std::time::Instant::now() < deadline {
@@ -188,6 +198,7 @@ fn invalid_initialize_reports_disconnect_and_reaps_child() {
     assert!(!client.is_alive());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn spawn_rejects_shell_and_zero_timeout() {
     let shell_spec = LspServerSpec {
@@ -207,4 +218,139 @@ fn spawn_rejects_shell_and_zero_timeout() {
         LspClient::spawn(zero_timeout),
         Err(HostError::InvalidSpec(_))
     ));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn native_stdio_host_is_explicitly_unsupported() {
+    assert!(matches!(
+        LspClient::spawn(fixture_spec(Duration::from_secs(1))),
+        Err(HostError::UnsupportedPlatform)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+fn qa_peer(mode: &str, timeout: Duration) -> LspServerSpec {
+    let mut spec = fixture_spec(timeout);
+    spec.args.push(mode.to_owned());
+    spec
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn blocked_child_stdin_is_inside_absolute_deadline_and_terminal() {
+    let mut client =
+        LspClient::spawn(qa_peer("--qa-blocked-peer", Duration::from_millis(100))).unwrap();
+    let start = std::time::Instant::now();
+    let params = serde_json::json!({"processId":null,"rootUri":null,"capabilities":{},"initializationOptions":{"data":"x".repeat(2*1024*1024)}});
+    assert_eq!(client.initialize(&params).unwrap_err(), HostError::Timeout);
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(client.terminal_error(), Some(&HostError::Timeout));
+    assert_eq!(client.phase(), Phase::TransportClosed);
+    assert!(!client.is_alive());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn actual_flood_during_write_refuses_aggregate_buffer_budget() {
+    let mut client = LspClient::spawn(qa_peer("--qa-flood-peer", Duration::from_secs(5))).unwrap();
+    let start = std::time::Instant::now();
+    let params = serde_json::json!({"processId":null,"rootUri":null,"capabilities":{},"initializationOptions":{"data":"x".repeat(2*1024*1024)}});
+    assert_eq!(
+        client.initialize(&params).unwrap_err(),
+        HostError::BufferLimit
+    );
+    assert!(start.elapsed() < Duration::from_secs(8));
+    assert_eq!(client.terminal_error(), Some(&HostError::BufferLimit));
+    assert!(!client.is_alive());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_diagnostics_drain_latches_invalid_frame_json() {
+    let mut client =
+        LspClient::spawn(qa_peer("--qa-malformed-peer", Duration::from_secs(1))).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while client.terminal_error().is_none() && std::time::Instant::now() < deadline {
+        assert!(client.take_diagnostics().is_empty());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(client.terminal_error(), Some(HostError::Json(_))));
+    let expected = client.terminal_error().unwrap().clone();
+    assert_eq!(client.initialize_raw("{}").unwrap_err(), expected);
+    assert!(!client.is_alive());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_group_cleanup_does_not_wait_for_inherited_stdout() {
+    use std::{
+        fs,
+        os::unix::fs::DirBuilderExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let root = loop {
+        let candidate = parent.join(format!(
+            "pixh-lsp-group-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => break Scratch(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("scratch unavailable: {e}"),
+        }
+    };
+    let mut spec = qa_peer("--qa-inherited-stdout", Duration::from_secs(1));
+    spec.cwd = root.0.clone();
+    let mut client = LspClient::spawn(spec).unwrap();
+    let leader = client.child_id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while client.is_alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!client.is_alive());
+    let descendant: u32 = fs::read_to_string(root.0.join("qa-descendant-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Verify actual original process group identity before cleanup, then
+    // wait for its running state to cease. Grandchildren are not our direct
+    // children; their OS parent is responsible for eventual zombie reap.
+    fn state(pid: u32) -> Option<(String, u32, String)> {
+        let data = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let tail = data.rsplit_once(") ")?.1;
+        let parts = tail.split_whitespace().collect::<Vec<_>>();
+        Some((
+            parts.first()?.to_string(),
+            parts.get(2)?.parse().ok()?,
+            parts.get(19)?.to_string(),
+        ))
+    }
+    let (before, group, birth) = state(descendant).expect("actual descendant");
+    assert_ne!(before, "Z");
+    assert_eq!(group, leader);
+    let start = std::time::Instant::now();
+    drop(client);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(!PathBuf::from(format!("/proc/{leader}")).exists());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match state(descendant) {
+            None => break,
+            Some((phase, _, identity)) if phase == "Z" || identity != birth => break,
+            _ if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            _ => panic!("original owned group descendant still running"),
+        }
+    }
 }

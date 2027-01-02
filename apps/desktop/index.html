@@ -224,7 +224,7 @@
         <p id="project-unavailable" class="section-hint" hidden></p>
         <details id="project-files" class="project-files" hidden>
           <summary id="project-files-summary">项目文件（只读）</summary>
-          <p class="section-hint">仅在当前原生工作区，通过系统选择器授权一个本机文件夹。不会自动读取、上传或加入对话，重启后需重新授权。</p>
+          <p class="section-hint" id="project-access-hint">仅在当前原生工作区，通过系统选择器授权一个本机文件夹。不会自动读取、上传或加入对话，重启后需重新授权。</p>
           <p id="project-status" role="status" aria-live="polite"></p>
           <div class="project-controls">
             <button id="project-refresh" type="button">读取项目状态</button>
@@ -273,6 +273,8 @@
         </form>
         <div class="model-actions">
           <p id="model-status" role="status" aria-live="polite"></p>
+          <p id="model-saved-hint" class="section-hint" role="status" hidden></p>
+          <button id="model-send-saved" type="button" hidden>发送已保存消息</button>
           <div id="model-recovery" role="region" aria-label="历史模型任务恢复" hidden></div>
           <button id="model-open-workspaces" type="button" hidden>选择工作区</button>
           <button id="model-cancel" type="button" hidden>请求停止模型</button>
@@ -306,10 +308,50 @@
           <p id="team-prior-status" role="status" aria-live="polite"></p>
           <ul id="team-prior-list" class="catalog-list"></ul>
         </div>
+        <section id="project-task" class="settings-card" hidden aria-labelledby="project-task-heading">
+          <h2 id="project-task-heading">受控项目任务</h2>
+          <p class="section-hint">仅当前原生项目任务模式。先配置团队、席位模型与受控项目授权，再核验所选任务；初次模型请求、本机读取与结果披露均由原生分别确认。不自动读取、披露、重试或启动后续任务。</p>
+          <p id="project-task-status" role="status" aria-live="polite"></p>
+          <label for="project-task-choice">当前工作区计划任务</label>
+          <select id="project-task-choice" disabled></select>
+          <div class="catalog-actions">
+            <button id="project-task-verify" type="button">读取原生执行配置与所选任务</button>
+            <button id="project-task-link-read" type="button" disabled>读取所选任务的实际运行</button>
+            <button id="project-task-send" type="button" disabled>原生确认并运行所选任务</button>
+            <button id="project-task-cancel" type="button" disabled hidden>请求本地取消</button>
+            <button id="project-task-grant" type="button">查看项目授权</button>
+          </div>
+          <label for="project-task-run">读取已记录运行（由原生核验是否属于项目任务）</label>
+          <select id="project-task-run" disabled></select>
+          <button id="project-task-read" type="button" disabled>读取实际项目运行状态</button>
+          <p id="project-task-cancel-status" class="section-hint" role="status" aria-live="polite"></p>
+          <div id="project-task-observation" hidden role="status" aria-live="polite"></div>
+          <section id="project-task-result" hidden aria-labelledby="project-task-result-heading">
+            <h3 id="project-task-result-heading">已核验最终模型回复</h3>
+            <pre id="project-task-result-body" tabindex="0" aria-label="实际最终模型回复"></pre>
+            <p id="project-task-review-status" role="status" aria-live="polite"></p>
+            <div class="catalog-actions">
+              <button id="project-task-review-accept" type="button" hidden>原生确认接受结果</button>
+              <button id="project-task-review-reject" type="button" hidden>原生确认拒绝结果</button>
+            </div>
+          </section>
+        </section>
         <div id="team-catalog" hidden role="region" aria-labelledby="team-catalog-heading">
           <div class="catalog-toolbar"><h2 id="team-catalog-heading">原生团队目录</h2><button id="catalog-refresh" type="button">读取团队目录</button></div>
           <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；人工开始和取消只记录本地状态，模型执行与审核仅在原生能力可用时提供；不自动执行。</p>
           <p id="catalog-status" role="status" aria-live="polite"></p>
+          <section id="team-wave" class="settings-card" hidden aria-labelledby="team-wave-heading">
+            <h3 id="team-wave-heading" tabindex="-1">并发任务批次（最多 6 项）</h3>
+            <p class="section-hint">手动选择当前计划任务，先核验席位、模型绑定、已接受的依赖与实际运行记录，再通过一次原生确认提交。不会自动启动后续依赖任务。</p>
+            <p id="team-wave-status" role="status" aria-live="polite"></p>
+            <fieldset id="team-wave-selection"><legend>选择计划任务（1 至 6 项）</legend><div id="team-wave-options"></div></fieldset>
+            <div class="catalog-actions">
+              <button type="button" id="team-wave-verify" disabled>读取并核验所选任务</button>
+              <button type="button" id="team-wave-send" disabled>原生确认并提交本批</button>
+              <button type="button" id="team-wave-clear" disabled>清除选择</button>
+            </div>
+            <ul id="team-wave-results" class="catalog-list" aria-label="所选任务的实际状态"></ul>
+          </section>
           <div id="catalog-board"></div>
           <details id="team-member-profiles" hidden>
             <summary>成员模型配置</summary>
@@ -365,7 +407,7 @@
             <option value="dark">深色</option>
           </select>
         </div>
-        <div class="settings-card" data-settings-group="providers">
+        <div id="provider-card" class="settings-card" data-settings-group="providers">
           <h2>模型连接</h2>
           <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>
           <p id="provider-guide" class="section-hint" hidden></p>
@@ -373,6 +415,7 @@
           <button id="provider-refresh" type="button">读取模型配置</button>
           <button id="provider-open-chat" type="button" hidden>返回当前工作区对话</button>
           <button id="provider-enable" class="primary" type="button" hidden>启用原生模型服务</button>
+          <button id="provider-c5-setup-guide" type="button" hidden>前往原生团队执行配置</button>
           <div id="provider-controls" hidden>
             <ul id="provider-list" aria-label="原生模型配置"></ul>
             <form id="provider-create">
@@ -383,6 +426,7 @@
                 <button type="button" class="preset-chip" data-provider-preset="ollama" data-local-preset hidden>Ollama（本机）</button>
                 <button type="button" class="preset-chip" data-provider-preset="lmstudio" data-local-preset hidden>LM Studio（本机）</button>
               </div>
+              <p class="section-hint">模板仅填入示例地址与模型 ID，不验证服务或模型是否可用，不会自动连接。请按实际服务修改。</p>
               <div id="provider-transport-field" hidden>
                 <label for="provider-transport">模型服务类型</label>
                 <select id="provider-transport"><option value="public-https">远程 HTTPS 服务</option><option value="local-loopback-anonymous">本机 HTTP 服务（无需密钥）</option></select>
@@ -405,7 +449,7 @@
               <input id="provider-model" maxlength="128" autocomplete="off" required>
               <label id="provider-mode-label" for="provider-mode">认证方式</label>
               <select id="provider-mode"><option value="bearer-required">Bearer API Key</option><option value="anonymous">无需密钥</option></select>
-              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显。修改服务地址后需重新输入）</label>
+              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显；更改服务地址后需重新输入）</label>
               <input id="provider-key" type="password" maxlength="8192" autocomplete="off" required>
               <button id="provider-create-submit" type="submit">确认并创建模型配置</button>
             </form>
@@ -419,6 +463,17 @@
             </form>
             <button id="provider-disconnect" type="button" hidden>断开当前模型连接</button>
             <p class="section-hint" id="provider-disconnect-hint" hidden>停止当前会话的模型连接并清除会话密钥，保留配置。重新连接需明确启用。</p>
+            <section id="model-discovery" hidden aria-label="读取服务商模型列表">
+              <h3>读取模型列表</h3>
+              <p class="section-hint">仅当前已连接的匿名服务商。输入同源的完整模型列表 GET 地址，不自动拼接路径；需另行原生确认，不发送对话或项目内容，不修改已保存模型。</p>
+              <p id="model-discovery-status" role="status" aria-live="polite"></p>
+              <form id="model-discovery-form" hidden>
+                <label for="model-discovery-destination">完整模型列表地址（勿填密钥）</label>
+                <input id="model-discovery-destination" type="url" maxlength="2048" required autocomplete="off" spellcheck="false">
+                <button id="model-discovery-submit" type="submit">原生确认并读取一次</button>
+              </form>
+              <ul id="model-discovery-results" hidden aria-label="已读取模型 ID"></ul>
+            </section>
             <p class="section-hint">密钥仅交给原生服务，不保存在浏览器或导出文件；重启后需重新启用配置。</p>
           </div>
         </div>
@@ -461,6 +516,35 @@
           </details>
           <button class="primary" id="purge-save" type="button">保存破甲配置</button>
         </div>
+        <section class="settings-card" id="native-feature-nav-card" data-settings-group="security" hidden aria-labelledby="native-feature-nav-heading">
+          <h2 id="native-feature-nav-heading">本机工作台入口</h2>
+          <p class="section-hint">仅展示当前原生服务实际支持的入口。进入页面不会自动授权、连接模型、发送任务或安装插件。</p>
+          <ul class="native-feature-nav-list" id="native-feature-nav-list" aria-label="当前原生入口"></ul>
+        </section>
+        <section class="settings-card" id="native-lsp-card" data-settings-group="security" hidden aria-labelledby="native-lsp-heading">
+          <h2 id="native-lsp-heading">本机语言服务</h2>
+          <p class="section-hint">仅启动你通过原生选择并明确批准的本机语言服务进程。该受信进程不是沙箱，可具有当前用户权限。启动时需分别选择可执行文件、根目录及允许的启动参数；选定文档还需另行原生确认。本入口不接收命令、路径、文档正文或模型权限，不自动启动、重试或发送给模型。</p>
+          <p id="native-lsp-status" role="status" aria-live="polite"></p>
+          <div class="catalog-actions">
+            <button id="native-lsp-read" type="button">读取原生语言服务状态</button>
+            <button id="native-lsp-start" type="button" disabled>原生选择并确认启动</button>
+            <button id="native-lsp-document" type="button" disabled hidden>原生选择并确认打开文档</button>
+            <button id="native-lsp-stop" type="button" disabled hidden>停止已核验会话</button>
+          </div>
+          <p id="native-lsp-document-status" class="section-hint" hidden></p>
+          <form id="native-lsp-hover-form" hidden>
+            <p class="section-hint">仅对已独立批准的文档读取悬停信息。坐标从 0 开始；字符位置使用本次语言服务约定的 UTF-16 单元，原生会核验实际边界。不会读取其他文件或修改文档。</p>
+            <label for="native-lsp-line">行位置（从 0 开始）</label>
+            <input id="native-lsp-line" type="number" min="0" max="2147483647" step="1" required value="0">
+            <label for="native-lsp-character">字符位置（UTF-16，从 0 开始）</label>
+            <input id="native-lsp-character" type="number" min="0" max="2147483647" step="1" required value="0">
+            <button id="native-lsp-hover" type="submit" disabled>读取该位置的悬停信息</button>
+          </form>
+          <section id="native-lsp-hover-result" hidden aria-labelledby="native-lsp-hover-heading">
+            <h3 id="native-lsp-hover-heading">原生悬停结果（纯文本）</h3>
+            <pre id="native-lsp-hover-text" tabindex="0" aria-label="实际语言服务悬停结果"></pre>
+          </section>
+        </section>
         <div class="settings-card status-card" id="security-status-card" data-settings-group="security">
           <h2>凭据与权限状态</h2>
           <p class="section-hint">只读状态视图，反映当前会话的真实密钥托管策略与原生能力标志，不提供伪造开关。</p>
@@ -495,10 +579,33 @@
             </div>
             <div class="status-kv-row">
               <dt>桌面端插件管理界面</dt>
-              <dd><span class="status-pill" data-state="planned">计划于 Wave 2 接入</span></dd>
+              <dd><span id="plugins-manager-state" class="status-pill" data-state="disabled">当前版本未提供</span></dd>
             </div>
           </dl>
         </div>
+        <section id="plugin-management-card" class="settings-card" data-settings-group="plugins" hidden aria-labelledby="plugin-management-heading">
+          <h2 id="plugin-management-heading">原生签名插件管理</h2>
+          <p class="section-hint">仅本机选择信任描述和签名安装包，每次管理变更均需原生确认。安装后仍未激活，不执行插件、不自动联网；信任会话关闭后需重新选择。</p>
+          <p id="plugin-management-status" role="status" aria-live="polite"></p>
+          <div class="catalog-actions">
+            <button id="plugin-management-refresh" type="button">读取插件会话及目录</button>
+            <button id="plugin-management-open" type="button" disabled>原生选择信任描述</button>
+            <button id="plugin-management-close" type="button" hidden>关闭本次信任会话</button>
+          </div>
+          <div id="plugin-management-content" hidden>
+            <h3>本次会话信任源</h3>
+            <ul id="plugin-trust-sources" class="catalog-list"></ul>
+            <label for="plugin-offer-source">选择本次已信任的签名源</label>
+            <select id="plugin-offer-source"></select>
+            <button id="plugin-offer-import" type="button" disabled>原生选择本机签名安装包</button>
+            <h3>已核验安装记录</h3>
+            <ul id="plugin-installed-list" class="catalog-list"></ul>
+            <h3>本次导入的签名候选</h3>
+            <ul id="plugin-offer-list" class="catalog-list"></ul>
+            <p class="section-hint">更新只提交当前候选，实际版本水位与签名由原生校验；回滚只使用原生核验的保留版本。</p>
+          </div>
+          <button id="plugin-management-reconcile" type="button" hidden>已人工核对目录，关闭待确认状态（不重发）</button>
+        </section>
         <div class="settings-card" data-settings-group="data">
           <h2>本地数据</h2>
           <p id="local-export-scope" class="section-hint">此 JSON 仅含当前浏览器中的对话笔记、手动任务和界面设置，不含原生工作区、原生对话记录、原生任务队列或团队目录。请勿在此保存密钥。</p>

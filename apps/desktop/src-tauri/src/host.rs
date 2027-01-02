@@ -29,6 +29,10 @@ pub(crate) struct AppendMessageReceipt {
 
 #[derive(Clone)]
 pub(crate) struct NativeHost {
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    pub(crate) lsp: crate::native_lsp::NativeLsp,
+    #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+    pub(crate) plugins: crate::native_plugins::NativePlugins,
     #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
     catalog: Arc<CatalogActor>,
     #[cfg(feature = "native-model-runtime")]
@@ -83,26 +87,58 @@ impl NativeHost {
         fs::create_dir_all(parent)
             .map_err(|_| io::Error::other("application data parent unavailable"))?;
         let profile = HostProfile::open(app_root).map_err(|e| io::Error::other(e.to_string()))?;
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        let plugins = crate::native_plugins::NativePlugins::new(profile.root());
         #[cfg(feature = "native-model-runtime")]
         let purge_path = profile.root().join("purge.json");
-        let catalog = CatalogActor::open(
-            profile,
-            HostCapabilities {
-                runtime: false,
-                teams: true,
-            },
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
+        let ordinary = HostCapabilities {
+            runtime: false,
+            teams: true,
+        };
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        let catalog = match CatalogActor::prepare_native_protocol_startup(profile)
+            .map_err(|_| io::Error::other("verified local protocol storage startup refused"))?
+        {
+            pixh_store::NativeProtocolStartup::Ordinary(profile) => {
+                CatalogActor::open(profile, ordinary)
+                    .map_err(|e| io::Error::other(e.to_string()))?
+            }
+            pixh_store::NativeProtocolStartup::Protocol(actor) => *actor,
+        };
+        #[cfg(all(
+            not(feature = "native-anthropic-model-runtime"),
+            target_os = "linux",
+            feature = "native-compatible-v7-startup"
+        ))]
+        let catalog = crate::native_consent::open_startup_catalog(profile, ordinary)?;
+        #[cfg(all(
+            not(feature = "native-anthropic-model-runtime"),
+            not(all(target_os = "linux", feature = "native-compatible-v7-startup"))
+        ))]
+        let catalog =
+            CatalogActor::open(profile, ordinary).map_err(|e| io::Error::other(e.to_string()))?;
         let snapshot = catalog
             .snapshot()
             .map_err(|e| io::Error::other(e.to_string()))?;
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        let protocol_storage = {
+            let state = catalog
+                .protocol_model_setup_state()
+                .map_err(|_| io::Error::other("verified local protocol storage unavailable"))?;
+            if state.revision != snapshot.revision || state.runtime_enabled {
+                return Err(io::Error::other("invalid protocol startup state"));
+            }
+            state.storage == pixh_store::ProtocolModelStorage::ProtocolV8
+        };
         // Only a pristine catalog receives one real default workspace. Do
         // not use an absent selection as a signal to alter existing state.
-        if snapshot.revision == 0
+        let pristine = snapshot.revision == 0
             && snapshot.workspaces.is_empty()
             && snapshot.runs.is_empty()
-            && snapshot.selected_workspace_id.is_none()
-        {
+            && snapshot.selected_workspace_id.is_none();
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        let pristine = pristine && !protocol_storage;
+        if pristine {
             let id = WorkspaceId::new(1).expect("fixed default workspace");
             let epoch = WorkspaceEpoch::new(1).expect("fixed default epoch");
             let revision = catalog
@@ -112,14 +148,24 @@ impl NativeHost {
                 .select_workspace(revision, Some(id))
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
+        #[cfg(feature = "native-model-runtime")]
+        let model = Arc::new(crate::model_host::ModelHost::new(
+            Arc::new(catalog),
+            purge_path,
+        ));
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        if protocol_storage {
+            model.mark_protocol_storage();
+        }
         Ok(Self {
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            lsp: crate::native_lsp::NativeLsp::new(),
+            #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+            plugins,
             #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
             catalog: Arc::new(catalog),
             #[cfg(feature = "native-model-runtime")]
-            model: Arc::new(crate::model_host::ModelHost::new(
-                Arc::new(catalog),
-                purge_path,
-            )),
+            model,
             #[cfg(feature = "native-smoke")]
             catalog: Arc::new(std::sync::Mutex::new(Some(catalog))),
         })
@@ -164,12 +210,49 @@ impl NativeHost {
         let snapshot = self.snapshot()?;
         #[cfg(feature = "native-team-product")]
         let team_enabled = self.model.team_capability_at(snapshot.revision)?;
+        #[cfg(feature = "native-team-wave-product")]
+        let wave_supported = self.model.wave_supported_at(snapshot.revision)?;
+        #[cfg(feature = "native-team-wave-product")]
+        let wave_blocked = if wave_supported {
+            self.model.wave_mutation_blocked_at(snapshot.revision)?
+        } else {
+            false
+        };
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+        let startup_mode = self.with_catalog(|actor| {
+            actor
+                .native_v7_startup_mode(snapshot.revision)
+                .map_err(|_| "native snapshot unavailable")
+        })?;
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-project-startup"))]
+        let project_task_policy =
+            if startup_mode == Some(pixh_store::CompatibleV7OpenKind::ProjectInitial) {
+                Some(self.model.project_task_policy_at(snapshot.revision)?)
+            } else {
+                None
+            };
         let mut value =
             serde_json::to_value(snapshot).map_err(|_| "native snapshot unavailable")?;
         let capabilities = value
             .get_mut("capabilities")
             .and_then(serde_json::Value::as_object_mut)
             .ok_or("native snapshot unavailable")?;
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        if self.lsp.ready()
+            && capabilities
+                .insert("nativeLsp".to_owned(), true.into())
+                .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        if self.plugins.ready()
+            && capabilities
+                .insert("pluginManagement".to_owned(), true.into())
+                .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
         if capabilities
             .insert("workspaces".to_owned(), serde_json::Value::Bool(true))
             .is_some()
@@ -191,49 +274,82 @@ impl NativeHost {
             return Err("native snapshot capability collision");
         }
         #[cfg(feature = "native-model-runtime")]
-        if capabilities
-            .insert("modelListing".to_owned(), serde_json::Value::Bool(true))
-            .is_some()
+        let legacy_model = self.model.legacy_model_available();
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        {
+            if capabilities
+                .insert("protocolModelSetup".to_owned(), true.into())
+                .is_some()
+            {
+                return Err("native snapshot capability collision");
+            }
+            // Existing runtime wire bit denotes the legacy OpenAI IPC path.
+            // Actual v8 session permission is separately read from its own
+            // native setup command; never expose the old send path as ready.
+            if !legacy_model {
+                capabilities.insert("runtime".to_owned(), false.into());
+            }
+        }
+        // Never expose the legacy provider UI or legacy model recovery
+        // controls for a selected v8 journal. The protocol controls require
+        // their own actual native IPC and separate renderer integration.
+        #[cfg(feature = "native-model-runtime")]
+        if legacy_model
+            && capabilities
+                .insert("modelListing".to_owned(), true.into())
+                .is_some()
         {
             return Err("native snapshot capability collision");
         }
         #[cfg(feature = "native-model-runtime")]
-        if capabilities
-            .insert("modelSetup".to_owned(), serde_json::Value::Bool(true))
-            .is_some()
+        if legacy_model
+            && capabilities
+                .insert("modelSetup".to_owned(), serde_json::Value::Bool(true))
+                .is_some()
         {
             return Err("native snapshot capability collision");
         }
         #[cfg(feature = "native-model-runtime")]
-        if capabilities
-            .insert(
-                "modelLocalTransport".to_owned(),
-                serde_json::Value::Bool(true),
-            )
-            .is_some()
+        if legacy_model
+            && capabilities
+                .insert(
+                    "modelLocalTransport".to_owned(),
+                    serde_json::Value::Bool(true),
+                )
+                .is_some()
         {
             return Err("native snapshot capability collision");
         }
         #[cfg(feature = "native-model-runtime")]
-        if capabilities
-            .insert("modelRecovery".to_owned(), serde_json::Value::Bool(true))
-            .is_some()
+        if legacy_model
+            && capabilities
+                .insert("modelRecovery".to_owned(), serde_json::Value::Bool(true))
+                .is_some()
         {
             return Err("native snapshot capability collision");
         }
         #[cfg(feature = "native-model-runtime")]
-        if capabilities
-            .insert("modelDisconnect".to_owned(), serde_json::Value::Bool(true))
-            .is_some()
+        if legacy_model
+            && capabilities
+                .insert("modelDisconnect".to_owned(), serde_json::Value::Bool(true))
+                .is_some()
         {
             return Err("native snapshot capability collision");
         }
         #[cfg(feature = "native-model-runtime")]
+        if legacy_model
+            && capabilities
+                .insert(
+                    "modelProfileLifecycle".to_owned(),
+                    serde_json::Value::Bool(true),
+                )
+                .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-discovery")]
         if capabilities
-            .insert(
-                "modelProfileLifecycle".to_owned(),
-                serde_json::Value::Bool(true),
-            )
+            .insert("modelDiscovery".to_owned(), serde_json::Value::Bool(true))
             .is_some()
         {
             return Err("native snapshot capability collision");
@@ -264,6 +380,58 @@ impl NativeHost {
                 .is_some()
             {
                 return Err("native snapshot capability collision");
+            }
+        }
+        #[cfg(feature = "native-team-wave-product")]
+        if wave_supported
+            && (capabilities
+                .insert(
+                    "teamWaveMutationBlocked".to_owned(),
+                    serde_json::Value::Bool(wave_blocked),
+                )
+                .is_some()
+                || capabilities
+                    .insert(
+                        "teamExecutionWave".to_owned(),
+                        serde_json::Value::Bool(true),
+                    )
+                    .is_some())
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
+        {
+            let key = match startup_mode {
+                Some(pixh_store::CompatibleV7OpenKind::Team) => Some("storageCompatibleV7Team"),
+                #[cfg(feature = "native-compatible-v7-project-startup")]
+                Some(pixh_store::CompatibleV7OpenKind::ProjectInitial) => {
+                    Some("storageCompatibleV7ProjectInitial")
+                }
+                _ => None,
+            };
+            if let Some(key) = key
+                && capabilities
+                    .insert(key.to_owned(), serde_json::Value::Bool(true))
+                    .is_some()
+            {
+                return Err("native snapshot capability collision");
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-project-startup"))]
+        if let Some((setup_allowed, run_idle, blocked)) = project_task_policy {
+            for (key, flag) in [
+                ("projectTaskExecution", true),
+                ("projectTaskSetupAllowed", setup_allowed),
+                ("projectTaskRunIdle", run_idle),
+                ("projectTaskMutationBlocked", blocked),
+                ("projectTaskReactivationAllowed", run_idle && !setup_allowed),
+            ] {
+                if capabilities
+                    .insert(key.to_owned(), serde_json::Value::Bool(flag))
+                    .is_some()
+                {
+                    return Err("native snapshot capability collision");
+                }
             }
         }
         Ok(value)
@@ -440,6 +608,8 @@ impl NativeHost {
         {
             return Err("native workspace selection refused");
         }
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        let _lsp_scope_transition = self.lsp.revoke_before_workspace_change()?;
         self.with_catalog(|catalog| {
             catalog
                 .select_workspace(revision, Some(target))
@@ -504,6 +674,8 @@ impl NativeHost {
 
     #[cfg(test)]
     fn shutdown(self) {
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        self.plugins.shutdown().unwrap();
         #[cfg(feature = "native-smoke")]
         self.shutdown_smoke().unwrap();
         #[cfg(feature = "native-model-runtime")]
@@ -667,6 +839,61 @@ mod tests {
         reopened.shutdown();
     }
 
+    #[cfg(feature = "native-anthropic-model-runtime")]
+    #[test]
+    fn explicit_protocol_host_reopens_history_without_legacy_model_or_provider_access() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("app");
+        let host = NativeHost::open(&path).unwrap();
+        let message = host
+            .append_user_message("1", "1", 2, "protocol fixture")
+            .unwrap();
+        host.shutdown();
+        let actor = CatalogActor::open(
+            HostProfile::open(&path).unwrap(),
+            HostCapabilities::default(),
+        )
+        .unwrap();
+        actor.enable_model_runtime(message.revision).unwrap();
+        let preview = actor
+            .preview_protocol_model_migration(message.revision)
+            .unwrap();
+        actor
+            .migrate_protocol_model_for_native_setup(preview)
+            .unwrap();
+        actor.shutdown().unwrap();
+
+        let host = NativeHost::open(&path).unwrap();
+        assert!(!host.model.legacy_model_available());
+        assert_eq!(host.snapshot().unwrap().revision, message.revision);
+        assert!(!host.snapshot().unwrap().capabilities.runtime);
+        let wire = host.snapshot_wire().unwrap();
+        assert_eq!(wire["capabilities"]["protocolModelSetup"], true);
+        assert_eq!(wire["capabilities"]["runtime"], false);
+        for key in [
+            "modelSetup",
+            "modelRecovery",
+            "modelDisconnect",
+            "modelProfileLifecycle",
+            "modelLocalTransport",
+        ] {
+            assert!(wire["capabilities"].get(key).is_none());
+        }
+        let page = host
+            .read_transcript("1", "1", message.revision, 0, 10)
+            .unwrap();
+        assert_eq!(page.entries[0].id, message.message_id);
+        assert_eq!(page.entries[0].text, "protocol fixture");
+        assert!(HostProfile::open(&path).is_err());
+        host.shutdown();
+        assert!(
+            !path
+                .join("profile-v1")
+                .join("provider-profiles-v1.sqlite3")
+                .exists()
+        );
+    }
+
     #[test]
     fn preexisting_catalog_and_selection_are_not_replaced() {
         let scratch = Scratch::new();
@@ -783,6 +1010,48 @@ mod tests {
                 .unwrap()
                 .remove("modelProfileLifecycle");
         }
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        {
+            assert!(host.plugins.ready());
+            assert_eq!(wire["capabilities"]["pluginManagement"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pluginManagement");
+        }
+        #[cfg(not(all(feature = "native-plugin-management", target_os = "linux")))]
+        assert!(wire["capabilities"].get("pluginManagement").is_none());
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        {
+            assert!(host.lsp.ready());
+            assert_eq!(wire["capabilities"]["nativeLsp"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("nativeLsp");
+        }
+        #[cfg(not(all(feature = "native-lsp-reviewed-host", target_os = "linux")))]
+        assert!(wire["capabilities"].get("nativeLsp").is_none());
+        #[cfg(feature = "native-model-discovery")]
+        {
+            assert_eq!(wire["capabilities"]["modelDiscovery"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("modelDiscovery");
+        }
+        #[cfg(not(feature = "native-model-discovery"))]
+        assert!(wire["capabilities"].get("modelDiscovery").is_none());
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        {
+            assert_eq!(wire["capabilities"]["protocolModelSetup"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("protocolModelSetup");
+        }
+        #[cfg(not(feature = "native-anthropic-model-runtime"))]
+        assert!(wire["capabilities"].get("protocolModelSetup").is_none());
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("transcriptWindow").is_none());
         #[cfg(not(feature = "native-model-runtime"))]

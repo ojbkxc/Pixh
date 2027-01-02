@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {createBridge,validateSnapshot,validateProjectGrant,projectComponents} from "./bridge.mjs";
+import {createBridge,validateSnapshot,validateProjectGrant,projectComponents,projectScope,projectAccessMode} from "./bridge.mjs";
 const s={schema:1,revision:5,workspaces:[{id:"1",workspaceEpoch:"7",title:"Project"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:true,projectReadOnly:true}};
 const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:5};
 const grant={grantId:"22",workspaceId:"1",workspaceEpoch:"7",revision:5,displayName:"fixture-project"};
@@ -49,4 +49,48 @@ test("project listing and text require exact scope, bounded bodies, no hidden na
   for(const bad of [{...response,bytes:1},{...response,text:"\0",bytes:1},{...response,text:"\ud800",bytes:3},{...response,grantId:"23"},{...response,text:"x".repeat(1048577),bytes:1048577},{...response,rootPath:"/hidden"}]){
     response=bad;await assert.rejects(b.readProjectText(s,grant,["src","README.md"]));
   }
+});
+
+test("explicit mutually exclusive metadata capability uses only chooser, grant, list and revoke; never text",async()=>{
+  const metadata={...s,capabilities:{runtime:false,teams:true,projectMetadata:true}};
+  const calls=[];let value=null;const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return value}});
+  assert.equal(validateSnapshot(metadata).capabilities.projectMetadata,true);
+  assert.deepEqual(projectScope(metadata),scope);
+  for(const bad of [
+    {...metadata,capabilities:{...metadata.capabilities,projectMetadata:"true"}},
+    {...metadata,capabilities:{...metadata.capabilities,projectReadOnly:true}},
+  ]){assert.throws(()=>validateSnapshot(bad));await assert.rejects(b.projectGrant(bad))}
+  assert.equal(projectScope({...metadata,capabilities:{...metadata.capabilities,projectReadOnly:true}}),null);
+  assert.equal(await b.projectGrant(metadata),null);
+  value={status:"granted",...grant};assert.deepEqual(await b.chooseProjectRoot(metadata),value);
+  value={...wire,entries:[{name:"src",kind:"directory",bytes:null},{name:"README.md",kind:"file",bytes:12}],excluded:0};
+  assert.deepEqual(await b.listProjectDirectory(metadata,grant,[]),value);
+  await assert.rejects(b.readProjectText(metadata,grant,["README.md"]));
+  await assert.rejects(b.listProjectDirectory({...metadata,capabilities:{...metadata.capabilities,projectMetadata:false}},grant,[]));
+  value={status:"revoked",...wire};assert.deepEqual(await b.revokeProjectGrant(metadata,grant),value);
+  assert.deepEqual(calls.map(([c])=>c),["get_project_grant","choose_project_root","list_project_directory","revoke_project_grant"]);
+});
+
+test("owned-area is an explicit narrower full-read companion; no path, provisioning or additional IPC",async()=>{
+  const owned={...s,capabilities:{...s.capabilities,projectOwnedArea:true}};
+  assert.equal(validateSnapshot(owned).capabilities.projectOwnedArea,true);
+  assert.equal(projectAccessMode(owned),"owned-area");
+  assert.equal(projectAccessMode(s),"text");
+  assert.equal(projectAccessMode({...s,capabilities:{...s.capabilities,projectReadOnly:false,projectMetadata:true}}),"metadata");
+  assert.deepEqual(projectScope(owned),scope);
+  const calls=[];let value=null;const b=createBridge({invoke:async(c,p)=>{calls.push([c,p]);return value}});
+  for(const cap of [{...s.capabilities,projectOwnedArea:"yes"},{...s.capabilities,projectReadOnly:false,projectOwnedArea:true},
+    {...s.capabilities,projectReadOnly:false,projectMetadata:true,projectOwnedArea:true},{...s.capabilities,projectReadOnly:true,projectMetadata:true,projectOwnedArea:true}]){
+    const invalid={...s,capabilities:cap};
+    assert.throws(()=>validateSnapshot(invalid));assert.equal(projectAccessMode(invalid),null);
+    await assert.rejects(b.projectGrant(invalid));await assert.rejects(b.chooseProjectRoot(invalid));await assert.rejects(b.readProjectText(invalid,grant,["README.md"]));
+  }
+  assert.equal(calls.length,0);
+  await b.projectGrant(owned);
+  value={status:"granted",...grant};await b.chooseProjectRoot(owned);
+  value={...wire,entries:[{kind:"file",name:"README.md",bytes:4}],excluded:0};await b.listProjectDirectory(owned,grant,[]);
+  value={...wire,text:"read",bytes:4};await b.readProjectText(owned,grant,["README.md"]);
+  value={status:"revoked",...wire};await b.revokeProjectGrant(owned,grant);
+  assert.deepEqual(calls,[["get_project_grant",scope],["choose_project_root",scope],["list_project_directory",{...scope,grantId:"22",components:[]}],
+    ["read_project_text",{...scope,grantId:"22",components:["README.md"]}],["revoke_project_grant",{...scope,grantId:"22"}]]);
 });

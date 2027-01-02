@@ -168,6 +168,17 @@ test("renderUsageBadge returns null when counts absent and marks estimated count
   assert.ok(est.attributes["aria-label"].includes("估算"));
 });
 
+test("inline markup within the message cap falls back to exact literal text when over node budget", () => {
+  const { doc, nodes } = makeStubDocument();
+  const body = "x`y`".repeat(65000);
+  const root = renderMarkdown(doc, "# Header\n"+body, () => {});
+  assert.equal(root.children[1].textContent, body);
+  assert.equal(root.children[1].children.length, 0);
+  assert.ok(nodes.length < 2055, "inline parsing must not allocate a DOM node per untrusted token");
+  const rich = renderMarkdown(doc, "# Header\nx`y`z", () => {});
+  assert.ok(rich.children[1].children.some(node=>node.tag === "code"));
+});
+
 test("workbench HTML/JS wiring keeps safe DOM rules and source-slicing anchors intact", () => {
   const mdSource = readFileSync(new URL("./markdown.mjs", import.meta.url), "utf8");
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
