@@ -186,6 +186,34 @@ pub(crate) fn prepare(
     ))
 }
 
+#[cfg(feature = "native-team-wave-rehearsal")]
+pub(crate) fn confirm_wave_entry(
+    actor: &CatalogActor,
+    registry: &ProviderRegistry,
+    draft: TeamPreparation,
+) -> Result<pixh_store::TeamWaveEntry, RuntimeError> {
+    let current = context(
+        actor,
+        draft.request.scope,
+        draft.request.task,
+        draft.request.expected_revision,
+    )?;
+    if current.task != draft.task || current.digest != draft.selection.context_sha256 {
+        return Err(RuntimeError::BindingMismatch);
+    }
+    let prepared = registry.confirm_dispatch_by_host(draft.challenge)?;
+    if !prepared.belongs_to(registry)
+        || !execution_binding::matches_prepared(&draft.selection, draft.request_sha256, &prepared)
+    {
+        return Err(RuntimeError::BindingMismatch);
+    }
+    Ok(pixh_store::TeamWaveEntry {
+        task: draft.request.task,
+        configured: draft.configured,
+        prepared,
+    })
+}
+
 pub(crate) struct ActiveTeam<'a> {
     actor: &'a CatalogActor,
     registry: &'a ProviderRegistry,

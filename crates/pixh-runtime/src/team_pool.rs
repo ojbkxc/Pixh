@@ -1,12 +1,13 @@
 //! Real bounded multi-agent execution pool for up to 6 concurrent team tasks.
 //! Uses Tokio semaphore-bounded tasks, per-task `Cancellation`, FIFO queuing
-//! with backpressure, per-resource write-lock exclusion, explicit human review
-//! before unlocking downstream dependencies, and crash-safe `Unknown` recovery.
-//! No JS timers, no mock replies, and no automatic retry of failed/unknown tasks.
+//! with backpressure, per-resource write-lock exclusion and explicit review.
+//! This is a standalone rehearsal pool, not CatalogActor-backed product execution.
+//! Restored snapshots are read-only display records, never dispatch authority.
+//! No automatic retry of failed/unknown tasks.
 use pixh_provider::{
     Event, FinishReason, Usage,
     profile::{ProfileError, ProviderProfile},
-    transport::{Cancellation, Transport},
+    transport::{Cancellation, Delivery, Transport},
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -19,6 +20,9 @@ use tokio::sync::Semaphore;
 pub const DEFAULT_TEAM_CONCURRENCY: usize = 6;
 pub const MAX_TEAM_CONCURRENCY: usize = 6;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_TASK_RECORDS: usize = 10_000;
+const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+const MAX_LABEL_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TeamPoolConfig {
@@ -42,7 +46,10 @@ impl TeamPoolConfig {
         if self.max_concurrency == 0 || self.max_concurrency > MAX_TEAM_CONCURRENCY {
             return Err(TeamPoolError::InvalidConfig);
         }
-        if self.max_queue < self.max_concurrency || self.task_timeout.is_zero() {
+        if self.max_queue < self.max_concurrency
+            || self.max_queue > MAX_TASK_RECORDS
+            || self.task_timeout.is_zero()
+        {
             return Err(TeamPoolError::InvalidConfig);
         }
         Ok(())
@@ -174,6 +181,11 @@ impl TeamTaskSpec {
             || self.prompt.trim().is_empty()
             || self.model.trim().is_empty()
             || self.max_output_bytes == 0
+            || self.max_output_bytes > DEFAULT_MAX_OUTPUT_BYTES
+            || self.prompt.len() > MAX_PROMPT_BYTES
+            || self.title.len() > MAX_LABEL_BYTES
+            || self.model.len() > MAX_LABEL_BYTES
+            || self.dependencies.len() > MAX_TASK_RECORDS
             || self.dependencies.contains(&self.task_id)
         {
             return Err(TeamPoolError::InvalidTask);
@@ -266,6 +278,9 @@ impl TeamPoolSnapshot {
             .get("tasks")
             .and_then(Value::as_array)
             .ok_or(TeamPoolError::InvalidSnapshot)?;
+        if raw_tasks.len() > MAX_TASK_RECORDS {
+            return Err(TeamPoolError::InvalidSnapshot);
+        }
         let mut seen = BTreeSet::new();
         let mut tasks = Vec::with_capacity(raw_tasks.len());
         for entry in raw_tasks {
@@ -275,7 +290,54 @@ impl TeamPoolSnapshot {
             }
             tasks.push(task);
         }
-        Ok(Self { paused, tasks })
+        let snapshot = Self { paused, tasks };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    fn validate(&self) -> Result<(), TeamPoolError> {
+        if self.tasks.len() > MAX_TASK_RECORDS {
+            return Err(TeamPoolError::InvalidSnapshot);
+        }
+        let mut ids = BTreeSet::new();
+        for task in &self.tasks {
+            let mut deps = BTreeSet::new();
+            if task.task_id == 0
+                || task.member_id == 0
+                || !ids.insert(task.task_id)
+                || task.title.trim().is_empty()
+                || task.title.len() > MAX_LABEL_BYTES
+                || task.model.trim().is_empty()
+                || task.model.len() > MAX_LABEL_BYTES
+                || task.dependencies.len() > MAX_TASK_RECORDS
+                || task
+                    .dependencies
+                    .iter()
+                    .any(|&dep| dep == 0 || dep == task.task_id || !deps.insert(dep))
+                || task
+                    .write_lock_key
+                    .as_ref()
+                    .is_some_and(|key| key.trim().is_empty() || key.len() > 256)
+                || task
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.len() > MAX_LABEL_BYTES)
+                || task.output.as_ref().is_some_and(|output| {
+                    output.trim().is_empty()
+                        || output.len() > DEFAULT_MAX_OUTPUT_BYTES
+                        || output.contains('\0')
+                })
+                || matches!(
+                    task.state,
+                    TeamTaskState::Completed | TeamTaskState::PendingReview
+                ) != task.output.is_some()
+                || (task.state == TeamTaskState::Completed) != (task.review_accepted == Some(true))
+                || (task.review_accepted == Some(false) && task.state != TeamTaskState::Failed)
+            {
+                return Err(TeamPoolError::InvalidSnapshot);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -397,6 +459,7 @@ struct TaskEntry {
 
 struct PoolState {
     paused: bool,
+    recovered_read_only: bool,
     tasks: BTreeMap<u64, TaskEntry>,
     fifo_queue: VecDeque<u64>,
     active_locks: BTreeSet<String>,
@@ -426,6 +489,7 @@ impl TeamExecutionPool {
                 transport: Arc::new(transport),
                 state: Mutex::new(PoolState {
                     paused: false,
+                    recovered_read_only: false,
                     tasks: BTreeMap::new(),
                     fifo_queue: VecDeque::new(),
                     active_locks: BTreeSet::new(),
@@ -436,16 +500,15 @@ impl TeamExecutionPool {
         })
     }
 
-    /// Reconstructs durable task records after a restart/crash. Any task that
-    /// was previously `Running` becomes `Unknown` and is NEVER auto-replayed.
-    /// Runnable/pending entries restored from snapshot have no live credentials
-    /// or profiles attached, so they remain non-dispatched until re-submitted
-    /// explicitly by the host.
+    /// Restores display-only, untrusted snapshot records. The returned pool
+    /// cannot submit, review or cancel tasks. Snapshot JSON cannot establish
+    /// accepted dependency evidence for an actual provider request.
     pub fn restore_snapshot(
         config: TeamPoolConfig,
         transport: Transport,
         snapshot: TeamPoolSnapshot,
     ) -> Result<Self, TeamPoolError> {
+        snapshot.validate()?;
         let pool = Self::new(config, transport)?;
         let mut state = pool
             .inner
@@ -453,11 +516,15 @@ impl TeamExecutionPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.paused = snapshot.paused;
+        state.recovered_read_only = true;
         for mut record in snapshot.tasks {
-            if record.state == TeamTaskState::Running {
+            if !record.state.is_terminal() {
                 record.state = TeamTaskState::Unknown;
                 record.error = Some("outcome unknown after restart; not replayed".to_owned());
                 record.finished_at_ms = record.finished_at_ms.or_else(|| Some(now_ms()));
+                record.output = None;
+                record.usage = None;
+                record.review_accepted = None;
             }
             state.tasks.insert(
                 record.task_id,
@@ -481,10 +548,22 @@ impl TeamExecutionPool {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.recovered_read_only {
+                return Err(TeamPoolError::InvalidTransition);
+            }
             if state.tasks.contains_key(&spec.task_id) {
                 return Err(TeamPoolError::DuplicateTask);
             }
-            if state.fifo_queue.len() >= self.inner.config.max_queue {
+            // Waiting dependencies and pending review also consume bounded
+            // outstanding capacity; neither may bypass the queue limit.
+            if state.tasks.len() >= MAX_TASK_RECORDS
+                || state
+                    .tasks
+                    .values()
+                    .filter(|task| !task.record.state.is_terminal())
+                    .count()
+                    >= self.inner.config.max_queue
+            {
                 return Err(TeamPoolError::QueueFull);
             }
             let deps_satisfied = dependencies_completed(&state.tasks, &spec.dependencies);
@@ -547,30 +626,51 @@ impl TeamExecutionPool {
     }
 
     pub fn cancel_task(&self, task_id: u64) -> Result<(), TeamPoolError> {
-        let cancel_handle = {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = state
-                .tasks
-                .get_mut(&task_id)
-                .ok_or(TeamPoolError::UnknownTask)?;
-            if entry.record.state.is_terminal() {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.recovered_read_only {
+            return Err(TeamPoolError::InvalidTransition);
+        }
+        let phase = state
+            .tasks
+            .get(&task_id)
+            .ok_or(TeamPoolError::UnknownTask)?
+            .record
+            .state;
+        if phase.is_terminal() {
+            return Err(TeamPoolError::InvalidTransition);
+        }
+        if phase == TeamTaskState::Running {
+            let cancel = state
+                .active_cancels
+                .get(&task_id)
+                .ok_or(TeamPoolError::InvalidTransition)?;
+            if cancel.is_cancelled() {
                 return Err(TeamPoolError::InvalidTransition);
             }
-            entry.record.state = TeamTaskState::Canceled;
-            entry.record.finished_at_ms = Some(now_ms());
-            entry.record.error = Some("canceled by host".to_owned());
-            entry.prompt = None;
-            entry.profile = None;
-            state.fifo_queue.retain(|&id| id != task_id);
-            state.active_cancels.remove(&task_id)
-        };
-        if let Some(cancel) = cancel_handle {
+            // Hold the state lock until the latch is set, so a late result
+            // cannot win a cancellation that was already accepted.
             cancel.cancel();
+            return Ok(());
         }
+        let entry = state
+            .tasks
+            .get_mut(&task_id)
+            .ok_or(TeamPoolError::UnknownTask)?;
+        if phase == TeamTaskState::PendingReview {
+            // A completed provider response is not a pre-dispatch cancel.
+            return Err(TeamPoolError::InvalidTransition);
+        }
+        entry.record.state = TeamTaskState::Canceled;
+        entry.record.finished_at_ms = Some(now_ms());
+        entry.record.error = Some("canceled before dispatch".to_owned());
+        entry.prompt = None;
+        entry.profile = None;
+        state.fifo_queue.retain(|&id| id != task_id);
+        drop(state);
         self.inner.notify.notify_waiters();
         Ok(())
     }
@@ -584,6 +684,9 @@ impl TeamExecutionPool {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.recovered_read_only {
+                return Err(TeamPoolError::InvalidTransition);
+            }
             let entry = state
                 .tasks
                 .get_mut(&task_id)
@@ -665,6 +768,12 @@ impl TeamExecutionPool {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.recovered_read_only {
+            return TeamSummaryReport {
+                completed_tasks: Vec::new(),
+                summary_text: String::new(),
+            };
+        }
         let completed_tasks: Vec<TeamTaskRecord> = state
             .tasks
             .values()
@@ -717,7 +826,7 @@ impl TeamExecutionPool {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.paused {
+            if state.paused || state.recovered_read_only {
                 return;
             }
             let mut deferred = VecDeque::new();
@@ -810,15 +919,22 @@ impl TeamExecutionPool {
                         && entry.record.state == TeamTaskState::Running
                     {
                         entry.record.finished_at_ms = Some(now_ms());
+                        // A running cancellation is terminal only once the
+                        // owning transport future has actually returned.
+                        let outcome = if cancel.is_cancelled() {
+                            TaskOutcome::Unknown("remote outcome unknown after cancel".to_owned())
+                        } else {
+                            outcome
+                        };
                         match outcome {
                             TaskOutcome::PendingReview { output, usage } => {
                                 entry.record.state = TeamTaskState::PendingReview;
                                 entry.record.output = Some(output);
                                 entry.record.usage = usage;
                             }
-                            TaskOutcome::Canceled => {
-                                entry.record.state = TeamTaskState::Canceled;
-                                entry.record.error = Some("canceled".to_owned());
+                            TaskOutcome::Unknown(reason) => {
+                                entry.record.state = TeamTaskState::Unknown;
+                                entry.record.error = Some(reason);
                             }
                             TaskOutcome::Failed(reason) => {
                                 entry.record.state = TeamTaskState::Failed;
@@ -840,7 +956,7 @@ enum TaskOutcome {
         output: String,
         usage: Option<Usage>,
     },
-    Canceled,
+    Unknown(String),
     Failed(String),
 }
 
@@ -854,7 +970,7 @@ async fn run_single_task(
     timeout: Duration,
 ) -> TaskOutcome {
     if cancel.is_cancelled() {
-        return TaskOutcome::Canceled;
+        return TaskOutcome::Unknown("launch cancelled; remote outcome unknown".to_owned());
     }
     let request = json!({
         "model": model,
@@ -873,6 +989,16 @@ async fn run_single_task(
         }
         match event {
             Event::Delta(delta) => {
+                if delta.index != 0
+                    || finished
+                    || delta
+                        .role
+                        .as_deref()
+                        .is_some_and(|role| role != "assistant")
+                {
+                    stream_err = Some("unexpected choice or role");
+                    return;
+                }
                 if delta.refusal {
                     stream_err = Some("provider refused request");
                     return;
@@ -882,16 +1008,21 @@ async fn run_single_task(
                     return;
                 }
                 if let Some(chunk) = delta.content {
-                    if output.len() + chunk.len() > max_output_bytes {
+                    if chunk.contains('\0')
+                        || output.len().saturating_add(chunk.len()) > max_output_bytes
+                    {
                         stream_err = Some("output exceeded limit");
                         return;
                     }
                     output.push_str(&chunk);
                 }
             }
-            Event::Finish { reason, .. } => match reason {
-                FinishReason::Stop | FinishReason::Length => {
+            Event::Finish { index, reason } => match reason {
+                FinishReason::Stop if index == 0 && !finished => {
                     finished = true;
+                }
+                FinishReason::Stop | FinishReason::Length => {
+                    stream_err = Some("invalid or truncated finish");
                 }
                 FinishReason::ContentFilter => {
                     stream_err = Some("provider content filter");
@@ -913,16 +1044,11 @@ async fn run_single_task(
     match tokio::time::timeout(timeout, fut).await {
         Err(_) => {
             cancel.cancel();
-            TaskOutcome::Failed("task timed out".to_owned())
+            TaskOutcome::Unknown("task timed out; remote outcome unknown".to_owned())
         }
         Ok(Err(ProfileError::Transport(failure))) => {
-            if cancel.is_cancelled()
-                || matches!(
-                    failure.kind,
-                    pixh_provider::transport::FailureKind::Cancelled
-                )
-            {
-                TaskOutcome::Canceled
+            if cancel.is_cancelled() || failure.delivery == Delivery::MayHaveReachedProvider {
+                TaskOutcome::Unknown(format!("{:?}; remote outcome unknown", failure.kind))
             } else {
                 TaskOutcome::Failed(format!("{:?}", failure.kind))
             }
@@ -930,11 +1056,11 @@ async fn run_single_task(
         Ok(Err(ProfileError::Credential(err))) => TaskOutcome::Failed(format!("credential: {err}")),
         Ok(Ok(())) => {
             if cancel.is_cancelled() {
-                TaskOutcome::Canceled
+                TaskOutcome::Unknown("remote outcome unknown after cancel".to_owned())
             } else if let Some(err) = stream_err {
                 TaskOutcome::Failed(err.to_owned())
-            } else if !finished {
-                TaskOutcome::Failed("incomplete stream without finish reason".to_owned())
+            } else if !finished || output.trim().is_empty() {
+                TaskOutcome::Failed("incomplete or empty assistant result".to_owned())
             } else {
                 TaskOutcome::PendingReview { output, usage }
             }

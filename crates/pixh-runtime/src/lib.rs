@@ -149,6 +149,65 @@ pub struct RuntimeOwner<'a> {
     transport: &'a Transport,
     purge: Option<PurgeSettings>,
 }
+fn durable_model_messages(
+    actor: &CatalogActor,
+    governance: Option<&PurgeSettings>,
+    scope: TranscriptScope,
+    user_message: RequestId,
+    expected_revision: u64,
+) -> Result<Vec<Value>, RuntimeError> {
+    let mut cursor = 0u64;
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    let mut messages = Vec::new();
+    let mut tail = None;
+    loop {
+        let page = actor.read_transcript(TranscriptRead {
+            scope,
+            expected_revision,
+            after_revision: cursor,
+            limit: MAX_TRANSCRIPT_PAGE,
+        })?;
+        if page.workspace_id != scope.workspace.get().to_string()
+            || page.workspace_epoch != scope.epoch.get().to_string()
+            || page.revision != expected_revision
+        {
+            return Err(RuntimeError::BindingMismatch);
+        }
+        let mut prior = cursor;
+        for entry in page.entries {
+            if entry.revision <= prior
+                || entry.revision > page.revision
+                || !matches!(entry.role, "user" | "assistant")
+            {
+                return Err(RuntimeError::BindingMismatch);
+            }
+            prior = entry.revision;
+            count = count.checked_add(1).ok_or(RuntimeError::ContextBound)?;
+            bytes = bytes
+                .checked_add(entry.text.len())
+                .ok_or(RuntimeError::ContextBound)?;
+            if count > MAX_CONTEXT_ENTRIES || bytes > MAX_CONTEXT_TEXT_BYTES {
+                return Err(RuntimeError::ContextBound);
+            }
+            tail = Some((entry.id, entry.role));
+            messages.push(request_body::message(entry.role, entry.text));
+        }
+        match page.next_after_revision {
+            Some(next) if next == prior && next > cursor => cursor = next,
+            Some(_) => return Err(RuntimeError::BindingMismatch),
+            None => break,
+        }
+    }
+    if tail != Some((user_message.get().to_string(), "user")) {
+        return Err(RuntimeError::BindingMismatch);
+    }
+    if let Some(settings) = governance {
+        purge::govern_messages(&mut messages, settings).map_err(|_| RuntimeError::ContextBound)?;
+    }
+    Ok(messages)
+}
+
 impl<'a> RuntimeOwner<'a> {
     pub fn new(
         actor: &'a CatalogActor,
@@ -177,57 +236,13 @@ impl<'a> RuntimeOwner<'a> {
         user_message: RequestId,
         expected_revision: u64,
     ) -> Result<Vec<Value>, RuntimeError> {
-        let mut cursor = 0u64;
-        let mut count = 0usize;
-        let mut bytes = 0usize;
-        let mut messages = Vec::new();
-        let mut tail = None;
-        loop {
-            let page = self.actor.read_transcript(TranscriptRead {
-                scope,
-                expected_revision,
-                after_revision: cursor,
-                limit: MAX_TRANSCRIPT_PAGE,
-            })?;
-            if page.workspace_id != scope.workspace.get().to_string()
-                || page.workspace_epoch != scope.epoch.get().to_string()
-                || page.revision != expected_revision
-            {
-                return Err(RuntimeError::BindingMismatch);
-            }
-            let mut prior = cursor;
-            for entry in page.entries {
-                if entry.revision <= prior
-                    || entry.revision > page.revision
-                    || !matches!(entry.role, "user" | "assistant")
-                {
-                    return Err(RuntimeError::BindingMismatch);
-                }
-                prior = entry.revision;
-                count = count.checked_add(1).ok_or(RuntimeError::ContextBound)?;
-                bytes = bytes
-                    .checked_add(entry.text.len())
-                    .ok_or(RuntimeError::ContextBound)?;
-                if count > MAX_CONTEXT_ENTRIES || bytes > MAX_CONTEXT_TEXT_BYTES {
-                    return Err(RuntimeError::ContextBound);
-                }
-                tail = Some((entry.id, entry.role));
-                messages.push(request_body::message(entry.role, entry.text));
-            }
-            match page.next_after_revision {
-                Some(next) if next == prior && next > cursor => cursor = next,
-                Some(_) => return Err(RuntimeError::BindingMismatch),
-                None => break,
-            }
-        }
-        if tail != Some((user_message.get().to_string(), "user")) {
-            return Err(RuntimeError::BindingMismatch);
-        }
-        if let Some(settings) = &self.purge {
-            purge::govern_messages(&mut messages, settings)
-                .map_err(|_| RuntimeError::ContextBound)?;
-        }
-        Ok(messages)
+        durable_model_messages(
+            self.actor,
+            self.purge.as_ref(),
+            scope,
+            user_message,
+            expected_revision,
+        )
     }
 
     /// Synchronous native worker entry (never on UI thread). Preparation is

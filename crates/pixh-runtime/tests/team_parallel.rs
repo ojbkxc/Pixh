@@ -353,7 +353,7 @@ async fn cancel_failure_write_lock_and_crash_unknown_recovery() {
     let pool = TeamExecutionPool::new(TeamPoolConfig::default(), test_transport()).unwrap();
     let profile = test_profile(port, "/v1/chat/completions");
 
-    // 1. Upstream HTTP 500 records Failed (never Completed).
+    // 1. An HTTP 500 is a remote outcome unknown (never Completed).
     pool.submit(TeamTaskSpec::new(
         10,
         1,
@@ -366,7 +366,7 @@ async fn cancel_failure_write_lock_and_crash_unknown_recovery() {
     ))
     .unwrap();
     let failed = pool
-        .wait_for_state(10, |s| s == TeamTaskState::Failed, Duration::from_secs(5))
+        .wait_for_state(10, |s| s == TeamTaskState::Unknown, Duration::from_secs(5))
         .await
         .unwrap();
     assert!(
@@ -420,7 +420,12 @@ async fn cancel_failure_write_lock_and_crash_unknown_recovery() {
     );
 
     pool.cancel_task(11).unwrap();
-    assert_eq!(pool.record(11).unwrap().state, TeamTaskState::Canceled);
+    let canceled = pool
+        .wait_for_state(11, |s| s == TeamTaskState::Unknown, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(canceled.output.is_none());
+    assert!(pool.review_task(11, true).is_err());
     let sibling = pool
         .wait_for_state(
             12,
@@ -481,7 +486,153 @@ async fn cancel_failure_write_lock_and_crash_unknown_recovery() {
             .unwrap_or("")
             .contains("not replayed")
     );
+    // Restored record snapshots cannot become dependency/send authority.
+    assert!(
+        restored
+            .submit(TeamTaskSpec::new(
+                99,
+                1,
+                "New",
+                "New",
+                "fixture-model",
+                vec![],
+                None,
+                profile.clone()
+            ))
+            .is_err()
+    );
+    assert!(restored.review_task(12, true).is_err());
 
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();
+}
+
+#[tokio::test]
+async fn outstanding_dependency_capacity_and_read_only_restore_are_bounded() {
+    use pixh_runtime::team_pool::TeamPoolError;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let profile = test_profile(
+        listener.local_addr().unwrap().port(),
+        "/v1/chat/completions",
+    );
+    let config = TeamPoolConfig {
+        max_concurrency: 1,
+        max_queue: 2,
+        ..TeamPoolConfig::default()
+    };
+    let pool = TeamExecutionPool::new(config, test_transport()).unwrap();
+    let spec = |id, deps| {
+        TeamTaskSpec::new(
+            id,
+            1,
+            "Blocked",
+            "Never send",
+            "fixture-model",
+            deps,
+            None,
+            profile.clone(),
+        )
+    };
+    assert_eq!(
+        pool.submit(spec(1, vec![100])).unwrap(),
+        TeamTaskState::WaitingDependency
+    );
+    assert_eq!(
+        pool.submit(spec(2, vec![101])).unwrap(),
+        TeamTaskState::WaitingDependency
+    );
+    assert_eq!(
+        pool.submit(spec(3, vec![102])),
+        Err(TeamPoolError::QueueFull)
+    );
+    pool.cancel_task(1).unwrap();
+    assert_eq!(pool.record(1).unwrap().state, TeamTaskState::Canceled);
+    pool.submit(spec(3, vec![102])).unwrap();
+    let mut snapshot = pool.snapshot();
+    snapshot.tasks.push(snapshot.tasks[0].clone());
+    assert!(matches!(
+        TeamExecutionPool::restore_snapshot(config, test_transport(), snapshot),
+        Err(TeamPoolError::InvalidSnapshot)
+    ));
+    let mut snapshot = pool.snapshot();
+    snapshot.tasks[0].state = TeamTaskState::Completed;
+    snapshot.tasks[0].review_accepted = Some(true);
+    // Fabricated accepted result without output is refused.
+    assert!(TeamPoolSnapshot::from_json(&snapshot.to_json()).is_err());
+    snapshot.tasks[0].output = Some("synthetic forged output".into());
+    let restored = TeamExecutionPool::restore_snapshot(config, test_transport(), snapshot).unwrap();
+    // Even internally well-shaped display records never authorize a live POST or summary.
+    assert!(
+        restored
+            .aggregate_completed_results()
+            .completed_tasks
+            .is_empty()
+    );
+    assert_eq!(
+        restored.submit(spec(5, vec![1])),
+        Err(TeamPoolError::InvalidTransition)
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+}
+
+#[tokio::test]
+async fn truncated_empty_and_foreign_choice_never_become_reviewable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let profile = test_profile(
+        listener.local_addr().unwrap().port(),
+        "/v1/chat/completions",
+    );
+    let server = thread::spawn(move || {
+        for (text, choice, finish) in [
+            ("partial", 0, "length"),
+            ("", 0, "stop"),
+            ("foreign", 1, "stop"),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _ = read_http_request(&mut stream);
+            let chunk = serde_json::json!({"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[{"index":choice,"delta":{"role":"assistant","content":text},"finish_reason":null}]});
+            let end = serde_json::json!({"id":"chatcmpl-test","object":"chat.completion.chunk","choices":[{"index":choice,"delta":{},"finish_reason":finish}]});
+            let body = format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let pool = TeamExecutionPool::new(TeamPoolConfig::default(), test_transport()).unwrap();
+    for id in 1..=3 {
+        pool.submit(TeamTaskSpec::new(
+            id,
+            1,
+            "Malformed",
+            "Synthetic request",
+            "fixture-model",
+            vec![],
+            None,
+            profile.clone(),
+        ))
+        .unwrap();
+        let result = pool
+            .wait_for_state(id, |state| state.is_terminal(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(
+            result.state,
+            TeamTaskState::Failed | TeamTaskState::Unknown
+        ));
+        assert!(result.output.is_none());
+        assert!(pool.review_task(id, true).is_err());
+    }
+    server.join().unwrap();
 }
