@@ -3699,6 +3699,25 @@ fn native_worker_wave_lifecycle(v7: bool) {
         ),
         Err(pixh_runtime::worker::WorkerError::Busy)
     ));
+    // A stale cancel cannot set the local signal or durable latch. This
+    // proves the classified refusal used by the native host even with all
+    // six actual provider requests outstanding. A fresh explicit click is
+    // a separate request, never an automatic retry.
+    assert!(matches!(
+        handle.cancel(canceled_key, ticket.revision - 1),
+        Err(pixh_runtime::worker::WorkerError::Store(
+            pixh_store::StoreError::RevisionConflict
+        ))
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, ticket.revision);
+    assert!(
+        !actor
+            .read_team_execution(scope, ticket.revision, requests[0].task)
+            .unwrap()
+            .unwrap()
+            .run
+            .cancel_requested
+    );
     let canceled = handle.cancel(canceled_key, ticket.revision).unwrap();
     release_tx.send(()).unwrap();
     let results = ticket.wait(Duration::from_secs(20)).unwrap();
@@ -3727,6 +3746,13 @@ fn native_worker_wave_lifecycle(v7: bool) {
             assert_eq!(actual.run.review, pixh_core::Review::Unreviewed);
         }
     }
+    // The completed run no longer has a matching active cancellation
+    // target. Inactive is a concrete no-write response, not a lost ACK.
+    assert!(matches!(
+        handle.cancel(canceled_key, revision),
+        Err(pixh_runtime::worker::WorkerError::Inactive)
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
     let blocked = pixh_runtime::team_product::TeamConsentRequest {
         task: dependent,
         expected_revision: revision,

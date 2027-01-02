@@ -195,12 +195,17 @@ impl HostService {
         if !grant.matches(scope, expected, grant.fact) {
             return Err(StoreError::RevisionConflict);
         }
-        if self.store.state.desks.values().any(|desk| {
-            desk.workspace
-                .list()
-                .any(|run| run.phase != RunPhase::Closed)
-        }) {
+        if !self.store.state.project_initial_run_idle() {
             return Err(StoreError::Unavailable);
+        }
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.team_runs.get(task).is_some() {
+            return Err(StoreError::RequestConflict);
         }
         let (task, configured, selection) =
             self.checked_preparation(auth, scope, task, expected, &preparation, true)?;

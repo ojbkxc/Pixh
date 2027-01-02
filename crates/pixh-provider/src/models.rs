@@ -80,6 +80,7 @@ fn build_get_request(
     {
         return Err(Failure::before(FailureKind::InvalidCredential));
     }
+    transport.ordinary_request_guard()?;
     let mut builder = transport
         .client()
         .get(endpoint.canonical_url().clone())

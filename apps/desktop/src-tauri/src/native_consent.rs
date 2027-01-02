@@ -124,6 +124,10 @@ enum ConsentKind {
     PluginTrust,
     #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
     PluginChange,
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    LspStart,
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    LspDocument,
 }
 
 // Explicit nondefault metadata product or private compile/test rehearsal.
@@ -212,6 +216,10 @@ impl ConsentKind {
             Self::PluginTrust => "Pixh - Review plugin signing sources",
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
             Self::PluginChange => "Pixh - Confirm plugin catalog change",
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            Self::LspStart => "Pixh - Review trusted language server",
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            Self::LspDocument => "Pixh - Confirm document disclosure",
         }
     }
     #[cfg(not(windows))]
@@ -270,6 +278,10 @@ impl ConsentKind {
             Self::PluginTrust => "Trust shown keys for this session",
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
             Self::PluginChange => "Apply reviewed change",
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            Self::LspStart => "Launch shown executable",
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            Self::LspDocument => "Send shown document once",
         }
     }
 }
@@ -376,6 +388,14 @@ const LOCAL_TRANSPORT_NOTICE: &str = "Local service on this computer. HTTP is no
 #[path = "project_tool_presentation.rs"]
 pub(crate) mod project_tool_presentation;
 
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+fn lsp_safe_label(value: &str) -> bool {
+    !value.is_empty()&&value.len()<=4096&&!value.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+}
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+fn lsp_sha(hash: [u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
 impl ConsentText {
     /// Pure confirmation text for an eventual explicit catalog-wide v5→v7
     /// storage migration. Never show or commit it without the separately
@@ -505,6 +525,61 @@ impl ConsentText {
         writeln!(&mut text,"\nAdded required: {:?}\nRemoved required: {:?}\nAdded optional: {:?}\nRemoved optional: {:?}\n\nReview SHA-256: {}\n\nOnly this catalog change is approved. The package remains inactive, disabled, or is removed as shown; no plugin code runs and nothing is downloaded. Cancel makes no change.",
             diff.added_required,diff.removed_required,diff.added_optional,diff.removed_optional,review.review_sha256.as_str()).ok()?;
         (text.len() <= 4096).then_some(Self(text, ConsentKind::PluginChange))
+    }
+
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    pub(crate) fn lsp_start(view: &language_service::reviewed_host::ReviewView) -> Option<Self> {
+        if !lsp_safe_label(&view.executable)
+            || !lsp_safe_label(&view.project_root)
+            || !view.executable.starts_with('/')
+            || !view.project_root.starts_with('/')
+            || view.scope.workspace_id == 0
+            || view.scope.workspace_epoch == 0
+            || view.scope.root_selection_id == 0
+            || view.executable_bytes < 4
+            || view.executable_bytes > 64 * 1024 * 1024
+        {
+            return None;
+        }
+        let args = match view.args.as_slice() {
+            [] => "(no arguments)",
+            [arg] if arg == "--stdio" => "--stdio",
+            _ => return None,
+        };
+        let text = format!(
+            "Launch this exact trusted language-server executable?\n\nExecutable: {}\nExecutable bytes: {}\nExecutable SHA-256: {}\nArguments: {}\nWorking folder: {}\nWorkspace: {} (epoch {}, revision {})\n\nPixh clears the inherited environment and does not inject application credentials. It is NOT sandboxed: it has your ordinary filesystem and network permissions and may launch child processes. Only launch software you trust. Pixh will not run a shell command or automatically restart this server. Each document disclosure requires a separate native review.",
+            view.executable,
+            view.executable_bytes,
+            lsp_sha(view.executable_sha256),
+            args,
+            view.project_root,
+            view.scope.workspace_id,
+            view.scope.workspace_epoch,
+            view.scope.revision
+        );
+        (text.len() <= 4096).then_some(Self(text, ConsentKind::LspStart))
+    }
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    pub(crate) fn lsp_document(
+        view: &language_service::reviewed_host::DocumentView,
+    ) -> Option<Self> {
+        if !lsp_safe_label(&view.relative)
+            || !lsp_safe_label(&view.language)
+            || view.bytes > 64 * 1024
+            || !std::path::Path::new(&view.relative)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let text = format!(
+            "Send the exact locally selected document bytes to the currently running trusted language server?\n\nDocument: {}\nLanguage: {}\nUTF-8 bytes: {}\nSHA-256: {}\n\nThe selected process may retain or forward data using your ordinary permissions. Pixh does not upload the document itself or grant further document disclosure. Cancel sends nothing.",
+            view.relative,
+            view.language,
+            view.bytes,
+            lsp_sha(view.sha256)
+        );
+        (text.len() <= 4096).then_some(Self(text, ConsentKind::LspDocument))
     }
 
     // Refuse an unrepresentable destination rather than silently shorten it.
@@ -879,6 +954,40 @@ impl ConsentText {
             ConsentKind::TeamResultReview,
         )
     }
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    pub(crate) fn project_result_review(
+        view: &pixh_store::ProjectResultReviewView,
+        accept: bool,
+    ) -> Option<Self> {
+        use std::fmt::Write;
+        if view.body.bytes as usize != view.text.len() || view.body.sha256 == [0; 32] {
+            return None;
+        }
+        let mut digest = String::with_capacity(64);
+        for byte in view.body.sha256 {
+            write!(&mut digest, "{byte:02x}").ok()?;
+        }
+        let decision = if accept { "accept" } else { "reject" };
+        let consequence = if accept {
+            "This exact accepted final result may be included in a later declared dependency request after separate native consent."
+        } else {
+            "This result does not satisfy declared task dependencies."
+        };
+        Some(Self(
+            format!(
+                "Confirm the human project result review: {decision}?\n\nWorkspace: {} / epoch {} / revision {}\nTask: {}\nRun: {} / fence {}\nResult: {}\nStored final response: {} bytes\nSHA-256: {digest}\n\nReview the complete result in Pixh first. {consequence} No local project data is read or sent, and no model request is made by this review.",
+                view.scope.workspace.get(),
+                view.scope.epoch.get(),
+                view.revision,
+                view.task.get(),
+                view.key.run.get(),
+                view.fence.get(),
+                view.result_id.get(),
+                view.body.bytes
+            ),
+            ConsentKind::TeamResultReview,
+        ))
+    }
     #[cfg(feature = "native-team-execution-product")]
     pub(crate) fn team_prior_close(task: u64, run: u64, armed: bool) -> Self {
         let consequence = if armed {
@@ -1073,11 +1182,132 @@ pub(crate) fn request_plugin_file(
     );
 }
 
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(crate) enum LspFileKind {
+    Executable,
+    ProjectRoot,
+    Document,
+}
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+impl LspFileKind {
+    fn presentation(self) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::Executable => (
+                "Pixh - Select trusted language server executable",
+                "Select executable",
+                false,
+            ),
+            Self::ProjectRoot => (
+                "Pixh - Select language server working folder",
+                "Select folder",
+                true,
+            ),
+            Self::Document => (
+                "Pixh - Select one language server document",
+                "Review document",
+                false,
+            ),
+        }
+    }
+}
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+pub(crate) fn request_lsp_file(
+    window: &WebviewWindow,
+    kind: LspFileKind,
+    validate_parent: ParentValidator,
+    callback: Completion<Result<Option<std::path::PathBuf>, &'static str>>,
+) {
+    let (title, affirmative, folder) = kind.presentation();
+    request_local_selection(
+        window,
+        validate_parent,
+        callback,
+        title,
+        affirmative,
+        folder,
+        "native LSP picker unavailable",
+    );
+}
+
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LspArguments {
+    None,
+    Stdio,
+}
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+fn lsp_arg_result(response: gtk::ResponseType) -> Option<LspArguments> {
+    match response {
+        gtk::ResponseType::No => Some(LspArguments::None),
+        gtk::ResponseType::Yes => Some(LspArguments::Stdio),
+        _ => None,
+    }
+}
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+pub(crate) fn request_lsp_arguments(
+    window: &WebviewWindow,
+    validate_parent: ParentValidator,
+    callback: Completion<Option<LspArguments>>,
+) {
+    use gtk::{Dialog, DialogFlags, ResponseType, prelude::*};
+    if DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        callback(None);
+        return;
+    }
+    let sink = DecisionSink::new(Box::new(move |result| {
+        DIALOG_OPEN.store(false, Ordering::Release);
+        callback(result);
+    }));
+    let parent = window.clone();
+    let completion = sink.clone();
+    if window
+        .run_on_main_thread(move || {
+            if !parent_ready(&parent, validate_parent) {
+                completion.resolve(None);
+                return;
+            }
+            let Ok(native_parent) = parent.gtk_window() else {
+                completion.resolve(None);
+                return;
+            };
+            let dialog = Dialog::with_buttons(
+                Some("Pixh - Select exact language server arguments"),
+                Some(&native_parent),
+                DialogFlags::MODAL,
+                &[
+                    ("Cancel", ResponseType::Cancel),
+                    ("No arguments", ResponseType::No),
+                    ("Use --stdio", ResponseType::Yes),
+                ],
+            );
+            dialog.set_destroy_with_parent(true);
+            dialog.set_default_response(ResponseType::Cancel);
+            let response_sink = completion.clone();
+            dialog.connect_response(move |dialog, response| {
+                let result = lsp_arg_result(response);
+                dialog.hide();
+                response_sink.resolve(result);
+                dialog.close();
+            });
+            dialog.connect_destroy(move |_| completion.resolve(None));
+            dialog.show_all();
+        })
+        .is_err()
+    {
+        sink.resolve(None);
+    }
+}
+
 #[cfg(all(
     target_os = "linux",
     any(
         feature = "native-project-product",
-        feature = "native-plugin-management"
+        feature = "native-plugin-management",
+        feature = "native-lsp-reviewed-host"
     )
 ))]
 fn request_local_selection(
@@ -2291,6 +2521,64 @@ mod tests {
             Ok::<Option<std::path::PathBuf>, &'static str>(None)
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    #[test]
+    fn lsp_native_review_and_picker_policy_exact() {
+        use language_service::reviewed_host::{DocumentView, ReviewView, Scope};
+        let mut selected = ReviewView {
+            scope: Scope {
+                workspace_id: 1,
+                workspace_epoch: 2,
+                revision: 3,
+                root_selection_id: 4,
+            },
+            executable: "/home/fixture/lsp".to_owned(),
+            project_root: "/home/fixture/project".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            executable_bytes: 123,
+            executable_sha256: [0x12; 32],
+        };
+        let start = ConsentText::lsp_start(&selected).unwrap();
+        assert_eq!(start.1.title(), "Pixh - Review trusted language server");
+        assert_eq!(start.1.affirmative(), "Launch shown executable");
+        assert!(start.0.contains("Arguments: --stdio"));
+        assert!(start.0.contains("NOT sandboxed"));
+        assert!(start.0.contains(&"12".repeat(32)));
+        selected.args = vec!["--unsafe".to_owned()];
+        assert!(ConsentText::lsp_start(&selected).is_none());
+        selected.args = Vec::new();
+        selected.executable = "/home/fixture/lsp\u{202e}".to_owned();
+        assert!(ConsentText::lsp_start(&selected).is_none());
+        let mut document = DocumentView {
+            relative: "src/main.rs".to_owned(),
+            language: "rust".to_owned(),
+            bytes: 10,
+            sha256: [0x34; 32],
+        };
+        let shown = ConsentText::lsp_document(&document).unwrap();
+        assert_eq!(shown.1.affirmative(), "Send shown document once");
+        assert!(shown.0.contains("Document: src/main.rs"));
+        assert!(shown.0.contains(&"34".repeat(32)));
+        document.relative = "../secret".to_owned();
+        assert!(ConsentText::lsp_document(&document).is_none());
+        type Pick = Completion<Result<Option<std::path::PathBuf>, &'static str>>;
+        let _picker: fn(&WebviewWindow, LspFileKind, ParentValidator, Pick) = request_lsp_file;
+        let _arg_ui: fn(&WebviewWindow, ParentValidator, Completion<Option<LspArguments>>) =
+            request_lsp_arguments;
+        assert!(!LspFileKind::Executable.presentation().2);
+        assert!(LspFileKind::ProjectRoot.presentation().2);
+        assert!(!LspFileKind::Document.presentation().2);
+        assert_eq!(
+            lsp_arg_result(gtk::ResponseType::Yes),
+            Some(LspArguments::Stdio)
+        );
+        assert_eq!(
+            lsp_arg_result(gtk::ResponseType::No),
+            Some(LspArguments::None)
+        );
+        assert_eq!(lsp_arg_result(gtk::ResponseType::Cancel), None);
     }
 
     #[test]

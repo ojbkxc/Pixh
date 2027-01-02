@@ -4,7 +4,7 @@ import re
 import tomllib
 import unittest
 
-from product_build_policy import _POLICIES
+from product_build_policy import _POLICIES, WINDOWS_COMBINED_ACCEPTANCE_INTENT
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/native-workspace-checks.yml"
@@ -71,10 +71,26 @@ class NativeWorkspaceMatrixPolicy(unittest.TestCase):
             "native-team-wave-product", "native-macos-project-metadata",
         ])
         self.assertFalse(any(f.startswith("native-workspace-") for f in features.get("default", [])))
+        private_combined = []
         for policy in _POLICIES.values():
-            self.assertNotIn("native-workspace-", policy.features)
-            self.assertNotIn("tauri.workspace-", policy.overlay)
-        self.assertNotIn("native-workspace-", (ROOT / "release/private_product_build.py").read_text(encoding="utf-8"))
+            if policy.intent == WINDOWS_COMBINED_ACCEPTANCE_INTENT:
+                private_combined.append(policy.version)
+                self.assertEqual(policy.features, "native-workspace-windows,tauri/custom-protocol")
+                self.assertEqual(policy.overlay, "apps/desktop/src-tauri/tauri.workspace-windows-overlay.json")
+                self.assertEqual(policy.receipt, "pixh-native-windows-combined-acceptance-build-v1.json")
+            else:
+                self.assertNotIn("native-workspace-", policy.features)
+                self.assertNotIn("tauri.workspace-", policy.overlay)
+        self.assertEqual(sorted(private_combined), ["1.0.1", "1.0.2"])
+        builder = (ROOT / "release/private_product_build.py").read_text(encoding="utf-8")
+        self.assertNotIn("native-workspace-", builder)
+        self.assertIn("combined.checked(context)", builder)
+        self.assertIn('require(args.windows_combined_acceptance is combined.is_context(context)', builder)
+        installed = (ROOT / ".github/workflows/windows-combined-installed.yml").read_text(encoding="utf-8")
+        self.assertIn("branches: [private-workspace/windows-installed-uia-v1]", installed)
+        self.assertIn("verify-installed-combined-windows-navigation-v1", installed)
+        self.assertNotIn("contents: write", installed)
+        self.assertNotIn("workflow_dispatch", installed)
 
 
 if __name__ == "__main__":

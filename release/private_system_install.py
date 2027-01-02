@@ -142,7 +142,7 @@ def require_product_proof(proof, product_runtime):
 
 
 def installed_proof(native, resource_root, platform, work, identity, expected, plan, *, product_runtime=False,
-                    installed_macos_preflight=None,installed_windows_uia_preflight=None):
+                    installed_macos_preflight=None,installed_windows_uia_preflight=None,installed_windows_combined_uia=None):
     require(type(product_runtime) is bool,"system-install-product-proof")
     ordinary(native,stat.S_ISREG)
     observed_native=file_digest(native)
@@ -151,6 +151,7 @@ def installed_proof(native, resource_root, platform, work, identity, expected, p
     notices=verify_notice_readback(resource_root,plan,POLICY[platform][0].lower())
     options={"installed_macos_preflight":installed_macos_preflight} if installed_macos_preflight is not None else {}
     if installed_windows_uia_preflight is not None:options["installed_windows_uia_preflight"]=installed_windows_uia_preflight
+    if installed_windows_combined_uia is not None:options["installed_windows_combined_uia"]=installed_windows_combined_uia
     proof=verify_normal_launch(native,platform,work,identity,expected,installed=True,
                                product_runtime=product_runtime,**options)
     require(proof.get("normalExitVerified") is True and proof.get("profileRemoved") is True,
@@ -260,7 +261,7 @@ def windows_installed_view(destination,key,views,version):
     return present
 
 def install_windows(candidate, platform, work, identity, expected, plan, *, product_runtime=False,
-                    team_windows_preflight=False,windows_uia_record=None):
+                    team_windows_preflight=False,windows_uia_record=None,windows_combined_record=None):
     import winreg
     destination,key,manufacturer,views=windows_prep()
     # Pinned Tauri NSIS default currentUser; do not override location, use
@@ -282,6 +283,11 @@ def install_windows(candidate, platform, work, identity, expected, plan, *, prod
                 return probe_existing_installed_process(process,native,candidate,windows_uia_record,expected,profile,platform,started,
                             denial=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==DENIAL_INTENT)
             options["installed_windows_uia_preflight"]=preflight
+        if windows_combined_record is not None:
+            from windows_combined_uia_probe import probe_installed
+            def combined_preflight(process,profile,started):
+                return probe_installed(process,native,candidate,windows_combined_record,expected,profile,platform,started)
+            options["installed_windows_combined_uia"]=combined_preflight
         result=installed_proof(native,destination,platform,work,identity,expected,plan,
                                product_runtime=product_runtime,**options)
         if team_windows_preflight:
@@ -352,7 +358,14 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
 
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
                           *, product_runtime=False,team_execution_loopback=False,team_macos_ax_preflight=False,
-                            team_windows_preflight=False,team_windows_uia_preflight=False,team_linux_atspi_preflight=False):
+                            team_windows_preflight=False,team_windows_uia_preflight=False,team_linux_atspi_preflight=False,
+                            windows_combined_acceptance=False):
+    from windows_combined_acceptance import requested, ENV, INTENT, REF
+    require(type(windows_combined_acceptance) is bool and windows_combined_acceptance is requested(os.environ)
+            and (not windows_combined_acceptance or (platform=="windows-x64" and product_runtime is True
+                 and not any((team_windows_preflight,team_windows_uia_preflight,team_execution_loopback,team_macos_ax_preflight,team_linux_atspi_preflight))
+                 and os.environ.get(ENV)==INTENT and os.environ.get("GITHUB_REF")==REF)),
+            "windows-combined-install-mode")
     require(type(team_linux_atspi_preflight) is bool and (not team_linux_atspi_preflight or
             (platform=="linux-x64" and product_runtime is True and not team_execution_loopback and
              os.environ.get("PIXH_LINUX_TEAM_ATSPI_PREFLIGHT_INTENT")=="verify-installed-team-linux-atspi-readonly-v1" and
@@ -384,6 +397,7 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
     if team_macos_ax_preflight: options["team_macos_ax_preflight"]=True
     if team_windows_preflight: options["team_windows_preflight"]=True
     if team_windows_uia_preflight: options["team_windows_uia_preflight"]=True
+    if windows_combined_acceptance: options["windows_combined_acceptance"]=True
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                          extracted_native,private_normal_proof,product_runtime=product_runtime,**options)
 
@@ -391,7 +405,7 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                   extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False,
                                   team_macos_ax_preflight=False,team_windows_preflight=False,team_windows_uia_preflight=False,
-                                  team_linux_atspi_preflight=False):
+                                  team_linux_atspi_preflight=False,windows_combined_acceptance=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
@@ -409,6 +423,7 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
     elif platform=="windows-x64":
         options={"team_windows_preflight":True} if team_windows_preflight else {}
         if team_windows_uia_preflight:options["windows_uia_record"]=record
+        if windows_combined_acceptance:options["windows_combined_record"]=record
         result=install_windows(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     else:
         # mac copy source must be the exact inspected private DMG app.

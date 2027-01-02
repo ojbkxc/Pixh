@@ -537,6 +537,9 @@ impl Session {
         }
         Ok(())
     }
+    pub fn hover_supported(&self) -> bool {
+        self.hover_supported
+    }
     pub fn is_live(&mut self, scope: Scope) -> Result<bool, Error> {
         self.check(scope)?;
         Ok(true)

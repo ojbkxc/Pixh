@@ -11,6 +11,7 @@ fn main() {
     let workspace_windows = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_WINDOWS").is_some();
     let workspace_macos = std::env::var_os("CARGO_FEATURE_NATIVE_WORKSPACE_MACOS").is_some();
     let model_discovery = std::env::var_os("CARGO_FEATURE_NATIVE_MODEL_DISCOVERY").is_some();
+    let lsp_reviewed = std::env::var_os("CARGO_FEATURE_NATIVE_LSP_REVIEWED_HOST").is_some();
     let plugin_management = std::env::var_os("CARGO_FEATURE_NATIVE_PLUGIN_MANAGEMENT").is_some();
     let team_wave_product = std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_WAVE_PRODUCT").is_some();
     let quit_rehearsal = std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_QUIT_REHEARSAL").is_some();
@@ -159,6 +160,34 @@ fn main() {
                 && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("linux")),
         "explicit v7 native startup is Linux-only and requires the team execution owner"
     );
+    assert!(
+        !lsp_reviewed
+            || (model_runtime
+                && !workspace_combined
+                && !workspace_linux
+                && !workspace_windows
+                && !workspace_macos
+                && !project_worker
+                && !model_discovery
+                && !plugin_management
+                && !team_product
+                && !team_execution_product
+                && !team_wave_product
+                && !project_product
+                && !project_rehearsal
+                && !mac_metadata
+                && !quit_rehearsal
+                && std::env::var_os("CARGO_FEATURE_NATIVE_WINDOWS_PROJECT_CHOOSER_REHEARSAL")
+                    .is_none()
+                && std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_PROJECT_CHOOSER_REHEARSAL")
+                    .is_none()
+                && std::env::var_os("CARGO_FEATURE_NATIVE_COMPATIBLE_V7_STARTUP").is_none()
+                && std::env::var_os("CARGO_FEATURE_NATIVE_COMPATIBLE_V7_PROJECT_STARTUP")
+                    .is_none()
+                && std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_STORAGE_MIGRATION").is_none()
+                && target.as_deref() == Some("linux")),
+        "native-lsp-reviewed-host requires its exclusive Linux model-only configuration"
+    );
     let overlay = std::env::var("TAURI_CONFIG").unwrap_or_default();
     if model_runtime {
         assert!(
@@ -179,6 +208,8 @@ fn main() {
             include_str!("tauri.model-discovery-overlay.json")
         } else if plugin_management {
             include_str!("tauri.plugin-management-overlay.json")
+        } else if lsp_reviewed {
+            include_str!("tauri.lsp-reviewed-host-overlay.json")
         } else if quit_rehearsal {
             include_str!("tauri.macos-quit-rehearsal-overlay.json")
         } else if project_worker {
@@ -211,6 +242,7 @@ fn main() {
                 && !overlay.contains("pixh-project-worker-product")
                 && !overlay.contains("pixh-macos-project-metadata")
                 && !overlay.contains("pixh-plugin-management")
+                && !overlay.contains("pixh-lsp-reviewed-host")
                 && !overlay.contains("pixh-model-discovery")
                 && !overlay.contains("pixh-macos-quit-rehearsal")
                 && !overlay.contains("com.ojbkxc.pixh.macos-quit-rehearsal"),
@@ -391,7 +423,9 @@ fn main() {
                 "send_project_task",
                 "cancel_project_task",
                 "read_project_task_status",
-                "read_project_task_result"
+                "read_project_task_result",
+                "read_project_task_link",
+                "review_project_task_result"
             )
         } else if project_product {
             execution_manifest_commands!(
@@ -416,6 +450,14 @@ fn main() {
             team_manifest_commands!()
         } else if model_discovery {
             model_manifest_commands!("discover_provider_models")
+        } else if lsp_reviewed {
+            model_manifest_commands!(
+                "get_native_lsp_status",
+                "start_native_lsp",
+                "choose_native_lsp_document",
+                "query_native_lsp_hover",
+                "stop_native_lsp"
+            )
         } else {
             model_manifest_commands!()
         }

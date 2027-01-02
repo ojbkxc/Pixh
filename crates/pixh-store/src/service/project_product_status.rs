@@ -24,6 +24,15 @@ pub struct ProjectProductStatus {
     pub cancel_observed: bool,
     pub revocation_observed: bool,
     pub result_id: Option<pixh_core::ResultId>,
+    pub review: pixh_core::Review,
+}
+
+/// Current actual project-mode policy flags, no execution authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectProductPolicyView {
+    pub revision: u64,
+    pub setup_allowed: bool,
+    pub run_idle: bool,
 }
 
 /// Actual final provider text of one terminal product run. No arbitrary
@@ -83,6 +92,28 @@ fn stage(
 }
 
 impl HostService {
+    pub(super) fn read_project_product_policy(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+    ) -> Result<ProjectProductPolicyView, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.available()?;
+        if !self.store.compatible_v7_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        if self.store.state.revision != expected || self.store.head.revision != expected {
+            return Err(StoreError::RevisionConflict);
+        }
+        let run_idle = self.live_project_initial_product.is_none()
+            && self.store.state.project_initial_run_idle();
+        Ok(ProjectProductPolicyView {
+            revision: expected,
+            setup_allowed: run_idle && self.store.state.project_initial_setup_idle(),
+            run_idle,
+        })
+    }
+
     pub(super) fn read_project_product_status(
         &self,
         auth: &HostAuthority,
@@ -127,10 +158,57 @@ impl HostService {
             cancel_observed: retained.cancel_revision.is_some(),
             revocation_observed: retained.revocation_revision.is_some(),
             result_id: run.result_id,
+            review: run.review,
         })
     }
 }
 impl HostService {
+    /// Resolve only an actual retained task binding in the selected scope.
+    /// None means no current project binding, not a proof of remote no-effect
+    /// or authority to replay a lost acknowledgement.
+    pub(super) fn read_project_product_task_status(
+        &self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        task: pixh_team::TaskId,
+        expected: u64,
+    ) -> Result<Option<ProjectProductStatus>, StoreError> {
+        self.verify_authority(auth)?;
+        self.store.available()?;
+        if !self.store.compatible_v7_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let state = &self.store.state;
+        if state.revision != expected
+            || self.store.head.revision != expected
+            || state.selected != Some(scope.workspace)
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let desk = state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.workspace.epoch() != scope.epoch {
+            return Err(StoreError::RevisionConflict);
+        }
+        let team = desk
+            .team
+            .read(scope, expected, expected)
+            .map_err(team::domain_error)?;
+        if !team.tasks.iter().any(|row| row.task.id == task) {
+            return Err(StoreError::InvalidInput);
+        }
+        let Some(binding) = desk.team_runs.get(task) else {
+            return Ok(None);
+        };
+        if binding.task.scope != scope || !desk.project_runs.contains_key(&binding.key.run) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.read_project_product_status(auth, binding.key, expected)
+            .map(Some)
+    }
+
     pub(super) fn read_project_product_final_text(
         &self,
         auth: &HostAuthority,
@@ -175,6 +253,28 @@ impl HostService {
 impl CatalogActor {
     /// Exact selected scope and current global revision. Returns only a
     /// verified terminal provider result, never the raw local-result row.
+    pub fn project_product_policy(
+        &self,
+        expected: u64,
+    ) -> Result<ProjectProductPolicyView, StoreError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProjectProductPolicy(expected, reply))?;
+        receive(rx)
+    }
+
+    pub fn project_product_task_status(
+        &self,
+        scope: pixh_team::Scope,
+        task: pixh_team::TaskId,
+        expected: u64,
+    ) -> Result<Option<ProjectProductStatus>, StoreError> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.send(Message::ProjectProductTaskStatus(
+            scope, task, expected, reply,
+        ))?;
+        receive(rx)
+    }
+
     pub fn project_product_final_text(
         &self,
         key: RunKey,

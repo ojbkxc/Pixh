@@ -1190,6 +1190,7 @@ mod actual_product_owner {
         // Explicit synthetic native owner decisions only, not real OS GUI
         // proof. All admitted effects use genuine actual worker/actor/HTTP.
         for case in 0..6 {
+            let mut reopen = None;
             let scratch = Scratch::new();
             let (actor, scope, task, revision) = create_product_actor(&scratch);
             let actor = Arc::new(actor);
@@ -1421,6 +1422,163 @@ mod actual_product_owner {
                                     .project_product_final_text(key, terminal.revision - 1)
                                     .is_err()
                             );
+                            let result_id = final_text.result_id;
+                            let stale_review = actor
+                                .preview_project_result_review(
+                                    scope,
+                                    task,
+                                    key,
+                                    result_id,
+                                    terminal.revision,
+                                )
+                                .unwrap();
+                            assert_eq!(stale_review.view().text, final_text.text);
+                            let created = actor.mutate_team(scope, terminal.revision, TeamAction::CreateTask {
+                                kind: TaskKind::PlannedExecution,
+                                title:"Independent follow-up".into(),
+                                description:"Use only the newly accepted verified synthetic dependency".into(),
+                                dependencies:vec![task],
+                            }).unwrap();
+                            let followup = created
+                                .snapshot
+                                .tasks
+                                .iter()
+                                .find(|row| row.task.title == "Independent follow-up")
+                                .unwrap()
+                                .task
+                                .clone();
+                            let assigned = actor
+                                .mutate_team(
+                                    scope,
+                                    created.receipt.revision,
+                                    TeamAction::Change(TeamCommand::Assign {
+                                        task: followup.id,
+                                        expected_assignment_revision: followup.assignment_revision,
+                                        member: Some(member.id),
+                                    }),
+                                )
+                                .unwrap();
+                            let revision = assigned.receipt.revision;
+                            assert!(
+                                actor
+                                    .commit_project_result_review(stale_review.accept_by_native())
+                                    .is_err()
+                            );
+                            assert!(
+                                actor
+                                    .project_product_context(scope, followup.id, revision)
+                                    .is_err()
+                            );
+                            let review = actor
+                                .preview_project_result_review(
+                                    scope, task, key, result_id, revision,
+                                )
+                                .unwrap();
+                            let accepted = actor
+                                .commit_project_result_review(review.accept_by_native())
+                                .unwrap();
+                            let revision = accepted.revision;
+                            assert!(matches!(accepted.review, pixh_core::Review::Accepted(_)));
+                            assert!(
+                                actor
+                                    .preview_project_result_review(
+                                        scope, task, key, result_id, revision
+                                    )
+                                    .is_err()
+                            );
+                            assert!(matches!(
+                                actor
+                                    .project_product_task_status(scope, task, revision)
+                                    .unwrap()
+                                    .unwrap()
+                                    .review,
+                                pixh_core::Review::Accepted(_)
+                            ));
+                            assert!(
+                                actor
+                                    .project_product_task_status(scope, followup.id, revision)
+                                    .unwrap()
+                                    .is_none()
+                            );
+                            assert!(
+                                actor
+                                    .project_product_context(scope, task, revision)
+                                    .is_err()
+                            );
+                            let context = actor
+                                .project_product_context(scope, followup.id, revision)
+                                .unwrap();
+                            assert!(
+                                context
+                                    .text
+                                    .contains("Observed actual owned fixture listing.")
+                            );
+                            let next_initial = InitialProjectRequest::prepare(
+                                json!({"model":model,"stream":true,"n":1,
+                                "messages":[{"role":"user","content":context.text}]}),
+                                context.digest,
+                            )
+                            .unwrap();
+                            let operation = handle
+                                .start_project_product(
+                                    scope,
+                                    followup.id,
+                                    revision,
+                                    fixture.begin_operation().unwrap(),
+                                )
+                                .unwrap();
+                            let Some(NativeProjectPhase::InitialConsent(prompt)) =
+                                operation.next_phase(timeout).unwrap()
+                            else {
+                                panic!("new independent task prompt missing")
+                            };
+                            assert_eq!(
+                                prompt.display().request_sha256,
+                                next_initial.request_sha256()
+                            );
+                            no_request(&listener);
+                            prompt.approve_by_native().unwrap();
+                            let Some(NativeProjectPhase::InitialAdmission(ack)) =
+                                operation.next_phase(timeout).unwrap()
+                            else {
+                                panic!("second task admission missing")
+                            };
+                            let next_key = ack.key();
+                            assert_ne!(next_key, key);
+                            let linked = actor
+                                .project_product_task_status(scope, followup.id, ack.revision())
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(linked.key, next_key);
+                            no_request(&listener);
+                            let next = server(
+                                listener.try_clone().unwrap(),
+                                serde_json::to_vec(next_initial.request()).unwrap(),
+                                tool_response(true),
+                            );
+                            ack.acknowledge_by_native().unwrap();
+                            let Some(NativeProjectPhase::LocalConsent(prompt)) =
+                                operation.next_phase(timeout).unwrap()
+                            else {
+                                panic!("second task local prompt missing")
+                            };
+                            next.join().unwrap();
+                            assert_eq!(prompt.challenge().key(), next_key);
+                            prompt.deny_by_native().unwrap();
+                            let NativeProjectOutcome::ClosedUnknown {
+                                key: closed,
+                                revision: closed_revision,
+                            } = operation.wait(timeout).unwrap()
+                            else {
+                                panic!("second task terminal unknown missing")
+                            };
+                            assert_eq!(closed, next_key);
+                            assert!(
+                                actor
+                                    .project_product_final_text(next_key, closed_revision)
+                                    .is_err()
+                            );
+                            reopen = Some((key, result_id, closed_revision));
                         }
                     }
                 }
@@ -1428,7 +1586,211 @@ mod actual_product_owner {
             no_request(&listener);
             worker.shutdown().unwrap();
             fixture.finish().unwrap();
+            let final_revision = actor.snapshot().unwrap().revision;
             Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+            if case == 2 {
+                // Lost actual tag31 admission ACK remains unresolved: no
+                // compatible reopen and no reconstruction of a live permit.
+                assert!(
+                    CatalogActor::preview_project_initial_v7_open(
+                        scratch.profile(),
+                        scope,
+                        final_revision
+                    )
+                    .is_err()
+                );
+            }
+            if let Some((key, result_id, revision)) = reopen {
+                assert_eq!(revision, final_revision);
+                let preview = CatalogActor::preview_project_initial_v7_open(
+                    scratch.profile(),
+                    scope,
+                    revision,
+                )
+                .unwrap();
+                let reopened = Arc::new(
+                    CatalogActor::open_project_initial_v7(preview.approve_by_host()).unwrap(),
+                );
+                let mode = reopened
+                    .project_initial_product_mode_readback(scope, revision)
+                    .unwrap();
+                assert!(!mode.runtime_enabled && !mode.team_enabled && !mode.execution_enabled);
+                let status = reopened.project_product_status(key, revision).unwrap();
+                assert!(matches!(status.review, pixh_core::Review::Accepted(_)));
+                let result = reopened.project_product_final_text(key, revision).unwrap();
+                assert_eq!(result.result_id, result_id);
+                assert_eq!(result.text, "Observed actual owned fixture listing.");
+                reopened.enable_team_catalog(revision).unwrap();
+                reopened.enable_team_execution(revision).unwrap();
+                reopened.enable_model_runtime(revision).unwrap();
+                // Reopen has no recovered credential or previous grant.
+                // Metadata exists, but only a new explicit same-route
+                // runtime activation and same-member/profile rebind are allowed.
+                let provider_before = reopened.provider_snapshot().unwrap();
+                assert_eq!(provider_before.profiles.len(), 1);
+                let saved = provider_before.profiles[0].version;
+                assert!(
+                    reopened
+                        .create_provider_profile(
+                            provider_before.revision,
+                            ApprovedProviderMetadata::confirmed_local_anonymous_by_host(
+                                &destination,
+                                "forbidden-new-profile"
+                            )
+                            .unwrap()
+                        )
+                        .is_err()
+                );
+                assert!(
+                    reopened
+                        .set_provider_profile_state(
+                            provider_before.revision,
+                            saved,
+                            ProfileState::Disabled
+                        )
+                        .is_err()
+                );
+                assert_eq!(reopened.provider_snapshot().unwrap(), provider_before);
+                no_request(&listener);
+                let new_worker = activate_current_profile_worker_for_transport_with_purge(
+                    reopened.clone(),
+                    provider_before.revision,
+                    saved,
+                    ActivationCredential::from_native_input(None),
+                    Timeouts {
+                        connect: Duration::from_secs(2),
+                        idle: Duration::from_secs(3),
+                        overall: Duration::from_secs(5),
+                    },
+                    Arc::new(RwLock::new(PurgeSettings::default())),
+                    ProfileSetupTransport::LocalLoopbackAnonymous,
+                )
+                .unwrap();
+                let version = ProviderVersion {
+                    id: new_worker.profile_version().id().get(),
+                    revision: new_worker.profile_version().revision(),
+                };
+                assert_eq!(version.id, saved.id);
+                assert_eq!(version.revision, saved.revision + 1);
+                let old = reopened
+                    .team_member_profiles(scope, revision)
+                    .unwrap()
+                    .into_iter()
+                    .find(|binding| binding.member == member.id)
+                    .unwrap();
+                let mut request = TeamMemberProfileRequest {
+                    scope,
+                    expected_revision: revision,
+                    member: old.member,
+                    member_revision: old.member_revision,
+                    expected_binding_revision: Some(old.binding_revision),
+                    provider_catalog_revision: new_worker.catalog_revision(),
+                    profile: old.profile,
+                };
+                assert!(reopened.preview_team_member_profile(request).is_err());
+                request.profile = ProviderVersion {
+                    id: version.id + 1,
+                    revision: version.revision,
+                };
+                assert!(reopened.preview_team_member_profile(request).is_err());
+                request.profile = version;
+                let rebind = reopened.preview_team_member_profile(request).unwrap();
+                let (bound, new_binding) = reopened.bind_team_member_profile(rebind).unwrap();
+                assert_eq!(new_binding.profile, version);
+                assert_eq!(new_binding.model, old.model);
+                assert_eq!(new_binding.member, old.member);
+                let created = reopened
+                    .mutate_team(
+                        scope,
+                        bound.revision,
+                        TeamAction::CreateTask {
+                            kind: TaskKind::PlannedExecution,
+                            title: "Fresh after reopen".into(),
+                            description: "Independent request after explicit new activation".into(),
+                            dependencies: vec![task],
+                        },
+                    )
+                    .unwrap();
+                let next = created
+                    .snapshot
+                    .tasks
+                    .iter()
+                    .find(|row| row.task.title == "Fresh after reopen")
+                    .unwrap()
+                    .task
+                    .clone();
+                let assigned = reopened
+                    .mutate_team(
+                        scope,
+                        created.receipt.revision,
+                        TeamAction::Change(TeamCommand::Assign {
+                            task: next.id,
+                            expected_assignment_revision: next.assignment_revision,
+                            member: Some(member.id),
+                        }),
+                    )
+                    .unwrap();
+                let rev = assigned.receipt.revision;
+                let context = reopened
+                    .project_product_context(scope, next.id, rev)
+                    .unwrap();
+                let initial = InitialProjectRequest::prepare(
+                    json!({"model":model,"stream":true,"n":1,
+                    "messages":[{"role":"user","content":context.text}]}),
+                    context.digest,
+                )
+                .unwrap();
+                let fresh_grant = OwnedProductCustodyFixture::new(CurrentWorkspace {
+                    workspace_id: scope.workspace.get(),
+                    workspace_epoch: scope.epoch.get(),
+                    revision: rev,
+                })
+                .unwrap();
+                let op = new_worker
+                    .handle()
+                    .start_project_product(
+                        scope,
+                        next.id,
+                        rev,
+                        fresh_grant.begin_operation().unwrap(),
+                    )
+                    .unwrap();
+                let Some(NativeProjectPhase::InitialConsent(prompt)) =
+                    op.next_phase(timeout).unwrap()
+                else {
+                    panic!("fresh reopen consent missing")
+                };
+                no_request(&listener);
+                prompt.approve_by_native().unwrap();
+                let Some(NativeProjectPhase::InitialAdmission(ack)) =
+                    op.next_phase(timeout).unwrap()
+                else {
+                    panic!("fresh reopen arm missing")
+                };
+                let new_key = ack.key();
+                assert_ne!(new_key, key);
+                let server = server(
+                    listener.try_clone().unwrap(),
+                    serde_json::to_vec(initial.request()).unwrap(),
+                    tool_response(true),
+                );
+                no_request(&listener);
+                ack.acknowledge_by_native().unwrap();
+                let Some(NativeProjectPhase::LocalConsent(prompt)) =
+                    op.next_phase(timeout).unwrap()
+                else {
+                    panic!("fresh reopen local review missing")
+                };
+                server.join().unwrap();
+                prompt.deny_by_native().unwrap();
+                assert!(
+                    matches!(op.wait(timeout).unwrap(),NativeProjectOutcome::ClosedUnknown {key:closed,..} if closed==new_key)
+                );
+                new_worker.shutdown().unwrap();
+                fresh_grant.finish().unwrap();
+                Arc::try_unwrap(reopened).ok().unwrap().shutdown().unwrap();
+                no_request(&listener);
+            }
         }
     }
 

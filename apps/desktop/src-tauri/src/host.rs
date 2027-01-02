@@ -29,6 +29,8 @@ pub(crate) struct AppendMessageReceipt {
 
 #[derive(Clone)]
 pub(crate) struct NativeHost {
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    pub(crate) lsp: crate::native_lsp::NativeLsp,
     #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
     pub(crate) plugins: crate::native_plugins::NativePlugins,
     #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
@@ -118,6 +120,8 @@ impl NativeHost {
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(Self {
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            lsp: crate::native_lsp::NativeLsp::new(),
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
             plugins,
             #[cfg(all(not(feature = "native-smoke"), not(feature = "native-model-runtime")))]
@@ -185,12 +189,27 @@ impl NativeHost {
                 .native_v7_startup_mode(snapshot.revision)
                 .map_err(|_| "native snapshot unavailable")
         })?;
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-project-startup"))]
+        let project_task_policy =
+            if startup_mode == Some(pixh_store::CompatibleV7OpenKind::ProjectInitial) {
+                Some(self.model.project_task_policy_at(snapshot.revision)?)
+            } else {
+                None
+            };
         let mut value =
             serde_json::to_value(snapshot).map_err(|_| "native snapshot unavailable")?;
         let capabilities = value
             .get_mut("capabilities")
             .and_then(serde_json::Value::as_object_mut)
             .ok_or("native snapshot unavailable")?;
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        if self.lsp.ready()
+            && capabilities
+                .insert("nativeLsp".to_owned(), true.into())
+                .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
         #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
         if self.plugins.ready()
             && capabilities
@@ -328,6 +347,23 @@ impl NativeHost {
                     .is_some()
             {
                 return Err("native snapshot capability collision");
+            }
+        }
+        #[cfg(all(target_os = "linux", feature = "native-compatible-v7-project-startup"))]
+        if let Some((setup_allowed, run_idle, blocked)) = project_task_policy {
+            for (key, flag) in [
+                ("projectTaskExecution", true),
+                ("projectTaskSetupAllowed", setup_allowed),
+                ("projectTaskRunIdle", run_idle),
+                ("projectTaskMutationBlocked", blocked),
+                ("projectTaskReactivationAllowed", run_idle && !setup_allowed),
+            ] {
+                if capabilities
+                    .insert(key.to_owned(), serde_json::Value::Bool(flag))
+                    .is_some()
+                {
+                    return Err("native snapshot capability collision");
+                }
             }
         }
         Ok(value)
@@ -504,6 +540,8 @@ impl NativeHost {
         {
             return Err("native workspace selection refused");
         }
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        let _lsp_scope_transition = self.lsp.revoke_before_workspace_change()?;
         self.with_catalog(|catalog| {
             catalog
                 .select_workspace(revision, Some(target))
@@ -844,6 +882,28 @@ mod tests {
                 .unwrap()
                 .remove("modelProfileLifecycle");
         }
+        #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
+        {
+            assert!(host.plugins.ready());
+            assert_eq!(wire["capabilities"]["pluginManagement"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pluginManagement");
+        }
+        #[cfg(not(all(feature = "native-plugin-management", target_os = "linux")))]
+        assert!(wire["capabilities"].get("pluginManagement").is_none());
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        {
+            assert!(host.lsp.ready());
+            assert_eq!(wire["capabilities"]["nativeLsp"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("nativeLsp");
+        }
+        #[cfg(not(all(feature = "native-lsp-reviewed-host", target_os = "linux")))]
+        assert!(wire["capabilities"].get("nativeLsp").is_none());
         #[cfg(feature = "native-model-discovery")]
         {
             assert_eq!(wire["capabilities"]["modelDiscovery"], true);

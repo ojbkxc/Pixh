@@ -305,6 +305,34 @@
           <p id="team-prior-status" role="status" aria-live="polite"></p>
           <ul id="team-prior-list" class="catalog-list"></ul>
         </div>
+        <section id="project-task" class="settings-card" hidden aria-labelledby="project-task-heading">
+          <h2 id="project-task-heading">受控项目任务</h2>
+          <p class="section-hint">仅当前原生项目任务模式。先配置团队、席位模型与受控项目授权，再核验所选任务；初次模型请求、本机读取与结果披露均由原生分别确认。不自动读取、披露、重试或启动后续任务。</p>
+          <p id="project-task-status" role="status" aria-live="polite"></p>
+          <label for="project-task-choice">当前工作区计划任务</label>
+          <select id="project-task-choice" disabled></select>
+          <div class="catalog-actions">
+            <button id="project-task-verify" type="button">读取原生执行配置与所选任务</button>
+            <button id="project-task-link-read" type="button" disabled>读取所选任务的实际运行</button>
+            <button id="project-task-send" type="button" disabled>原生确认并运行所选任务</button>
+            <button id="project-task-cancel" type="button" disabled hidden>请求本地取消</button>
+            <button id="project-task-grant" type="button">查看项目授权</button>
+          </div>
+          <label for="project-task-run">读取已记录运行（由原生核验是否属于项目任务）</label>
+          <select id="project-task-run" disabled></select>
+          <button id="project-task-read" type="button" disabled>读取实际项目运行状态</button>
+          <p id="project-task-cancel-status" class="section-hint" role="status" aria-live="polite"></p>
+          <div id="project-task-observation" hidden role="status" aria-live="polite"></div>
+          <section id="project-task-result" hidden aria-labelledby="project-task-result-heading">
+            <h3 id="project-task-result-heading">已核验最终模型回复</h3>
+            <pre id="project-task-result-body" tabindex="0" aria-label="实际最终模型回复"></pre>
+            <p id="project-task-review-status" role="status" aria-live="polite"></p>
+            <div class="catalog-actions">
+              <button id="project-task-review-accept" type="button" hidden>原生确认接受结果</button>
+              <button id="project-task-review-reject" type="button" hidden>原生确认拒绝结果</button>
+            </div>
+          </section>
+        </section>
         <div id="team-catalog" hidden role="region" aria-labelledby="team-catalog-heading">
           <div class="catalog-toolbar"><h2 id="team-catalog-heading">原生团队目录</h2><button id="catalog-refresh" type="button">读取团队目录</button></div>
           <p class="section-hint">管理当前原生工作区的成员、任务与依赖。计划席位不是实际智能体；人工开始和取消只记录本地状态，模型执行与审核仅在原生能力可用时提供；不自动执行。</p>

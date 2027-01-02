@@ -12,6 +12,7 @@ OLD_REPLACEMENT_INTENT = "encrypt-replacement-v1.0.1"
 NEW_V102_INTENT = "publish-new-v1.0.2"
 RESET_V101_INTENT = "new-reset-v1.0.1"
 TEAM_EXECUTION_ACCEPTANCE_INTENT = "verify-team-execution-product-v1"
+WINDOWS_COMBINED_ACCEPTANCE_INTENT = "verify-installed-combined-windows-navigation-v1"
 
 _MODEL_CAPABILITIES = ("pixh-main", "pixh-transcript", "pixh-model")
 _TEAM_CAPABILITIES = (*_MODEL_CAPABILITIES, "pixh-team-product")
@@ -56,7 +57,18 @@ def _execution(version):
         _EXECUTION_CAPABILITIES, _TEAM_ASSETS)
 
 
+def _combined_windows(version):
+    return ProductPolicy(version, WINDOWS_COMBINED_ACCEPTANCE_INTENT,
+        "native-workspace-windows,tauri/custom-protocol",
+        "apps/desktop/src-tauri/tauri.workspace-windows-overlay.json",
+        "pixh-native-windows-combined-acceptance-build-v1.json",
+        (*_MODEL_CAPABILITIES,"pixh-model-discovery","pixh-team-product","pixh-team-execution-product",
+         "pixh-team-wave-product","pixh-project-product"),_TEAM_ASSETS)
+
+
 _POLICIES = {
+    ("1.0.2", WINDOWS_COMBINED_ACCEPTANCE_INTENT): _combined_windows("1.0.2"),
+    ("1.0.1", WINDOWS_COMBINED_ACCEPTANCE_INTENT): _combined_windows("1.0.1"),
     ("1.0.1", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.1"),
     ("1.0.2", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.2"),
     ("1.0.1", OLD_REPLACEMENT_INTENT): _model("1.0.1", OLD_REPLACEMENT_INTENT),

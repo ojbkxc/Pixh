@@ -17,6 +17,7 @@ from repo_identity import same_repository
 from target_policy import POLICY
 from product_build_policy import resolve_product_policy, verified_overlay
 import team_execution_acceptance as execution
+import windows_combined_acceptance as combined
 from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
     WORKFLOW_PATH as RESET_WORKFLOW_PATH, candidate_context, pinned_baseline,
     canonical as reset_canonical, unique as reset_unique, sha as reset_sha)
@@ -52,11 +53,14 @@ def execution_context(context):
 
 
 def reset_context(context):
-    return (type(context) is dict and not execution_context(context)
+    return (type(context) is dict and not execution_context(context) and not combined.is_context(context)
             and any(k in context for k in _RESET_CONTEXT))
 
 
 def policy_for_context(context):
+    if combined.is_context(context):
+        combined.checked(context)
+        return resolve_product_policy(context["version"],combined.INTENT)
     if execution_context(context):
         execution._check_context(context)
         return resolve_product_policy(context["version"], execution.INTENT)
@@ -124,6 +128,22 @@ def execution_product_admission(root,source,tree,*,command_fn=command,env=None):
                            identity,overlay,tracked_overlay)
 
 
+def combined_product_admission(root,source,tree,*,command_fn=command,env=None):
+    if env is None:env=os.environ
+    require(combined.requested(env) and not reset_requested(env) and not execution_requested(env),
+            "combined-product-mode")
+    root=Path(root)
+    raw=read_reset_file(root/"release/identity.json",8192)
+    identity=json.loads(raw,object_pairs_hook=reset_unique)
+    require(raw==command_fn("git","show","HEAD:release/identity.json",cwd=root),
+            "combined-product-identity-blob")
+    policy=resolve_product_policy(identity.get("version"),combined.INTENT)
+    overlay=read_reset_file(root/policy.overlay,4096)
+    tracked=command_fn("git","show","HEAD:"+policy.overlay,cwd=root)
+    event=json.loads(read_reset_file(Path(env["GITHUB_EVENT_PATH"]),256*1024),object_pairs_hook=reset_unique)
+    return combined.admit(env,event,{"commit":source,"tree":tree,"trackedClean":True},identity,overlay,tracked)
+
+
 def source_context(platform):
     host_os, arch, triple, _ = POLICY[platform]
     require(os.environ.get("GITHUB_ACTIONS") == "true"
@@ -146,6 +166,12 @@ def source_context(platform):
             "product-build-run")
     context = {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
                "runAttempt": attempt, "target": platform}
+    if combined.requested(os.environ):
+        require(platform==combined.TARGET,"combined-product-target")
+        admission=combined_product_admission(ROOT,source,tree,command_fn=command)
+        require(all(admission[k]==v for k,v in context.items()),"combined-product-admission")
+        policy_for_context(admission)
+        return admission
     if execution_requested(os.environ):
         require(not reset_requested(os.environ),"product-build-execution-mode")
         admission=execution_product_admission(ROOT,source,tree,command_fn=command)
@@ -190,6 +216,9 @@ def native_path(platform):
 
 
 def build_record(context, overlay_sha, baseline, native):
+    if combined.is_context(context):
+        require(context["overlaySha256"]==overlay_sha,"combined-product-overlay")
+        return combined.build_record(context,baseline,native)
     if execution_context(context):
         require(context["overlaySha256"]==overlay_sha,"product-build-execution-overlay")
         return execution.build_record_from_digest(context,baseline,native)
@@ -216,10 +245,10 @@ def verify_product_build(platform, native, source, tree, digest):
     require(size <= 4096, "product-build-receipt-size")
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == receipt_sha, "product-build-receipt-changed")
-    actual = json.loads(raw,object_pairs_hook=reset_unique) if (reset_context(context) or execution_context(context)) else json.loads(raw)
+    actual = json.loads(raw,object_pairs_hook=reset_unique) if (reset_context(context) or execution_context(context) or combined.is_context(context)) else json.loads(raw)
     require(type(actual) is dict, "product-build-receipt-shape")
     expected = build_record(context, overlay_sha, actual.get("baselineNativeSha256"), digest)
-    require((execution_context(context) or type(actual.get("schemaVersion")) is int)
+    require((execution_context(context) or combined.is_context(context) or type(actual.get("schemaVersion")) is int)
             and type(actual.get("nativeBytes")) is int and actual == expected,
             "product-build-receipt-mismatch")
     return expected
@@ -231,12 +260,14 @@ def main():
     modes=parser.add_mutually_exclusive_group()
     modes.add_argument("--reset-team-product",action="store_true")
     modes.add_argument("--team-execution-acceptance",action="store_true")
+    modes.add_argument("--windows-combined-acceptance",action="store_true")
     args = parser.parse_args()
     context = source_context(args.platform)
     policy=policy_for_context(context)
     require(args.reset_team_product is reset_context(context),"product-build-reset-mode")
     require(args.team_execution_acceptance is execution_context(context),
             "product-build-execution-acceptance-mode")
+    require(args.windows_combined_acceptance is combined.is_context(context),"combined-product-build-mode")
     path = receipt_path(context)
     require(not path.exists() and not path.is_symlink(), "product-build-receipt-exists")
     overlay, overlay_sha = read_overlay(context)

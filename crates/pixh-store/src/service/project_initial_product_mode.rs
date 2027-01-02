@@ -12,6 +12,7 @@ pub struct ProjectInitialProductModeView {
     pub schema_version: i64,
     pub predecessor_verified: bool,
     pub initial_mode_open: bool,
+    pub setup_allowed: bool,
     pub initial_arm_enabled: bool,
     pub local_admission_enabled: bool,
     pub runtime_enabled: bool,
@@ -51,7 +52,7 @@ impl HostService {
         if desk.workspace.epoch() != scope.epoch {
             return Err(StoreError::InvalidInput);
         }
-        if !self.store.state.project_initial_setup_idle() {
+        if !self.store.state.project_initial_run_idle() {
             return Err(StoreError::CapabilitiesDisabled);
         }
         // Same held predecessor and DB custody, exact current schema/head.
@@ -79,6 +80,7 @@ impl HostService {
             schema_version: PRODUCT_TOOL_VERSION,
             predecessor_verified: true,
             initial_mode_open: true,
+            setup_allowed: self.store.state.project_initial_setup_idle(),
             initial_arm_enabled: false,
             local_admission_enabled: false,
             runtime_enabled: self.capabilities.runtime,

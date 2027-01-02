@@ -551,7 +551,11 @@ def verify_product_startup_disabled(root):
 
 
 def verify_normal_launch(native, platform, work, identity, expected_digest, *, installed=False,
-                         product_runtime=False, installed_macos_preflight=None, installed_windows_uia_preflight=None):
+                         product_runtime=False, installed_macos_preflight=None, installed_windows_uia_preflight=None,
+                         installed_windows_combined_uia=None):
+    require(installed_windows_combined_uia is None or (installed is True and product_runtime is True
+            and platform=="windows-x64" and installed_windows_uia_preflight is None and installed_macos_preflight is None),
+            "normal-windows-combined-uia-scope")
     require(installed_windows_uia_preflight is None or (installed is True and product_runtime is True and
             platform=="windows-x64" and installed_macos_preflight is None),"normal-windows-uia-scope")
     require(installed_macos_preflight is None or (installed is True and product_runtime is True and
@@ -569,7 +573,7 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
         # installed app, even in this read-only startup observation.
         env={k:v for k,v in env.items() if k in ("PATH","HOME","USER","LOGNAME","TMPDIR",
                 "LANG","LC_ALL","LC_CTYPE","__CF_USER_TEXT_ENCODING")}
-    if installed_windows_uia_preflight is not None:
+    if installed_windows_uia_preflight is not None or installed_windows_combined_uia is not None:
         from team_execution_windows_preflight import safe_environment
         env=safe_environment(env,work)
     if platform=="linux-x64" and not installed: native.chmod(0o700)
@@ -602,6 +606,15 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
                         all(preflight.get(k) is False for k in ("nativeConsentVerified","nativeModalObserved","controlledExecutionVerified",
                              "teamExecutionVerified","externalNetworkIsolationVerified","publicationAuthorized","inputActionPerformed")),
                         "normal-windows-uia-receipt")
+        elif installed_windows_combined_uia is not None:
+            preflight=launch_once(native,platform,work,env,expected_title,windows_uia=True,
+                before_close=lambda process,started: installed_windows_combined_uia(process,root,started))
+            require(type(preflight) is dict and preflight.get("schema")=="pixh-windows-combined-uia-navigation-v1"
+                    and preflight.get("status")=="combined-navigation-observed"
+                    and all(preflight.get(k) is True for k in ("nativeCatalogUnchanged","ownedAreaAbsent"))
+                    and all(preflight.get(k) is False for k in ("nativeConsentObserved","providerConfigured",
+                        "providerRequestsMeasured","controlledExecutionVerified","projectGrantVerified","waveExecutionVerified",
+                        "publicationAuthorized")),"normal-windows-combined-uia-receipt")
         elif installed_macos_preflight is None:
             launch_once(native,platform,work,env,expected_title)
             preflight=None
@@ -644,4 +657,6 @@ def verify_normal_launch(native, platform, work, identity, expected_digest, *, i
         proof["macTeamAxPreflight"]=preflight
     if installed_windows_uia_preflight is not None:
         proof["windowsTeamUiaDenial" if denial else "windowsTeamUiaPreflight"]=preflight
+    if installed_windows_combined_uia is not None:
+        proof["windowsCombinedUiaNavigation"]=preflight
     return proof

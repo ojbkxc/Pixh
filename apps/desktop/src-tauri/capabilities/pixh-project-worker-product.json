@@ -9,6 +9,8 @@
     "allow-send-project-task",
     "allow-cancel-project-task",
     "allow-read-project-task-status",
-    "allow-read-project-task-result"
+    "allow-read-project-task-result",
+    "allow-read-project-task-link",
+    "allow-review-project-task-result"
   ]
 }

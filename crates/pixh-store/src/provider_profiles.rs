@@ -523,11 +523,28 @@ pub struct ProviderCatalog<'a> {
 }
 impl<'a> ProviderCatalog<'a> {
     pub(super) fn open(owner: &'a mut CatalogStore) -> Result<Self, StoreError> {
+        Self::open_with_creation(owner, true)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub(super) fn open_existing_project_metadata(
+        owner: &'a mut CatalogStore,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_creation(owner, false)
+    }
+
+    fn open_with_creation(
+        owner: &'a mut CatalogStore,
+        permit_creation: bool,
+    ) -> Result<Self, StoreError> {
         owner.available()?;
         owner.write_mode()?;
         let floor = history_floor(&owner.state)?;
         let root = owner.profile.root();
         let present = check_paths(root)?;
+        if !present && !permit_creation {
+            return Err(StoreError::Unavailable);
+        }
         #[cfg(feature = "provider-protocol-journal")]
         if !present
             && owner
@@ -553,10 +570,13 @@ impl<'a> ProviderCatalog<'a> {
             #[cfg(unix)]
             std::fs::File::open(root)?.sync_all()?;
         }
-        let mut conn = Connection::open_with_flags(
-            root.join(NAME),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if !permit_creation {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
+        // No SQLITE_OPEN_CREATE. Even if the existing file disappears,
+        // reopening a historical project never allocates an identity DB.
+        let mut conn = Connection::open_with_flags(root.join(NAME), flags)?;
         let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let empty = app == 0 && version == 0 && schema_objects(&conn)?.is_empty();
@@ -618,8 +638,17 @@ impl<'a> ProviderCatalog<'a> {
         read_state(&self.conn, &self.owner.state)
     }
     pub fn snapshot(&mut self) -> Result<ProviderSnapshot, StoreError> {
-        let state = self.current()?;
-        Ok(ProviderSnapshot {
+        Ok(Self::legacy_snapshot(self.current()?))
+    }
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub(super) fn read_existing_project_snapshot(
+        owner: &CatalogStore,
+    ) -> Result<ProviderSnapshot, StoreError> {
+        let state = Self::read_existing_state(owner)?.ok_or(StoreError::Unavailable)?;
+        Ok(Self::legacy_snapshot(state))
+    }
+    fn legacy_snapshot(state: State) -> ProviderSnapshot {
+        ProviderSnapshot {
             revision: state.revision,
             // Legacy renderer/runtime must never see a new protocol as a
             // usable OpenAI profile. Catalog revision still covers all rows.
@@ -628,7 +657,7 @@ impl<'a> ProviderCatalog<'a> {
                 .into_iter()
                 .filter_map(|r| r.summary.legacy(r.destination.as_deref()))
                 .collect(),
-        })
+        }
     }
     pub fn protocol_snapshot(&mut self) -> Result<ProtocolProviderSnapshot, StoreError> {
         let state = self.current()?;
@@ -1075,6 +1104,22 @@ impl<'a> ProviderCatalog<'a> {
             expected,
             version,
             ProviderProtocol::OpenAiChatCompletions,
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub(super) fn record_project_reactivation(
+        &mut self,
+        expected: u64,
+        version: ProviderVersion,
+        metadata: &ApprovedProviderMetadata,
+    ) -> Result<ProviderCommit, StoreError> {
+        self.record_activation_for_protocol(
+            expected,
+            version,
+            ProviderProtocol::OpenAiChatCompletions,
+            Some(metadata),
         )
     }
 
@@ -1087,7 +1132,12 @@ impl<'a> ProviderCatalog<'a> {
         if self.owner.write_mode()?.initial_fixture() {
             return Err(StoreError::CapabilitiesDisabled);
         }
-        self.record_activation_for_protocol(expected, version, ProviderProtocol::AnthropicMessages)
+        self.record_activation_for_protocol(
+            expected,
+            version,
+            ProviderProtocol::AnthropicMessages,
+            None,
+        )
     }
 
     fn record_activation_for_protocol(
@@ -1095,6 +1145,7 @@ impl<'a> ProviderCatalog<'a> {
         expected: u64,
         version: ProviderVersion,
         protocol: ProviderProtocol,
+        exact_metadata: Option<&ApprovedProviderMetadata>,
     ) -> Result<ProviderCommit, StoreError> {
         if self.owner.write_mode()?.initial_fixture()
             && (expected != 2 || version != (ProviderVersion { id: 1, revision: 2 }))
@@ -1116,6 +1167,14 @@ impl<'a> ProviderCatalog<'a> {
         }
         if row.summary.protocol != protocol {
             return Err(StoreError::CapabilitiesDisabled);
+        }
+        if let Some(metadata) = exact_metadata
+            && (row.destination.as_deref() != Some(metadata.destination())
+                || row.summary.model != metadata.model()
+                || legacy_mode(row.summary.protocol, row.summary.credential_policy)
+                    != Some(metadata.mode()))
+        {
+            return Err(StoreError::RequestConflict);
         }
         if row.summary.state != ProfileState::Enabled {
             return Err(StoreError::InvalidInput);

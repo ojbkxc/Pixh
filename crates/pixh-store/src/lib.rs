@@ -941,6 +941,73 @@ impl Catalog {
                     .all(|run| run.phase == RunPhase::Closed)
         })
     }
+    /// No live/uncertain project or ordinary run. Historical project
+    /// records are eligible only when replay already proves their exact
+    /// fenced terminal core state. Nothing here recovers a live permit.
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_initial_run_idle(&self) -> bool {
+        use pixh_tool_broker::project_protocol::Terminal;
+        self.desks.values().all(|desk| {
+            desk.workspace
+                .list()
+                .all(|run| run.phase == RunPhase::Closed)
+                && desk.project_runs.iter().all(|(id, retained)| {
+                    let key = desk.workspace.key(*id);
+                    let Ok(run) = desk.workspace.get(key) else {
+                        return false;
+                    };
+                    let Some(turn) = retained.ledger.turn() else {
+                        return false;
+                    };
+                    if retained.armed_revision.is_none()
+                        || run.phase != RunPhase::Closed
+                        || run.closed_by != Some(pixh_core::ClosedBy::ConfirmedExit)
+                        || run.fence != Some(turn.fence)
+                        || turn.key != key
+                    {
+                        return false;
+                    }
+                    match retained.ledger.terminal() {
+                        Some(Terminal::Completed(_)) => {
+                            run.result_id.is_some()
+                                && !run.cancel_requested
+                                && retained.local_result_request.is_some()
+                                && retained.ledger.output().is_some()
+                                && retained.ledger.disclosure().is_some()
+                        }
+                        Some(Terminal::Closed(_)) => run.result_id.is_none(),
+                        None => false,
+                    }
+                })
+        })
+    }
+
+    /// A closed-history member may only refresh the exact same existing
+    /// profile/model binding to a newer positively activated generation.
+    /// No new member binding, route/model replacement, or stale CAS.
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_same_profile_rebind(&self, write: &team_member_profile::Write) -> bool {
+        if !self.project_initial_run_idle() {
+            return false;
+        }
+        let next = &write.binding;
+        self.selected == Some(next.scope.workspace)
+            && self
+                .desks
+                .get(&next.scope.workspace)
+                .and_then(|desk| desk.member_profiles.get(&next.member))
+                .is_some_and(|prior| {
+                    prior.scope == next.scope
+                        && prior.member == next.member
+                        && prior.member_revision == next.member_revision
+                        && prior.profile.id == next.profile.id
+                        && prior.model == next.model
+                        && write.expected_binding_revision == Some(prior.binding_revision)
+                        && next.profile.revision > prior.profile.revision
+                        && next.provider_catalog_revision > prior.provider_catalog_revision
+                })
+    }
+
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn apply_team_queue(&mut self, write: &team_dispatch::QueueRecord) -> Result<(), StoreError> {
         let key = write.binding.key;
@@ -1725,9 +1792,19 @@ fn plan_tx_with_policy(
     let project_initial_product = false;
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     if project_initial_product {
-        // Setup edits only before any project history/nonclosed run.
-        let permitted_setup = state.project_initial_setup_idle()
-            && matches!(&record, Record::Team(_) | Record::TeamMemberProfile(_));
+        // Local team task edits may prepare another task after exact
+        // terminal history. Provider/member profile changes stay frozen.
+        let permitted_setup = (state.project_initial_run_idle()
+            && matches!(&record, Record::Team(_)))
+            || (state.project_initial_setup_idle()
+                && matches!(&record, Record::TeamMemberProfile(_)));
+        let permitted_review = state.project_initial_run_idle()
+            && matches!(
+                &record,
+                Record::ProjectStep(project_steps::Write::Review(_))
+            );
+        let permitted_rebind = matches!(&record, Record::TeamMemberProfile(write)
+            if state.project_same_profile_rebind(write));
         let permitted_initial = matches!(
             &record,
             Record::ProjectTeamQueue(_)
@@ -1750,7 +1827,8 @@ fn plan_tx_with_policy(
                     }
                 ))
         );
-        let permitted = permitted_setup || permitted_initial;
+        let permitted =
+            permitted_setup || permitted_initial || permitted_review || permitted_rebind;
         if version != PRODUCT_TOOL_VERSION
             || requested.is_some()
             || !policy.local_only
@@ -2269,7 +2347,14 @@ pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
 pub use service::{NativeV7Startup, NativeV7StartupPreview, NativeV7StartupView};
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
-pub use service::{ProjectProductFinalText, ProjectProductStage, ProjectProductStatus};
+pub use service::{
+    ProjectProductFinalText, ProjectProductPolicyView, ProjectProductStage, ProjectProductStatus,
+};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use service::{
+    ProjectResultReviewDecision, ProjectResultReviewPreview, ProjectResultReviewReceipt,
+    ProjectResultReviewView,
+};
 
 struct CatalogStore {
     conn: Connection,

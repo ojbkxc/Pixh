@@ -1,0 +1,79 @@
+name: Pixh private installed combined Windows navigation
+on:
+  push:
+    branches: [private-workspace/windows-installed-uia-v1]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/private-workspace/windows-installed-uia-v1'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    concurrency:
+      group: pixh-private-windows-combined-installed
+      cancel-in-progress: false
+    env:
+      PIXH_TARGET_PLATFORM: windows-x64
+      PIXH_WINDOWS_COMBINED_ACCEPTANCE_INTENT: verify-installed-combined-windows-navigation-v1
+      PIXH_EXPECTED_SOURCE: ${{ github.sha }}
+    steps:
+      - name: Refuse unauthorized private entrypoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = ojbkxc/Pixh
+          test "$GITHUB_REPOSITORY_ID" = 1519224815
+          test "$GITHUB_ACTOR" = ojbkxc
+          test "$GITHUB_ACTOR_ID" = 48278853
+          test "$GITHUB_TRIGGERING_ACTOR" = ojbkxc
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/private-workspace/windows-installed-uia-v1
+          test "$GITHUB_WORKFLOW_REF" = "ojbkxc/Pixh/.github/workflows/windows-combined-installed.yml@$GITHUB_REF"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_ENVIRONMENT:$RUNNER_OS:$RUNNER_ARCH" = github-hosted:Windows:X64
+          test "$GITHUB_SHA" = "$PIXH_EXPECTED_SOURCE"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ojbkxc/Pixh
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Bind exact tree and verify private combined policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          origin="$(git remote get-url origin)"
+          case "$origin" in
+            https://github.com/ojbkxc/Pixh|https://github.com/ojbkxc/Pixh.git) ;;
+            *) exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          export PIXH_EXPECTED_TREE="$tree"
+          printf 'PIXH_EXPECTED_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+          python -c 'import sys; sys.path.insert(0,"release"); from private_product_build import source_context; source_context("windows-x64")'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+          package-manager-cache: false
+      - name: Parse exact UIA PowerShell scripts without running them
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($name in @('team_execution_windows_uia_common.ps1','windows_combined_uia_probe.ps1')){
+            $tokens=$null;$errors=$null
+            $path=(Resolve-Path -LiteralPath ("release/"+$name)).Path
+            [void][System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
+            if($errors.Count -ne 0){throw 'combined-uia-script-parse-failed'}
+          }
+          Write-Output 'PIXH_WINDOWS_COMBINED_UIA_PARSER_READY'
+      - name: Compile normal baseline native binary
+        run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
+      - name: Compile and test exact combined Windows product
+        run: python release/private_product_build.py --platform windows-x64 --windows-combined-acceptance
+      - name: Inspect installer, install, observe owned native navigation, reopen and remove
+        env:
+          PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL: '1'
+        run: python release/private_candidate.py --platform windows-x64 --normal-launch --system-install --windows-combined-acceptance

@@ -109,6 +109,13 @@ jobs:
             feature: native-compatible-v7-project-startup
             overlay: tauri.project-worker-product-overlay.json
             proof: c5
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-lsp-reviewed-host
+            overlay: tauri.lsp-reviewed-host-overlay.json
+            proof: lsp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -136,7 +143,7 @@ jobs:
           git rev-parse HEAD^{tree}
           test -z "${TAURI_CONFIG+x}"
           case "$PIXH_FEATURE:$PIXH_OVERLAY:$RUNNER_OS" in
-            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows|native-team-wave-product,native-compatible-v7-startup:tauri.team-wave-product-overlay.json:Linux|native-compatible-v7-project-startup:tauri.project-worker-product-overlay.json:Linux) ;;
+            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows|native-team-wave-product,native-compatible-v7-startup:tauri.team-wave-product-overlay.json:Linux|native-compatible-v7-project-startup:tauri.project-worker-product-overlay.json:Linux|native-lsp-reviewed-host:tauri.lsp-reviewed-host-overlay.json:Linux) ;;
             *) exit 1 ;;
           esac
           export TAURI_CONFIG="$(cat "apps/desktop/src-tauri/$PIXH_OVERLAY")"
@@ -164,6 +171,11 @@ jobs:
             native-compatible-v7-project-startup)
               tr -d '\r' < "$log" | grep -F 'native_startup_policy_is_exact_separate_modes_and_cancel_default ... ok'
               tr -d '\r' < "$log" | grep -F 'project_ipc_requires_exact_scope_and_never_decodes_approval_or_grant_authority ... ok'
+              ;;
+            native-lsp-reviewed-host)
+              tr -d '\r' < "$log" | grep -F 'scope_and_status_projection_is_exact_no_path_or_process_authority ... ok'
+              tr -d '\r' < "$log" | grep -F 'sticky_uncertainty_keeps_status_visible_without_cleanup_success ... ok'
+              tr -d '\r' < "$log" | grep -F 'lsp_native_review_and_picker_policy_exact ... ok'
               ;;
             native-plugin-management) ;;
             *) exit 1 ;;
@@ -206,6 +218,14 @@ jobs:
               printf '%s\n' "$result" | grep -Fx 'test project_evidence::product_initial::actual_product_owner::actual_worker_native_phases_serialize_and_never_replay ... ok'
               printf '%s\n' "$result" | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
               verify_loopback native-project-initial-product native_v7_bootstrap_retains_same_lease_denies_without_write_and_team_starts_dormant
+              ;;
+            lsp)
+              test "$RUNNER_OS" = Linux
+              result="$(cargo test --locked -p language-service --features native-reviewed-host,synthetic-stdio --test reviewed_host --color never)"
+              printf '%s\n' "$result"
+              printf '%s\n' "$result" | grep -Fx 'test actual_owner_runs_exact_elf_with_scoped_hover_and_clean_shutdown ... ok'
+              printf '%s\n' "$result" | grep -Fx 'test actual_blocked_query_cancels_and_reaps_without_replay ... ok'
+              printf '%s\n' "$result" | grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored;'
               ;;
             plugin)
               test "$RUNNER_OS" = Linux

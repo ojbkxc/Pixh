@@ -30,10 +30,17 @@ mod project_initial_product_mode;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 mod project_product_context;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_product_review;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 mod project_product_status;
 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_product_review::{
+    ProjectResultReviewDecision, ProjectResultReviewPreview, ProjectResultReviewReceipt,
+    ProjectResultReviewView,
+};
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
 pub use project_product_status::{
-    ProjectProductFinalText, ProjectProductStage, ProjectProductStatus,
+    ProjectProductFinalText, ProjectProductPolicyView, ProjectProductStage, ProjectProductStatus,
 };
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 mod project_storage_compatible_actor;
@@ -622,7 +629,7 @@ impl HostService {
         if self.store.compatible_v7_project_initial()
             && (!self.team_enabled
                 || !self.team_execution_enabled
-                || !self.store.state.project_initial_setup_idle())
+                || !self.store.state.project_initial_run_idle())
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -818,6 +825,83 @@ impl HostService {
         self.open_provider_profiles(auth)
     }
     #[cfg(feature = "provider-profile-metadata")]
+    fn actor_provider_snapshot(
+        &mut self,
+        auth: &HostAuthority,
+    ) -> Result<ProviderSnapshot, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            self.model_runtime_authority(auth)?;
+            if !self.store.state.project_initial_run_idle()
+                || self.live_project_initial_product.is_some()
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            return ProviderCatalog::read_existing_project_snapshot(&self.store);
+        }
+        self.actor_provider_profiles(auth)?.snapshot()
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
+    fn actor_activate_provider_profile(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ProviderCommit, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            self.model_runtime_authority(auth)?;
+            if !self.store.state.project_initial_run_idle()
+                || self.live_project_initial_product.is_some()
+                || self.live_team_target.is_some()
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            let metadata = self.actor_enabled_provider_metadata(auth, expected, version)?;
+            // At least one exact still-configured member owns this prior
+            // profile ID/model. No arbitrary existing profile may take
+            // over closed project history.
+            let selected = self.store.state.selected.ok_or(StoreError::InvalidInput)?;
+            let desk = self
+                .store
+                .state
+                .desks
+                .get(&selected)
+                .ok_or(StoreError::CorruptState)?;
+            let scope = pixh_team::Scope {
+                workspace: selected,
+                epoch: desk.workspace.epoch(),
+            };
+            let team = self.team_read(auth, scope, self.store.state.revision)?;
+            if !desk.member_profiles.values().any(|binding| {
+                binding.scope == scope
+                    && binding.profile.id == version.id
+                    && binding.profile.revision <= version.revision
+                    && binding.provider_catalog_revision <= expected
+                    && binding.model == metadata.model()
+                    && team.members.iter().any(|member| {
+                        member.id == binding.member
+                            && member.config_revision == binding.member_revision
+                            && member.kind == pixh_team::MemberKind::AgentSeat
+                    })
+            }) {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            // Existing metadata must still be exact at the activation
+            // transaction. No namespace allocation, route or model edit.
+            return ProviderCatalog::open_existing_project_metadata(&mut self.store)?
+                .record_project_reactivation(expected, version, &metadata);
+        }
+        self.actor_provider_profiles(auth)?
+            .record_activation(expected, version)
+    }
+
+    #[cfg(feature = "provider-profile-metadata")]
     fn actor_enabled_provider_metadata(
         &self,
         auth: &HostAuthority,
@@ -855,7 +939,7 @@ impl HostService {
         self.verify_authority(auth)?;
         #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
         if self.store.compatible_v7_project_initial()
-            && !self.store.state.project_initial_setup_idle()
+            && !self.store.state.project_initial_run_idle()
         {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -973,7 +1057,7 @@ impl HostService {
             #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
             let permitted = permitted
                 || (self.store.compatible_v7_project_initial()
-                    && self.store.state.project_initial_setup_idle());
+                    && self.store.state.project_initial_run_idle());
             #[cfg(not(feature = "project-storage-ordinary-team"))]
             let permitted = false;
             if !permitted {
@@ -1085,6 +1169,26 @@ impl HostService {
         let transport = metadata.transport_eligibility();
         if transport == ProviderTransport::Unavailable {
             return Err(StoreError::InvalidInput);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            let candidate = team_member_profile::Write {
+                expected_binding_revision,
+                binding: TeamMemberProfileBinding {
+                    scope,
+                    member,
+                    member_revision,
+                    binding_revision: expected.checked_add(1).ok_or(StoreError::Bound)?,
+                    provider_catalog_revision,
+                    profile,
+                    model: metadata.model().to_owned(),
+                },
+            };
+            if !self.store.state.project_same_profile_rebind(&candidate) {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
         }
         Ok(TeamMemberProfilePreview {
             request,
@@ -2307,7 +2411,15 @@ enum Message {
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectProductStatus(RunKey, u64, SyncSender<Result<ProjectProductStatus, StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductPolicy(u64,SyncSender<Result<ProjectProductPolicyView,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectProductFinalText(RunKey, u64, SyncSender<Result<ProjectProductFinalText, StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectProductTaskStatus(pixh_team::Scope,pixh_team::TaskId,u64,SyncSender<Result<Option<ProjectProductStatus>,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectResultReviewPreview(pixh_team::Scope,pixh_team::TaskId,RunKey,ResultId,u64,SyncSender<Result<ProjectResultReviewPreview,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectResultReviewCommit(Box<ProjectResultReviewDecision>,SyncSender<Result<ProjectResultReviewReceipt,StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     ProjectInitialModeReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectInitialProductModeView,StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
@@ -2794,10 +2906,51 @@ impl CatalogActor {
                                 target_os = "linux",
                                 feature = "project-storage-project-initial"
                             ))]
+                            Message::ProjectProductTaskStatus(scope, task, expected, reply) => {
+                                let _ = reply.send(service.read_project_product_task_status(
+                                    &auth, scope, task, expected,
+                                ));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectResultReviewPreview(
+                                scope,
+                                task,
+                                key,
+                                result,
+                                expected,
+                                reply,
+                            ) => {
+                                let _ = reply.send(service.preview_project_result_review(
+                                    &auth, scope, task, key, result, expected,
+                                ));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectResultReviewCommit(decision, reply) => {
+                                let _ = reply
+                                    .send(service.commit_project_result_review(&auth, *decision));
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
                             Message::ProjectProductFinalText(key, expected, reply) => {
                                 let _ = reply.send(
                                     service.read_project_product_final_text(&auth, key, expected),
                                 );
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectProductPolicy(expected, reply) => {
+                                let _ = reply
+                                    .send(service.read_project_product_policy(&auth, expected));
                             }
                             #[cfg(all(
                                 target_os = "linux",
@@ -3217,11 +3370,7 @@ impl CatalogActor {
                             }
                             #[cfg(feature = "provider-profile-metadata")]
                             Message::ProviderSnapshot(reply) => {
-                                let _ = reply.send(
-                                    service
-                                        .actor_provider_profiles(&auth)
-                                        .and_then(|mut p| p.snapshot()),
-                                );
+                                let _ = reply.send(service.actor_provider_snapshot(&auth));
                             }
                             #[cfg(feature = "provider-profile-metadata")]
                             Message::ProviderCreate(expected, metadata, reply) => {
@@ -3243,8 +3392,7 @@ impl CatalogActor {
                             Message::ProviderActivate(expected, version, reply) => {
                                 let _ = reply.send(
                                     service
-                                        .actor_provider_profiles(&auth)
-                                        .and_then(|mut p| p.record_activation(expected, version)),
+                                        .actor_activate_provider_profile(&auth, expected, version),
                                 );
                             }
                             #[cfg(feature = "provider-profile-metadata")]

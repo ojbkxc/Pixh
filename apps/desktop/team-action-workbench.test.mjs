@@ -34,6 +34,11 @@ test("send, cancel and review use exactly one scoped call and reject invalid rec
   reply={...reply,revision:11};await assert.rejects(b.sendTeamTask(s,"5",7));assert.equal(calls.length,3);
   reply={status:"requested",revision:11};assert.deepEqual(await b.cancelTeamTask(running,row),reply);
   assert.deepEqual(calls.at(-1),["cancel_team_task",{...scope,expectedRevision:10,taskId:"5",runId:"20"}]);
+  reply={status:"stale",expectedRevision:10};
+  assert.deepEqual(await b.cancelTeamTask(running,row),reply);
+  for(const bad of [{...reply,expectedRevision:11},{...reply,revision:11},{status:"stale"}]){
+    reply=bad;await assert.rejects(b.cancelTeamTask(running,row));
+  }
   reply={status:"reviewed",revision:12,resultId:"21",accepted:false};assert.deepEqual(await b.reviewTeamResult(completed,result,false),reply);
   assert.deepEqual(calls.at(-1),["review_team_result",{...scope,expectedRevision:11,taskId:"5",runId:"20",resultId:"21",accept:false}]);
   await assert.rejects(b.reviewTeamResult(completed,result,true));

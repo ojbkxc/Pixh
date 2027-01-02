@@ -1503,3 +1503,7 @@ details[open] summary svg { transform: rotate(180deg); }
 .native-feature-nav-list li > div { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
 .native-feature-nav-list p { margin: 4px 0 0; color: var(--muted); font-size: .8125rem; }
 .native-feature-nav-list button { max-width: 100%; }
+
+
+#project-task-run, #project-task-choice { max-width: 100%; }
+#project-task-result-body { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; padding: 12px; border: 1px solid var(--separator); border-radius: 10px; }

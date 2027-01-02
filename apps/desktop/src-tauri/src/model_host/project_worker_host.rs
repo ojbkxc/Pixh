@@ -6,7 +6,8 @@ use crate::{host::NativeHost, native_origin::allowed_main, native_project::Nativ
 use pixh_core::{RunId, RunKey};
 use pixh_runtime::project_evidence::{NativeProjectCancellation, NativeProjectOutcome};
 use pixh_store::{
-    CatalogActor, ProjectContinuationTerminalStatus, ProjectProductStage, StoreError,
+    CatalogActor, ProjectContinuationTerminalStatus, ProjectProductStage, ProjectProductStatus,
+    StoreError,
     team_domain::{Scope, TaskId},
 };
 use serde::Deserialize;
@@ -53,6 +54,24 @@ struct RunPayload {
     expected_revision: u64,
     run_id: String,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ReviewIntent {
+    Accept,
+    Reject,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewPayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+    task_id: String,
+    run_id: String,
+    result_id: String,
+    decision: ReviewIntent,
+}
+
 fn selected(workspace: &str, epoch: &str, revision: u64) -> Result<Scope, &'static str> {
     safe_revision(revision)?;
     let (workspace, epoch) = scope(workspace, epoch, revision)?;
@@ -140,7 +159,63 @@ fn wire(outcome: NativeProjectOutcome, scope: Scope, task: TaskId, expected: u64
     }
 }
 
+fn review_wire(review: pixh_core::Review) -> (&'static str, Option<String>) {
+    match review {
+        pixh_core::Review::Unreviewed => ("unreviewed", None),
+        pixh_core::Review::Accepted(id) => ("accepted", Some(id.get().to_string())),
+        pixh_core::Review::Rejected(id) => ("rejected", Some(id.get().to_string())),
+    }
+}
+fn status_wire(status: ProjectProductStatus) -> Value {
+    let key = status.key;
+    let stage = match status.stage {
+        ProjectProductStage::QueuedRecorded => "queued-recorded",
+        ProjectProductStage::InitialArmedUnsettled => "initial-armed-unsettled",
+        ProjectProductStage::ToolRequestRecorded => "tool-request-recorded",
+        ProjectProductStage::LocalReadAdmitted => "local-read-admitted",
+        ProjectProductStage::LocalResultRecorded => "local-result-recorded",
+        ProjectProductStage::DisclosureArmed => "disclosure-armed",
+        ProjectProductStage::Completed => "completed",
+        ProjectProductStage::ClosedUnknown => "closed-unknown",
+    };
+    let (review, review_id) = review_wire(status.review);
+    json!({"workspaceId":key.workspace.get().to_string(),"workspaceEpoch":key.epoch.get().to_string(),
+        "runId":key.run.get().to_string(),"revision":status.revision,"stage":stage,
+        "cancelObserved":status.cancel_observed,"revocationObserved":status.revocation_observed,
+        "resultId":status.result_id.map(|id|id.get().to_string()),"review":review,"reviewId":review_id})
+}
+
 impl ModelHost {
+    /// Actual session/policy for snapshot. No renderer state or schema-only
+    /// capability. Contended session lock always publishes blocked.
+    #[cfg(feature = "native-compatible-v7-project-startup")]
+    pub(crate) fn project_task_policy_at(
+        &self,
+        expected: u64,
+    ) -> Result<(bool, bool, bool), &'static str> {
+        let policy = self.with_catalog(|actor| {
+            actor
+                .project_product_policy(expected)
+                .map_err(|_| UNAVAILABLE)
+        })?;
+        if policy.revision != expected {
+            return Err(UNAVAILABLE);
+        }
+        let blocked = !policy.run_idle
+            || self.session.try_lock().map_or(true, |session| {
+                session.project_active.is_some()
+                    || session.active_ticket.is_some()
+                    || session.uncertain
+                    || session.recovery_unknown.is_some()
+                    || session.profile_change_unknown.is_some()
+            });
+        Ok((
+            policy.setup_allowed && !blocked,
+            policy.run_idle && !blocked,
+            blocked,
+        ))
+    }
+
     fn project_setup(
         &self,
         window: &WebviewWindow,
@@ -292,22 +367,130 @@ impl ModelHost {
         let status = actor
             .project_product_status(key, payload.expected_revision)
             .map_err(|_| REFUSED)?;
-        let stage = match status.stage {
-            ProjectProductStage::QueuedRecorded => "queued-recorded",
-            ProjectProductStage::InitialArmedUnsettled => "initial-armed-unsettled",
-            ProjectProductStage::ToolRequestRecorded => "tool-request-recorded",
-            ProjectProductStage::LocalReadAdmitted => "local-read-admitted",
-            ProjectProductStage::LocalResultRecorded => "local-result-recorded",
-            ProjectProductStage::DisclosureArmed => "disclosure-armed",
-            ProjectProductStage::Completed => "completed",
-            ProjectProductStage::ClosedUnknown => "closed-unknown",
-        };
+        self.require_open()?;
+        Ok(status_wire(status))
+    }
+
+    fn project_link_owned(
+        &self,
+        window: &WebviewWindow,
+        payload: TaskPayload,
+    ) -> Result<Value, &'static str> {
+        actual_project(window)?;
+        let scope = payload.scope()?;
+        let task = payload.task()?;
+        let expected = payload.expected_revision;
+        let owned = self.actor()?;
+        let status = owned
+            .as_deref()
+            .ok_or(UNAVAILABLE)?
+            .project_product_task_status(scope, task, expected)
+            .map_err(|_| REFUSED)?;
         self.require_open()?;
         Ok(
-            json!({"workspaceId":key.workspace.get().to_string(),"workspaceEpoch":key.epoch.get().to_string(),
-            "runId":key.run.get().to_string(),"revision":status.revision,"stage":stage,
-            "cancelObserved":status.cancel_observed,"revocationObserved":status.revocation_observed,
-            "resultId":status.result_id.map(|id| id.get().to_string())}),
+            json!({"workspaceId":scope.workspace.get().to_string(),"workspaceEpoch":scope.epoch.get().to_string(),
+            "taskId":task.get().to_string(),"revision":expected,"run":status.map(status_wire)}),
+        )
+    }
+
+    fn review_project_owned(
+        &self,
+        window: &WebviewWindow,
+        payload: ReviewPayload,
+    ) -> Result<Value, &'static str> {
+        actual_project(window)?;
+        let scope = selected(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+        )?;
+        let task = id(&payload.task_id).and_then(TaskId::new).ok_or(REFUSED)?;
+        let run = id(&payload.run_id).and_then(RunId::new).ok_or(REFUSED)?;
+        let result = id(&payload.result_id)
+            .and_then(pixh_core::ResultId::new)
+            .ok_or(REFUSED)?;
+        let key = RunKey {
+            workspace: scope.workspace,
+            epoch: scope.epoch,
+            run,
+        };
+        let expected = payload.expected_revision;
+        let desired = matches!(payload.decision, ReviewIntent::Accept);
+        let mut session = self.lock()?;
+        if session.uncertain
+            || session.recovery_unknown.is_some()
+            || session.profile_change_unknown.is_some()
+            || session.active_ticket.is_some()
+        {
+            return Err(REFUSED);
+        }
+        let owned = self.actor()?;
+        let actor = owned.as_deref().ok_or(UNAVAILABLE)?;
+        let preview = actor
+            .preview_project_result_review(scope, task, key, result, expected)
+            .map_err(|_| REFUSED)?;
+        let text =
+            crate::native_consent::ConsentText::project_result_review(preview.view(), desired)
+                .ok_or(REFUSED)?;
+        let answer = self.affirmative_while_open(self.decision(window, text))?;
+        actual_project(window)?;
+        self.require_open()?;
+        if !answer {
+            let current = actor
+                .preview_project_result_review(scope, task, key, result, expected)
+                .map_err(|_| REFUSED)?;
+            if current.view().body != preview.view().body
+                || current.view().text != preview.view().text
+            {
+                return Err(REFUSED);
+            }
+            return Ok(
+                json!({"status":"denied","workspaceId":scope.workspace.get().to_string(),
+                "workspaceEpoch":scope.epoch.get().to_string(),"taskId":task.get().to_string(),
+                "runId":key.run.get().to_string(),"resultId":result.get().to_string(),"revision":expected,
+                "review":"unreviewed","reviewId":null}),
+            );
+        }
+        let decision = if desired {
+            preview.accept_by_native()
+        } else {
+            preview.reject_by_native()
+        };
+        let receipt = match actor.commit_project_result_review(decision) {
+            Ok(receipt) => receipt,
+            Err(StoreError::OutcomeUnknown) => {
+                session.uncertain = true;
+                return Err(UNKNOWN);
+            }
+            Err(_) => return Err(REFUSED),
+        };
+        let status = match actor.project_product_status(key, receipt.revision) {
+            Ok(status) => status,
+            Err(_) => {
+                session.uncertain = true;
+                return Err(UNKNOWN);
+            }
+        };
+        let decision_matches = matches!(
+            (desired, receipt.review),
+            (true, pixh_core::Review::Accepted(_)) | (false, pixh_core::Review::Rejected(_))
+        );
+        if !decision_matches
+            || receipt.key != key
+            || receipt.result_id != result
+            || status.review != receipt.review
+            || status.result_id != Some(result)
+            || expected.checked_add(1) != Some(receipt.revision)
+        {
+            session.uncertain = true;
+            return Err(UNKNOWN);
+        }
+        let (review, review_id) = review_wire(receipt.review);
+        Ok(
+            json!({"status":"reviewed","workspaceId":scope.workspace.get().to_string(),
+            "workspaceEpoch":scope.epoch.get().to_string(),"taskId":task.get().to_string(),
+            "runId":key.run.get().to_string(),"resultId":result.get().to_string(),"revision":receipt.revision,
+            "review":review,"reviewId":review_id}),
         )
     }
 
@@ -419,6 +602,50 @@ pub(crate) async fn read_project_task_result(
         .map_err(|_| UNAVAILABLE)?
 }
 
+#[tauri::command]
+pub(crate) async fn read_project_task_link(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: TaskPayload = parse(
+        &request,
+        &[
+            "workspaceId",
+            "workspaceEpoch",
+            "expectedRevision",
+            "taskId",
+        ],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.project_link_owned(&window, payload))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+}
+#[tauri::command]
+pub(crate) async fn review_project_task_result(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: Request<'_>,
+) -> Result<Value, &'static str> {
+    let owner = model_host(&window, &host)?;
+    let payload: ReviewPayload = parse(
+        &request,
+        &[
+            "workspaceId",
+            "workspaceEpoch",
+            "expectedRevision",
+            "taskId",
+            "runId",
+            "resultId",
+            "decision",
+        ],
+    )?;
+    tauri::async_runtime::spawn_blocking(move || owner.review_project_owned(&window, payload))
+        .await
+        .map_err(|_| UNKNOWN)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,5 +680,21 @@ mod tests {
         malformed["taskId"] = json!("04");
         let parsed: TaskPayload = super::super::parse_value(&malformed, &keys).unwrap();
         assert!(parsed.task().is_err());
+        let keys = [
+            "workspaceId",
+            "workspaceEpoch",
+            "expectedRevision",
+            "taskId",
+            "runId",
+            "resultId",
+            "decision",
+        ];
+        let mut review = json!({"workspaceId":"1","workspaceEpoch":"2","expectedRevision":3,"taskId":"4","runId":"5","resultId":"6","decision":"accept"});
+        assert!(super::super::parse_value::<ReviewPayload>(&review, &keys).is_ok());
+        review["decision"] = json!(true);
+        assert!(super::super::parse_value::<ReviewPayload>(&review, &keys).is_err());
+        review["decision"] = json!("reject");
+        review["approved"] = json!(true);
+        assert!(super::super::parse_value::<ReviewPayload>(&review, &keys).is_err());
     }
 }

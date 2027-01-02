@@ -2435,6 +2435,7 @@ version = "1.0.2"
 dependencies = [
  "block2",
  "gtk",
+ "language-service",
  "libc",
  "objc2",
  "objc2-app-kit",

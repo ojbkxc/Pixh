@@ -8,6 +8,8 @@ license.workspace = true
 
 [features]
 persisted-activation = []
+# Private owned TLS listener and reserved fixture transport; never default.
+anthropic-worker-tls-fixture = ["persisted-activation"]
 project-tool-response = ["dep:serde"]
 # Real native wire custody, no public dispatch issuer until the actor permit is wired.
 project-product-wire-preparation = ["project-tool-response", "persisted-activation"]

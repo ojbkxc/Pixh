@@ -23,6 +23,8 @@ mod macos_renderer;
 mod model_host;
 #[cfg(feature = "native-model-runtime")]
 mod native_consent;
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+mod native_lsp;
 mod native_origin;
 #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
 mod native_plugins;
@@ -79,7 +81,8 @@ async fn get_snapshot(
         ))]
         {
             let mut snapshot = snapshot;
-            if project.is_some_and(|owner| owner.ready()) {
+            let project_ready = project.is_some_and(|owner| owner.ready());
+            if project_ready {
                 let caps = snapshot
                     .get_mut("capabilities")
                     .and_then(serde_json::Value::as_object_mut)
@@ -90,6 +93,25 @@ async fn get_snapshot(
                 caps.insert("projectOwnedArea".into(), true.into());
                 #[cfg(target_os = "macos")]
                 caps.insert("projectMetadata".into(), true.into());
+            }
+            #[cfg(all(target_os = "linux", feature = "native-compatible-v7-project-startup"))]
+            if !project_ready {
+                // The actor may have opened C5 storage while this native
+                // OS protected project policy is unavailable. Never expose
+                // an executable C5 capability without the actual owner.
+                let caps = snapshot
+                    .get_mut("capabilities")
+                    .and_then(serde_json::Value::as_object_mut)
+                    .ok_or("native project unavailable")?;
+                for key in [
+                    "projectTaskExecution",
+                    "projectTaskSetupAllowed",
+                    "projectTaskRunIdle",
+                    "projectTaskMutationBlocked",
+                    "projectTaskReactivationAllowed",
+                ] {
+                    caps.remove(key);
+                }
             }
             Ok(snapshot)
         }
@@ -352,6 +374,17 @@ fn model_discovery_bridge(script: String) -> String {
     script.replace(TAIL, discovery_replacement)
 }
 
+#[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+fn lsp_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let replacement = r#" :
+                command === 'get_native_lsp_status' ? [] :
+                command === 'start_native_lsp' ? ['workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'choose_native_lsp_document' || command === 'stop_native_lsp' ? ['sessionId','workspaceId','workspaceEpoch','expectedRevision'] :
+                command === 'query_native_lsp_hover' ? ['sessionId','workspaceId','workspaceEpoch','expectedRevision','line','character'] : null;"#;
+    assert_eq!(script.matches(TAIL).count(), 1, "LSP bridge anchor changed");
+    script.replace(TAIL, replacement)
+}
 #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
 fn plugin_bridge(script: String) -> String {
     const TAIL: &str = " : null;";
@@ -457,7 +490,9 @@ fn project_worker_bridge(script: String) -> String {
                 command === 'send_project_task' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId'] :
                 command === 'cancel_project_task' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId'] :
                 command === 'read_project_task_status' ? ['workspaceId','workspaceEpoch','expectedRevision','runId'] :
-                command === 'read_project_task_result' ? ['workspaceId','workspaceEpoch','expectedRevision','runId'] : null;"#;
+                command === 'read_project_task_result' ? ['workspaceId','workspaceEpoch','expectedRevision','runId'] :
+                command === 'read_project_task_link' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId'] :
+                command === 'review_project_task_result' ? ['workspaceId','workspaceEpoch','expectedRevision','taskId','runId','resultId','decision'] : null;"#;
     assert_eq!(
         script.matches(TAIL).count(),
         1,
@@ -527,7 +562,8 @@ fn main() {
         feature = "native-model-runtime",
         not(feature = "native-team-product"),
         not(feature = "native-model-discovery"),
-        not(feature = "native-plugin-management")
+        not(feature = "native-plugin-management"),
+        not(feature = "native-lsp-reviewed-host")
     ))]
     let builder = builder.invoke_handler(model_native_handlers!());
     #[cfg(all(
@@ -548,6 +584,14 @@ fn main() {
         native_plugins::import_plugin_offer,
         native_plugins::review_plugin_change,
         native_plugins::close_plugin_management
+    ));
+    #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+    let builder = builder.invoke_handler(model_native_handlers!(
+        native_lsp::get_native_lsp_status,
+        native_lsp::start_native_lsp,
+        native_lsp::choose_native_lsp_document,
+        native_lsp::query_native_lsp_hover,
+        native_lsp::stop_native_lsp
     ));
     #[cfg(feature = "native-team-product")]
     macro_rules! team_native_handlers {
@@ -610,7 +654,9 @@ fn main() {
         model_host::project_worker_host::send_project_task,
         model_host::project_worker_host::cancel_project_task,
         model_host::project_worker_host::read_project_task_status,
-        model_host::project_worker_host::read_project_task_result
+        model_host::project_worker_host::read_project_task_result,
+        model_host::project_worker_host::read_project_task_link,
+        model_host::project_worker_host::review_project_task_result
     ));
     #[cfg(all(
         not(feature = "native-project-worker-product"),
@@ -707,6 +753,8 @@ fn main() {
         let script = model_discovery_bridge(script);
         #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
         let script = plugin_bridge(script);
+        #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+        let script = lsp_bridge(script);
         #[cfg(feature = "native-team-product")]
         let script = team_bridge(script);
         #[cfg(feature = "native-team-execution-product")]
@@ -743,6 +791,10 @@ fn main() {
             // lookup before run_return would panic before window creation.
             let owner = std::sync::Arc::new(std::sync::Mutex::new(None));
             let ready_owner = owner.clone();
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            let lsp_owner = std::sync::Arc::new(std::sync::Mutex::new(None));
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            let ready_lsp = lsp_owner.clone();
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
             let plugin_owner = std::sync::Arc::new(std::sync::Mutex::new(None));
             #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
@@ -765,6 +817,19 @@ fn main() {
                     && let Ok(mut slot) = ready_owner.lock()
                 {
                     *slot = Some(host.model.clone());
+                }
+                #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+                if matches!(event, tauri::RunEvent::Ready)
+                    && let Some(host) = handle.try_state::<NativeHost>()
+                    && let Ok(mut slot) = ready_lsp.lock()
+                {
+                    *slot = Some(host.lsp.clone());
+                }
+                #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+                if matches!(event, tauri::RunEvent::ExitRequested { .. })
+                    && let Some(host) = handle.try_state::<NativeHost>()
+                {
+                    host.lsp.begin_shutdown();
                 }
                 #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]
                 if matches!(event, tauri::RunEvent::Ready)
@@ -817,10 +882,19 @@ fn main() {
                 .is_some_and(|owner| owner.shutdown().is_ok());
             #[cfg(not(all(feature = "native-plugin-management", target_os = "linux")))]
             let plugins_closed = true;
+            #[cfg(all(feature = "native-lsp-reviewed-host", target_os = "linux"))]
+            let lsp_closed = lsp_owner
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .is_some_and(|owner| owner.shutdown().is_ok());
+            #[cfg(not(all(feature = "native-lsp-reviewed-host", target_os = "linux")))]
+            let lsp_closed = true;
             let retained = owner.lock().ok().and_then(|mut slot| slot.take());
             let closed = retained.is_some_and(|owner| owner.shutdown().is_ok())
                 && project_closed
-                && plugins_closed;
+                && plugins_closed
+                && lsp_closed;
             if !closed {
                 eprintln!("Pixh model runtime shutdown not confirmed");
                 std::process::exit(1);

@@ -1,7 +1,7 @@
 {
   "scope": "pinned-official-repository-original-notices-not-package-archive-or-legal-clearance",
-  "lockSha256": "070087036dd9d9f664dfbedb854f1ae91eaea80eb37aa11a00de1feb33ff5a2d",
-  "sourceArchiveInventorySha256": "6e6d329109ea362516114bdde9d5fc005120ff3788f99813acaf10a125867885",
+  "lockSha256": "a8545c8d85257bb1a181ac7bb510ae90d87891ea2e01909ee774385ad8b7ed86",
+  "sourceArchiveInventorySha256": "52f2650ff8e5657e04a521796b61822c17c8a82a7dc8cead26130a7aca9d6b82",
   "licenseComplianceVerified": false,
   "priorSupplementManifestSha256": "7f16716b92a31058d5075c8d9e1062836929f28c2f941863dec0264b262ceec5",
   "newSourcePinsManifestSha256": "8d8dcdb69117104249ff40112ecf65f263b4aa7331928842ef4dfa9ad839c428",

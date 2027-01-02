@@ -33,6 +33,8 @@ native-workspace-combined = []
 native-workspace-linux = ["native-workspace-combined", "native-model-discovery", "native-plugin-management", "native-team-wave-product", "native-project-product"]
 native-workspace-windows = ["native-workspace-combined", "native-model-discovery", "native-team-wave-product", "native-windows-project-product"]
 native-workspace-macos = ["native-workspace-combined", "native-model-discovery", "native-team-wave-product", "native-macos-project-metadata"]
+# Linux-only explicitly reviewed trusted language server candidate.
+native-lsp-reviewed-host = ["native-model-runtime", "dep:language-service", "language-service/native-reviewed-host"]
 # Explicit isolated model-only candidates; never enabled by base model runtime.
 native-model-discovery = ["native-model-runtime", "pixh-runtime/native-model-discovery"]
 # Linux-only signed plugin management candidate; no execution.
@@ -82,6 +84,7 @@ path = "tests/native_team_catalog.rs"
 required-features = ["native-team-catalog-smoke"]
 
 [dependencies]
+language-service = { path = "../../../crates/language-service", optional = true }
 plugin-manager = { path = "../../../crates/plugin-manager", optional = true }
 pixh-project = { path = "../../../crates/pixh-project", optional = true }
 pixh-tool-broker = { path = "../../../crates/pixh-tool-broker", optional = true }

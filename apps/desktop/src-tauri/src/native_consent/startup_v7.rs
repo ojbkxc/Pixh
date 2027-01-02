@@ -18,7 +18,7 @@ impl Drop for DialogGuard {
 }
 fn startup_text(view: NativeV7StartupView, allow_project: bool) -> Option<String> {
     if view.schema_version != 7
-        || (!view.team_available && !(allow_project && view.project_initial_available))
+        || !(view.team_available || allow_project && view.project_initial_available)
     {
         return None;
     }

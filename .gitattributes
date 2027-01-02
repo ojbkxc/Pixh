@@ -7,3 +7,5 @@
 /apps/desktop/src-tauri/tauri.team-product-overlay.json -text
 /apps/desktop/src-tauri/tauri.team-execution-product-overlay.json -text
 /apps/desktop/src-tauri/tauri.project-product-overlay.json -text
+/release/identity.json -text
+/apps/desktop/src-tauri/tauri.workspace-windows-overlay.json -text

@@ -16,10 +16,21 @@ impl HostService {
             || !self.team_execution_enabled
             || self.live_team_target.is_some()
             || self.live_project_initial_product.is_some()
-            || !self.store.state.project_initial_setup_idle()
+            || !self.store.state.project_initial_run_idle()
             || schema_version(&self.store.conn)? != PRODUCT_TOOL_VERSION
         {
             return Err(StoreError::CapabilitiesDisabled);
+        }
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&scope.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        if desk.team_runs.get(task).is_some() {
+            // Fresh task identity only; post-arm readback still rederives
+            // the exact original request from the already retained binding.
+            return Err(StoreError::RequestConflict);
         }
         self.project_product_context_for_preparation(auth, scope, task, expected)
     }
@@ -42,11 +53,24 @@ impl HostService {
             let readback = desk
                 .team_runs
                 .read_execution(&desk.workspace, expected, id)?;
-            if readback
-                .as_ref()
-                .is_some_and(|row| desk.project_runs.contains_key(&row.binding.key.run))
+            if let Some(row) = &readback
+                && let Some(project) = desk.project_runs.get(&row.binding.key.run)
             {
-                return Err(StoreError::CapabilitiesDisabled);
+                // An earlier project result can become dependency context
+                // only after independent durable accepted review and exact
+                // completed terminal bytes. No local result/body ingress.
+                use pixh_tool_broker::project_protocol::{BodyRef, Terminal};
+                let Some(Terminal::Completed(body)) = project.ledger.terminal() else {
+                    return Err(StoreError::CapabilitiesDisabled);
+                };
+                let actual = row.result.as_ref().ok_or(StoreError::CorruptState)?;
+                if !matches!(row.run.review, pixh_core::Review::Accepted(_))
+                    || BodyRef::from_bytes(actual.body.as_bytes())
+                        .map_err(|_| StoreError::CorruptState)?
+                        != body
+                {
+                    return Err(StoreError::CapabilitiesDisabled);
+                }
             }
             Ok(readback)
         })

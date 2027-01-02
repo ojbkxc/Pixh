@@ -562,11 +562,15 @@ impl VerifiedReadOnlyProjectStorage {
             return Err(StoreError::UnsupportedSchema);
         }
         #[cfg(feature = "project-storage-project-initial")]
-        if kind.is_project_initial() && !self.state.project_initial_setup_idle() {
+        let closed_project_history = kind.is_project_initial();
+        #[cfg(not(feature = "project-storage-project-initial"))]
+        let closed_project_history = false;
+        #[cfg(feature = "project-storage-project-initial")]
+        if closed_project_history && !self.state.project_initial_run_idle() {
             return Err(StoreError::CapabilitiesDisabled);
         }
         if self.state.desks.values().any(|desk| {
-            !desk.project_runs.is_empty()
+            (!closed_project_history && !desk.project_runs.is_empty())
                 || desk.workspace.list().any(|run| {
                     if run.phase == RunPhase::Closed {
                         return false;

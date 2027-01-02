@@ -7,7 +7,7 @@ pub(crate) mod team_wave_host;
 use super::{ModelHost, id, model_host, parse, provider_version, safe_revision, scope};
 use crate::{host::NativeHost, native_consent::ConsentText};
 use pixh_core::{ClosedBy, Review, RunPhase};
-use pixh_runtime::team_product::TeamConsentRequest;
+use pixh_runtime::{team_product::TeamConsentRequest, worker::WorkerError};
 use pixh_store::{
     CatalogActor, Disposition, StoreError, TeamExecutionSetupState, TeamMemberProfileBinding,
     TeamMemberProfileRequest, team_domain::MemberId,
@@ -81,6 +81,21 @@ fn map_error(error: StoreError) -> &'static str {
         _ => UNKNOWN,
     }
 }
+// The worker emits Inactive only before invoking a matching cancellation.
+// RevisionConflict is an exact actor pre-write CAS refusal; post-commit
+// verification failures use OutcomeUnknown. Neither case proves the remote
+// run stopped, but this specific cancellation request was not recorded.
+fn cancel_refused_without_write(error: &WorkerError) -> bool {
+    matches!(
+        error,
+        WorkerError::Inactive | WorkerError::Store(StoreError::RevisionConflict)
+    )
+}
+
+fn cancel_stale(expected_revision: u64) -> Value {
+    json!({"status":"stale","expectedRevision":expected_revision})
+}
+
 fn bind_request(payload: BindPayload) -> Result<TeamMemberProfileRequest, &'static str> {
     let (workspace, epoch) = scope(
         &payload.workspace_id,
@@ -533,10 +548,13 @@ impl ModelHost {
         }
         let owned = self.actor()?;
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
-        let current = actor
-            .read_team_execution(scope, payload.expected_revision, task)
-            .map_err(|_| REFUSED)?
-            .ok_or(REFUSED)?;
+        let current = match actor.read_team_execution(scope, payload.expected_revision, task) {
+            Ok(Some(current)) => current,
+            Err(StoreError::RevisionConflict) => {
+                return Ok(cancel_stale(payload.expected_revision));
+            }
+            _ => return Err(REFUSED),
+        };
         if current.binding.key != key
             || current.run.phase != RunPhase::DispatchUncertain
             || current.run.cancel_requested
@@ -546,6 +564,9 @@ impl ModelHost {
         let handle = session.worker.as_ref().ok_or(REFUSED)?.handle();
         let receipt = match handle.cancel(key, payload.expected_revision) {
             Ok(receipt) => receipt,
+            Err(error) if cancel_refused_without_write(&error) => {
+                return Ok(cancel_stale(payload.expected_revision));
+            }
             Err(_) => {
                 session.uncertain = true;
                 return Err(UNKNOWN);
@@ -823,4 +844,31 @@ pub(crate) async fn reconcile_prior_team(
     tauri::async_runtime::spawn_blocking(move || owner.reconcile_task(&window, payload))
         .await
         .map_err(|_| UNKNOWN)?
+}
+
+#[cfg(test)]
+mod cancellation_policy_tests {
+    use super::*;
+
+    #[test]
+    fn stale_cancellation_is_distinct_from_unknown_acknowledgement() {
+        assert!(cancel_refused_without_write(&WorkerError::Inactive));
+        assert!(cancel_refused_without_write(&WorkerError::Store(
+            StoreError::RevisionConflict,
+        )));
+        for ambiguous in [
+            WorkerError::Store(StoreError::OutcomeUnknown),
+            WorkerError::OutcomeUnknown,
+            WorkerError::Closed,
+            WorkerError::QueueFull,
+            WorkerError::Busy,
+            WorkerError::Runtime(pixh_runtime::RuntimeError::CancellationUnknown),
+        ] {
+            assert!(!cancel_refused_without_write(&ambiguous));
+        }
+        assert_eq!(
+            cancel_stale(9),
+            json!({"status":"stale","expectedRevision":9})
+        );
+    }
 }
