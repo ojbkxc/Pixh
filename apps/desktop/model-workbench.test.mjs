@@ -899,12 +899,14 @@ test("model-only settings routes an unselected workspace to the real workspace c
 
 test("native chat onboarding directs focus to verified enable, new profile, or saved-profile activation without mutation",()=>{
   const w=modelWorkbench("success"),button=w.nodes.get("model-open-settings");let opened=null,focused=null;
-  w.scope.show=x=>{opened=x};
+  let category=null;
+  w.scope.show=x=>{opened=x;category=null};
+  w.nodes.get("settings-providers").onclick=()=>{category="providers"};
   for(const id of ["provider-enable","provider-endpoint","provider-choice","provider-refresh"])w.nodes.get(id).focus=()=>{focused=id};
   const set=(s,metadata)=>{
     w.scope.snapshot=s;w.scope.providers=metadata;
     vm.runInContext("renderNative()",w.scope);
-    button.onclick();assert.equal(opened,"settings");
+    button.onclick();assert.equal(opened,"settings");assert.equal(category,"providers");
     assert.deepEqual(w.counts(),[0,0,0]);
   };
   set(stopped(2),disabled);assert.equal(button.textContent,"启用模型服务");assert.equal(focused,"provider-enable");
@@ -1022,4 +1024,21 @@ test("new deliberate send replaces terminal presentation exactly once, while in-
     assert.equal(w.nodes.get("transcript-entries").children.length,5);
     assert.deepEqual(w.counts(),[3,2,0]);
   }
+});
+
+test("model setup guide follows verified progress and hides during uncertain changes",()=>{
+  const w=providerWorkbench(stopped(2),disabled,"denied");
+  const guide=w.nodes.get("provider-guide");
+  assert.match(guide.textContent,/第 1 步/);
+  w.scope.snapshot=snapshot;
+  w.scope.providers=enabledEmpty;w.render();
+  assert.match(guide.textContent,/第 2 步.*创建模型配置/);
+  w.scope.providers={...ready,activeProfileId:null,activeProfileRevision:null};w.render();
+  assert.match(guide.textContent,/选择已有配置/);
+  w.scope.providers=ready;w.render();
+  assert.match(guide.textContent,/第 3 步.*发送给模型/);
+  w.scope.bridgeUncertain=true;w.render();
+  assert.equal(guide.hidden,true);
+  assert.equal(guide.textContent,"");
+  assert.deepEqual(w.calls,[]);
 });

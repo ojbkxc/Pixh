@@ -348,7 +348,7 @@
       <section id="settings" data-panel hidden aria-label="设置">
         <div id="settings-tabs" class="settings-tabs" role="group" aria-label="设置分类">
           <button type="button" class="settings-tab" data-settings-filter="all" aria-pressed="true">全部</button>
-          <button type="button" class="settings-tab" data-settings-filter="providers" aria-pressed="false">服务商与模型</button>
+          <button type="button" class="settings-tab" id="settings-providers" data-settings-filter="providers" aria-pressed="false">服务商与模型</button>
           <button type="button" class="settings-tab" data-settings-filter="purge" aria-pressed="false">破甲治理</button>
           <button type="button" class="settings-tab" data-settings-filter="security" aria-pressed="false">凭据与权限</button>
           <button type="button" class="settings-tab" data-settings-filter="plugins" aria-pressed="false">插件与外观</button>
@@ -366,6 +366,7 @@
         <div class="settings-card" data-settings-group="providers">
           <h2>模型连接</h2>
           <p class="section-hint">仅已启用的原生模型功能在明确确认后调用模型。本地笔记和手动任务不会发送给模型。</p>
+          <p id="provider-guide" class="section-hint" hidden></p>
           <p id="provider-status" role="status" aria-live="polite">尚未读取模型服务。</p>
           <button id="provider-refresh" type="button">读取模型配置</button>
           <button id="provider-open-chat" type="button" hidden>返回当前工作区对话</button>

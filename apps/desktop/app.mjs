@@ -949,7 +949,7 @@ function createCommandPalette(){
     add("view:native","工作区对话","页面",openNativeChatPage,"workspace chat");
     add("view:team","团队任务","页面",()=>show("team"),"team tasks");
     add("view:settings","设置","页面",()=>show("settings"),"settings");
-    if(native)add("view:models","模型配置","页面",()=>{show("settings");$("provider-refresh").focus()},"model provider");
+    if(native)add("view:models","模型配置","页面",()=>{show("settings");$("settings-providers").click();$("provider-refresh").focus()},"model provider");
     if(snapshot?.capabilities?.teamSetup===true)add("view:team-setup","原生团队设置","页面",()=>{show("team");$("team-setup-refresh").focus()},"team setup");
     if(nativeAvailable())for(const w of snapshot.workspaces){
       // Identity is pinned to a current row, not selected using the title.
@@ -1243,6 +1243,22 @@ function createProviderView(){
     openChat.disabled=bridgeBusy||openChat.hidden;
     openChat.textContent=selectedWorkspace?"返回当前工作区对话":
       snapshot?.workspaces.length?"选择原生工作区":"创建原生工作区";
+    const guide=$("provider-guide");
+    guide.hidden=!confirmed()||bridgeBusy||bridgeUncertain||!!lifecyclePending||
+      sessionUncertain()||priorBlockers()||durableBusy()||!!transcriptView?.hasActiveModel();
+    if(guide.hidden)guide.textContent="";
+    else if(!providers.runtimeEnabled)guide.textContent="第 1 步 · 启用模型服务。请先阅读并确认桌面端提示。";
+    else if(!activeModelProfile(providers)){
+      guide.textContent=providers.profiles.some(selectable)?
+        "第 2 步 · 选择已有配置并启用。重启后需重新输入所需的 API Key。":
+        "第 2 步 · 创建模型配置。请核对接口地址和模型 ID，再按需输入 API Key。";
+    }else if(!selectedWorkspace){
+      guide.textContent=workspaceNavigation?
+        "第 3 步 · "+(snapshot.workspaces.length?"选择":"创建")+"工作区，以保存对话记录。":
+        "当前没有已选工作区，暂时无法发送模型消息。";
+    }else{
+      guide.textContent="第 3 步 · 返回工作区对话，输入消息并选择「发送给模型」。仅保存记录不会发出请求。";
+    }
     enable.hidden=!confirmed()||providers.runtimeEnabled;
     enable.disabled=bridgeBusy||bridgeUncertain||!!lifecyclePending||!confirmed()||sessionUncertain()||priorBlockers()||!!transcriptView?.hasActiveModel();
     controls.hidden=!confirmed()||!providers.runtimeEnabled;
@@ -1971,6 +1987,7 @@ function createTranscriptView(){
   openModelSettings.onclick=()=>{
     if(openModelSettings.hidden||openModelSettings.disabled)return;
     show("settings");
+    $("settings-providers").click();
     const focus=profileSettingsFocus();
     focus.focus();
   };
@@ -2405,6 +2422,7 @@ function createTeamCatalogView(){
     }else if(["model","model-unverified"].includes(blocker.kind)&&snapshot?.capabilities?.modelSetup===true){
       navigate("前往模型配置",()=>{
         show("settings");
+        $("settings-providers").click();
         const enable=$("provider-enable"),choice=$("provider-choice"),endpoint=$("provider-endpoint");
         const target=[enable,choice,endpoint].find(field=>field&&!field.disabled&&!field.hidden&&field.getClientRects().length);
         (target??$("provider-refresh")).focus();
