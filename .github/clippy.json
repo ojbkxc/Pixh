@@ -10,5 +10,20 @@
       "code": 5,
       "message": 6
     }]
+  }, {
+    "owner": "pixh-test-failure",
+    "pattern": [{
+      "regexp": "^test ([A-Za-z0-9_:]+) \\.\\.\\. FAILED\\s*$",
+      "message": 1
+    }]
+  }, {
+    "owner": "pixh-test-panic",
+    "pattern": [{
+      "regexp": "^thread '([A-Za-z0-9_:]+)'(?: \\([0-9]+\\))? panicked at (.+?\\.rs):(\\d+):(\\d+):",
+      "message": 1,
+      "file": 2,
+      "line": 3,
+      "column": 4
+    }]
   }]
 }
