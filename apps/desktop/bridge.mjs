@@ -265,7 +265,15 @@ export function validateModelStatus(value,s,userMessageId){
   const scope=modelScope(s,false);
   if(!validId(userMessageId))modelError();
   if(value===null)return null;
-  if(!exact(value,["workspaceId","workspaceEpoch","userMessageId","runId","revision","phase","cancelRequested","termination","resultMessageId","profileId","profileRevision"])||
+  const fields=["workspaceId","workspaceEpoch","userMessageId","runId","revision","phase","cancelRequested","termination","resultMessageId","profileId","profileRevision"];
+  if(record(value)&&Object.hasOwn(value,"preview")){
+    if(value.phase!=="dispatch-uncertain"||value.cancelRequested!==false||!s.capabilities.runtime)modelError();
+    // A stream may begin with whitespace before the first visible token.
+    if(typeof value.preview!=="string"||value.preview.length>262144||value.preview.includes("\0")||
+      !value.preview.isWellFormed()||transcriptTextBytes(value.preview)>262144)modelError();
+    fields.push("preview");
+  }
+  if(!exact(value,fields)||
     value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.userMessageId!==userMessageId||!validId(value.runId)||value.revision!==scope.expectedRevision||
     !["dispatch-uncertain","closed"].includes(value.phase)||typeof value.cancelRequested!=="boolean"||![null,"not-attempted","remote-outcome-unknown"].includes(value.termination)||
     !(value.resultMessageId===null||validId(value.resultMessageId))||!validId(value.profileId)||!positiveRevision(value.profileRevision))modelError();

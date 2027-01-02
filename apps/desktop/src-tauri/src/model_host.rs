@@ -17,7 +17,7 @@ use pixh_runtime::{
     profile_activation::{
         ActivatedProfileWorker, ActivationError, activate_current_profile_worker_with_purge,
     },
-    worker::WorkerError,
+    worker::{RunTicket, WorkerError},
 };
 use pixh_store::{
     ApprovedProviderMetadata, CatalogActor, Disposition, ModelEndReason,
@@ -50,6 +50,7 @@ const MAX_PURGE_FILE_BYTES: usize = 256 * 1024;
 #[derive(Default)]
 struct Session {
     worker: Option<ActivatedProfileWorker>,
+    active_ticket: Option<RunTicket>,
     // An unconfirmed admission/configuration must not be replaced/replayed
     // by a subsequent renderer operation in this session.
     uncertain: bool,
@@ -557,8 +558,9 @@ impl ModelHost {
             session.uncertain = true;
             return Err(UNKNOWN);
         }
-        // Actual durable actor readback via read_model_run_status, not a fake
-        // response. Dropping the completion ticket does not permit resending.
+        // The ticket only supplies tentative text. Completion still requires
+        // durable actor readback of this exact user and run.
+        session.active_ticket = Some(ticket);
         Ok(
             json!({"status":"admitted", "runId":admitted.key.run.get().to_string(),
             "userMessageId":user.get().to_string(), "revision":admitted.revision}),
@@ -725,12 +727,21 @@ impl ModelHost {
             return Err(UNKNOWN);
         }
         safe_revision(b.selection.profile_revision)?;
-        Ok(
-            json!({"workspaceId":payload.workspace_id,"workspaceEpoch":payload.workspace_epoch,"userMessageId":payload.user_message_id,
+        let mut status = json!({"workspaceId":payload.workspace_id,"workspaceEpoch":payload.workspace_epoch,"userMessageId":payload.user_message_id,
             "runId":b.key.run.get().to_string(),"revision":read.revision,"phase":phase_name(read.run.phase),
             "cancelRequested":read.run.cancel_requested,"termination":read.termination.map(termination_name),
-            "resultMessageId":read.run.result_id.map(|id|id.get().to_string()),"profileId":b.selection.profile_id.to_string(),"profileRevision":b.selection.profile_revision}),
-        )
+            "resultMessageId":read.run.result_id.map(|id|id.get().to_string()),"profileId":b.selection.profile_id.to_string(),"profileRevision":b.selection.profile_revision});
+        if read.run.phase == RunPhase::DispatchUncertain
+            && !read.run.cancel_requested
+            && let Ok(session) = self.lock()
+            && let Some(ticket) = &session.active_ticket
+            && ticket.admission.key == b.key
+            && ticket.admission.user_message == user
+            && let Some(text) = ticket.preview()
+        {
+            status["preview"] = Value::String(text);
+        }
+        Ok(status)
     }
     fn cancel(&self, payload: CancelPayload) -> Result<Value, &'static str> {
         let session = self.lock()?;

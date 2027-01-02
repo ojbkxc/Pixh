@@ -943,6 +943,15 @@ function createTranscriptView(){
     const text=modelState?({requesting:"等待原生发送确认…",admitted:!snapshot?.capabilities.runtime?"发现未结算的模型任务；当前模型服务未启用，远端结果不确定。仅可核对，不会重发。":modelState.cancelRequested?"已请求取消，正在核对。远端结果尚不确定。":"已提交模型，等待真实回复…",unknown:"模型操作结果尚未确认。请核对状态，不要重复发送。",verifying:"模型已结束，正在核验原生回复…",completed:"已核验原生模型回复。",denied:"消息已保存；未批准发送。","not-attempted":"消息已保存；模型请求未尝试。","remote-outcome-unknown":"本地模型任务已结束；远端结果不确定。未生成虚构回复。"}[modelState.state]??""):
       box?.recoveryUnknown?"历史模型状态尚未核验，请重新读取原生记录。不会重发。":profile?"当前模型："+profile.model+" · 发送前需要原生确认。":"未启用模型，仅保存记录。";
     $("model-status").textContent=text;
+    const fragment=active&&modelState?.state==="admitted"&&!modelState.cancelRequested&&
+      modelState.status?.revision===snapshot?.revision ? modelState.status?.preview : "";
+    const live=$("live-text");
+    $("live-reply").hidden=!fragment;
+    if(live.textContent!==(fragment||"")){
+      const follow=live.scrollHeight-live.scrollTop-live.clientHeight<32;
+      live.textContent=fragment||"";
+      if(follow)live.scrollTop=live.scrollHeight;
+    }
     const recoveryNavigation=renderRecovery(snapshot,scope,box);
     openModelSettings.hidden=snapshot?.capabilities?.modelSetup!==true||!!profile;
     openWorkspaces.hidden=snapshot?.capabilities?.modelSetup!==true||!!scope&&!recoveryNavigation;
@@ -980,8 +989,8 @@ function createTranscriptView(){
   function scheduleModelCheck(){
     if(modelTimer!==null){clearTimeout(modelTimer);modelTimer=null}
     const scope=currentScope(),m=scope?draft(keyOf(scope)).model:null;
-    if(view!=="native-chat"||bridgeBusy||!waiting(m)||m.state==="requesting"||m.polls>=120)return;
-    modelTimer=setTimeout(()=>{modelTimer=null;void checkModel(true)},1000);
+    if(view!=="native-chat"||bridgeBusy||!waiting(m)||m.state==="requesting"||m.polls>=1200)return;
+    modelTimer=setTimeout(()=>{modelTimer=null;void checkModel(true)},m.state==="admitted"&&m.polls<600?250:1000);
   }
   function matchModel(m,status){
     if(status.userMessageId!==m.userMessageId||status.profileId!==m.profileId||status.profileRevision!==m.profileRevision||(m.runId&&m.runId!==status.runId))throw Error("model binding mismatch");

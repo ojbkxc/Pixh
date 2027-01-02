@@ -142,6 +142,7 @@ function modelWorkbench(scenario){
     if(command==="read_model_run_status"){
       assert.equal(payload.expectedRevision,revision);assert.equal(payload.userMessageId,"3");
       if(scenario==="restart-unavailable")throw Error("synthetic unavailable readback");
+      if(scenario==="stream"&&run?.phase==="dispatch-uncertain"&&!run.cancelRequested)return {...run,revision,preview:"<partial> 你好"};
       return run?{...run,revision}:null;
     }
     if(command==="cancel_model_run"){
@@ -430,4 +431,21 @@ test("global nonclosed task prevents runtime enable despite selected recovery li
   assert.equal(nodes.get("provider-enable").disabled,true);
   assert.match(nodes.get("provider-status").textContent,/仍有未结束/);
   await nodes.get("provider-enable").onclick();assert.equal(attempts,0);
+});
+
+test("temporary model text is isolated from the transcript and discarded at completion", async () => {
+  const w=modelWorkbench("stream");
+  await w.draftAndSend();
+  await w.nodes.get("model-check").onclick();
+  assert.equal(w.nodes.get("live-reply").hidden,false);
+  assert.equal(w.nodes.get("live-text").textContent,"<partial> 你好");
+  assert.equal(w.nodes.get("transcript-entries").children.length,1);
+  w.finish();
+  await w.nodes.get("model-check").onclick();
+  assert.equal(w.nodes.get("live-text").textContent,"");
+  assert.equal(w.nodes.get("live-reply").hidden,true);
+  assert.deepEqual(w.counts(),[1,1,0]);
+  for (const bad of [{cancelRequested:true},{phase:"closed",resultMessageId:"5"},{preview:"x".repeat(262145)}]){
+    assert.throws(()=>validateModelStatus({...status,preview:"partial",...bad},snap(4),"3"));
+  }
 });

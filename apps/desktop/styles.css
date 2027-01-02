@@ -562,6 +562,9 @@ section {
 .model-actions { margin: 14px 0; }
 #native-chat[data-empty="true"] .welcome { padding-top: 12px; }
 #native-chat[data-empty="true"] .model-actions { margin-bottom: auto; padding-bottom: clamp(8px, 10vh, 96px); }
+#live-reply { margin: 4px 0 12px; }
+#live-reply small { color: var(--muted); }
+#live-text { max-height: 24vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 #model-status { flex: 1 1 162px; }
 #model-recovery { width: 100%; background: var(--bubble); padding: 0 14px 14px; border-radius: 16px; }
 #model-recovery ul { padding-left: 20px; }

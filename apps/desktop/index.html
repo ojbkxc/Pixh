@@ -178,6 +178,10 @@
         </div>
         <div id="transcript-entries" class="messages" role="log" aria-label="原生对话记录"></div>
         <button id="transcript-more" type="button" hidden>加载后续记录</button>
+        <div role="region" id="live-reply" hidden aria-label="尚未确认的模型输出">
+          <small>正在生成 · 尚未保存</small>
+          <div id="live-text" tabindex="0"></div>
+        </div>
         <form id="transcript-form">
           <label class="sr-only" for="transcript-input">工作区消息</label>
           <textarea id="transcript-input" placeholder="输入工作区消息…" rows="2" aria-describedby="transcript-count transcript-status"></textarea>
