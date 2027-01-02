@@ -47,6 +47,17 @@ export function appendLocalNote(s,value,makeId=id,clock=now){
   if(s.active===null)s=addConversation(s,makeId);
   return {...s,conversations:s.conversations.map(c=>c.id!==s.active?c:{...c,title:c.messages.length || c.title!=="新对话"?c.title:Array.from(body.replace(/\s+/g," ")).slice(0,36).join(""),messages:[...c.messages,{id:makeId(),kind:"local-note",text:body,createdAt:clock()}]})};
 }
+export function updateLocalNote(s,conversationId,messageId,value){
+  const conv=s.conversations.find(c=>c.id===conversationId);
+  if(!conv||!conv.messages.some(m=>m.id===messageId))throw Error("unknown message");
+  const body=text(value,20000);
+  return {...s,conversations:s.conversations.map(c=>c.id!==conversationId?c:{...c,messages:c.messages.map(m=>m.id!==messageId?m:{...m,text:body})})};
+}
+export function deleteLocalNote(s,conversationId,messageId){
+  const conv=s.conversations.find(c=>c.id===conversationId);
+  if(!conv||!conv.messages.some(m=>m.id===messageId))throw Error("unknown message");
+  return {...s,conversations:s.conversations.map(c=>c.id!==conversationId?c:{...c,messages:c.messages.filter(m=>m.id!==messageId)})};
+}
 export function addTask(s,title,owner="",makeId=id){return {...s,tasks:[...s.tasks,{id:makeId(),title:text(title,160),owner:typeof owner==="string"&&owner.length<=80?owner.trim():"",status:"todo"}]};}
 export function setTaskStatus(s,key,status){if(!TASK_STATES.includes(status)||!s.tasks.some(t=>t.id===key))throw Error("invalid task change");return {...s,tasks:s.tasks.map(t=>t.id===key?{...t,status}:t)};}
 export function deleteTask(s,key){if(!s.tasks.some(t=>t.id===key))throw Error("unknown task");return {...s,tasks:s.tasks.filter(t=>t.id!==key)};}

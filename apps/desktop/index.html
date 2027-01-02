@@ -138,6 +138,7 @@
           <h2>今天想从哪里开始？</h2>
         </div>
         <div id="messages" class="messages" aria-live="polite"></div>
+        <button id="chat-scroll-bottom" class="scroll-bottom-btn" type="button" aria-label="回到底部" title="回到底部" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></button>
         <form id="composer">
           <label class="sr-only" for="prompt">消息</label>
           <textarea id="prompt" rows="1" placeholder="记录想法、设计方案或任务…" title="Enter 保存，Shift + Enter 换行" maxlength="20000" required aria-describedby="save-hint"></textarea>
@@ -227,6 +228,7 @@
           </div>
         </div>
         <div id="transcript-entries" class="messages" role="log" aria-label="原生对话记录"></div>
+        <button id="transcript-scroll-bottom" class="scroll-bottom-btn" type="button" aria-label="回到底部" title="回到底部" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></button>
         <button id="transcript-more" type="button" hidden>加载后续记录</button>
         <button id="transcript-latest" type="button" hidden>返回最新记录</button>
         <div role="region" id="live-reply" hidden aria-label="尚未确认的模型输出">
@@ -319,6 +321,7 @@
           </div>
           <button class="primary" type="submit">创建任务</button>
         </form>
+        <div id="task-filters" class="task-filters" role="group" aria-label="按状态筛选本地任务" hidden></div>
         <div id="task-list" class="task-list"></div>
       </section>
       <section id="settings" data-panel hidden aria-label="设置">
@@ -340,6 +343,13 @@
           <div id="provider-controls" hidden>
             <ul id="provider-list" aria-label="原生模型配置"></ul>
             <form id="provider-create">
+              <div id="provider-presets" class="preset-bar" role="group" aria-label="常用模型服务商快速填入">
+                <button type="button" class="preset-chip" data-provider-preset="openai">OpenAI</button>
+                <button type="button" class="preset-chip" data-provider-preset="deepseek">DeepSeek</button>
+                <button type="button" class="preset-chip" data-provider-preset="openrouter">OpenRouter</button>
+                <button type="button" class="preset-chip" data-provider-preset="ollama" data-local-preset hidden>Ollama（本机）</button>
+                <button type="button" class="preset-chip" data-provider-preset="lmstudio" data-local-preset hidden>LM Studio（本机）</button>
+              </div>
               <div id="provider-transport-field" hidden>
                 <label for="provider-transport">模型服务类型</label>
                 <select id="provider-transport"><option value="public-https">远程 HTTPS 服务</option><option value="local-loopback-anonymous">本机 HTTP 服务（无需密钥）</option></select>
@@ -380,6 +390,12 @@
               <option value="tail">尾部（预设追加在后）</option>
               <option value="both">头尾（头部全文 + 尾部短锚）</option>
             </select>
+            <div id="purge-templates" class="preset-bar" role="group" aria-label="内置治理预设模板">
+              <button type="button" class="preset-chip" data-purge-template="direct">直接结论</button>
+              <button type="button" class="preset-chip" data-purge-template="review">代码审查</button>
+              <button type="button" class="preset-chip" data-purge-template="debug">根因排障</button>
+              <button type="button" class="preset-chip" data-purge-template="clear">清空预设</button>
+            </div>
             <label for="purge-preset">预设正文（最多 64 KiB）</label>
             <textarea id="purge-preset" rows="6" maxlength="65536" spellcheck="false" placeholder="留空则不注入预设；只对发往模型的 user 消息生效。"></textarea>
             <label for="purge-rules">改写规则（每行一条：原文 =&gt; 改写；仅作用于 user 消息）</label>

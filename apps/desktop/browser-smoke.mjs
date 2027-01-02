@@ -1640,4 +1640,235 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic bounded native transcript window PASS",width,stale);
   }
+  // Local Markdown rendering, inline edit/delete with focus restoration,
+  // task status filtering, scroll-to-bottom, and palette theme toggle.
+  for (const width of [1280, 320]) {
+    const context = await browser.newContext({viewport: {width, height: 640}});
+    const page = await context.newPage();
+    const errs = [], foreign = [];
+    page.on("pageerror", () => errs.push("page-error"));
+    await page.route("**/*", route => {
+      if (new URL(route.request().url()).origin !== origin) {
+        foreign.push("unexpected-origin");
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await page.goto(origin);
+    const prompt = page.locator("#prompt");
+    // 1. Plain-text message keeps article.firstChild Text node.
+    await prompt.fill("纯文本笔记");
+    await prompt.press("Enter");
+    assert.equal(await page.locator("#messages article").first().evaluate(el => el.firstChild.nodeType), 3);
+    // 2. Bounded Markdown rendering + in-conversation find inside rendered Markdown.
+    await prompt.fill("- 列表要点\n> 引用文字\n```js\nconst answer = 42;\n```");
+    await prompt.press("Enter");
+    const mdArticle = page.locator("#messages article").nth(1);
+    assert.equal(await mdArticle.locator(".markdown-body ul li").textContent(), "列表要点");
+    assert.equal(await mdArticle.locator(".markdown-body blockquote").textContent(), "引用文字");
+    assert.equal(await mdArticle.locator(".markdown-code-bar button").textContent(), "复制代码");
+    await page.locator("#find-toggle").click();
+    await page.locator("#find-query").fill("列表要点");
+    assert.equal(await page.locator("#find-count").textContent(), "1 / 1");
+    await page.locator("#find-close").click();
+    // 3. Inline edit: Escape cancels, QuotaExceededError keeps editor open, Ctrl+Enter saves & persists.
+    await page.getByRole("button", {name: "编辑第 1 条消息"}).click();
+    const editor = page.locator("#messages .message-editor textarea");
+    await editor.fill("放弃修改");
+    await editor.press("Escape");
+    assert.equal(await page.locator("#messages article").first().evaluate(el => el.firstChild.nodeValue), "纯文本笔记");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "编辑第 1 条消息");
+    await page.getByRole("button", {name: "编辑第 1 条消息"}).click();
+    await editor.fill("已编辑笔记");
+    await page.evaluate(() => {
+      const orig = Storage.prototype.setItem;
+      Storage.prototype.setItem = function () {
+        Storage.prototype.setItem = orig;
+        throw new DOMException("fixture", "QuotaExceededError");
+      };
+    });
+    await editor.press("Control+Enter");
+    assert.equal(await editor.isVisible(), true);
+    assert.equal(await editor.inputValue(), "已编辑笔记");
+    await editor.press("Control+Enter");
+    assert.equal(await page.locator("#messages article").first().evaluate(el => el.firstChild.nodeValue), "已编辑笔记");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "编辑第 1 条消息");
+    await page.reload();
+    assert.equal(await page.locator("#messages article").first().evaluate(el => el.firstChild.nodeValue), "已编辑笔记");
+    // 4. Delete local note restores focus.
+    await page.getByRole("button", {name: "删除第 1 条消息"}).click();
+    assert.equal(await page.locator("#messages article").count(), 1);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "删除第 1 条消息");
+    // 5. Scroll-to-bottom button appears when scrolled up in tall local conversation and jumps down.
+    const filler = Array.from({length: 30}, (_, i) => "第 " + (i + 1) + " 行测试内容").join("\n");
+    for (let i = 0; i < 4; i++) {
+      await prompt.fill(filler);
+      await prompt.press("Enter");
+    }
+    const messages = page.locator("#messages");
+    await messages.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); });
+    const scrollBtn = page.locator("#chat-scroll-bottom");
+    await scrollBtn.waitFor({state: "visible"});
+    await scrollBtn.click();
+    assert.equal(await scrollBtn.isHidden(), true);
+    assert.equal(await messages.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight <= 2), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    // 6. Palette quick action toggles dark mode without overflowing.
+    const beforeTheme = await page.locator("html").getAttribute("data-appearance");
+    await page.locator("#command-palette-open").click();
+    await page.locator("#command-query").fill("外观");
+    await page.locator("#command-query").press("Enter");
+    const afterTheme = await page.locator("html").getAttribute("data-appearance");
+    assert.notEqual(afterTheme, beforeTheme);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    // 7. Task status filter pills with live counts, auto-reset on create and palette jump.
+    if (width <= 720) await page.locator("#open-nav").click();
+    await page.getByRole("button", {name: "团队任务", exact: true}).click();
+    await page.locator("#task-filters").waitFor({state: "hidden"});
+    await page.locator("#task-title").fill("待办事项");
+    await page.getByRole("button", {name: "创建任务"}).click();
+    await page.locator("#task-title").fill("进行中事项");
+    await page.getByRole("button", {name: "创建任务"}).click();
+    await page.getByRole("combobox", {name: "任务状态：进行中事项 · 未分配"}).selectOption("doing");
+    const filters = page.locator("#task-filters");
+    await filters.waitFor({state: "visible"});
+    assert.equal(await filters.getByRole("button", {name: "全部 (2)"}).getAttribute("aria-pressed"), "true");
+    await filters.getByRole("button", {name: "待办 (1)"}).click();
+    assert.equal(await page.locator("#task-list article.task").count(), 1);
+    await filters.getByRole("button", {name: "已完成 (0)"}).click();
+    assert.equal(await page.locator("#task-list article.task").count(), 0);
+    await page.getByText("当前筛选下暂无任务", {exact: true}).waitFor();
+    // Creating a new task while filtered to 已完成 resets filter to 全部.
+    await page.locator("#task-title").fill("新建可见");
+    await page.getByRole("button", {name: "创建任务"}).click();
+    assert.equal(await filters.getByRole("button", {name: "全部 (3)"}).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator("#task-list article.task").count(), 3);
+    // Command palette jump to a filtered-out task resets filter to 全部 and focuses its select.
+    await filters.getByRole("button", {name: "待办 (2)"}).click();
+    await page.locator("#command-palette-open").click();
+    await page.locator("#command-query").fill("进行中事项");
+    await page.locator("#command-query").press("Enter");
+    assert.equal(await filters.getByRole("button", {name: "全部 (3)"}).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.getByRole("combobox", {name: "任务状态：进行中事项 · 未分配"}).evaluate(e => document.activeElement === e), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errs, []);
+    assert.deepEqual(foreign, []);
+    await context.close();
+    console.log("PIXH local Markdown, note edit/delete, task filters, scroll-to-bottom & palette action PASS", width);
+  }
+  // Provider quick-setup presets & built-in Purge governance templates (synthetic IPC).
+  for (const [width, localEnabled] of [[1280, false], [320, true]]) {
+    const context = await browser.newContext({viewport: {width, height: 760}});
+    await context.addInitScript((localEnabled) => {
+      const snap = {
+        schema: 1, revision: 2,
+        workspaces: [{id: "1", workspaceEpoch: "7", title: "Preset workspace"}],
+        selectedWorkspaceId: "1", runs: [],
+        capabilities: {
+          runtime: true, teams: false, transcript: true,
+          modelSetup: true, modelDisconnect: true, modelLocalTransport: localEnabled,
+        },
+      };
+      const data = {
+        runtimeEnabled: true, transcriptBody: true, sessionUncertain: false,
+        catalogRevision: 1, activeProfileId: null, activeProfileRevision: null,
+        profiles: [],
+      };
+      const calls = [];
+      window.__presetFixture = {calls};
+      window.pixhHost = {
+        invoke: async (c, p) => {
+          calls.push({c, p: structuredClone(p)});
+          if (c === "get_snapshot") return structuredClone(snap);
+          if (c === "get_provider_profiles") return structuredClone(data);
+          if (c === "get_purge_settings") return {settings: {enabled: false, presetPosition: "head", presetText: "", rewriteRules: []}};
+          if (c === "read_transcript") return {workspaceId: "1", workspaceEpoch: "7", revision: 2, entries: [], nextAfterRevision: null};
+          if (c === "create_provider_profile") {
+            data.catalogRevision += 3;
+            const row = {
+              id: "10", revision: 3, model: p.model, mode: p.mode, state: "enabled",
+              credentialStatus: p.mode === "anonymous" ? "anonymous" : "ready",
+              ...(localEnabled ? {transport: p.transport} : {}),
+            };
+            data.profiles = [row];
+            data.activeProfileId = "10";
+            data.activeProfileRevision = 3;
+            return {status: "activated", catalogRevision: data.catalogRevision, profileId: "10", profileRevision: 3};
+          }
+          if (c === "preview_purge_settings") {
+            return {text: p.settings.presetText + "\n\n" + p.text, rewrites: 0, presetInjected: Boolean(p.settings.presetText)};
+          }
+          throw Error("unexpected preset fixture command " + c);
+        },
+      };
+    }, localEnabled);
+    const page = await context.newPage();
+    const errs = [], foreign = [];
+    page.on("pageerror", () => errs.push("page-error"));
+    await page.route("**/*", route => {
+      if (new URL(route.request().url()).origin !== origin) {
+        foreign.push("unexpected-origin");
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await page.goto(origin);
+    await page.getByText("原生状态已读取", {exact: true}).waitFor();
+    if (width <= 720) await page.locator("#open-nav").click();
+    await page.getByRole("button", {name: "设置", exact: true}).click();
+    await page.locator("#provider-controls").waitFor({state: "visible"});
+    assert.equal(await page.locator('[data-provider-preset="ollama"]').isHidden(), !localEnabled);
+    assert.equal(await page.locator('[data-provider-preset="lmstudio"]').isHidden(), !localEnabled);
+    // DeepSeek fills HTTPS endpoint/model, clears typed key, focuses #provider-key, no IPC.
+    await page.locator("#provider-key").fill("should-be-cleared");
+    const callsBefore = await page.evaluate(() => window.__presetFixture.calls.length);
+    await page.locator('[data-provider-preset="deepseek"]').click();
+    assert.equal(await page.locator("#provider-endpoint").inputValue(), "https://api.deepseek.com/v1/chat/completions");
+    assert.equal(await page.locator("#provider-model").inputValue(), "deepseek-chat");
+    assert.equal(await page.locator("#provider-mode").inputValue(), "bearer-required");
+    assert.equal(await page.locator("#provider-key").inputValue(), "");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "provider-key");
+    assert.equal(await page.evaluate(() => window.__presetFixture.calls.length), callsBefore);
+    if (localEnabled) {
+      await page.locator('[data-provider-preset="ollama"]').click();
+      assert.equal(await page.locator("#provider-transport").inputValue(), "local-loopback-anonymous");
+      assert.equal(await page.locator("#provider-key").isHidden(), true);
+      assert.equal(await page.locator("#provider-endpoint").inputValue(), "http://127.0.0.1:11434/v1/chat/completions");
+      assert.equal(await page.locator("#provider-model").inputValue(), "qwen2.5:7b");
+      await page.locator("#provider-create-submit").click();
+      await page.getByText("模型配置已启用，发送前仍需原生确认。", {exact: true}).waitFor();
+      const created = await page.evaluate(() => window.__presetFixture.calls.find(x => x.c === "create_provider_profile"));
+      assert.deepEqual(created.p, {
+        expectedCatalogRevision: 1,
+        endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+        model: "qwen2.5:7b",
+        mode: "anonymous",
+        credential: null,
+        transport: "local-loopback-anonymous",
+      });
+    }
+    // Purge templates populate draft, trigger preview IPC cleanly, never auto-save.
+    await page.locator("#purge-advanced > summary").click();
+    await page.locator('[data-purge-template="review"]').click();
+    const reviewPreset = await page.locator("#purge-preset").inputValue();
+    assert.ok(reviewPreset.includes("代码审查"));
+    await page.locator("#purge-preview-section > summary").click();
+    await page.locator("#purge-sample").fill("Test diff");
+    await page.locator("#purge-preview").click();
+    await page.locator("#purge-preview-output").waitFor({state: "visible"});
+    assert.equal(await page.locator("#purge-result").inputValue(), reviewPreset + "\n\nTest diff");
+    await page.locator('[data-purge-template="clear"]').click();
+    assert.equal(await page.locator("#purge-preset").inputValue(), "");
+    assert.equal(await page.locator("#purge-preview-output").isHidden(), true);
+    const allCalls = await page.evaluate(() => window.__presetFixture.calls);
+    assert.equal(allCalls.some(x => x.c === "set_purge_settings"), false);
+    const previewCall = allCalls.find(x => x.c === "preview_purge_settings");
+    assert.equal(previewCall.p.settings.presetText, reviewPreset);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("deepseek") || JSON.stringify(localStorage).includes("11434") || JSON.stringify(localStorage).includes("代码审查")), false);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errs, []);
+    assert.deepEqual(foreign, []);
+    await context.close();
+    console.log("PIXH provider presets & Purge templates PASS", width, localEnabled);
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

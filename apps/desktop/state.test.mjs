@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,deleteConversation,toggleConversationPin,filterConversations,appendLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
+import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,deleteConversation,toggleConversationPin,filterConversations,appendLocalNote,updateLocalNote,deleteLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
 let seq=0;const id=()=>String(++seq);
 test("conversation history contains only actual local notes; never synthetic assistant replies",()=>{let s=appendLocalNote(createWorkspace(),"  real input  ",id,()=> "2026-12-31T00:00:00Z");const first=s.active;assert.equal(s.conversations[0].title,"real input");assert.equal(s.conversations[0].messages[0].kind,"local-note");s=addConversation(s,id);s=selectConversation(s,first);assert.equal(s.conversations.find(c=>c.id===first).messages[0].text,"real input");assert.doesNotThrow(()=>validateWorkspace(s));assert.throws(()=>selectConversation(s,"invalid"));assert.throws(()=>appendLocalNote(s," ",id));});
 test("team tasks support manual status, no agent execution",()=>{let s=addTask(createWorkspace(),"Audit","Sam",id);s=setTaskStatus(s,s.tasks[0].id,"doing");assert.equal(s.tasks[0].status,"doing");assert.throws(()=>setTaskStatus(s,s.tasks[0].id,"executed"));assert.throws(()=>setTaskStatus(s,"unknown","done"));});
@@ -62,4 +62,48 @@ test("pins sort filtered history without reordering records or switching the act
   const broken = structuredClone(pinned);
   broken.conversations[0].pinned = "false";
   assert.throws(() => validateWorkspace(broken));
+});
+
+test("updateLocalNote trims text, preserves metadata, and rejects invalid inputs", () => {
+  let s = appendLocalNote(createWorkspace(), "Original note", id, () => "2026-12-31T00:00:00Z");
+  s = appendLocalNote(s, "Second note", id, () => "2026-12-31T00:01:00Z");
+  const cid = s.active;
+  const target = s.conversations[0].messages[0];
+  const before = structuredClone(s);
+  const updated = updateLocalNote(s, cid, target.id, "  Edited note  ");
+  assert.deepEqual(s, before);
+  assert.equal(updated.conversations[0].title, "Original note");
+  assert.deepEqual(updated.conversations[0].messages[0], {
+    id: target.id,
+    kind: "local-note",
+    text: "Edited note",
+    createdAt: "2026-12-31T00:00:00Z",
+  });
+  assert.equal(updated.conversations[0].messages[1].text, "Second note");
+  assert.doesNotThrow(() => validateWorkspace(updated));
+  assert.throws(() => updateLocalNote(s, "missing", target.id, "Valid"), /unknown message/);
+  assert.throws(() => updateLocalNote(s, cid, "missing", "Valid"), /unknown message/);
+  assert.throws(() => updateLocalNote(s, cid, target.id, "   "));
+  assert.throws(() => updateLocalNote(s, cid, target.id, "x".repeat(20001)));
+  assert.deepEqual(s, before);
+});
+
+test("deleteLocalNote removes only the targeted message and keeps conversation intact", () => {
+  let s = appendLocalNote(createWorkspace(), "First", id, () => "2026-12-31T00:00:00Z");
+  s = appendLocalNote(s, "Second", id, () => "2026-12-31T00:01:00Z");
+  const cid = s.active;
+  const [first, second] = s.conversations[0].messages;
+  const before = structuredClone(s);
+  assert.throws(() => deleteLocalNote(s, "missing", first.id), /unknown message/);
+  assert.throws(() => deleteLocalNote(s, cid, "missing"), /unknown message/);
+  const afterFirst = deleteLocalNote(s, cid, first.id);
+  assert.deepEqual(s, before);
+  assert.equal(afterFirst.conversations[0].id, cid);
+  assert.deepEqual(afterFirst.conversations[0].messages.map(m => m.id), [second.id]);
+  assert.doesNotThrow(() => validateWorkspace(afterFirst));
+  const empty = deleteLocalNote(afterFirst, cid, second.id);
+  assert.equal(empty.active, cid);
+  assert.equal(empty.conversations.length, 1);
+  assert.deepEqual(empty.conversations[0].messages, []);
+  assert.doesNotThrow(() => validateWorkspace(empty));
 });
