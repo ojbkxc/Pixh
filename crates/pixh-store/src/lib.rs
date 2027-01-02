@@ -11115,9 +11115,9 @@ mod team_member_profile;
 #[cfg(feature = "team-execution-product")]
 pub use team_member_profile::TeamMemberProfileBinding;
 
-#[cfg(feature = "team-profile-set-mixed-wave")]
-pub use service::TeamMixedWaveAdmission;
 #[cfg(feature = "team-execution-product")]
 pub use service::{TeamExecutionSetupState, TeamMemberProfilePreview, TeamMemberProfileRequest};
+#[cfg(feature = "team-profile-set-mixed-wave")]
+pub use service::{TeamMixedWaveAdmission, TeamMixedWavePollWitness};
 #[cfg(feature = "team-execution-wave-rehearsal")]
 pub use service::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};

@@ -104,7 +104,17 @@ class Tests(unittest.TestCase):
             self.assertEqual(index,0)
             actions.append(node.name)
             if node.name=="设置":
-                frame.add(Node("凭据与权限","push button",101,(30,140,140,30)))
+                security=frame.add(Node("凭据与权限","push button",101,(30,140,140,30)))
+                # An otherwise owned parent changes for one read after the
+                # confirmed navigation action. The complete fresh tree must
+                # settle; Settings must not be invoked twice.
+                first=[True]
+                def parent_once():
+                    if first:
+                        first.pop()
+                        return settings
+                    return frame
+                security.get_parent=Mock(side_effect=parent_once)
             elif node.name=="凭据与权限":
                 frame.add(Node("打开本机语言服务","push button",101,(30,190,180,30)))
             elif node.name=="打开本机语言服务":
@@ -122,6 +132,40 @@ class Tests(unittest.TestCase):
         self.assertEqual(actions,["设置","凭据与权限","打开本机语言服务",ax.LSP_READ])
         self.assertEqual(set(found),{"settings","security","navigation","read","initialStatus","idleStatus","start"})
         self.assertEqual(api.Action.do_action.call_count,4)
+
+    def test_parent_settle_is_owned_read_only_bounded_and_never_accepts_persistent(self):
+        for foreign in (False,True):
+            api,frame,team,settings,owner=fixture()
+            team.parent=settings
+            if foreign:settings.pid=999
+            recheck=Mock();window=Mock()
+            with self.subTest(foreign=foreign),self.assertRaisesRegex(ValueError,
+                    "team-atspi-accessible-owner" if foreign else
+                    "team-atspi-owned-parent-mismatch-renderer-host-host"):
+                ax.lsp_read_idle(api,100,frame.box,owner,recheck,window,time.monotonic()+5)
+            api.Action.do_action.assert_not_called()
+            self.assertEqual(recheck.call_count,1 if foreign else 2)
+            self.assertEqual(window.call_count,recheck.call_count)
+
+    def test_parent_settle_budget_is_single_across_navigation(self):
+        api,frame,team,settings,owner=fixture()
+        first=[True]
+        def parent_once():
+            if first:
+                first.pop()
+                return settings
+            return frame
+        team.get_parent=parent_once
+        def do_action(node,index):
+            self.assertIs(node,settings)
+            security=frame.add(Node("凭据与权限","push button",101,(30,140,140,30)))
+            security.parent=settings
+            return True
+        api.Action.do_action=Mock(side_effect=do_action)
+        check=Mock()
+        with self.assertRaisesRegex(ValueError,"team-atspi-owned-parent-mismatch-renderer-host-host"):
+            ax.lsp_read_idle(api,100,frame.box,owner,check,check,time.monotonic()+5)
+        api.Action.do_action.assert_called_once_with(settings,0)
 
     def test_initial_start_enabled_is_refused_without_status_read_or_launch(self):
         api,frame,team,settings,owner=fixture()

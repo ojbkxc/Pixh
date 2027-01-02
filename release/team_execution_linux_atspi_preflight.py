@@ -251,6 +251,17 @@ def action_exposure(api,item):
     return action,matches[0]
 
 
+class OwnedParentEdgeChanged(ValueError):
+    """Only an otherwise owned, non-reciprocal edge may settle read-only."""
+    def __init__(self,item_owner,expected_owner,observed_owner):
+        super().__init__("team-atspi-tree-parent-mismatch")
+        modes={"native-host":"host","verified-webkit-renderer":"renderer"}
+        require(all(mode in modes for mode in (item_owner,expected_owner,observed_owner)),
+                "team-atspi-tree-parent-owner")
+        self.category="team-atspi-owned-parent-mismatch-"+"-".join(
+            modes[mode] for mode in (item_owner,expected_owner,observed_owner))
+
+
 def read_owned_nodes(api,root_pid,frame,ownership,deadline,specs):
     """One bounded owned AT-SPI tree traversal for fixed semantic observations.
     Specs map static internal keys to (label,allowed roles,state,action exposure).
@@ -284,10 +295,13 @@ def read_owned_nodes(api,root_pid,frame,ownership,deadline,specs):
         require(item is not None,"team-atspi-tree-null-item")
         require(visited<=2048,"team-atspi-tree-node-count")
         require(depth<=32,"team-atspi-tree-depth")
+        mode=ownership(item)
         observed_parent=item.get_parent()
         require(observed_parent is not None,"team-atspi-tree-parent-null")
-        require(observed_parent==parent,"team-atspi-tree-parent-mismatch")
-        mode=ownership(item)
+        if observed_parent!=parent:
+            # No names, roles, object paths or IDs from an unbound parent.
+            # Foreign/unverified ownership raises immediately, never settles.
+            raise OwnedParentEdgeChanged(mode,ownership(parent),ownership(observed_parent))
         # Only inspect the fixed semantic labels after proving actual owner.
         name=item.get_name()
         role=item.get_role_name()
@@ -344,10 +358,27 @@ LSP_IDLE="当前原生未开启会话。只依据实际状态，不自动执行�
 def lsp_read_idle(api,root_pid,frame,ownership,recheck,window_check,deadline):
     require(callable(getattr(api.Action,"do_action",None)),"team-atspi-lsp-action-api")
     owners={}
+    parent_settle_used=False
     def wait_nodes(specs):
+        nonlocal parent_settle_used
         while time.monotonic()<deadline:
             recheck();window_check()
-            result=read_owned_nodes(api,root_pid,frame,ownership,deadline,specs)
+            try:
+                result=read_owned_nodes(api,root_pid,frame,ownership,deadline,specs)
+            except OwnedParentEdgeChanged as changed:
+                # Across the whole status route, at most one fresh read-only
+                # rewalk. No object from a failed tree is reused, and no action
+                # is repeated. A foreign parent, null parent or other refusal
+                # never enters this path. Persistent mismatch is not accepted.
+                if parent_settle_used or time.monotonic()+.2>=deadline:
+                    raise ValueError(changed.category) from None
+                parent_settle_used=True
+                time.sleep(.2)
+                recheck();window_check()
+                try:
+                    result=read_owned_nodes(api,root_pid,frame,ownership,deadline,specs)
+                except OwnedParentEdgeChanged as persistent:
+                    raise ValueError(persistent.category) from None
             if result is not None:return result
             time.sleep(.2)
         raise ValueError("team-atspi-lsp-control-unavailable")

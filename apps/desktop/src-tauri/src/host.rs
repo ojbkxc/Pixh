@@ -860,6 +860,8 @@ mod tests {
         assert_eq!(host.snapshot().unwrap().revision, message.revision);
         assert!(!host.snapshot().unwrap().capabilities.runtime);
         let wire = host.snapshot_wire().unwrap();
+        assert_eq!(wire["capabilities"]["protocolModelSetup"], true);
+        assert_eq!(wire["capabilities"]["runtime"], false);
         for key in [
             "modelSetup",
             "modelRecovery",
@@ -1027,6 +1029,16 @@ mod tests {
         }
         #[cfg(not(feature = "native-model-discovery"))]
         assert!(wire["capabilities"].get("modelDiscovery").is_none());
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        {
+            assert_eq!(wire["capabilities"]["protocolModelSetup"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("protocolModelSetup");
+        }
+        #[cfg(not(feature = "native-anthropic-model-runtime"))]
+        assert!(wire["capabilities"].get("protocolModelSetup").is_none());
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("transcriptWindow").is_none());
         #[cfg(not(feature = "native-model-runtime"))]

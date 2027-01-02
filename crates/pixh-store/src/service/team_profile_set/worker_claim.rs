@@ -21,6 +21,10 @@ pub struct TeamProfileSetWorkerClaim(Arc<ClaimFacts>);
 #[derive(Clone)]
 pub struct TeamProfileSetReadWitness(Arc<ClaimFacts>);
 impl TeamProfileSetReadWitness {
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    pub(in crate::service) fn same_claim(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// Pure comparison, not an actor admission or live claim verification.
     pub fn matches_registry(&self, registry: &ProviderRegistry) -> bool {
         self.0.registry_witness.matches_registry(registry)

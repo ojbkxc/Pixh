@@ -56,6 +56,10 @@ pub use models_probe::{ModelsProbeDisplay, ModelsProbePrompt, ModelsProbeRequest
 mod team_profile_set;
 #[cfg(feature = "native-team-wave-rehearsal")]
 mod team_wave;
+#[cfg(feature = "native-team-mixed-wave")]
+pub use team_profile_set::mixed::{MixedTeamConsentDisplay, NativeMixedTeamWavePrompt};
+#[cfg(feature = "native-team-mixed-wave")]
+pub use team_wave::{MixedTeamWaveRunTicket, PendingMixedTeamWaveRun};
 #[cfg(feature = "native-team-wave-rehearsal")]
 pub use team_wave::{NativeTeamWavePrompt, PendingTeamWaveRun, TeamWaveRunTicket, TeamWaveRunView};
 
@@ -401,6 +405,8 @@ enum Message {
     ),
     #[cfg(feature = "native-team-wave-rehearsal")]
     Wave(team_wave::WaveMessage),
+    #[cfg(feature = "native-team-mixed-wave")]
+    MixedWave(team_profile_set::mixed::MixedWaveMessage),
     #[cfg(feature = "native-model-discovery")]
     Probe(models_probe::ProbeMessage),
     #[cfg(feature = "native-team-execution-product")]
@@ -458,6 +464,8 @@ impl Message {
             Self::Probe(message) => message.reject(error),
             #[cfg(feature = "native-team-wave-rehearsal")]
             Self::Wave(message) => message.reject(error),
+            #[cfg(feature = "native-team-mixed-wave")]
+            Self::MixedWave(message) => message.reject(error),
             #[cfg(feature = "native-team-profile-set-worker")]
             Self::TeamProfileSetRead(_, _, reply) => {
                 let _ = reply.send(Err(error));
@@ -1030,6 +1038,11 @@ async fn run_worker(
         #[cfg(not(feature = "native-model-discovery"))]
         let probe_busy = false;
         let (run, user, reply) = match message {
+            #[cfg(feature = "native-team-mixed-wave")]
+            Message::MixedWave(message) => {
+                message.reject(WorkerError::RuntimeDisabled);
+                continue;
+            }
             #[cfg(feature = "native-team-wave-rehearsal")]
             Message::Wave(message) => {
                 let mut context = team_wave::WaveContext {
@@ -1485,6 +1498,8 @@ async fn run_worker(
                         Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     #[cfg(feature = "native-team-wave-rehearsal")]
                     Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
+                    #[cfg(feature="native-team-mixed-wave")]
+                    Some(Message::MixedWave(message))=>message.reject(WorkerError::RuntimeDisabled),
                         #[cfg(feature = "native-team-execution-product")]
                         Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         #[cfg(feature = "native-team-execution-product")]
@@ -1603,6 +1618,8 @@ async fn execute_team_owned(
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     #[cfg(feature = "native-team-wave-rehearsal")]
                     Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
+                    #[cfg(feature="native-team-mixed-wave")]
+                    Some(Message::MixedWave(message))=>message.reject(WorkerError::RuntimeDisabled),
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     #[cfg(feature = "native-protocol-worker")]
@@ -1780,6 +1797,8 @@ async fn execute_project_initial_fixture_owned(
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     #[cfg(feature = "native-team-wave-rehearsal")]
                     Some(Message::Wave(message))=>message.reject(WorkerError::Busy),
+                    #[cfg(feature="native-team-mixed-wave")]
+                    Some(Message::MixedWave(message))=>message.reject(WorkerError::RuntimeDisabled),
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     #[cfg(feature = "native-protocol-worker")]

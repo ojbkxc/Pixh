@@ -7,6 +7,14 @@ use pixh_store::{
     TeamProfileSetWorkerClaim, team_domain::Scope,
 };
 
+#[cfg(feature = "native-team-mixed-wave")]
+pub(super) mod mixed;
+struct ClaimedSetOwner {
+    actor: Arc<CatalogActor>,
+    registry: ProviderRegistry,
+    witness: TeamProfileSetReadWitness,
+    scope: Scope,
+}
 pub(super) struct TeamProfileSetClaimGuard {
     actor: Arc<CatalogActor>,
     claim: TeamProfileSetWorkerClaim,
@@ -49,8 +57,19 @@ impl NativeRuntimeWorker {
             claim,
         };
         let mut worker =
-            Self::spawn_owned(timeouts, move |_transport, _identity, receiver, stop| {
-                run_read_only(actor, registry, witness, scope, receiver, stop)
+            Self::spawn_owned(timeouts, move |transport, identity, receiver, stop| {
+                run_claimed(
+                    ClaimedSetOwner {
+                        actor,
+                        registry,
+                        witness,
+                        scope,
+                    },
+                    transport,
+                    identity,
+                    receiver,
+                    stop,
+                )
             })?;
         worker.team_profile_set_claim = Some(guard);
         Ok(worker)
@@ -87,24 +106,58 @@ fn read_exact(
     Ok(read)
 }
 
-async fn run_read_only(
-    actor: Arc<CatalogActor>,
-    registry: ProviderRegistry,
-    witness: TeamProfileSetReadWitness,
-    scope: Scope,
+async fn run_claimed(
+    owner: ClaimedSetOwner,
+    transport: Transport,
+    identity: Arc<()>,
     mut receiver: mpsc::Receiver<Message>,
     mut stop: watch::Receiver<bool>,
 ) {
+    let ClaimedSetOwner {
+        actor,
+        registry,
+        witness,
+        scope,
+    } = owner;
+    #[cfg(not(feature = "native-team-mixed-wave"))]
+    let _ = (transport, identity);
+    #[cfg(feature = "native-team-mixed-wave")]
+    let mut pending: Option<mixed::PendingMixedWave> = None;
     loop {
         if *stop.borrow() {
             break;
         }
+        #[cfg(feature = "native-team-mixed-wave")]
+        let expires = pending.as_ref().map(|pending| pending.deadline);
+        #[cfg(not(feature = "native-team-mixed-wave"))]
+        let expires: Option<tokio::time::Instant> = None;
         let message = tokio::select! {
             biased;
             _=stop.changed()=>break,
+            _=async{if let Some(expires)=expires{tokio::time::sleep_until(expires).await}}, if expires.is_some()=>{
+                #[cfg(feature="native-team-mixed-wave")]
+                {pending=None;}
+                continue;
+            },
             message=receiver.recv()=>match message{Some(message)=>message,None=>break},
         };
         match message {
+            #[cfg(feature = "native-team-mixed-wave")]
+            Message::MixedWave(message) => {
+                let mut context = mixed::MixedWaveContext {
+                    actor: &actor,
+                    registry: &registry,
+                    witness: &witness,
+                    scope,
+                    transport: &transport,
+                    identity: &identity,
+                    receiver: &mut receiver,
+                    stop: &mut stop,
+                };
+                if context.handle(message, &mut pending).await {
+                    break;
+                }
+            }
             Message::TeamProfileSetRead(requested, expected, reply) => {
                 let result = if requested == scope {
                     read_exact(&actor, &registry, &witness, requested, expected)

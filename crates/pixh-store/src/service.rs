@@ -6,7 +6,7 @@ use pixh_core::Review;
 #[cfg(feature = "team-execution-wave-rehearsal")]
 mod team_wave;
 #[cfg(feature = "team-profile-set-mixed-wave")]
-pub use team_wave::TeamMixedWaveAdmission;
+pub use team_wave::{TeamMixedWaveAdmission, TeamMixedWavePollWitness};
 #[cfg(feature = "team-execution-wave-rehearsal")]
 pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};
 #[cfg(feature = "team-profile-set-activation")]
@@ -2737,6 +2737,8 @@ enum Message {
     AdmitTeamWave(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
     #[cfg(feature = "team-profile-set-mixed-wave")]
     AdmitMixedTeamWave(TeamProfileSetReadWitness,pixh_team::Scope,u64,Vec<TeamWaveEntry>,SyncSender<Result<TeamMixedWaveAdmission,StoreError>>),
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    VerifyMixedWavePoll(TeamProfileSetReadWitness,team_wave::WaveToken,u64,SyncSender<Result<TeamExecutionReadback,StoreError>>),
     #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
     AdmitTeamWaveTestFailure(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
     #[cfg(feature = "team-execution-wave-rehearsal")]
@@ -3195,6 +3197,13 @@ impl CatalogActor {
                             ))]
                             Message::NativeV7StartupMode(expected, reply) => {
                                 let _ = reply.send(service.native_v7_startup_mode(&auth, expected));
+                            }
+                            #[cfg(feature = "team-profile-set-mixed-wave")]
+                            Message::VerifyMixedWavePoll(witness, token, expected, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .verify_mixed_wave_poll(&auth, &witness, token, expected),
+                                );
                             }
                             #[cfg(feature = "team-profile-set-mixed-wave")]
                             Message::AdmitMixedTeamWave(

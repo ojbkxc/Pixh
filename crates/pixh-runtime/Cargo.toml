@@ -22,6 +22,8 @@ native-team-execution-product = ["native-team-execution-rehearsal", "native-prof
 native-team-wave-rehearsal = ["native-team-execution-product", "pixh-store/team-execution-wave-rehearsal"]
 # Read-only claimed heterogeneous Team owner, no provider dispatch.
 native-team-profile-set-worker = ["native-team-execution-product", "pixh-store/team-profile-set-activation"]
+# Actual explicitly consented mixed wave on that existing set worker; no native IPC.
+native-team-mixed-wave = ["native-team-profile-set-worker", "native-team-wave-rehearsal", "pixh-store/team-profile-set-mixed-wave"]
 native-team-execution-rehearsal = ["native-worker", "pixh-store/team-execution-rehearsal"]
 native-worker = ["dep:tokio"]
 # Non-default typed Anthropic v8 worker; no normal startup/IPC activation.

@@ -77,7 +77,15 @@ impl TeamWaveArm {
 pub struct TeamWaveDispatchTicket {
     token: WaveToken,
 }
+/// Read-only proof of the exact actor-minted ticket, never a settlement
+/// authority or constructor. A later claim/run must not reuse it.
+#[cfg(feature = "team-profile-set-mixed-wave")]
+pub struct TeamMixedWavePollWitness(WaveToken);
 impl TeamWaveDispatchTicket {
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    pub fn mixed_poll_witness(&self) -> TeamMixedWavePollWitness {
+        TeamMixedWavePollWitness(self.token.retained())
+    }
     pub fn target(&self) -> TeamFencedTarget {
         self.token.target
     }
@@ -511,6 +519,67 @@ impl HostService {
         })
     }
 
+    /// Read the exact active mixed-set arm immediately before a provider
+    /// poll. No new permission, mutation, settlement or launch intent.
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    pub(super) fn verify_mixed_wave_poll(
+        &self,
+        auth: &HostAuthority,
+        witness: &TeamProfileSetReadWitness,
+        token: WaveToken,
+        expected: u64,
+    ) -> Result<TeamExecutionReadback, StoreError> {
+        self.team_authority(auth)?;
+        self.model_runtime_authority(auth)?;
+        let LiveTeamTargets::Wave {
+            identity,
+            targets,
+            set_witness: Some(active),
+        } = &self.live_team_target
+        else {
+            return Err(StoreError::Unauthorized);
+        };
+        if !active.same_claim(witness)
+            || !Arc::ptr_eq(&token.actor, &self.identity)
+            || !Arc::ptr_eq(&token.wave, identity)
+            || targets.get(&token.target.key).map(|row| row.target) != Some(token.target)
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        let target = token.target;
+        let scope = pixh_team::Scope {
+            workspace: target.key.workspace,
+            epoch: target.key.epoch,
+        };
+        let current = self
+            .team_execution_read_owned(auth, scope, expected, target.task)?
+            .ok_or(StoreError::InvalidInput)?;
+        if current.revision != expected
+            || current.run.phase != RunPhase::DispatchUncertain
+            || current.run.fence != Some(target.fence)
+            || current.run.cancel_requested
+            || current.binding.key != target.key
+            || current.binding.selection_sha256() != target.selection_sha256
+            || current.binding.request_sha256 != target.request_sha256
+            || current.result.is_some()
+            || current.run.result_id.is_some()
+            || current.termination.is_some()
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        self.verify_team_set_wave_target(
+            auth,
+            witness,
+            scope,
+            expected,
+            ProviderVersion {
+                id: current.binding.selection.profile_id,
+                revision: current.binding.selection.profile_revision,
+            },
+        )?;
+        Ok(current)
+    }
+
     pub(super) fn settle_team_wave(
         &mut self,
         auth: &HostAuthority,
@@ -765,6 +834,23 @@ impl CatalogActor {
         ))?;
         receive(rx)
     }
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    pub fn verify_mixed_wave_poll(
+        &self,
+        witness: &TeamProfileSetReadWitness,
+        poll: &TeamMixedWavePollWitness,
+        expected: u64,
+    ) -> Result<TeamExecutionReadback, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::VerifyMixedWavePoll(
+            witness.clone(),
+            poll.0.retained(),
+            expected,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
     pub fn cancel_team_wave_arm(
         &self,
         expected: u64,

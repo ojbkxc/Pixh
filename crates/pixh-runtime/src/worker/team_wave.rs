@@ -3,7 +3,7 @@
 //! can poll the six bounded immutable provider futures.
 use super::*;
 use pixh_provider::registry::execution::{CompletionEvidence, ExecutionFailure};
-use pixh_store::{TeamWaveAdmission, TeamWaveDispatchTicket};
+use pixh_store::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, poll_fn},
@@ -94,6 +94,84 @@ impl PendingTeamWaveRun {
         Ok(self.ticket)
     }
 }
+#[cfg(feature = "native-team-mixed-wave")]
+pub struct PendingMixedTeamWaveRun {
+    pending: PendingTeamWaveRun,
+    catalog_revision: u64,
+    profiles: Vec<pixh_store::ProviderVersion>,
+}
+#[cfg(feature = "native-team-mixed-wave")]
+impl PendingMixedTeamWaveRun {
+    pub fn revision(&self) -> u64 {
+        self.pending.revision()
+    }
+    pub fn runs(&self) -> &[TeamWaveRunView] {
+        self.pending.runs()
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog_revision
+    }
+    pub fn profiles(&self) -> &[pixh_store::ProviderVersion] {
+        &self.profiles
+    }
+    pub fn acknowledge(self) -> Result<MixedTeamWaveRunTicket, WorkerError> {
+        Ok(MixedTeamWaveRunTicket {
+            ticket: self.pending.acknowledge()?,
+            catalog_revision: self.catalog_revision,
+            profiles: self.profiles,
+        })
+    }
+}
+#[cfg(feature = "native-team-mixed-wave")]
+pub struct MixedTeamWaveRunTicket {
+    ticket: TeamWaveRunTicket,
+    catalog_revision: u64,
+    profiles: Vec<pixh_store::ProviderVersion>,
+}
+#[cfg(feature = "native-team-mixed-wave")]
+impl MixedTeamWaveRunTicket {
+    pub fn revision(&self) -> u64 {
+        self.ticket.revision
+    }
+    pub fn runs(&self) -> &[TeamWaveRunView] {
+        &self.ticket.runs
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog_revision
+    }
+    pub fn profiles(&self) -> &[pixh_store::ProviderVersion] {
+        &self.profiles
+    }
+    pub fn wait(self, timeout: Duration) -> Result<Vec<TeamExecutionReadback>, WorkerError> {
+        self.ticket.wait(timeout)
+    }
+}
+
+pub(super) enum WaveReply {
+    Single(Reply<PendingTeamWaveRun>),
+    #[cfg(feature = "native-team-mixed-wave")]
+    Mixed(
+        Reply<PendingMixedTeamWaveRun>,
+        u64,
+        Vec<pixh_store::ProviderVersion>,
+    ),
+}
+impl WaveReply {
+    fn send(self, pending: PendingTeamWaveRun) -> bool {
+        match self {
+            Self::Single(reply) => reply.send(Ok(pending)).is_ok(),
+            #[cfg(feature = "native-team-mixed-wave")]
+            Self::Mixed(reply, catalog_revision, profiles) => reply
+                .send(Ok(PendingMixedTeamWaveRun {
+                    pending,
+                    catalog_revision,
+                    profiles,
+                }))
+                .is_ok(),
+        }
+    }
+}
+
 impl NativeRuntimeHandle {
     pub fn preview_team_wave(
         &self,
@@ -266,7 +344,111 @@ impl WaveContext<'_> {
         reply: Reply<PendingTeamWaveRun>,
     ) -> bool {
         let revision = wave.revision();
-        let arms = wave.into_arms();
+        WaveExecutionContext {
+            actor: self.actor,
+            registry: self.registry,
+            transport: self.transport,
+            authority: WaveExecutionAuthority::Single(self.generation),
+            receiver: self.receiver,
+            stop: self.stop,
+        }
+        .execute(
+            revision,
+            wave.into_arms(),
+            deadline,
+            WaveReply::Single(reply),
+        )
+        .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WaveExecutionAuthority<'a> {
+    Single(&'a WorkerGeneration),
+    #[cfg(feature = "native-team-mixed-wave")]
+    Mixed(&'a pixh_store::TeamProfileSetReadWitness),
+}
+impl WaveExecutionAuthority<'_> {
+    fn verify_registry(
+        self,
+        actor: &CatalogActor,
+        registry: &ProviderRegistry,
+    ) -> Result<(), WorkerError> {
+        #[cfg(not(feature = "native-team-mixed-wave"))]
+        let _ = registry;
+        match self {
+            Self::Single(generation) => generation.verify_current(actor),
+            #[cfg(feature = "native-team-mixed-wave")]
+            Self::Mixed(witness) if witness.matches_registry(registry) => Ok(()),
+            #[cfg(feature = "native-team-mixed-wave")]
+            Self::Mixed(_) => Err(WorkerError::Runtime(RuntimeError::BindingMismatch)),
+        }
+    }
+    fn read_arm(
+        self,
+        actor: &CatalogActor,
+        target: pixh_store::TeamFencedTarget,
+        expected: u64,
+        #[cfg(feature = "native-team-mixed-wave")] poll: &pixh_store::TeamMixedWavePollWitness,
+    ) -> Result<TeamExecutionReadback, StoreError> {
+        match self {
+            Self::Single(_) => actor
+                .read_team_execution(
+                    pixh_store::team_domain::Scope {
+                        workspace: target.key.workspace,
+                        epoch: target.key.epoch,
+                    },
+                    expected,
+                    target.task,
+                )?
+                .ok_or(StoreError::InvalidInput),
+            #[cfg(feature = "native-team-mixed-wave")]
+            Self::Mixed(witness) => actor.verify_mixed_wave_poll(witness, poll, expected),
+        }
+    }
+    fn prepared_valid(
+        self,
+        prepared: &pixh_provider::registry::execution::PreparedExecution,
+        registry: &ProviderRegistry,
+        read: &TeamExecutionReadback,
+    ) -> bool {
+        if !prepared.belongs_to(registry) {
+            return false;
+        }
+        #[cfg(not(feature = "native-team-mixed-wave"))]
+        let _ = read;
+        match self {
+            Self::Single(_) => true,
+            #[cfg(feature = "native-team-mixed-wave")]
+            Self::Mixed(witness) => {
+                witness.matches_registry(registry)
+                    && witness.matches_prepared(prepared)
+                    && crate::execution_binding::matches_prepared(
+                        &read.binding.selection,
+                        read.binding.request_sha256,
+                        prepared,
+                    )
+            }
+        }
+    }
+}
+
+pub(super) struct WaveExecutionContext<'a> {
+    pub(super) actor: &'a CatalogActor,
+    pub(super) registry: &'a ProviderRegistry,
+    pub(super) transport: &'a Transport,
+    pub(super) authority: WaveExecutionAuthority<'a>,
+    pub(super) receiver: &'a mut mpsc::Receiver<Message>,
+    pub(super) stop: &'a mut watch::Receiver<bool>,
+}
+impl WaveExecutionContext<'_> {
+    pub(super) async fn execute(
+        &mut self,
+        revision: u64,
+        arms: Vec<TeamWaveArm>,
+        deadline: tokio::time::Instant,
+        reply: WaveReply,
+    ) -> bool {
         let runs = arms
             .iter()
             .map(|arm| TeamWaveRunView {
@@ -280,21 +462,22 @@ impl WaveContext<'_> {
             .collect();
         let (completion_tx, completion) = sync::sync_channel(1);
         let (ack, acknowledged) = oneshot::channel();
-        let sent = reply
-            .send(Ok(PendingTeamWaveRun {
-                ticket: TeamWaveRunTicket {
-                    revision,
-                    runs,
-                    completion,
-                },
-                ack,
-            }))
-            .is_ok();
+        let sent = reply.send(PendingTeamWaveRun {
+            ticket: TeamWaveRunTicket {
+                revision,
+                runs,
+                completion,
+            },
+            ack,
+        });
         let ack_deadline = deadline.min(tokio::time::Instant::now() + WAVE_ACK_WAIT);
         let acknowledged = sent && wait_ack(acknowledged, self.stop, ack_deadline).await;
         if !acknowledged
             || *self.stop.borrow()
-            || self.generation.verify_current(self.actor).is_err()
+            || self
+                .authority
+                .verify_registry(self.actor, self.registry)
+                .is_err()
         {
             for arm in arms {
                 if let Ok(snapshot) = self.actor.snapshot() {
@@ -318,24 +501,23 @@ impl WaveContext<'_> {
         for arm in arms {
             let target = arm.target();
             let (ticket, prepared) = arm.into_dispatch();
+            #[cfg(feature = "native-team-mixed-wave")]
+            let poll = ticket.mixed_poll_witness();
             let verified = (|| {
+                #[cfg(feature = "native-team-mixed-wave")]
                 let current = self
-                    .actor
-                    .read_team_execution(
-                        pixh_store::team_domain::Scope {
-                            workspace: target.key.workspace,
-                            epoch: target.key.epoch,
-                        },
-                        revision,
-                        target.task,
-                    )?
-                    .ok_or(StoreError::InvalidInput)?;
+                    .authority
+                    .read_arm(self.actor, target, revision, &poll)?;
+                #[cfg(not(feature = "native-team-mixed-wave"))]
+                let current = self.authority.read_arm(self.actor, target, revision)?;
                 if current.run.phase != pixh_core::RunPhase::DispatchUncertain
                     || current.run.fence != Some(target.fence)
                     || current.run.cancel_requested
                     || current.binding.request_sha256 != target.request_sha256
                     || current.binding.selection_sha256() != target.selection_sha256
-                    || !prepared.belongs_to(self.registry)
+                    || !self
+                        .authority
+                        .prepared_valid(&prepared, self.registry, &current)
                 {
                     return Err(StoreError::RequestConflict);
                 }
@@ -349,27 +531,21 @@ impl WaveContext<'_> {
             let registry = self.registry;
             let transport = self.transport;
             let actor = self.actor;
-            let generation = self.generation;
+            let authority = self.authority;
             futures.push(Some(Box::pin(async move {
                 // Individual latest exact readback immediately before this
                 // provider future's first poll; prior sibling settlement may
                 // have advanced the global revision without changing this run.
-                let valid = generation.verify_current(actor).is_ok()
+                let valid = authority.verify_registry(actor, registry).is_ok()
                     && actor
                         .snapshot()
                         .ok()
                         .and_then(|snapshot| {
-                            actor
-                                .read_team_execution(
-                                    pixh_store::team_domain::Scope {
-                                        workspace: target.key.workspace,
-                                        epoch: target.key.epoch,
-                                    },
-                                    snapshot.revision,
-                                    target.task,
-                                )
-                                .ok()
-                                .flatten()
+                            #[cfg(feature = "native-team-mixed-wave")]
+                            let row = authority.read_arm(actor, target, snapshot.revision, &poll);
+                            #[cfg(not(feature = "native-team-mixed-wave"))]
+                            let row = authority.read_arm(actor, target, snapshot.revision);
+                            row.ok()
                         })
                         .is_some_and(|run| {
                             run.run.phase == pixh_core::RunPhase::DispatchUncertain
@@ -377,6 +553,7 @@ impl WaveContext<'_> {
                                 && !run.run.cancel_requested
                                 && run.binding.request_sha256 == target.request_sha256
                                 && run.binding.selection_sha256() == target.selection_sha256
+                                && authority.prepared_valid(&prepared, registry, &run)
                         });
                 if !valid || future_cancel.is_cancelled() || tokio::time::Instant::now() >= deadline
                 {
@@ -447,7 +624,14 @@ impl WaveContext<'_> {
                             }else{Err(WorkerError::Inactive)};
                             let _=reply.send(result);
                         }
-                        Some(Message::Profiles(reply))=>{let _=reply.send(self.generation.verify_current(self.actor).map(|_|self.registry.list()));}
+                        Some(Message::Profiles(reply))=>{
+                            let result=match self.authority{
+                                WaveExecutionAuthority::Single(generation)=>generation.verify_current(self.actor).map(|_|self.registry.list()),
+                                #[cfg(feature="native-team-mixed-wave")]
+                                WaveExecutionAuthority::Mixed(_)=>Err(WorkerError::Busy),
+                            };
+                            let _=reply.send(result);
+                        }
                         Some(message)=>message.reject(WorkerError::Busy),
                         None=>{closing=true;cancel_all(self.actor,&active);}
                     }
