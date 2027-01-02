@@ -13,7 +13,7 @@ from team_execution_windows_preflight import TARGET,VERSION,safe_environment,uni
 INTENT="verify-installed-team-windows-uia-readonly-v1"
 DENIAL_INTENT="verify-installed-team-windows-uia-denial-v1"
 DENIAL_SCRIPT=Path(__file__).with_name("team_execution_windows_uia_denial.ps1")
-DENIAL_PHASES=frozenset(("startup","team-nav","team-refresh","team-enable","modal","deny","readback","complete"))
+DENIAL_PHASES=frozenset(("bootstrap","common-load","compile-helper","startup","team-nav","team-refresh","team-enable","modal","deny","readback","complete"))
 DENIAL_REASONS=frozenset(("process","window","uia-root","tree","control","control-owner","control-pattern","changed",
                          "dialog","dialog-body","dialog-control","dialog-focus","dialog-uncertain","action","denial-readback","uia-unavailable","probe-timeout","probe-invalid"))
 SCRIPT=Path(__file__).with_name("team_execution_windows_uia_probe.ps1")
@@ -108,6 +108,38 @@ def parse_denial_observation(raw,returncode):
     return blocked
 
 
+def denial_stream_category(raw,limit):
+    if not isinstance(raw,bytes):return "INVALID_TYPE"
+    if not raw:return "EMPTY"
+    if len(raw)>limit:return "OVERSIZED"
+    try:raw.decode("utf-8","strict")
+    except UnicodeDecodeError:return "NON_UTF8"
+    return "BOUNDED_UTF8"
+
+
+def denial_subprocess_observation(returncode,stdout,stderr):
+    # Never print the command, exception text, raw stdout/stderr or a path.
+    out=denial_stream_category(stdout,2048);err=denial_stream_category(stderr,8192)
+    if out=="BOUNDED_UTF8":
+        if stdout.startswith(bytes([239,187,191])):out="UTF8_BOM"
+        else:
+            try:out="JSON_OBJECT" if type(json.loads(stdout,object_pairs_hook=unique)) is dict else "JSON_NONOBJECT"
+            except (ValueError,UnicodeError):out="JSON_INVALID"
+    stage="NONE";error="NONE"
+    if err=="BOUNDED_UTF8":
+        lines=stderr.splitlines()
+        for line in lines:
+            for candidate in DENIAL_PHASES:
+                if line==("PIXH_UIA_DENIAL_PHASE="+candidate).encode("ascii"):stage=candidate.upper().replace("-","_")
+        for token,category in ((b"ParserError","PARSER"),(b"UnexpectedToken","PARSER"),
+             (b"MissingEndCurlyBrace","PARSER"),(b"ParameterBinding","PARAMETER_BINDING"),
+             (b"CompilationError","COMPILATION"),(b"Add-Type","ADD_TYPE")):
+            if token in stderr:error=category;break
+        if error=="NONE" and any(not line.startswith(b"PIXH_UIA_DENIAL_PHASE=") for line in lines):
+            error="OTHER"
+    return "RC_"+("UNKNOWN" if returncode is None else "ZERO" if returncode==0 else "NONZERO")+":STDOUT_"+out+":STDERR_"+err+":PHASE_"+stage+":ERROR_"+error
+
+
 def run_denial_probe(process,native,creation,version,env,body):
     powershell=Path(env["SYSTEMROOT"])/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
     require(VERSION.fullmatch(version) and creation.isascii() and creation.isdecimal() and type(body) is str
@@ -117,8 +149,13 @@ def run_denial_probe(process,native,creation,version,env,body):
                              "-ProductPid",str(process.pid),"-Creation",creation,
                              "-NativePath",str(native),"-RuntimeVersion",version,"-ExpectedBody",body],
                             env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=150)
-    except subprocess.TimeoutExpired:return {"status":"blocked","reason":"probe-timeout","phase":"startup"}
-    return parse_denial_observation(done.stdout,done.returncode)
+    except subprocess.TimeoutExpired as exc:
+        print("PIXH_WINDOWS_UIA_DENIAL_PROBE_TIMEOUT="+denial_subprocess_observation(None,exc.stdout,exc.stderr),flush=True)
+        return {"status":"blocked","reason":"probe-timeout","phase":"startup"}
+    result=parse_denial_observation(done.stdout,done.returncode)
+    if result["status"]=="blocked":
+        print("PIXH_WINDOWS_UIA_DENIAL_PROBE_DIAGNOSTIC="+denial_subprocess_observation(done.returncode,done.stdout,done.stderr),flush=True)
+    return result
 
 
 def initial_revision(profile):

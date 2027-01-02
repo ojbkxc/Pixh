@@ -65,6 +65,28 @@ class WindowsUiaPolicyTests(unittest.TestCase):
         for forbidden in ("buttons[6].el.TryGetCurrentPattern","buttons[2].el.TryGetCurrentPattern","SendKeys","SetForegroundWindow","SendInput","PostMessage","WebDriver","DevTools","SetValue("):
             self.assertNotIn(forbidden,source+common)
 
+    def test_denial_subprocess_diagnostics_fixed_only(self):
+        value=uia.denial_subprocess_observation(1,b"private-secret",b"PIXH_UIA_DENIAL_PHASE=compile-helper\nAdd-Type private-secret")
+        self.assertEqual(value,"RC_NONZERO:STDOUT_JSON_INVALID:STDERR_BOUNDED_UTF8:PHASE_COMPILE_HELPER:ERROR_ADD_TYPE")
+        self.assertNotIn("private-secret",value)
+        self.assertEqual(uia.denial_subprocess_observation(0,b'{"secret":"private"}',b""),"RC_ZERO:STDOUT_JSON_OBJECT:STDERR_EMPTY:PHASE_NONE:ERROR_NONE")
+        self.assertIn("ERROR_PARSER",uia.denial_subprocess_observation(1,b"",b"ParserError private-secret"))
+        self.assertIn("RC_UNKNOWN",uia.denial_subprocess_observation(None,None,None))
+
+    def test_compile_guard_exact_parser_and_literal_only(self):
+        from team_execution_windows_uia_compile_guard import compiled_result,PHASES,SCRIPT
+        complete="\n".join(["PIXH_UIA_COMPILE_PHASE="+p for p in PHASES]+["PIXH_UIA_COMPILE_READY"])+"\n"
+        self.assertEqual(compiled_result(0,complete.encode()),"READY")
+        self.assertEqual(compiled_result(0,b"PIXH_UIA_COMPILE_READY"),"INVALID")
+        failure=b"PIXH_UIA_COMPILE_PHASE=PARSE_COMMON\nPIXH_UIA_COMPILE_PARSE_ERROR=COMMON:UnexpectedToken\nPIXH_UIA_COMPILE_BLOCKED=PARSE_COMMON\n"
+        self.assertEqual(compiled_result(1,failure),"PARSE_COMMON:UnexpectedToken")
+        self.assertEqual(compiled_result(1,b"private-secret"),"INVALID")
+        source=SCRIPT.read_text(encoding="ascii")
+        for required in ("Parser]::ParseFile","StringConstantExpressionAst","-TypeDefinition $sources","COMPILE_COMMON","COMPILE_DENIAL"):
+            self.assertIn(required,source)
+        for forbidden in ("Invoke-Expression","Start-Process","PixhFixedInvoke]::Start",".Invoke(","SendInput","SetForegroundWindow","PostMessage"):
+            self.assertNotIn(forbidden,source)
+
     def test_denial_receipt_false_or_unknown_is_not_success(self):
         import json
         good={"status":"native-modal-denial-observed","reason":"none","phase":"complete",

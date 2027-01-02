@@ -145,6 +145,10 @@ jobs:
         if: github.ref == 'refs/heads/private-team-execution/windows-modal-preflight-v1' && runner.os == 'Windows'
         shell: bash
         run: python release/team_execution_windows_provision.py
+      - name: Parse Windows PowerShell 5.1 UIA scripts and compile literal helpers only
+        if: github.ref == 'refs/heads/private-team-execution/windows-uia-denial-v1' && runner.os == 'Windows'
+        shell: bash
+        run: python release/team_execution_windows_uia_compile_guard.py
       - name: Compile normal baseline native binary
         run: cargo build --locked -p pixh-desktop --release --features tauri/custom-protocol
       - name: Compile and test exact execution product feature

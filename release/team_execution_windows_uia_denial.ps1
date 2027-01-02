@@ -11,16 +11,20 @@ function Require([bool]$ok,[string]$code){if(-not $ok){throw $code}}
 function OutputJson($value){ConvertTo-Json -InputObject $value -Depth 4 -Compress}
 $allowed=@('process','window','uia-root','tree','control','control-owner','control-pattern','changed',
             'dialog','dialog-body','dialog-control','dialog-focus','dialog-uncertain','action','denial-readback')
-$phase='startup'
+$phase='bootstrap'
+function Stage([string]$name){$script:phase=$name;[Console]::Error.WriteLine('PIXH_UIA_DENIAL_PHASE='+$name)}
+Stage 'bootstrap'
 trap {
  $reason=$_.Exception.Message
  if($reason -cnotin $allowed){$reason='uia-unavailable'}
  OutputJson @{status='blocked';reason=$reason;phase=$phase}
  exit 0
 }
+Stage 'common-load'
 . (Join-Path $PSScriptRoot 'team_execution_windows_uia_common.ps1')
 # InvokePattern may synchronously block on a native modal. Microsoft documents
 # a separate helper thread for this case. No global keyboard/mouse or focus action.
+Stage 'compile-helper'
 Add-Type -ReferencedAssemblies @([System.Windows.Automation.InvokePattern].Assembly.Location,[System.Windows.Automation.AutomationPattern].Assembly.Location) -TypeDefinition @'
 using System;
 using System.Threading.Tasks;
@@ -113,6 +117,7 @@ function ExactDialog([IntPtr]$h){
  }
  return @{h=$d;buttons=$buttons}
 }
+Stage 'startup'
 Require ($ExpectedBody.Length -gt 0 -and $ExpectedBody.Length -lt 2048) 'dialog-body'
 $deadline=[DateTime]::UtcNow.AddSeconds(12)
 do {
@@ -135,10 +140,10 @@ $team=-join @([char]0x56E2,[char]0x961F,[char]0x4EFB,[char]0x52A1)
 $refresh=-join @([char]0x8BFB,[char]0x53D6,[char]0x56E2,[char]0x961F,[char]0x8BBE,[char]0x7F6E)
 $enable=-join @([char]0x542F,[char]0x7528,[char]0x539F,[char]0x751F,[char]0x56E2,[char]0x961F,[char]0x76EE,[char]0x5F55)
 $denied=-join @([char]0x672A,[char]0x6279,[char]0x51C6,[char]0x542F,[char]0x7528,[char]0x56E2,[char]0x961F,[char]0x76EE,[char]0x5F55,[char]0x3002)
-$phase='team-nav';WaitInvocation ([PixhFixedInvoke]::Start((VerifiedPattern $root $h $team)))
-$phase='team-refresh';WaitInvocation ([PixhFixedInvoke]::Start((VerifiedPattern $root $h $refresh)))
-$phase='team-enable';$enableTask=[PixhFixedInvoke]::Start((VerifiedPattern $root $h $enable))
-$phase='modal'
+Stage 'team-nav';WaitInvocation ([PixhFixedInvoke]::Start((VerifiedPattern $root $h $team)))
+Stage 'team-refresh';WaitInvocation ([PixhFixedInvoke]::Start((VerifiedPattern $root $h $refresh)))
+Stage 'team-enable';$enableTask=[PixhFixedInvoke]::Start((VerifiedPattern $root $h $enable))
+Stage 'modal'
 $deadline=[DateTime]::UtcNow.AddSeconds(15)
 do{
  if($enableTask.IsFaulted -or $enableTask.IsCanceled){throw 'action'}
@@ -152,9 +157,9 @@ Require ($first.h -eq $again.h -and $first.buttons[7].h -eq $again.buttons[7].h 
 $pattern=$null
 Require ($again.buttons[7].el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$pattern) -and $null -ne $pattern) 'dialog-control'
 # Only native IDNO 7 may be invoked, never IDYES or generic matching labels.
-$phase='deny';WaitInvocation ([PixhFixedInvoke]::Start($pattern))
+Stage 'deny';WaitInvocation ([PixhFixedInvoke]::Start($pattern))
 WaitInvocation $enableTask
-$phase='readback'
+Stage 'readback'
 $actual=WaitControl $root $h $denied ([System.Windows.Automation.ControlType]::Text) $false
 Require ($null -ne $actual -and [PixhReadOnly]::GetWindow($h,4) -eq [IntPtr]::Zero) 'denial-readback'
 $rows2=Rows;[void](Product $rows2)
