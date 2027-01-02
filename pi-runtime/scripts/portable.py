@@ -58,6 +58,38 @@ def runtime(stage, target, archive):
                     (stage/dest).write_bytes(src.read())
 
 
+def package_notices(stage):
+    """Index text shipped in each locked package or a documented upstream supplement."""
+    locked = json.loads((stage/"package-lock.json").read_text(encoding="utf8"))["packages"]
+    notices = []
+    for path, pin in sorted(locked.items()):
+        if not path:
+            continue
+        base = stage/path
+        info = json.loads((base/"package.json").read_text(encoding="utf8"))
+        name = path.split("node_modules/")[-1]
+        if info["name"] != name or info["version"] != pin["version"] or not pin.get("integrity"):
+            raise ValueError("unverified module: " + name)
+        sources = sorted(p.relative_to(stage).as_posix() for p in base.iterdir()
+                         if p.is_file() and p.name.lower().startswith(("license","licence","copying","copyright")))
+        if not sources:
+            if name.startswith("@earendil-works/pi-") and pin["license"] == "MIT":
+                sources = ["LICENSE.upstream-pi"]
+            elif name.startswith("@aws-sdk/") and pin["license"] == "Apache-2.0":
+                sources = ["node_modules/@aws-sdk/core/LICENSE"]
+            elif name == "data-uri-to-buffer" and pin["version"] == "4.0.1":
+                sources = [path+"/README.md"]
+                if "(The MIT License)" not in (stage/sources[0]).read_text(encoding="utf8"):
+                    raise ValueError("missing embedded MIT text")
+            elif name == "proxy-agent-negotiate" and pin["version"] == "1.1.0":
+                sources = ["LICENSE.proxy-agent-negotiate"]
+            else:
+                raise ValueError("missing upstream license: " + name)
+        notices.append({"package":name,"version":pin["version"],"license":pin["license"],
+                        "integrity":pin["integrity"],"texts":{file:digest(stage/file) for file in sources}})
+    (stage/"THIRD-PARTY.json").write_text(json.dumps(notices,indent=2)+"\n",encoding="utf8")
+
+
 def package(target, output, archive=None):
     if target != host_target():
         raise ValueError("native runner required")
@@ -68,7 +100,7 @@ def package(target, output, archive=None):
         stage = Path(work)/"Pixh-pi"
         stage.mkdir()
         runtime(stage,target,archive)
-        for name in ("LICENSE.upstream-pi","package.json","package-lock.json"):
+        for name in ("LICENSE.upstream-pi","LICENSE.proxy-agent-negotiate","package.json","package-lock.json"):
             shutil.copyfile(PI/name, stage/name)
         shutil.copyfile(ROOT/"LICENSE",stage/"LICENSE.pixh")
         for name in ("pi/extension.mjs","pi/client.mjs","pi/index.html","pi/style.css","pi/README.md","desktop/pixh.png"):
@@ -87,6 +119,7 @@ def package(target, output, archive=None):
                 dest = stage/file.relative_to(PI)
                 dest.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copyfile(file,dest)
+        package_notices(stage)
         cli = "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
         flags = "--no-extensions --no-mcp --no-tools --no-skills --no-context-files --no-approve"
         if windows:

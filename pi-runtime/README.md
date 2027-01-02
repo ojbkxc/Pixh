@@ -45,3 +45,20 @@ reproducible upstream SDK closure for compatibility checks and eventual bundled
 runtime support. It is not included in the v1.0.3 installers and does not
 replace the built-in native Rust model path. See
 [the upstream pi design note](../docs/upstream-pi.md).
+
+## Portable runtime evidence
+
+The workspace installer build stages a native Node binary from the fixed
+nodejs.org archive digest, the locked npm closure, the Pixh extension and
+its local assets. The original v1.0.3 installation predates this resource.
+The archive includes the original Node license and a THIRD-PARTY.json lookup
+for npm module versions, package integrity values, license identifiers and
+license text hashes. Upstream supplements cover packages without standalone
+texts in their npm tarballs.
+
+- [Earendil pi MIT license](https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE)
+- [proxy-agent-negotiate MIT license](https://github.com/TooTallNate/proxy-agents/blob/main/packages/negotiate/LICENSE)
+- AWS SDK Apache-2.0 packages share the license text shipped by @aws-sdk/core.
+- data-uri-to-buffer 4.0.1 includes its MIT text in README.md.
+
+This inventory records the files checked by the packager. It is not a legal determination.
