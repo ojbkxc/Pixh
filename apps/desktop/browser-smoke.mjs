@@ -1344,13 +1344,15 @@ try{
   }
   // Native read-only project is one disclosure in the existing workspace.
   // Synthetic IPC only: no physical picker/filesystem or model call.
-  for(const [width,stale] of [[1280,false],[390,false],[320,true]]){
+  for(const [width,stale,race,depth,grantRace] of [[1280,false,false,false,false],[390,false,false,false,false],[320,true,false,false,false],[390,false,true,false,false],[320,false,false,true,false],[390,false,false,false,true]]){
     const context=await browser.newContext({viewport:{width,height:844}});
     await context.addInitScript(()=>{
       const snap={schema:1,revision:5,workspaces:[{id:"1",workspaceEpoch:"7",title:"Project workspace"},{id:"2",workspaceEpoch:"9",title:"Other workspace"}],selectedWorkspaceId:"1",runs:[],
         capabilities:{runtime:false,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,projectReadOnly:true}};
-      const calls=[];let grant=null;
-      window.__project={calls,deny:true,stale:false};
+      const calls=[];let grant=null,unblock;
+      window.__project={calls,deny:true,stale:false,defer:false,deferGrant:false,depth:false,waiting:false,
+        release(){if(!unblock)throw Error("no delayed preview");unblock();unblock=null}};
+
       const scope=()=>({workspaceId:snap.selectedWorkspaceId,workspaceEpoch:snap.workspaces.find(w=>w.id===snap.selectedWorkspaceId).workspaceEpoch,revision:snap.revision});
       const check=p=>{const current=scope();if(p.workspaceId!==current.workspaceId||p.workspaceEpoch!==current.workspaceEpoch||p.expectedRevision!==current.revision)throw Error("unexpected project scope")};
       const descriptor=()=>grant&&grant.workspaceId===scope().workspaceId?{...grant,...scope()}:null;
@@ -1364,12 +1366,18 @@ try{
           check(p);if(Object.keys(p).length!==3)throw Error("renderer path refused");
           if(window.__project.deny)return {status:"denied"};
           grant={grantId:"22",workspaceId:snap.selectedWorkspaceId,displayName:"fixture-project"};
+          if(window.__project.deferGrant){window.__project.waiting=true;await new Promise(resolve=>{unblock=resolve});window.__project.waiting=false}
           return {status:"granted",...descriptor()};
         }
         if(c==="list_project_directory"){
           check(p);if(p.grantId!=="22"||Object.keys(p).length!==5||!descriptor())throw Error();
           const path=p.components.join("/");
-          const entries=path===""?[{name:"src",kind:"directory",bytes:null},{name:"large.txt",kind:"file",bytes:1048577}]:
+          let entries;
+          if(window.__project.depth){
+            const part="x".repeat(255),level=p.components.length;
+            if(level>8||p.components.some(x=>x!==part))throw Error();
+            entries=level===8?[{name:"y",kind:"file",bytes:1}]:[{name:part,kind:"directory",bytes:null}];
+          }else entries=path===""?[{name:"src",kind:"directory",bytes:null},{name:"large.txt",kind:"file",bytes:1048577}]:
             path==="src"?[{name:"main.rs",kind:"file",bytes:15}]:null;
           if(!entries)throw Error();
           return {grantId:"22",...scope(),entries,excluded:path===""?2:0};
@@ -1378,6 +1386,7 @@ try{
           check(p);if(p.grantId!=="22"||p.components.join("/")!=="src/main.rs")throw Error();
           const text="<b>fixture</b>\n",value={grantId:"22",...scope(),text,bytes:new TextEncoder().encode(text).length};
           if(window.__project.stale)snap.revision++;
+          if(window.__project.defer){window.__project.waiting=true;await new Promise(resolve=>{unblock=resolve});window.__project.waiting=false}
           return value;
         }
         if(c==="revoke_project_grant"){
@@ -1394,28 +1403,65 @@ try{
     await page.locator("#project-files-summary").click();await page.locator("#project-refresh").click();
     await page.getByText("当前工作区没有项目授权。",{exact:true}).waitFor();
     await page.locator("#project-choose").click();await page.getByText("未批准选择文件夹。原授权保持不变。",{exact:true}).waitFor();
-    await page.evaluate(()=>window.__project.deny=false);await page.locator("#project-choose").click();
-    await page.getByText("已核验只读授权。不会自动读取文件或发送内容。",{exact:true}).waitFor();
+    await page.evaluate(grantRace=>{window.__project.deny=false;window.__project.deferGrant=grantRace},grantRace);await page.locator("#project-choose").click();
+    if(grantRace){
+      await page.waitForFunction(()=>window.__project.waiting);
+      await page.evaluate(()=>{const panel=document.getElementById("project-files");panel.open=false;panel.open=true;window.__project.release()});
+      await page.getByText("上次授权操作结果未确认，请读取项目状态核对，不会自动重新授权。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#project-choose").isVisible(),false);
+      assert.equal(await page.locator("#project-browse").isVisible(),false);
+      await page.locator("#project-refresh").click();
+      await page.getByText("当前项目授权已核验。可手动读取文件列表。",{exact:true}).waitFor();
+      assert.equal(await page.evaluate(()=>window.__project.calls.filter(({c})=>c==="choose_project_root").length),2);
+    }else await page.getByText("已核验只读授权。不会自动读取文件或发送内容。",{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>window.__project.calls.filter(({c})=>c==="list_project_directory"||c==="read_project_text").length),0);
+    await page.evaluate(depth=>window.__project.depth=depth,depth);
     await page.locator("#project-browse").click();await page.getByText("已跳过 2 个不允许读取的条目。",{exact:true}).waitFor();
-    assert.equal(await page.getByRole("button",{name:"预览：large.txt",exact:true}).isDisabled(),true);
-    await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
-    await page.evaluate(stale=>window.__project.stale=stale,stale);
-    await page.getByRole("button",{name:"预览：main.rs",exact:true}).click();
-    if(stale){
-      await page.getByText("项目读取未完成。请重新读取当前授权；文件可能不可访问、已变更或不是支持的文本。",{exact:true}).waitFor();
-      assert.equal(await page.locator("#project-preview").isVisible(),false);assert.equal(await page.locator("#project-preview-body").textContent(),"");
-      await page.locator("#project-refresh").click();await page.getByText("当前项目授权已核验。可手动读取文件列表。",{exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"project-location");
+    if(depth){
+      const part="x".repeat(255);
+      for(let i=0;i<8;i++){await page.getByRole("button",{name:"打开文件夹："+part,exact:true}).click();await page.waitForFunction(i=>document.getElementById("project-location").textContent.split(" / ").length===i+2,i)}
+      await page.getByText("路径超出只读访问范围",{exact:true}).waitFor();
+      assert.equal(await page.getByRole("button",{name:"预览：y",exact:true}).isDisabled(),true);
+      assert.equal(await page.evaluate(()=>window.__project.calls.some(({c})=>c==="read_project_text")),false);
+      await page.locator("#project-root").click();await page.waitForFunction(()=>document.getElementById("project-location").textContent==="fixture-project");
+      assert.equal(await page.locator("#project-root").isVisible(),false);
     }else{
-      await page.locator("#project-preview").waitFor({state:"visible"});
-      assert.equal(await page.locator("#project-preview-body").textContent(),"<b>fixture</b>\n");
-      assert.equal(await page.locator("#project-preview-body b").count(),0);
-      assert.equal(await page.locator("#transcript-input").inputValue(),"");
-      // Closing the disclosure drops preview bytes (not simply hides them).
-      await page.locator("#project-files-summary").click();
-      await page.waitForFunction(()=>document.getElementById("project-preview-body").textContent==="",null,{timeout:3000});
-      assert.equal(await page.locator("#project-preview-body").textContent(),"");
-      await page.locator("#project-files-summary").click();
+      assert.equal(await page.getByRole("button",{name:"预览：large.txt",exact:true}).isDisabled(),true);
+      await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
+      await page.evaluate(({stale,race})=>{window.__project.stale=stale;window.__project.defer=race},{stale,race});
+      await page.getByRole("button",{name:"预览：main.rs",exact:true}).click();
+      if(race){
+        await page.waitForFunction(()=>window.__project.waiting);
+        // Close and reopen in one JS turn, before the prior read returns.
+        await page.evaluate(()=>{const panel=document.getElementById("project-files");panel.open=false;panel.open=true;window.__project.release()});
+        await page.getByText("项目面板已关闭或切换。上次读取未显示，请重新读取项目授权。",{exact:true}).waitFor();
+        assert.equal(await page.locator("#project-preview").isVisible(),false);
+        assert.equal(await page.locator("#project-preview-body").textContent(),"");
+        assert.equal(await page.evaluate(()=>window.__project.calls.filter(({c})=>c==="read_project_text").length),1);
+        await page.locator("#project-refresh").click();await page.getByText("当前项目授权已核验。可手动读取文件列表。",{exact:true}).waitFor();
+      }else if(stale){
+        await page.getByText("项目读取未完成。请重新读取当前授权；文件可能不可访问、已变更或不是支持的文本。",{exact:true}).waitFor();
+        assert.equal(await page.locator("#project-preview").isVisible(),false);assert.equal(await page.locator("#project-preview-body").textContent(),"");
+        await page.locator("#project-refresh").click();await page.getByText("当前项目授权已核验。可手动读取文件列表。",{exact:true}).waitFor();
+      }else{
+        await page.locator("#project-preview").waitFor({state:"visible"});
+        assert.equal(await page.locator("#project-preview-body").textContent(),"<b>fixture</b>\n");
+        assert.equal(await page.evaluate(()=>document.activeElement.id),"project-preview-body");
+        assert.equal(await page.locator("#project-preview-body b").count(),0);
+        assert.equal(await page.locator("#transcript-input").inputValue(),"");
+        await page.locator("#project-close-preview").click();
+        assert.equal(await page.getByRole("button",{name:"预览：main.rs",exact:true}).evaluate(e=>document.activeElement===e),true);
+        await page.locator("#project-root").click();await page.waitForFunction(()=>document.getElementById("project-location").textContent==="fixture-project");
+        await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
+        await page.locator("#project-up").click();await page.waitForFunction(()=>document.getElementById("project-location").textContent==="fixture-project");
+        await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();await page.getByRole("button",{name:"预览：main.rs",exact:true}).click();
+        await page.locator("#project-preview").waitFor();
+        // Closing the disclosure drops preview bytes (not simply hides them).
+        await page.locator("#project-files-summary").click();
+        await page.waitForFunction(()=>document.getElementById("project-preview-body").textContent==="",null,{timeout:3000});
+        await page.locator("#project-files-summary").click();
+      }
     }
     await page.locator("#project-revoke").click();await page.getByText("已撤销当前工作区的文件夹授权。",{exact:true}).waitFor();
     assert.equal(await page.locator("#project-preview-body").textContent(),"");
@@ -1423,7 +1469,29 @@ try{
     assert.deepEqual(writes.map(({c})=>c),["choose_project_root","choose_project_root","revoke_project_grant"]);
     assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("fixture")),false);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
-    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic scoped read-only project PASS",width,stale);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic scoped read-only project PASS",width,stale,race,depth,grantRace);
+  }
+  // No project controls or file calls when the actual host capability is absent.
+  {
+    const context=await browser.newContext({viewport:{width:390,height:844}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Model-only"}],selectedWorkspaceId:"1",runs:[],capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true}};
+      const calls=[];window.__noProject=calls;
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push(c);
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:2,entries:[],nextAfterRevision:null};
+        throw Error("unexpected capability command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("当前桌面版本未提供项目文件只读授权，不会尝试访问文件。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#project-files").isVisible(),false);
+    assert.equal(await page.evaluate(()=>window.__noProject.some(c=>c.includes("project"))),false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH project capability unavailable PASS (synthetic IPC)");
   }
   // Generic sidebar and palette entry must load only the actual selected
   // native workspace when its current transcript is absent or outdated.
@@ -1622,6 +1690,9 @@ try{
     assert.equal(await latestRows.nth(98).evaluate(e=>e.firstChild.textContent),"Actual fixture tail reply");
     assert.equal(await page.locator("#live-reply").isHidden(),true);
     await page.locator("#model-open-settings").click();
+    assert.equal(await page.locator("#settings-providers").getAttribute("aria-pressed"),"true");
+    assert.equal(await page.locator("#provider-controls").isVisible(),true);
+    await page.locator('[data-settings-filter="purge"]').click();
     await page.locator("#purge-preview-section > summary").click();
     await page.locator("#purge-sample").fill("Fixture sample");
     await page.locator("#purge-preview").click();
