@@ -363,6 +363,12 @@ def validate_product_installed(identity, receipt, system, platform, context):
             and normal.get("nativeSha256") == native["nativeSha256"]
             and normal.get("nativeProductBuild") == expected_build,
             "release-product-installed-proof")
+    if reset:
+        # Reset staging and decrypted signer intake share this validator.
+        # Startup/system installation alone must never admit fresh reset bytes.
+        # No full receipt schema exists yet; this real gate always refuses.
+        from team_execution_acceptance import require_full_acceptance
+        require_full_acceptance(normal)
     return expected_asset, expected_bytes, expected_sha
 
 

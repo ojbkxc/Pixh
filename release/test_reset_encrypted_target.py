@@ -56,6 +56,11 @@ class Tests(unittest.TestCase):
         return producer.digest(ciphertext,producer.MAX_TARGET+producer.EXTRA_CIPHER)
 
     def test_stage_proof_and_encryption_record_bound_to_exact_context(self):
+        # Test downstream structural/crypto adapter mocks independently of the closed gate.
+        with patch('team_execution_acceptance.require_full_acceptance'):
+            self.check_stage_proof_and_encryption_record_bound_to_exact_context()
+
+    def check_stage_proof_and_encryption_record_bound_to_exact_context(self):
         with patch.dict(os.environ,self.env,clear=True), \
              patch.object(producer,"trusted_product_context",return_value=self.ctx), \
              patch.object(producer,"load_identity",return_value=self.fixture.identity), \
@@ -86,7 +91,24 @@ class Tests(unittest.TestCase):
             self.asset.write_bytes(b"changed")
             with self.assertRaises(ValueError):producer.record_artifact(env)
 
+    def test_startup_only_handoff_refused_before_download_or_encryption(self):
+        with patch.dict(os.environ,self.env,clear=True), \
+             patch.object(producer,'trusted_product_context',return_value=self.ctx), \
+             patch.object(producer,'load_identity',return_value=self.fixture.identity), \
+             patch.object(producer,'download_archive') as download, \
+             patch.object(producer,'encrypt_files') as encrypt:
+            with self.assertRaisesRegex(ValueError,'team-execution-acceptance-'):
+                producer.encrypt(self.env)
+            download.assert_not_called();encrypt.assert_not_called()
+            self.assertFalse((self.root/'pixh-reset-encrypted-output').exists())
+            self.assertFalse((self.root/'pixh-reset-encrypted-envelope.json').exists())
+
     def test_wrong_receipt_mode_or_replayed_inputs_fail_before_encryption(self):
+        # Preserve the existing distinct negative checks independent of the full gate.
+        with patch('team_execution_acceptance.require_full_acceptance'):
+            self.check_wrong_receipt_mode_or_replayed_inputs_fail_before_encryption()
+
+    def check_wrong_receipt_mode_or_replayed_inputs_fail_before_encryption(self):
         for variant in ("legacy","source","native","asset","secret"):
             with self.subTest(variant=variant):
                 old=copy.deepcopy(self.candidate)

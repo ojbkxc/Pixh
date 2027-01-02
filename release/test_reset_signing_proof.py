@@ -42,7 +42,9 @@ class Tests(unittest.TestCase):
             receipt=d/(target+".receipt.json")
             receipt.write_bytes(p.canonical({"scope":exporter.RESET_PRODUCT_RECEIPT_SCOPE,
                  "candidateReceipt":c,"systemReceipt":s}))
-            h=producer.make_handoff({**ctx,"features":self.selected["features"]},asset,receipt,identity=self.f.identity)
+            # Construct synthetic downstream fixtures only; never a production receipt.
+            with patch("team_execution_acceptance.require_full_acceptance"):
+                h=producer.make_handoff({**ctx,"features":self.selected["features"]},asset,receipt,identity=self.f.identity)
             raw=p.canonical(h);(d/(target+".handoff.json")).write_bytes(raw)
             self.selected["targets"].append({"target":target,"runAttempt":attempt,"jobId":110+i,
                  "envelopeStep":5,"recordStep":7,"artifactId":210+i,
@@ -91,7 +93,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(kwargs["expected_key_fingerprint"],KEY)
         return copy.deepcopy(self.verifications[kwargs["expected_basename"]])
 
+    def test_startup_only_intake_refused_before_signature_verification(self):
+        with self.assertRaisesRegex(ValueError,'team-execution-acceptance-'):
+            gate.verify_unsigned_intake(**self.kw)
+        self.stage_synthetic_signatures()
+        with patch.object(gate,'verify_detached_signature') as verify:
+            with self.assertRaisesRegex(ValueError,'team-execution-acceptance-'):
+                gate.verify_signed_intake(**self.signed_kw)
+            verify.assert_not_called()
+
     def test_unsigned_intake_binds_mixed_attempts_and_both_backups(self):
+        # Structural proof fixture only; full native acceptance remains unavailable.
+        with patch("team_execution_acceptance.require_full_acceptance"):
+            self.check_unsigned_intake_binds_mixed_attempts_and_both_backups()
+
+    def check_unsigned_intake_binds_mixed_attempts_and_both_backups(self):
         r=gate.verify_unsigned_intake(**self.kw)
         self.assertEqual(len(r["targets"]),4)
         self.assertEqual([h["runAttempt"] for h in r["targets"] if h["target"]=="macos-x64"],["2"])
@@ -103,6 +119,11 @@ class Tests(unittest.TestCase):
         self.assertTrue(r["installedReceiptsBound"])
 
     def test_wrong_stage_source_receipt_or_backup_refused(self):
+        # Structural proof fixture only; full native acceptance remains unavailable.
+        with patch("team_execution_acceptance.require_full_acceptance"):
+            self.check_wrong_stage_source_receipt_or_backup_refused()
+
+    def check_wrong_stage_source_receipt_or_backup_refused(self):
         d=self.intake/"linux-x64";stage=d/"linux-x64.receipt.json";raw=stage.read_bytes()
         obj=json.loads(raw);obj["scope"]=exporter.PRODUCT_RECEIPT_SCOPE
         stage.write_bytes(p.canonical(obj))
@@ -120,6 +141,11 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):gate.verify_unsigned_intake(**self.kw)
 
     def test_signed_set_exact_local_bytes_and_independent_readback(self):
+        # Structural proof fixture only; full native acceptance remains unavailable.
+        with patch("team_execution_acceptance.require_full_acceptance"):
+            self.check_signed_set_exact_local_bytes_and_independent_readback()
+
+    def check_signed_set_exact_local_bytes_and_independent_readback(self):
         self.stage_synthetic_signatures()
         with patch.object(gate,"verify_detached_signature",side_effect=self.synthetic_verify) as verify:
             manifest,checksum=gate.verify_signed_intake(**self.signed_kw);m=json.loads(manifest)
@@ -139,6 +165,11 @@ class Tests(unittest.TestCase):
                                       checksum_file=sums,**self.signed_kw)
 
     def test_signed_wrong_receipt_signature_or_key_never_positive(self):
+        # Structural proof fixture only; full native acceptance remains unavailable.
+        with patch("team_execution_acceptance.require_full_acceptance"):
+            self.check_signed_wrong_receipt_signature_or_key_never_positive()
+
+    def check_signed_wrong_receipt_signature_or_key_never_positive(self):
         self.stage_synthetic_signatures()
         d=self.intake/"macos-x64";receipt=d/"macos-x64.signed.json";raw=receipt.read_bytes()
         with patch.object(gate,"verify_detached_signature",side_effect=self.synthetic_verify):

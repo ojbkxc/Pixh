@@ -154,6 +154,11 @@ class ResetWiringTests(unittest.TestCase):
         return c,system
 
     def test_reset_staged_pair_distinct_and_legacy_signer_refuses(self):
+        # Downstream structural assertions only; no real acceptance evidence.
+        with patch('team_execution_acceptance.require_full_acceptance'):
+            self.check_reset_staged_pair_distinct_and_legacy_signer_refuses()
+
+    def check_reset_staged_pair_distinct_and_legacy_signer_refuses(self):
         with patch.object(product,"ROOT",self.root),patch.object(product,"command",side_effect=self.command), \
              patch.object(exporter,"command",side_effect=self.command),patch.dict(os.environ,self.env,clear=True):
             _,ctx=self.contexts()
@@ -185,6 +190,27 @@ class ResetWiringTests(unittest.TestCase):
                 exporter.finalize_release("v1.0.1",self.source,self.root/"assets",self.root/"receipts",
                                           self.root/"out",root=self.root,product_context=ctx)
             self.assertFalse((self.root/"out").exists())
+
+    def test_startup_only_reset_cannot_stage(self):
+        with patch.object(product,'ROOT',self.root),patch.object(product,'command',side_effect=self.command), \
+             patch.object(exporter,'command',side_effect=self.command),patch.dict(os.environ,self.env,clear=True):
+            _,ctx=self.contexts()
+            c,system=self.make_receipts('linux-x64',ctx)
+            bundle=self.root/'target/release/bundle/deb';bundle.mkdir(parents=True)
+            (bundle/'pixh_1.0.1_amd64.deb').write_bytes(b'fixture')
+            log=self.root/'candidate-receipt.json';log.write_text(json.dumps(c)+'\n'+json.dumps(system)+'\n')
+            for forged in (False,True):
+                if forged:
+                    # Even a synthetic startup-like record cannot unlock the gate.
+                    system['normalLaunch'].update(schema='pixh-team-execution-installed-startup-v1',
+                        installedStartupVerified=True,installedProfileReopenVerified=True,
+                        nativeConsentVerified=True,controlledExecutionVerified=True,publicationAuthorized=False)
+                    log.write_text(json.dumps(c)+'\n'+json.dumps(system)+'\n')
+                with self.assertRaisesRegex(ValueError,'team-execution-acceptance-'):
+                    exporter.stage_asset('linux-x64',log,self.root/'assets',self.root/'receipts',
+                        target_dir=self.root/'target',root=self.root,product_context=ctx)
+                self.assertFalse((self.root/'assets').exists())
+                self.assertFalse((self.root/'receipts').exists())
 
     def test_candidate_and_export_cli_must_choose_reset_explicitly(self):
         with patch.dict(os.environ,self.env,clear=True):

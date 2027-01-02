@@ -125,6 +125,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(len(list(out.iterdir())),22)
 
     def test_synthetic_signer_callback_all_stages_and_sorted_prefix(self):
+        # This checks synthetic downstream callbacks, not installed acceptance.
+        self.enterContext(patch("team_execution_acceptance.require_full_acceptance"))
         f=proof_fixture.Tests();f.setUp();self.addCleanup(f.doCleanups)
         p={"temp":f.root,"intake":f.intake,"tools":f.root/"tools"}
         selected=f.selected;plan={"sourceCommit":selected["sourceCommit"]}
