@@ -2903,6 +2903,14 @@ try{
     if (localEnabled) {
       await page.locator("#model-listing summary").click();
       await page.locator("#listing-url").fill("https://api.deepseek.com/v1/models");
+      for(const id of ["listing-key","provider-key","provider-activate-key"])
+        await page.locator("#"+id).fill("temporary-draft");
+      await page.locator('[data-settings-filter="security"]').click();
+      await page.locator("#settings-providers").click();
+      for(const id of ["listing-key","provider-key","provider-activate-key","listing-url"])
+        assert.equal(await page.locator("#"+id).inputValue(),"");
+      assert.equal(await page.locator("#provider-endpoint").inputValue(),"https://api.deepseek.com/v1/chat/completions");
+      await page.locator("#listing-url").fill("https://api.deepseek.com/v1/models");
       await page.locator("#listing-key").fill("synthetic-once");
       await page.locator("#listing-request").click();
       await page.locator("#listing-results").waitFor();
@@ -2935,6 +2943,7 @@ try{
       });
     }
     // Purge templates populate draft, trigger preview IPC cleanly, never auto-save.
+    await page.locator('[data-settings-filter="all"]').click();
     await page.locator("#purge-advanced > summary").click();
     await page.locator('[data-purge-template="review"]').click();
     const reviewPreset = await page.locator("#purge-preset").inputValue();

@@ -388,7 +388,7 @@ function updateNavigationLabels(){
 function show(next, focus = true) {
   if(focus)viewTouched=true;
   const previousView = view;
-  if(previousView==="settings"&&next!=="settings")providerView?.discardQuery();
+  if(previousView==="settings"&&next!=="settings")providerView?.discardDraftCredentials();
   const promptInput = $("prompt");
   if (previousView === "chat" && next !== "chat" && promptInput) {
     if (promptInput.value) {
@@ -1677,7 +1677,11 @@ function createProviderView(){
       return next;
     },{mutation:true,label:"断开模型连接"});
   };
-  return {update,refresh:refreshStatus,discardQuery:resetListing};
+  function discardDraftCredentials(){
+    resetListing();
+    keyInput.value = activateKey.value = "";
+  }
+  return {update,refresh:refreshStatus,discardDraftCredentials};
 }
 
 /** Built-in request governance settings. This only changes the outbound
@@ -4538,6 +4542,7 @@ function setupSettingsCategories() {
     ["runtime", "模型运行时", "已启用"],
     ["modelDisconnect", "会话断开与密钥清理", "支持"],
     ["modelLocalTransport", "本机回环 HTTP（匿名）", "支持"],
+    ["modelListing", "新配置模型查询（可用一次性密钥）", "支持 · 需确认"],
     ["modelDiscovery", "匿名服务商模型列表（原生确认）", "支持 · 需确认"],
     ["transcript", "原生对话记录", "支持"],
     ["workspaces", "原生工作区管理", "支持"],
@@ -4638,7 +4643,7 @@ function setupSettingsCategories() {
 
   const applyFilter = (requested) => {
     if(typeof requested==="string"&&pills.some(pill=>pill.dataset.settingsFilter===requested))activeFilter=requested;
-    if(activeFilter!=="providers"&&activeFilter!=="all")providerView?.discardQuery();
+    if(activeFilter!=="providers"&&activeFilter!=="all")providerView?.discardDraftCredentials();
     let visibleCount = 0;
     const routes=nativeRoutes();
     const offline = document.documentElement.hasAttribute("data-offline");
@@ -4674,6 +4679,7 @@ transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 projectTaskView=createProjectTaskView();
 providerView=createProviderView();
+window.addEventListener("pagehide", () => providerView?.discardDraftCredentials());
 modelDiscoveryView=createModelDiscoveryView();
 pluginManagementView=createPluginManagementView();
 nativeLspView=createNativeLspView();
