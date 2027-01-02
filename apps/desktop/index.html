@@ -134,6 +134,7 @@
                 <button type="button" data-insert="date"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#calendar-icon"/></svg>插入日期</button>
                 <button type="button" data-insert="todo"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#checklist-icon"/></svg>插入待办项</button>
                 <button type="button" data-insert="code"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>插入代码块</button>
+                <button id="preview-open" type="button" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>预览本地文件</button>
               </div>
             </div>
             <span class="mode">
@@ -155,6 +156,21 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
           内容仅保存在本地，不会发送给模型
         </p>
+        <input id="preview-picker" type="file" hidden aria-label="选择要预览的文件">
+        <dialog id="file-preview" aria-labelledby="preview-name" aria-describedby="preview-hint">
+          <div class="preview-title">
+            <h2 id="preview-name" dir="auto"></h2>
+            <button id="preview-close" class="icon-btn" type="button" aria-label="关闭文件预览" title="关闭预览 (Esc)" autofocus>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+            </button>
+          </div>
+          <div class="preview-tools">
+            <span id="preview-info" role="status"></span>
+            <button id="preview-source" type="button" hidden>查看原文</button>
+          </div>
+          <div id="preview-body" tabindex="0" role="region" aria-label="文件内容"></div>
+          <p id="preview-hint">仅在当前窗口预览。文件不会加入对话、保存或发送给模型。</p>
+        </dialog>
       </section>
       <section id="native-chat" data-panel hidden aria-label="工作区原生对话">
         <div class="transcript-toolbar">

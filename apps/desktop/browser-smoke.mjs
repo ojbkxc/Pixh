@@ -275,6 +275,81 @@ try{
     await page.close();
     console.log("PIXH local and synthetic transcript find PASS");
   }
+  // Exercise only explicit file choices, under the desktop content policy.
+  // The sample markup must never become a script, an image or an outbound link.
+  {
+    const page = await browser.newPage({viewport:{width:320, height:620}, colorScheme:"dark"});
+    const config = JSON.parse(await readFile(new URL("./src-tauri/tauri.conf.json", import.meta.url)));
+    await page.route(origin + "/", async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, headers:{...response.headers(), "Content-Security-Policy":config.app.security.csp}});
+    });
+    await page.goto(origin, {waitUntil:"networkidle"});
+    const requests = [], errors = [];
+    page.on("request", r => { if (!r.url().startsWith("data:")) requests.push(r.url()); });
+    page.on("pageerror", e => errors.push(e.message));
+    const prompt = page.locator("#prompt"), dialog = page.locator("#file-preview");
+    const content = page.locator("#preview-body");
+    await prompt.fill("不要改动这段草稿");
+    const saved = await page.evaluate(() => JSON.stringify(localStorage));
+    async function choose(name, data, mimeType = "text/plain") {
+      await page.locator("#insert-toggle").click();
+      const request = page.waitForEvent("filechooser");
+      await page.locator("#preview-open").click();
+      await (await request).setFiles({name, mimeType, buffer:Buffer.from(data)});
+      await dialog.waitFor();
+      await content.waitFor();
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+      assert.equal(await page.locator("#preview-name").textContent(), name);
+    }
+    async function close() {
+      await page.locator("#preview-close").click();
+      await dialog.waitFor({state:"hidden"});
+      await page.waitForFunction(() => !document.getElementById("preview-body").childElementCount);
+    }
+    const markup = '<img src="https://invalid.example/pixel" onerror="alert(1)">';
+    const markdown = "# 笔记\n- 只在本机\n" + markup + "\n![x](https://invalid.example/img)\n~~~html\n" + markup + "\n~~~";
+    await choose("笔记.md", markdown);
+    assert.equal(await content.locator("h1").textContent(), "笔记");
+    assert.equal(await content.locator("li").textContent(), "只在本机");
+    assert.equal(await content.locator("pre").textContent(), markup);
+    assert.equal(await content.locator("img, a, script, iframe").count(), 0);
+    await page.locator("#preview-source").click();
+    assert.equal(await content.textContent(), markdown);
+    await page.keyboard.press("Escape");
+    await page.locator("#insert-toggle").waitFor();
+    await page.waitForFunction(() => document.activeElement.id === "insert-toggle");
+    await choose("source.html", markup, "text/html");
+    assert.equal(await content.locator("pre").textContent(), markup);
+    assert.equal(await content.locator("img").count(), 0);
+    await close();
+    await choose("fix.patch", "@@ -1 +1 @@\n-old\n+new");
+    assert.equal(await content.locator(".add").textContent(), "+new\n");
+    assert.equal(await content.locator(".remove").textContent(), "-old\n");
+    await close();
+    await page.setViewportSize({width:1024, height:768});
+    await choose("picture.png", await readFile(new URL("./pixh.png", import.meta.url)), "image/png");
+    await content.locator("img").evaluate(image => image.decode());
+    assert.ok((await content.locator("img").getAttribute("src")).startsWith("data:image/png;"));
+    await close();
+    // A short silent PCM WAV with controls only, never autoplay.
+    const wave = Buffer.from("524946466400000057415645666d74201000000001000100401f0000401f0000010008006461746140000000", "hex");
+    await choose("sample.wav", Buffer.concat([wave, Buffer.alloc(64, 128)]), "audio/wav");
+    await page.waitForFunction(() => document.querySelector("#preview-body audio")?.readyState >= 1);
+    assert.ok(await content.locator("audio").evaluate(a => a.controls && a.paused));
+    await close();
+    await choose("bytes.bin", [0, 255, 42]);
+    assert.equal(await content.locator("pre").textContent(), "00 ff 2a");
+    await close();
+    assert.equal(await prompt.inputValue(), "不要改动这段草稿");
+    assert.equal(await page.locator("#messages article").count(), 0);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage)), saved);
+    assert.equal(await page.locator("#preview-picker").inputValue(), "");
+    assert.deepEqual(requests, []);
+    assert.deepEqual(errors, []);
+    await page.close();
+    console.log("PIXH read-only local file preview PASS");
+  }
   // Exercise a long, unbroken note at the minimum supported desktop size.
   {
     const page = await browser.newPage({viewport: {width: 320, height: 480}});
