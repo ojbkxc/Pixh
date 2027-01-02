@@ -1,0 +1,612 @@
+//! Feature-only native project-model evidence boundary. No production
+//! dispatch or continuation approval method. Actual initial evidence is
+//! minted only by the private literal-loopback test path after clean HTTP
+//! completion. A future same-actor v7 admission must precede real effects.
+use super::{CredentialStatus, Entry, ModelId, ProfileVersion, ProviderRegistry, RegistryError};
+use crate::project_tool::{
+    ContinuationPreparation, Error as PreparationError, InitialProjectRequest, ParsedCall,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Registry(RegistryError),
+    Preparation(PreparationError),
+    BindingMismatch,
+    #[cfg(test)]
+    Transport(crate::transport::Failure),
+}
+impl From<RegistryError> for Error {
+    fn from(value: RegistryError) -> Self {
+        Self::Registry(value)
+    }
+}
+impl From<PreparationError> for Error {
+    fn from(value: PreparationError) -> Self {
+        Self::Preparation(value)
+    }
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Error {}
+
+/// Actual durable owner must derive these identities from its selected
+/// run/profile/model/context. This is comparison data, not a token.
+#[derive(Clone, Eq, PartialEq)]
+pub struct InitialBinding {
+    pub profile: ProfileVersion,
+    pub model: ModelId,
+    pub context_sha256: [u8; 32],
+    pub request_sha256: [u8; 32],
+}
+
+/// Move-only initial preparation after affirmative native host consent.
+/// No production transport method consumes it until the v7 owner exists.
+pub struct PreparedInitial {
+    incarnation: Arc<()>,
+    profile: ProfileVersion,
+    model: ModelId,
+    request: InitialProjectRequest,
+}
+impl PreparedInitial {
+    pub fn binding(&self) -> InitialBinding {
+        InitialBinding {
+            profile: self.profile,
+            model: self.model.clone(),
+            context_sha256: self.request.context_sha256(),
+            request_sha256: self.request.request_sha256(),
+        }
+    }
+}
+
+/// Opaque move-only prompt; never deserialize or IPC-expose as approval.
+pub struct InitialConsentChallenge {
+    prepared: PreparedInitial,
+}
+pub struct InitialConsentView<'a> {
+    destination: &'a reqwest::Url,
+    prepared: &'a PreparedInitial,
+    credential_status: CredentialStatus,
+}
+impl InitialConsentView<'_> {
+    pub fn scheme(&self) -> &str {
+        self.destination.scheme()
+    }
+    pub fn host(&self) -> &str {
+        self.destination.host_str().expect("validated endpoint")
+    }
+    pub fn port(&self) -> u16 {
+        self.destination
+            .port_or_known_default()
+            .expect("validated scheme")
+    }
+    pub fn path(&self) -> &str {
+        self.destination.path()
+    }
+    pub fn profile(&self) -> ProfileVersion {
+        self.prepared.profile
+    }
+    pub fn model(&self) -> &ModelId {
+        &self.prepared.model
+    }
+    pub fn credential_status(&self) -> CredentialStatus {
+        self.credential_status
+    }
+    pub fn context_sha256(&self) -> [u8; 32] {
+        self.prepared.request.context_sha256()
+    }
+    pub fn request_sha256(&self) -> [u8; 32] {
+        self.prepared.request.request_sha256()
+    }
+    pub fn message_count(&self) -> usize {
+        self.prepared.request.message_count()
+    }
+    pub fn content_bytes(&self) -> usize {
+        self.prepared.request.content_bytes()
+    }
+    pub fn allowed_tool_names(&self) -> [&'static str; 2] {
+        use crate::project_tool::Tool;
+        [Tool::ListDirectory.name(), Tool::ReadText.name()]
+    }
+}
+
+/// Only a validated actual transport completion can construct this value.
+/// No public constructor, Clone, Debug or Serialize. The test-only producer
+/// uses a fixed anonymous literal-loopback endpoint; no product effect.
+pub struct InitialToolRequestEvidence {
+    prepared: PreparedInitial,
+    call: ParsedCall,
+}
+impl InitialToolRequestEvidence {
+    pub fn belongs_to(&self, registry: &ProviderRegistry) -> bool {
+        Arc::ptr_eq(&self.prepared.incarnation, &registry.incarnation)
+    }
+    pub fn binding(&self) -> InitialBinding {
+        self.prepared.binding()
+    }
+    pub fn call(&self) -> &ParsedCall {
+        &self.call
+    }
+}
+
+/// Move-only exact rederived evidence, not a local read permit or durable
+/// admission receipt. The future actor must commit the Requested event,
+/// then collect separate native local-read consent.
+pub struct VerifiedInitialToolRequest {
+    evidence: InitialToolRequestEvidence,
+    historical: InitialProjectRequest,
+}
+impl VerifiedInitialToolRequest {
+    pub fn binding(&self) -> InitialBinding {
+        self.evidence.binding()
+    }
+    pub fn call(&self) -> &ParsedCall {
+        self.evidence.call()
+    }
+
+    /// Read-only comparison for future actor verified durable continuation
+    /// records. Rebuild exact request/context from retained historical
+    /// message bytes and original provider call, and compare both new
+    /// digests. No native consent/approval token or transport method is
+    /// returned. Caller-supplied result bytes are NOT proof of actual IO;
+    /// the v7 local-result owner must separately authenticate them.
+    pub fn verify_rederived_continuation(
+        &self,
+        body: &[u8],
+        expected_output_sha256: [u8; 32],
+        expected_context_sha256: [u8; 32],
+        expected_request_sha256: [u8; 32],
+    ) -> Result<ContinuationPreparation, Error> {
+        let prepared = ContinuationPreparation::prepare(
+            &self.historical,
+            self.call(),
+            body,
+            expected_output_sha256,
+        )?;
+        if prepared.initial_request_sha256() != self.binding().request_sha256
+            || prepared.call_sha256() != self.call().request_sha256()
+            || prepared.output_sha256() != expected_output_sha256
+            || prepared.context_sha256() != expected_context_sha256
+            || prepared.request_sha256() != expected_request_sha256
+        {
+            return Err(Error::BindingMismatch);
+        }
+        Ok(prepared)
+    }
+}
+
+impl ProviderRegistry {
+    fn checked_project_initial(&self, prepared: &PreparedInitial) -> Result<&Entry, Error> {
+        if !Arc::ptr_eq(&self.incarnation, &prepared.incarnation) {
+            return Err(RegistryError::WrongRegistry.into());
+        }
+        let entry = self
+            .entries
+            .get(&prepared.profile.id())
+            .ok_or(RegistryError::MissingProfile)?;
+        if entry.version != prepared.profile {
+            return Err(RegistryError::StaleRevision.into());
+        }
+        if entry.model != prepared.model
+            || prepared
+                .request
+                .request()
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                != Some(prepared.model.as_str())
+        {
+            return Err(RegistryError::ModelMismatch.into());
+        }
+        if entry.profile.credential_status() == CredentialStatus::Missing {
+            return Err(
+                RegistryError::Credential(crate::profile::CredentialError::MissingBearer).into(),
+            );
+        }
+        Ok(entry)
+    }
+
+    /// Preparation is entirely local: exact fixed tools, original approved
+    /// text context, zero project bytes, no network. The native owner must
+    /// derive the initial request from authoritative durable task context.
+    pub fn initial_project_tool_challenge(
+        &self,
+        profile: ProfileVersion,
+        model: ModelId,
+        request: InitialProjectRequest,
+    ) -> Result<InitialConsentChallenge, Error> {
+        let challenge = InitialConsentChallenge {
+            prepared: PreparedInitial {
+                incarnation: Arc::clone(&self.incarnation),
+                profile,
+                model,
+                request,
+            },
+        };
+        self.initial_project_tool_view(&challenge)?;
+        Ok(challenge)
+    }
+    pub fn initial_project_tool_view<'a>(
+        &'a self,
+        challenge: &'a InitialConsentChallenge,
+    ) -> Result<InitialConsentView<'a>, Error> {
+        let prepared = &challenge.prepared;
+        let entry = self.checked_project_initial(prepared)?;
+        Ok(InitialConsentView {
+            destination: entry.profile.endpoint().canonical_url(),
+            prepared,
+            credential_status: entry.profile.credential_status(),
+        })
+    }
+    /// Trusted native use ONLY following affirmative actual OS consent to
+    /// this exact view. No boolean approval and no production dispatch.
+    pub fn confirm_initial_project_tool_by_host(
+        &self,
+        challenge: InitialConsentChallenge,
+    ) -> Result<PreparedInitial, Error> {
+        self.initial_project_tool_view(&challenge)?;
+        Ok(challenge.prepared)
+    }
+
+    /// Compare the actual transport-owned move-only evidence with both the
+    /// authoritative owner binding and the freshly rederived exact historical
+    /// initial request (including equal wire bytes with DIFFERENT context).
+    /// Hash equality alone is insufficient: compare immutable JSON values
+    /// and current registry incarnation/generation. This does not commit
+    /// any actor admission or authorize local IO/continuation.
+    pub fn verify_initial_project_tool_evidence(
+        &self,
+        evidence: InitialToolRequestEvidence,
+        historical: InitialProjectRequest,
+        expected: InitialBinding,
+    ) -> Result<VerifiedInitialToolRequest, Error> {
+        self.checked_project_initial(&evidence.prepared)?;
+        if evidence.binding() != expected
+            || historical.context_sha256() != expected.context_sha256
+            || historical.request_sha256() != expected.request_sha256
+            || historical.request() != evidence.prepared.request.request()
+            || historical.message_count() != evidence.prepared.request.message_count()
+            || historical.content_bytes() != evidence.prepared.request.content_bytes()
+        {
+            return Err(Error::BindingMismatch);
+        }
+        Ok(VerifiedInitialToolRequest {
+            evidence,
+            historical,
+        })
+    }
+
+    /// Only private synthetic actual loopback proof. Production has no
+    /// method that can mint InitialToolRequestEvidence; the future v7 actor
+    /// must positively commit the initial admission before a real POST.
+    #[cfg(test)]
+    async fn execute_initial_project_tool_fixture(
+        &self,
+        prepared: PreparedInitial,
+        transport: &crate::transport::Transport,
+        cancellation: &crate::transport::Cancellation,
+    ) -> Result<InitialToolRequestEvidence, Error> {
+        let entry = self.checked_project_initial(&prepared)?;
+        if entry.profile.credential_status() != CredentialStatus::Anonymous {
+            return Err(Error::BindingMismatch);
+        }
+        let call = transport
+            .stream_project_tool_prepared_fixture(
+                entry.profile.endpoint(),
+                &prepared.request,
+                cancellation,
+            )
+            .await
+            .map_err(Error::Transport)?;
+        if cancellation.is_cancelled() {
+            return Err(Error::Transport(crate::transport::Failure {
+                kind: crate::transport::FailureKind::Cancelled,
+                delivery: crate::transport::Delivery::MayHaveReachedProvider,
+            }));
+        }
+        Ok(InitialToolRequestEvidence { prepared, call })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        profile::AuthenticationMode,
+        registry::{ApprovedProfile, Operation},
+        transport::{
+            Cancellation, Delivery, Endpoint, FailureKind,
+            tests::{headers, normal_transport, read_request, serve},
+        },
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{io::Write, net::TcpListener};
+
+    fn initial(context: [u8; 32]) -> InitialProjectRequest {
+        InitialProjectRequest::prepare(
+            json!({"model":"fixture","stream":true,"n":1,
+            "messages":[{"role":"user","content":"Exact fixed historical team task"}]}),
+            context,
+        )
+        .unwrap()
+    }
+    fn registry(endpoint: Endpoint) -> (ProviderRegistry, ProfileVersion) {
+        let mut registry = ProviderRegistry::new();
+        let profile = registry
+            .create(ApprovedProfile::confirmed_by_host(
+                endpoint,
+                ModelId::new("fixture").unwrap(),
+                AuthenticationMode::Anonymous,
+            ))
+            .unwrap();
+        (registry, profile.version)
+    }
+    fn stream(done: bool) -> Vec<u8> {
+        let args = "{ \"components\": [\"docs\", \"fixture.txt\"] }";
+        let first = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{
+            "index":0,"id":"fixture-call","type":"function","function":{"name":"pixh_project_read_text","arguments":args}
+        }]}}]});
+        let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+        let mut body = format!("data: {first}\n\ndata: {finish}\n\n").into_bytes();
+        if done {
+            body.extend_from_slice(b"data: [DONE]\n\n");
+        }
+        body
+    }
+    fn challenge(
+        registry: &ProviderRegistry,
+        profile: ProfileVersion,
+        context: [u8; 32],
+    ) -> PreparedInitial {
+        let pending = registry
+            .initial_project_tool_challenge(
+                profile,
+                ModelId::new("fixture").unwrap(),
+                initial(context),
+            )
+            .unwrap();
+        let view = registry.initial_project_tool_view(&pending).unwrap();
+        assert_eq!(view.scheme(), "http");
+        assert_eq!(view.host(), "127.0.0.1");
+        assert_ne!(view.port(), 80);
+        assert_eq!(view.path(), "/v1/chat/completions");
+        assert_eq!(view.profile(), profile);
+        assert_eq!(view.model().as_str(), "fixture");
+        assert_eq!(view.credential_status(), CredentialStatus::Anonymous);
+        assert_eq!(view.context_sha256(), context);
+        assert_eq!(view.message_count(), 1);
+        assert_eq!(
+            view.content_bytes(),
+            "Exact fixed historical team task".len()
+        );
+        assert_eq!(
+            view.allowed_tool_names(),
+            ["pixh_project_list", "pixh_project_read_text"]
+        );
+        registry
+            .confirm_initial_project_tool_by_host(pending)
+            .unwrap()
+    }
+
+    async fn actual_evidence(
+        context: [u8; 32],
+    ) -> (ProviderRegistry, InitialBinding, InitialToolRequestEvidence) {
+        let expected = initial(context).request().clone();
+        let (endpoint, server) = serve(move |mut socket| {
+            let (header, request) = read_request(&mut socket);
+            assert!(header.starts_with("POST /v1/chat/completions HTTP/1.1"));
+            assert!(!header.to_ascii_lowercase().contains("authorization:"));
+            assert_eq!(request, expected);
+            let body = stream(true);
+            headers(&mut socket, "text/event-stream", body.len());
+            for chunk in body.chunks(3) {
+                socket.write_all(chunk).unwrap();
+            }
+        });
+        let (registry, profile) = registry(endpoint);
+        let prepared = challenge(&registry, profile, context);
+        let binding = prepared.binding();
+        let evidence = registry
+            .execute_initial_project_tool_fixture(
+                prepared,
+                &normal_transport(),
+                &Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        server.join().unwrap();
+        (registry, binding, evidence)
+    }
+
+    #[tokio::test]
+    async fn actual_exact_initial_evidence_rederives_historical_context_and_pure_continuation() {
+        let (registry, binding, evidence) = actual_evidence([1; 32]).await;
+        assert!(evidence.belongs_to(&registry) && evidence.binding() == binding);
+        assert_eq!(evidence.call().id(), "fixture-call");
+        assert_eq!(
+            evidence.call().raw_arguments(),
+            "{ \"components\": [\"docs\", \"fixture.txt\"] }"
+        );
+        let verified = registry
+            .verify_initial_project_tool_evidence(evidence, initial([1; 32]), binding.clone())
+            .unwrap();
+        assert!(verified.binding() == binding);
+        let output = serde_json::to_vec(&json!({"kind":"text","bytes":5,"text":"hello"})).unwrap();
+        let output_sha = Sha256::digest(&output).into();
+        let expected = ContinuationPreparation::prepare(
+            &initial([1; 32]),
+            verified.call(),
+            &output,
+            output_sha,
+        )
+        .unwrap();
+        let actual = verified
+            .verify_rederived_continuation(
+                &output,
+                output_sha,
+                expected.context_sha256(),
+                expected.request_sha256(),
+            )
+            .unwrap();
+        assert_eq!(actual.request(), expected.request());
+        assert_eq!(
+            actual.request()["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            verified.call().raw_arguments()
+        );
+        assert_eq!(actual.request()["tool_choice"], "none");
+        assert!(
+            verified
+                .verify_rederived_continuation(
+                    &output,
+                    output_sha,
+                    [7; 32],
+                    expected.request_sha256()
+                )
+                .is_err()
+        );
+        assert!(
+            verified
+                .verify_rederived_continuation(
+                    &output,
+                    output_sha,
+                    expected.context_sha256(),
+                    [7; 32]
+                )
+                .is_err()
+        );
+        // Same immutable request bytes and call/output, but another original
+        // context digest must never produce the same continuation context.
+        let changed = ContinuationPreparation::prepare(
+            &initial([2; 32]),
+            verified.call(),
+            &output,
+            output_sha,
+        )
+        .unwrap();
+        assert_eq!(changed.request_sha256(), expected.request_sha256());
+        assert_ne!(changed.context_sha256(), expected.context_sha256());
+        assert!(
+            verified
+                .verify_rederived_continuation(
+                    &output,
+                    output_sha,
+                    changed.context_sha256(),
+                    changed.request_sha256()
+                )
+                .is_err()
+        );
+        // No continuation is dispatched by these pure comparisons.
+    }
+
+    #[tokio::test]
+    async fn actual_equal_initial_wire_request_but_different_context_is_refused() {
+        let (registry, binding, evidence) = actual_evidence([1; 32]).await;
+        let historical = initial([2; 32]);
+        assert_eq!(historical.request_sha256(), binding.request_sha256);
+        assert_ne!(historical.context_sha256(), binding.context_sha256);
+        assert_eq!(
+            registry
+                .verify_initial_project_tool_evidence(evidence, historical, binding)
+                .err(),
+            Some(Error::BindingMismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_evidence_cannot_cross_registry_incarnation() {
+        let (_registry, binding, evidence) = actual_evidence([1; 32]).await;
+        let (other, profile) =
+            registry(Endpoint::loopback_http("http://127.0.0.1:1/v1/chat/completions").unwrap());
+        assert_eq!(profile, binding.profile);
+        assert!(!evidence.belongs_to(&other));
+        assert_eq!(
+            other
+                .verify_initial_project_tool_evidence(evidence, initial([1; 32]), binding)
+                .err(),
+            Some(Error::Registry(RegistryError::WrongRegistry))
+        );
+    }
+
+    #[test]
+    fn native_challenge_rejects_wrong_owner_removed_profile_and_wrong_model_without_network() {
+        let listen = TcpListener::bind("127.0.0.1:0").unwrap();
+        listen.set_nonblocking(true).unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listen.local_addr().unwrap()
+        );
+        let (mut owner, profile) = registry(Endpoint::loopback_http(&url).unwrap());
+        let (other, other_profile) = registry(Endpoint::loopback_http(&url).unwrap());
+        assert_eq!(profile, other_profile);
+        let challenge = owner
+            .initial_project_tool_challenge(
+                profile,
+                ModelId::new("fixture").unwrap(),
+                initial([1; 32]),
+            )
+            .unwrap();
+        assert_eq!(
+            other.confirm_initial_project_tool_by_host(challenge).err(),
+            Some(Error::Registry(RegistryError::WrongRegistry))
+        );
+        assert_eq!(
+            owner
+                .initial_project_tool_challenge(
+                    profile,
+                    ModelId::new("wrong").unwrap(),
+                    initial([1; 32])
+                )
+                .err(),
+            Some(Error::Registry(RegistryError::ModelMismatch))
+        );
+        let challenge = owner
+            .initial_project_tool_challenge(
+                profile,
+                ModelId::new("fixture").unwrap(),
+                initial([1; 32]),
+            )
+            .unwrap();
+        owner
+            .remove(owner.confirmed_approval(profile, Operation::Remove))
+            .unwrap();
+        assert_eq!(
+            owner.confirm_initial_project_tool_by_host(challenge).err(),
+            Some(Error::Registry(RegistryError::MissingProfile))
+        );
+        assert!(
+            matches!(listen.accept(),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[tokio::test]
+    async fn actual_missing_done_never_mints_initial_evidence() {
+        let (endpoint, server) = serve(move |mut socket| {
+            let _ = read_request(&mut socket);
+            let body = stream(false);
+            headers(&mut socket, "text/event-stream", body.len());
+            socket.write_all(&body).unwrap();
+        });
+        let (registry, profile) = registry(endpoint);
+        let prepared = challenge(&registry, profile, [1; 32]);
+        let error = registry
+            .execute_initial_project_tool_fixture(
+                prepared,
+                &normal_transport(),
+                &Cancellation::new(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            Error::Transport(crate::transport::Failure {
+                kind: FailureKind::ProjectToolDecode(PreparationError::Incomplete),
+                delivery: Delivery::MayHaveReachedProvider,
+            })
+        );
+        server.join().unwrap();
+    }
+}

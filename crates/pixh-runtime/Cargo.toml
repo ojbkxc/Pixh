@@ -7,6 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+native-project-tool-evidence = ["native-team-execution-product", "pixh-provider/project-tool-response"]
 native-team-execution-product = ["native-team-execution-rehearsal", "native-profile-activation", "pixh-store/team-execution-product"]
 native-team-execution-rehearsal = ["native-worker", "pixh-store/team-execution-rehearsal"]
 native-worker = ["dep:tokio"]

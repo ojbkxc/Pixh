@@ -439,14 +439,40 @@ impl Transport {
         endpoint: &Endpoint,
         cancellation: &Cancellation,
     ) -> Result<crate::project_tool::ParsedCall, Failure> {
+        self.stream_project_tool_prepared_fixture(
+            endpoint,
+            &project_tool_fixture_request(),
+            cancellation,
+        )
+        .await
+    }
+
+    /// Same actual framer/HTTP lifecycle, but the exact immutable request
+    /// supplied by the private registry consent fixture. No key or public
+    /// endpoint can be used; absent from production even under the feature.
+    #[cfg(all(test, feature = "project-tool-response"))]
+    pub(crate) async fn stream_project_tool_prepared_fixture(
+        &self,
+        endpoint: &Endpoint,
+        prepared: &crate::project_tool::InitialProjectRequest,
+        cancellation: &Cancellation,
+    ) -> Result<crate::project_tool::ParsedCall, Failure> {
+        use sha2::{Digest, Sha256};
         if cancellation.is_cancelled() {
             return Err(Failure::before(FailureKind::Cancelled));
         }
         Endpoint::loopback_http(endpoint.canonical_url().as_str())?;
-        if endpoint.canonical_url().path() != "/v1/chat/completions" {
+        let url = endpoint.canonical_url();
+        if url.host_str() != Some("127.0.0.1")
+            || url.port().is_none()
+            || url.path() != "/v1/chat/completions"
+        {
             return Err(Failure::before(FailureKind::InvalidEndpoint));
         }
-        let body = request_bytes(&project_tool_fixture_request())?;
+        let body = request_bytes(prepared.request())?;
+        if <[u8; 32]>::from(Sha256::digest(&body)) != prepared.request_sha256() {
+            return Err(Failure::before(FailureKind::InvalidRequest));
+        }
         let mut decoder = crate::project_tool::ProjectToolDecoder::new();
         self.drive_body(
             self.post_sse(endpoint, body),
@@ -557,11 +583,11 @@ async fn wait<T>(
 /// Fixed synthetic request only. The later native registry must separately
 /// validate and approve exact tool definitions before production transport.
 #[cfg(all(test, feature = "project-tool-response"))]
-fn project_tool_fixture_request() -> Value {
+fn project_tool_fixture_request() -> crate::project_tool::InitialProjectRequest {
     crate::project_tool::InitialProjectRequest::prepare(
         serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"Fixed synthetic project tool request"}],"stream":true,"n":1}),
         [1;32],
-    ).expect("fixed pure tool fixture").request().clone()
+    ).expect("fixed pure tool fixture")
 }
 #[cfg(test)]
 pub(crate) mod tests {

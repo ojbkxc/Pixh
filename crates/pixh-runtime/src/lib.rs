@@ -4,6 +4,8 @@
 mod execution_binding;
 #[cfg(feature = "native-profile-activation")]
 pub mod profile_activation;
+#[cfg(feature = "native-project-tool-evidence")]
+pub mod project_evidence;
 #[cfg(feature = "native-team-execution-product")]
 pub mod team_product;
 #[cfg(feature = "native-team-execution-rehearsal")]
