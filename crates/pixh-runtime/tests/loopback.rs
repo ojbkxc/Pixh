@@ -1137,8 +1137,25 @@ fn migrate_fixture_v7(
     actor: CatalogActor,
     revision: u64,
 ) -> (CatalogActor, Vec<u8>) {
-    actor.enable_team_catalog(revision).unwrap();
-    actor.enable_team_execution(revision).unwrap();
+    let before = migrate_fixture_storage_v7(app_root, actor, revision);
+    (open_model_v7(app_root, revision), before)
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-model"))]
+fn migrate_fixture_storage_v7(
+    app_root: &std::path::Path,
+    actor: CatalogActor,
+    revision: u64,
+) -> Vec<u8> {
+    if !actor.team_catalog_setup_state().unwrap().team_enabled {
+        actor.enable_team_catalog(revision).unwrap();
+    }
+    if !actor
+        .team_execution_setup_state()
+        .unwrap()
+        .execution_enabled
+    {
+        actor.enable_team_execution(revision).unwrap();
+    }
     actor.shutdown().unwrap();
     let profile = HostProfile::open(app_root).unwrap();
     let profile_root = profile.root().to_owned();
@@ -1159,7 +1176,22 @@ fn migrate_fixture_v7(
         fs::read(profile_root.join("catalog-v5.pre-project-tool-product-backup.sqlite3")).unwrap(),
         before
     );
-    (open_model_v7(app_root, revision), before)
+    before
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+fn open_team_v7(app_root: &std::path::Path, revision: u64) -> CatalogActor {
+    let profile = HostProfile::open(app_root).unwrap();
+    assert!(profile.root().join("catalog-v2.sqlite3").is_file());
+    assert!(
+        profile
+            .root()
+            .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+            .is_file()
+    );
+    let preview =
+        CatalogActor::preview_compatible_v7_team_open(profile, v7_scope(), revision).unwrap();
+    assert_eq!(preview.view().kind, pixh_store::CompatibleV7OpenKind::Team);
+    CatalogActor::open_compatible_v7(preview.approve_by_host()).unwrap()
 }
 #[cfg(all(feature = "native-worker", feature = "native-profile-activation"))]
 #[test]
@@ -2304,6 +2336,15 @@ async fn actual_private_team_incomplete_response_is_unknown_no_dependency_or_ret
 #[cfg(feature = "native-team-execution-product")]
 #[test]
 fn product_team_worker_dispatches_once_from_bound_active_seat() {
+    product_team_worker_lifecycle(false);
+}
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+#[test]
+fn compatible_v7_team_product_worker_result_review_dependency_cancel_reopen() {
+    product_team_worker_lifecycle(true);
+}
+#[cfg(feature = "native-team-execution-product")]
+fn product_team_worker_lifecycle(v7: bool) {
     use pixh_provider::registry::ActivationCredential;
     use pixh_runtime::{
         profile_activation::activate_current_profile_worker, team_product::TeamConsentRequest,
@@ -2314,7 +2355,29 @@ fn product_team_worker_dispatches_once_from_bound_active_seat() {
     };
     use std::sync::Arc;
     let scratch = Scratch::new();
-    let (actor, scope, task, _, revision) = team_fixture_setup(&scratch);
+    let (actor, scope, task, dependent, revision) = team_fixture_setup(&scratch);
+    let (actor, predecessor) = if v7 {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+        {
+            let before = migrate_fixture_storage_v7(&scratch.0, actor, revision);
+            let actor = open_team_v7(&scratch.0, revision);
+            let setup = actor.team_execution_setup_state().unwrap();
+            assert!(
+                setup.execution_storage
+                    && !setup.team_enabled
+                    && !setup.execution_enabled
+                    && !setup.runtime_enabled
+            );
+            assert!(actor.enable_team_execution(revision).is_err());
+            assert!(actor.provider_snapshot().is_err());
+            actor.enable_team_catalog(revision).unwrap();
+            (actor, Some(before))
+        }
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-team")))]
+        unreachable!("test-only feature")
+    } else {
+        (actor, None)
+    };
     let actor = Arc::new(actor);
     actor.enable_team_execution(revision).unwrap();
     actor.enable_model_runtime(revision).unwrap();
@@ -2373,6 +2436,14 @@ fn product_team_worker_dispatches_once_from_bound_active_seat() {
         binding_revision: binding.binding_revision,
     };
     let handle = worker.handle();
+    assert!(
+        handle
+            .preview_team_consent(TeamConsentRequest {
+                task: dependent,
+                ..request
+            })
+            .is_err()
+    );
     let mut wrong = request;
     wrong.binding_revision -= 1;
     assert!(handle.preview_team_consent(wrong).is_err());
@@ -2408,6 +2479,16 @@ fn product_team_worker_dispatches_once_from_bound_active_seat() {
     assert_eq!(result.run.phase, RunPhase::Closed);
     let body = result.result.as_ref().unwrap();
     assert_eq!(body.body, "actual team worker fixture result");
+    assert!(
+        handle
+            .preview_team_consent(TeamConsentRequest {
+                task: dependent,
+                expected_revision: result.revision,
+                ..request
+            })
+            .is_err()
+    );
+    no_request(&listen);
     let reviewed = actor
         .review_team_execution(scope, result.revision, task, body.id, true)
         .unwrap();
@@ -2490,8 +2571,324 @@ fn product_team_worker_dispatches_once_from_bound_active_seat() {
             .is_err()
     ); // fresh revision still cannot replay a retained task
     no_request(&listen);
+    let cancellation = if v7 {
+        let prompt = handle
+            .preview_team_consent(TeamConsentRequest {
+                scope,
+                task: dependent,
+                expected_revision: assigned.receipt.revision,
+                binding_revision: binding.binding_revision,
+            })
+            .unwrap();
+        assert_eq!(prompt.display().dependency_count, 1);
+        let (seen_tx, seen_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let task_server = serve_once(&listen, move |mut socket| {
+            let request = read_post(&mut socket);
+            let context: Value =
+                serde_json::from_str(request["messages"][0]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(context["taskTitle"], "Dependent synthetic task");
+            assert_eq!(context["dependencies"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                context["dependencies"][0]["acceptedResult"],
+                "actual team worker fixture result"
+            );
+            seen_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let ticket = handle.approve_team_consent_by_host(prompt).unwrap();
+        seen_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let cancel = handle.cancel(ticket.key, ticket.revision).unwrap();
+        release_tx.send(()).unwrap();
+        let ended = ticket.wait(Duration::from_secs(20)).unwrap();
+        task_server.join().unwrap();
+        assert_eq!(ended.revision, cancel.revision + 1);
+        assert_eq!(ended.run.phase, RunPhase::Closed);
+        assert!(
+            ended.run.cancel_requested && ended.result.is_none() && ended.run.result_id.is_none()
+        );
+        assert_eq!(
+            ended.termination,
+            Some(ModelEndReason::RemoteOutcomeUnknown)
+        );
+        assert!(
+            handle
+                .preview_team_consent(TeamConsentRequest {
+                    task: dependent,
+                    expected_revision: ended.revision,
+                    ..request
+                })
+                .is_err()
+        );
+        no_request(&listen);
+        Some(ended)
+    } else {
+        None
+    };
     worker.shutdown().unwrap();
     Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+    if let Some(ended) = cancellation {
+        #[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+        let reopened = open_team_v7(&scratch.0, ended.revision);
+        #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-team")))]
+        let reopened = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        let setup = reopened.team_execution_setup_state().unwrap();
+        assert!(!setup.team_enabled && !setup.execution_enabled && !setup.runtime_enabled);
+        assert_eq!(
+            reopened
+                .read_team_execution(scope, ended.revision, dependent)
+                .unwrap()
+                .unwrap(),
+            ended
+        );
+        let retained = reopened
+            .read_team_execution(scope, ended.revision, task)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.result, accepted.result);
+        assert_eq!(retained.run.review, accepted.run.review);
+        assert!(
+            reopened
+                .prior_team_candidates(scope, ended.revision)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reopened.provider_snapshot().is_err());
+        reopened.shutdown().unwrap();
+        let profile = scratch.profile();
+        assert_eq!(
+            fs::read(
+                profile
+                    .root()
+                    .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+            )
+            .unwrap(),
+            predecessor.unwrap()
+        );
+        no_request(&listen);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "native-project-storage-ordinary-team"))]
+#[test]
+fn compatible_v7_team_prior_dropped_arm_reopens_unknown_without_replay() {
+    use pixh_core::Intent;
+    use pixh_provider::registry::{ActivationCredential, ProfileId, ProfileVersion};
+    use pixh_store::{
+        ApprovedProviderMetadata, ModelSelection, ProfileMode, ProfileState,
+        TeamMemberProfileRequest,
+    };
+    let scratch = Scratch::new();
+    let (actor, scope, task, _, revision) = team_fixture_setup(&scratch);
+    let before = migrate_fixture_storage_v7(&scratch.0, actor, revision);
+    let actor = open_team_v7(&scratch.0, revision);
+    actor.enable_team_catalog(revision).unwrap();
+    actor.enable_team_execution(revision).unwrap();
+    actor.enable_model_runtime(revision).unwrap();
+    let listen = listener();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listen.local_addr().unwrap()
+    );
+    let created = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                &endpoint,
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let enabled = actor
+        .set_provider_profile_state(
+            created.catalog_revision,
+            created.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+    let version = ProfileVersion::new(
+        ProfileId::from_raw(enabled.version.id).unwrap(),
+        enabled.version.revision + 1,
+    )
+    .unwrap();
+    // Native persistence-boundary fixture: one actual immutable provider
+    // preparation, explicitly confirmed by this synthetic host only.
+    // Never poll transport; discard the returned Launch to reproduce a
+    // durable arm whose local ownership did not survive the lease.
+    let registry = ProviderRegistry::from_persisted_activation(
+        version,
+        ApprovedProfile::confirmed_by_host(
+            Endpoint::loopback_http(&endpoint).unwrap(),
+            ModelId::new("fixture-model").unwrap(),
+            AuthenticationMode::Anonymous,
+        ),
+        ActivationCredential::from_native_input(None),
+    )
+    .unwrap();
+    let active = actor
+        .activate_provider_profile(enabled.catalog_revision, enabled.version)
+        .unwrap();
+    assert_eq!(active.version.id, version.id().get());
+    assert_eq!(active.version.revision, version.revision());
+    assert_eq!(
+        actor
+            .enabled_provider_metadata(active.catalog_revision, active.version)
+            .unwrap()
+            .destination(),
+        endpoint
+    );
+    let team = actor.read_team(scope, revision).unwrap();
+    let member = &team.members[0];
+    let preview = actor
+        .preview_team_member_profile(TeamMemberProfileRequest {
+            scope,
+            expected_revision: revision,
+            member: member.id,
+            member_revision: member.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: active.catalog_revision,
+            profile: active.version,
+        })
+        .unwrap();
+    let (bound, configured) = actor.bind_team_member_profile(preview).unwrap();
+    let rev = bound.revision;
+    let snapshot = actor.read_team(scope, rev).unwrap();
+    let context = pixh_store::team_request_context(&snapshot, scope, task, rev, |id| {
+        actor.read_team_execution(scope, rev, id)
+    })
+    .unwrap();
+    let request = json!({"model":"fixture-model","stream":true,"n":1,"messages":[{"role":"user","content":context.text}]});
+    let challenge = registry
+        .dispatch_consent_challenge(
+            version,
+            context.digest,
+            ModelId::new("fixture-model").unwrap(),
+            request,
+        )
+        .unwrap();
+    let view = registry.dispatch_consent_view(&challenge).unwrap();
+    assert_eq!(view.host(), "127.0.0.1");
+    let prepared = registry.confirm_dispatch_by_host(challenge).unwrap();
+    let selection = ModelSelection {
+        profile_id: active.version.id,
+        profile_revision: active.version.revision,
+        model: "fixture-model".into(),
+        context_sha256: prepared.context_sha256(),
+    };
+    let request_sha256 = prepared.request_sha256();
+    let (receipt, armed) = actor
+        .admit_team_execution(
+            rev,
+            context.task.clone(),
+            configured.clone(),
+            selection.clone(),
+            request_sha256,
+        )
+        .unwrap();
+    assert!(matches!(receipt.intent,Some(Intent::Launch { key,.. }) if key==armed.binding.key));
+    assert_eq!(armed.run.phase, RunPhase::DispatchUncertain);
+    drop(prepared);
+    drop(registry);
+    actor.shutdown().unwrap();
+    no_request(&listen);
+    assert!(
+        CatalogActor::preview_compatible_v7_model_open(scratch.profile(), scope, receipt.revision)
+            .is_err()
+    );
+    let actor = open_team_v7(&scratch.0, receipt.revision);
+    let candidates = actor
+        .prior_team_candidates(scope, receipt.revision)
+        .unwrap();
+    assert_eq!(candidates, vec![armed.clone()]);
+    assert!(actor.enable_model_runtime(receipt.revision).is_err());
+    assert!(actor.enable_team_catalog(receipt.revision).is_err());
+    assert!(
+        actor
+            .reconcile_prior_team(scope, receipt.revision - 1, task, armed.binding.key)
+            .is_err()
+    );
+    let mut foreign = armed.binding.key;
+    foreign.run = pixh_core::RunId::new(foreign.run.get() + 1).unwrap();
+    assert!(
+        actor
+            .reconcile_prior_team(scope, receipt.revision, task, foreign)
+            .is_err()
+    );
+    let closed = actor
+        .reconcile_prior_team(scope, receipt.revision, task, armed.binding.key)
+        .unwrap();
+    assert!(closed.intent.is_none());
+    assert_eq!(closed.revision, receipt.revision + 1);
+    let state = actor
+        .read_team_execution(scope, closed.revision, task)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.binding, armed.binding);
+    assert_eq!(state.run.fence, armed.run.fence);
+    assert_eq!(state.run.phase, RunPhase::Closed);
+    assert_eq!(
+        state.termination,
+        Some(ModelEndReason::RemoteOutcomeUnknown)
+    );
+    assert!(state.result.is_none() && state.run.result_id.is_none());
+    assert!(
+        actor
+            .prior_team_candidates(scope, closed.revision)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        actor
+            .reconcile_prior_team(scope, closed.revision, task, armed.binding.key)
+            .is_err()
+    );
+    assert!(actor.provider_snapshot().is_err());
+    actor.enable_team_catalog(closed.revision).unwrap();
+    actor.enable_team_execution(closed.revision).unwrap();
+    actor.enable_model_runtime(closed.revision).unwrap();
+    assert!(
+        actor
+            .admit_team_execution(
+                closed.revision,
+                context.task,
+                configured,
+                selection,
+                request_sha256
+            )
+            .is_err()
+    );
+    assert_eq!(actor.snapshot().unwrap().revision, closed.revision);
+    no_request(&listen);
+    actor.shutdown().unwrap();
+    let profile = scratch.profile();
+    assert_eq!(
+        fs::read(
+            profile
+                .root()
+                .join("catalog-v5.pre-project-tool-product-backup.sqlite3")
+        )
+        .unwrap(),
+        before
+    );
+    drop(profile);
+    let reopened = open_team_v7(&scratch.0, closed.revision);
+    assert_eq!(
+        reopened
+            .read_team_execution(scope, closed.revision, task)
+            .unwrap()
+            .unwrap(),
+        state
+    );
+    assert!(
+        reopened
+            .prior_team_candidates(scope, closed.revision)
+            .unwrap()
+            .is_empty()
+    );
+    reopened.shutdown().unwrap();
+    no_request(&listen);
 }
 
 #[cfg(feature = "native-worker")]

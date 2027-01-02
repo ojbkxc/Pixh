@@ -707,3 +707,56 @@ fn compatible_v7_model_scope_stays_dormant_until_separate_enable_and_preserves_c
     assert_eq!(fs::read(root.join(DB)).unwrap(), current);
     assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
 }
+
+#[cfg(feature = "project-storage-ordinary-team")]
+#[test]
+fn compatible_v7_team_kind_is_separate_and_all_session_grants_remain_explicit() {
+    use pixh_store::CompatibleV7OpenKind;
+    let s = Scratch::new();
+    let (scope, rev) = actual_v7(&s);
+    let root = s.root();
+    let preimage = fs::read(root.join(DB)).unwrap();
+    let old = fs::read(root.join(BACKUP)).unwrap();
+    let preview = CatalogActor::preview_compatible_v7_team_open(s.profile(), scope, rev).unwrap();
+    assert_eq!(preview.view().kind, CompatibleV7OpenKind::Team);
+    assert_eq!(preview.deny().revision, rev);
+    assert_eq!(fs::read(root.join(DB)).unwrap(), preimage);
+    let preview = CatalogActor::preview_compatible_v7_team_open(s.profile(), scope, rev).unwrap();
+    let actor = CatalogActor::open_compatible_v7(preview.approve_by_host()).unwrap();
+    let setup = actor.team_execution_setup_state().unwrap();
+    assert!(
+        setup.execution_storage
+            && !setup.team_enabled
+            && !setup.execution_enabled
+            && !setup.runtime_enabled
+    );
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(actor.provider_snapshot().is_err());
+    assert!(actor.prior_team_candidates(scope, rev).unwrap().is_empty());
+    actor.enable_team_catalog(rev).unwrap();
+    assert!(actor.enable_team_execution(rev - 1).is_err());
+    let enabled = actor.enable_team_execution(rev).unwrap();
+    assert!(enabled.execution_enabled && !enabled.runtime_enabled);
+    assert!(actor.provider_snapshot().is_err());
+    actor.enable_model_runtime(rev).unwrap();
+    assert!(actor.team_execution_setup_state().unwrap().runtime_enabled);
+    assert!(actor.preview_project_storage_migration(scope, rev).is_err());
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), preimage);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+    // The team capability is not persisted as a grant. A subsequent model
+    // compatible lease cannot enable team execution even with the feature.
+    let model = CatalogActor::preview_compatible_v7_model_open(s.profile(), scope, rev).unwrap();
+    let actor = CatalogActor::open_compatible_v7(model.approve_by_host()).unwrap();
+    actor.enable_team_catalog(rev).unwrap();
+    assert!(actor.enable_team_execution(rev).is_err());
+    assert!(
+        !actor
+            .team_execution_setup_state()
+            .unwrap()
+            .execution_enabled
+    );
+    actor.shutdown().unwrap();
+    assert_eq!(fs::read(root.join(DB)).unwrap(), preimage);
+    assert_eq!(fs::read(root.join(BACKUP)).unwrap(), old);
+}

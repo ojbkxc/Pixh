@@ -1148,6 +1148,94 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH team prerequisite guidance PASS (synthetic IPC)",width,scenario);
   }
+  // Follow only a selected verified run, through actual typed synthetic
+  // phase/readback. No streaming text, auto launch or action replay.
+  for(const [width,scenario] of [[1280,"switch"],[390,"cancel"],[320,"failure"]]){
+    const context=await browser.newContext({viewport:{width,height:850}});
+    await context.addInitScript(()=>{
+      const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"Team"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,teamSetup:true,teamExecutionSetup:true,teamExecutionActions:true,teamCatalog:true,teamManualLifecycle:true}};
+      const member={id:"4",kind:"agent-seat",name:"Planner",roleLabel:"Plan",configRevision:3};
+      const task={id:"5",kind:"planned-execution",title:"Plan task",description:"Prepare plan",assignee:"4",assignmentRevision:6,dependencies:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:"execution-prerequisites-met",blockedBy:[]};
+      const nextTask={...task,id:"6",title:"Dependent task",dependencies:["5"],blockedBy:["5"],status:"dependency-blocked"};
+      const binding={workspaceId:"1",workspaceEpoch:"7",memberId:"4",memberRevision:3,bindingRevision:7,providerCatalogRevision:3,profileId:"10",profileRevision:3,model:"fixture-model",requiresRevalidation:true};
+      const calls=[];let row=null;
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      window.__follow={calls,fail:false,complete(){
+        if(!row||row.phase!=="dispatch-uncertain")throw Error("wrong run");
+        ++s.revision;row.phase="closed";s.runs[0].phase="closed";
+        if(row.cancelRequested){row.termination="remote-outcome-unknown"}
+        else{row.result={id:"21",body:"Verified terminal fixture reply",review:"unreviewed"};s.runs[0].resultState="unreviewed"}
+      }};
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("wrong scope")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="get_team_catalog_setup")return {revision:s.revision,teamEnabled:true,bodyStorage:true,teamStorage:true,runtimeEnabled:true};
+        if(c==="get_team_execution_setup")return {revision:s.revision,teamEnabled:true,executionStorage:true,executionSetupEnabled:true,runtimeEnabled:true,teamExecution:false};
+        if(c==="get_team_catalog_capabilities")return {schema:1,...scope(),capabilities:{teamCatalog:true,teamManualLifecycle:true,teamExecution:false,teamReview:false}};
+        if(c==="read_team_catalog"){check(p);return {...scope(),members:[member],tasks:[task,nextTask]}}
+        if(c==="read_team_member_profiles"){check(p);return {...scope(),bindings:[binding],teamExecution:false}}
+        if(c==="read_team_execution"){
+          check(p);if(p.taskId==="6")return null;if(p.taskId!=="5"||window.__follow.fail)throw Error("readback unavailable");
+          return row?{...structuredClone(row),...scope()}:null;
+        }
+        if(c==="send_team_task"){
+          check(p);if(p.taskId!=="5"||p.bindingRevision!==7||row)throw Error();
+          s.revision+=2;
+          s.runs=[{id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"}];
+          row={...scope(),taskId:"5",runId:"20",phase:"dispatch-uncertain",cancelRequested:false,profileId:"10",profileRevision:3,model:"fixture-model",termination:null,result:null};
+          return {status:"admitted",revision:s.revision,taskId:"5",runId:"20"};
+        }
+        if(c==="cancel_team_task"){
+          check(p);if(p.taskId!=="5"||p.runId!=="20"||!row||row.cancelRequested)throw Error();
+          row.cancelRequested=true;s.runs[0].cancelRequested=true;++s.revision;return {status:"requested",revision:s.revision};
+        }
+        throw Error("unexpected native command");
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    if(width<=720)await page.locator("#open-nav").click();await page.getByRole("button",{name:"团队任务",exact:true}).click();
+    await page.locator("#catalog-refresh").click();await page.locator("#team-action-read-5").click();
+    await page.locator("#team-action-send-5").click();
+    await page.getByText("计划执行任务 · 执行结果待确认",{exact:true}).waitFor();
+    const count=()=>page.evaluate(()=>window.__follow.calls.filter(({c,p})=>c==="read_team_execution"&&p.taskId==="5").length);
+    if(scenario==="switch"){
+      await page.locator("#team-action-read-6").click();
+      await page.getByText("有未结束的原生任务，请先核对该运行。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-send-6").count(),0);
+      const previous=await count();await page.waitForTimeout(2300);assert.equal(await count(),previous);
+      await page.locator("#team-action-read-5").click();
+      await page.getByText("当前任务会自动核对实际运行状态；不会自动重试请求。",{exact:true}).waitFor();
+      await page.evaluate(()=>window.__follow.complete());
+      await page.getByText("Verified terminal fixture reply",{exact:true}).waitFor();
+      await page.getByText("计划执行任务 · 已关闭 · 待审核",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-review-accept-5").isEnabled(),true);
+    }else if(scenario==="cancel"){
+      await page.locator("#team-action-cancel-5").click();
+      await page.getByText("取消请求已记录，不代表远端已停止。",{exact:true}).waitFor();
+      await page.evaluate(()=>window.__follow.complete());
+      await page.getByText("计划执行任务 · 已关闭 · 远端结果未知",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-review-accept-5").count(),0);
+      assert.equal(await page.locator(".team-result-body").count(),0);
+    }else{
+      await page.evaluate(()=>{window.__follow.fail=true});
+      await page.getByText("自动核对未完成。请手动刷新运行状态；不会重发请求。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#team-action-cancel-5").count(),0);
+      assert.equal(await page.locator("#team-action-send-5").count(),0);
+      const previous=await count();await page.waitForTimeout(2300);assert.equal(await count(),previous);
+    }
+    const writes=await page.evaluate(()=>window.__follow.calls.filter(({c})=>["send_team_task","cancel_team_task","review_team_result","send_model_message","queue_run"].includes(c)).map(({c})=>c));
+    assert.deepEqual(writes,scenario==="cancel"?["send_team_task","cancel_team_task"]:["send_team_task"]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH selected team status follow PASS (synthetic IPC)",width,scenario);
+  }
   // Cold restart recovery is visible with catalog/runtime inactive; only a
   // true native prior cohort can produce a closure action.
   {

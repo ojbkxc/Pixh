@@ -46,6 +46,14 @@ impl CatalogActor {
     ) -> Result<CompatibleV7OpenPreview, StoreError> {
         Self::preview_compatible_v7_policy(profile, scope, expected, CompatibleV7OpenKind::Model)
     }
+    #[cfg(feature = "project-storage-ordinary-team")]
+    pub fn preview_compatible_v7_team_open(
+        profile: HostProfile,
+        scope: Scope,
+        expected: u64,
+    ) -> Result<CompatibleV7OpenPreview, StoreError> {
+        Self::preview_compatible_v7_policy(profile, scope, expected, CompatibleV7OpenKind::Team)
+    }
     fn preview_compatible_v7_policy(
         profile: HostProfile,
         scope: Scope,
@@ -77,10 +85,9 @@ impl CatalogActor {
     }
     /// Consumes the same lease and approval; no external profile parameter,
     /// no explicit request ID, no new actor until custody revalidation.
-    /// Local or separately approved ordinary model compatibility only.
-    /// Model mode still begins runtime-disabled; team catalog and model
-    /// runtime require the existing independent native authorization.
-    /// No project or team execution permission is created.
+    /// Local or separately approved ordinary model/team compatibility only.
+    /// Every mode begins runtime, team and execution disabled. The existing
+    /// independent native consents are still required; no project permission.
     pub fn open_compatible_v7(approval: CompatibleV7OpenApproval) -> Result<Self, StoreError> {
         let preview = approval.0;
         Self::open_with_opener(

@@ -2034,6 +2034,11 @@ function createTeamCatalogView(){
   // This is deliberately a single selected task's readback, not an independent
   // catalog or optimistic run queue. No action is offered on setup-only builds.
   let actionTask=null,actionRead=null,actionUnknown=false,actionMessage="",renderedAction=null,priorTeam=null,priorScopeKey=null,priorMessage="";
+  // Follow only the selected, already verified live run. The team wire
+  // has no streaming preview; only actual typed phase/result readback.
+  let followTimer=null,followKey=null,followCount=0,followStopped=false,followMessage="";
+  const clearFollow=()=>{if(followTimer!==null){clearTimeout(followTimer);followTimer=null}};
+  const resetFollow=()=>{clearFollow();followKey=null;followCount=0;followStopped=false;followMessage=""};
   const actionScope=()=>teamActionScope(snapshot);
   const actionAvailable=()=>!!actionScope();
   const actionFresh=()=>actionRead?.revision===snapshot?.revision&&actionRead?.key===keyOf(actionScope())&&actionRead?.taskId===actionTask;
@@ -2091,8 +2096,49 @@ function createTeamCatalogView(){
     }
     return {key:keyOf(as),revision:next.revision,taskId,row,eligible,blocker};
   }
+  function followable(){
+    const row=actionRead?.row;
+    if(view!=="team"||document.hidden||actionLock()||!actionFresh()||
+      !snapshot?.capabilities?.runtime||row?.phase!=="dispatch-uncertain")return null;
+    return [actionRead.key,row.taskId,row.runId,row.profileId,row.profileRevision].join(":");
+  }
+  function updateFollow(){
+    const key=followable();
+    if(!key){clearFollow();return}
+    if(followKey!==key){resetFollow();followKey=key}
+    if(followStopped||followCount>=60||followTimer!==null)return;
+    followTimer=setTimeout(()=>{
+      followTimer=null;
+      if(followable()!==key||followKey!==key||followStopped)return;
+      ++followCount;
+      const before=snapshot,known=actionRead,priorLoaded=loaded;
+      void nativeOperation(async()=>{
+        try{
+          const next=await bridge.snapshot(),nextScope=teamActionScope(next);
+          if(keyOf(nextScope)!==known.key||next.revision<before.revision||!next.capabilities.runtime)throw Error();
+          const actual=await readTask(next,known.taskId,true);
+          if(!exactRun(known.row,actual.row)||(known.row.cancelRequested&&!actual.row.cancelRequested)||
+            !["dispatch-uncertain","closed"].includes(actual.row.phase))throw Error();
+          if(next.capabilities.teamCatalog===true)loaded=await bridge.readTeamCatalog(next);
+          actionRead=actual;
+          followMessage=actual.row.phase==="closed"?"":followCount>=60?
+            "自动核对已达上限；请手动刷新运行状态。":"";
+          if(actual.row.phase==="closed")actionMessage="已核验实际运行结束状态。";
+          return next;
+        }catch{
+          // No automatic retry after an uncertain observation, no replay
+          // of any action, and do not present a stale row as current.
+          loaded=priorLoaded;actionRead=null;actionMessage="";
+          executionSetup=null;bindings=null;bindingProviders=null;
+          followStopped=true;followMessage="自动核对未完成。请手动刷新运行状态；不会重发请求。";
+          return before;
+        }
+      });
+    },2000);
+  }
   async function refreshTask(taskId){
     if(!actionAvailable()||bridgeBusy)return;
+    resetFollow();
     actionTask=taskId;actionRead=null;actionMessage="";
     return nativeOperation(async()=>{const next=await bridge.snapshot();const as=teamActionScope(next);
       if(!as||keyOf(as)!==keyOf(actionScope()))throw Error();
@@ -2139,7 +2185,7 @@ function createTeamCatalogView(){
             row.result?.review!==(accept?"accepted":"rejected"))throw Error();
           actionMessage=accept?"审核接受已核验。":"审核拒绝已核验。";
         }
-        actionRead=actual;return next;
+        actionRead=actual;resetFollow();return next;
       }catch{actionUnknown=true;throw Error("team action outcome unconfirmed")}
     },{mutation:true,label:"团队任务操作"});
   }
@@ -2208,6 +2254,9 @@ function createTeamCatalogView(){
     detail.append(el("p",actionUnknown?"操作结果未确认。仅可读取，重启前不再执行变更。":info?.eligible&&!activeEligibility(info)?"当前模型连接已变更，请刷新运行状态并重新核验。":actionMessage||
       (!info?"状态已变更，请刷新。":row?"运行 #"+row.runId+" · "+phaseLabels[row.phase]:
       activeEligibility(info)?"成员、模型和依赖已核验，需原生确认后运行。":"无运行记录。请核对模型服务、成员绑定和依赖。")));
+    if(followMessage)detail.append(el("p",followMessage,"section-hint"));
+    else if(row?.phase==="dispatch-uncertain"&&snapshot.capabilities.runtime&&!actionUnknown)
+      detail.append(el("p","当前任务会自动核对实际运行状态；不会自动重试请求。","section-hint"));
     if(row){
       detail.append(el("p","模型 "+row.model+" · #"+row.profileId+" / v"+row.profileRevision+" · "+phaseLabels[row.phase]));
       if(row.cancelRequested)detail.append(el("p","已请求取消；不代表远端停止。"));
@@ -2303,7 +2352,11 @@ function createTeamCatalogView(){
     const memberName=id=>members.get(id)?.name??"未分配",taskName=id=>tasks.get(id)?.title??"#"+id;
     for(const t of loaded.tasks){
       const row=el("li",undefined,"catalog-row catalog-task"),content=el("div");
-      content.append(el("strong",t.title+" · #"+t.id),el("p",names[t.kind]+" · "+names[t.status]),el("p","负责人："+memberName(t.assignee)+(t.assignee?" · #"+t.assignee:"") ));
+      const selectedRun=actionAvailable()&&actionTask===t.id&&actionFresh()?actionRead.row:null;
+      const status=selectedRun?phaseLabels[selectedRun.phase]+(selectedRun.result?" · "+reviewLabels[selectedRun.result.review]:selectedRun.termination?" · "+terminationLabels[selectedRun.termination]:""):
+        actionAvailable()&&t.kind==="planned-execution"&&t.status==="execution-prerequisites-met"?
+          (actionTask===t.id&&actionFresh()?"尚无运行记录":"目录条件已满足 · 运行状态待核验"):names[t.status];
+      content.append(el("strong",t.title+" · #"+t.id),el("p",names[t.kind]+" · "+status),el("p","负责人："+memberName(t.assignee)+(t.assignee?" · #"+t.assignee:"") ));
       if(t.description)content.append(el("p",t.description,"catalog-description"));
       if(t.dependencies.length)content.append(el("p","依赖："+t.dependencies.map(id=>taskName(id)+" · #"+id).join("、")));
       if(t.blockedBy.length)content.append(el("p","等待："+t.blockedBy.map(id=>taskName(id)+" · #"+id).join("、")));
@@ -2380,22 +2433,24 @@ function createTeamCatalogView(){
     updateSetup();updatePrior();
     const s=scope(),key=keyOf(s),active=view==="team",wasFocused=panel.contains(document.activeElement);
     if(wasFocused&&document.activeElement.id)focusId=document.activeElement.id;
-    if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null;bindings=null;bindingProviders=null;bindingRendered=null;memberChoice.value="";profileChoice.value="";actionTask=null;actionRead=null;renderedAction=null}
+    if(shownKey!==key){shownKey=key;loaded=null;rendered=null;renderedDraft=null;renderedLocked=null;bindings=null;bindingProviders=null;bindingRendered=null;memberChoice.value="";profileChoice.value="";actionTask=null;actionRead=null;renderedAction=null;resetFollow()}
     panel.hidden=!s;
     updateExecution();
-    if(!s){board.replaceChildren();editor.replaceChildren();focusId=null;return}
+    if(!s){board.replaceChildren();editor.replaceChildren();focusId=null;clearFollow();return}
     panel.setAttribute("aria-busy",String(bridgeBusy));
     const d=draft(),isFresh=fresh(),isLocked=locked();
     $("catalog-status").textContent=bridgeBusy?"等待原生服务…":d?.pending?"保存结果尚未确认。请读取目录并人工核对，不会自动重发。":setupUnknown||teamMutationUnknown||executionUnknown||actionUnknown||sessionUncertain()?"原生会话未确认，请核对后重启应用。":durableBusy()?"仍有未结束的原生任务，团队目录暂为只读。":!isFresh?"请读取当前原生工作区的团队目录。":d&&d.revision!==loaded.revision?"目录版本已变更，请取消旧编辑后重新选择。":"原生目录已核验 · 版本 "+loaded.revision;
     refresh.disabled=bridgeBusy;
     reconcile.hidden=!(d?.pending&&isFresh&&!bridgeBusy);
-    const actionSignature=[actionTask,actionRead,actionUnknown,actionMessage,actionFresh(),executionFresh(),bridgeBusy,bridgeUncertain,snapshot,providers];
+    const actionSignature=[actionTask,actionRead,actionUnknown,actionMessage,followMessage,actionFresh(),executionFresh(),bridgeBusy,bridgeUncertain,snapshot,providers];
     if(rendered!==loaded||renderedDraft!==d||renderedLocked!==isLocked||!renderedAction?.every((v,i)=>v===actionSignature[i])){
       renderBoard();renderEditor();rendered=loaded;renderedDraft=d;renderedLocked=isLocked;renderedAction=actionSignature;
     }
     if(active&&!bridgeBusy&&focusId&&(!document.activeElement||document.activeElement===document.body||panel.contains(document.activeElement))){const target=$(focusId);(target&&!target.matches(":disabled")&&!target.hidden?target:refresh).focus();focusId=null}
     else if(!active)focusId=null;
+    updateFollow();
   }
+  document.addEventListener?.("visibilitychange",updateFollow);
   refresh.onclick=()=>nativeOperation(async()=>{
     const next=await bridge.snapshot(),nextScope=teamCatalogScope(next);
     if(nextScope){const actual=await bridge.readTeamCatalog(next);loaded=actual;shownKey=keyOf(nextScope)}

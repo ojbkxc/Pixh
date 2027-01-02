@@ -375,6 +375,9 @@ impl HostService {
             let is_team_queue = version == TEAM_QUEUE_VERSION;
             #[cfg(all(test, feature = "project-tool-product"))]
             let is_team_queue = is_team_queue || version == PRODUCT_TOOL_VERSION;
+            #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+            let is_team_queue =
+                is_team_queue || (version == PRODUCT_TOOL_VERSION && store.compatible_v7_team());
             for desk in store.state.desks.values().filter(|_| is_team_queue) {
                 for binding in desk.team_runs.bindings() {
                     #[cfg(all(test, feature = "project-tool-product"))]
@@ -786,10 +789,14 @@ impl HostService {
         }
         Ok(())
     }
-    // Product stays exactly v5. Only the explicitly admitted disposable
-    // ordinary compatibility fixture may exercise v7 nonproject routes.
+    // Normal v5 behavior is unchanged. Only a separately approved team
+    // compatibility lease or the existing disposable fixture admits v7.
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn ordinary_team_storage(&self, version: i64) -> bool {
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+        if version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_team() {
+            return true;
+        }
         #[cfg(any(
             all(test, feature = "project-tool-product"),
             all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
@@ -831,16 +838,25 @@ impl HostService {
         self.team_authority(auth)?;
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if self.store.project_storage_compatible.is_some() {
-            return Err(StoreError::CapabilitiesDisabled);
+            #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+            let permitted = self.store.compatible_v7_team();
+            #[cfg(not(feature = "project-storage-ordinary-team"))]
+            let permitted = false;
+            if !permitted {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
         }
         if self.capabilities.runtime || self.team_execution_enabled {
             return Err(StoreError::CapabilitiesDisabled);
         }
         #[cfg(any(
             all(test, feature = "project-tool-product"),
-            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+            all(target_os = "linux", feature = "project-storage-ordinary-team")
         ))]
-        if self.ordinary_v7_fixture && schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION {
+        if schema_version(&self.store.conn)? == PRODUCT_TOOL_VERSION
+            && self.ordinary_team_storage(PRODUCT_TOOL_VERSION)
+        {
             // No downgrade or schema mutation. Reuse the existing exact
             // body-storage no-op transaction, including idle/head CAS.
             self.store.enable_catalog_schema(expected, OpenMode::Body)?;
@@ -850,7 +866,8 @@ impl HostService {
         }
         #[cfg(not(any(
             all(test, feature = "project-tool-product"),
-            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+            all(target_os = "linux", feature = "project-storage-ordinary-team")
         )))]
         self.store
             .enable_catalog_schema(expected, OpenMode::TeamQueue)?;
@@ -1214,7 +1231,14 @@ impl HostService {
         scope: pixh_team::Scope,
         expected: u64,
     ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
-        self.prior_team_candidates_at_version(auth, scope, expected, TEAM_QUEUE_VERSION)
+        let version = TEAM_QUEUE_VERSION;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+        let version = if self.store.compatible_v7_team() {
+            PRODUCT_TOOL_VERSION
+        } else {
+            version
+        };
+        self.prior_team_candidates_at_version(auth, scope, expected, version)
     }
     #[cfg(feature = "team-execution-product")]
     fn prior_team_candidates_at_version(
@@ -1225,6 +1249,13 @@ impl HostService {
         version: i64,
     ) -> Result<Vec<TeamExecutionReadback>, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+        if version == PRODUCT_TOOL_VERSION
+            && self.store.compatible_v7_team()
+            && (self.team_enabled || self.team_execution_enabled)
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(test, feature = "project-tool-product"))]
         if version == PRODUCT_TOOL_VERSION
             && (self.team_enabled
@@ -1285,6 +1316,10 @@ impl HostService {
         task: pixh_team::TaskId,
         version: i64,
     ) -> Result<Option<TeamExecutionReadback>, StoreError> {
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+        if version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_team() {
+            return self.read_team_execution(auth, scope, expected, task);
+        }
         #[cfg(all(test, feature = "project-tool-product"))]
         if version == PRODUCT_TOOL_VERSION {
             self.verify_authority(auth)?;
@@ -1332,7 +1367,14 @@ impl HostService {
         task: pixh_team::TaskId,
         key: RunKey,
     ) -> Result<CommitReceipt, StoreError> {
-        self.reconcile_prior_team_at_version(auth, scope, expected, task, key, TEAM_QUEUE_VERSION)
+        let version = TEAM_QUEUE_VERSION;
+        #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+        let version = if self.store.compatible_v7_team() {
+            PRODUCT_TOOL_VERSION
+        } else {
+            version
+        };
+        self.reconcile_prior_team_at_version(auth, scope, expected, task, key, version)
     }
     #[cfg(feature = "team-execution-product")]
     fn reconcile_prior_team_at_version(
@@ -1666,7 +1708,8 @@ impl HostService {
         let binding = desk.team_runs.get(task);
         #[cfg(any(
             all(test, feature = "project-tool-product"),
-            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+            all(target_os = "linux", feature = "project-storage-ordinary-team")
         ))]
         if binding.is_some_and(|b| desk.project_runs.contains_key(&b.key.run)) {
             return Err(StoreError::CapabilitiesDisabled);

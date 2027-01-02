@@ -498,6 +498,37 @@ impl ProviderRegistry {
             .await
     }
 
+    // Sealed non-fixture candidate. No generic public continuation producer:
+    // the original registry incarnation survives into the existing collector.
+    #[cfg(feature = "project-product-wire-preparation")]
+    #[allow(dead_code)]
+    pub(in crate::registry) async fn execute_project_product_continuation(
+        &self,
+        dispatch: super::project_evidence::product_wire::ProductContinuationDispatch,
+        transport: &Transport,
+        cancellation: &Cancellation,
+    ) -> Result<CompletionEvidence, ExecutionFailure> {
+        let (incarnation, binding, body) = dispatch.into_payload();
+        if !Arc::ptr_eq(&incarnation, &self.incarnation)
+            || body.sha256() != binding.continuation.request_sha256
+        {
+            return Err(ExecutionFailure::before(ExecutionErrorKind::InvalidRequest));
+        }
+        self.execute(
+            PreparedExecution {
+                incarnation,
+                scope: binding.initial.profile,
+                model: binding.initial.model,
+                context_sha256: binding.continuation.context_sha256,
+                request_sha256: binding.continuation.request_sha256,
+                body,
+            },
+            transport,
+            cancellation,
+        )
+        .await
+    }
+
     // Only the private provider continuation rehearsal owns a verified
     // immutable synthetic fixture body here. The trusted v7 actor/runtime
     // must separately prove fresh admission and acknowledgement.

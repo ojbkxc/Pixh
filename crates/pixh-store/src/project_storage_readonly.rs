@@ -425,15 +425,28 @@ pub enum CompatibleV7OpenKind {
     Local,
     #[cfg(feature = "project-storage-ordinary-model")]
     Model,
+    #[cfg(feature = "project-storage-ordinary-team")]
+    Team,
 }
 #[cfg(feature = "project-storage-ordinary-compat")]
 impl CompatibleV7OpenKind {
     pub(super) fn is_model(self) -> bool {
         #[cfg(feature = "project-storage-ordinary-model")]
         {
-            matches!(self, Self::Model)
+            matches!(self, Self::Model) || self.is_team()
         }
         #[cfg(not(feature = "project-storage-ordinary-model"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+    pub(super) fn is_team(self) -> bool {
+        #[cfg(feature = "project-storage-ordinary-team")]
+        {
+            matches!(self, Self::Team)
+        }
+        #[cfg(not(feature = "project-storage-ordinary-team"))]
         {
             let _ = self;
             false
@@ -447,6 +460,10 @@ impl CompatibleV7Custody {
     #[cfg(feature = "project-storage-ordinary-model")]
     pub(super) fn model_compatible(&self) -> bool {
         self.1.is_model()
+    }
+    #[cfg(feature = "project-storage-ordinary-team")]
+    pub(super) fn team_compatible(&self) -> bool {
+        self.1.is_team()
     }
     #[cfg(feature = "project-storage-ordinary-model")]
     pub(super) fn grant_provider_sidecars(
@@ -510,8 +527,36 @@ impl VerifiedReadOnlyProjectStorage {
                     if run.phase == RunPhase::Closed {
                         return false;
                     }
-                    if desk.team_runs.contains_run(run.key) {
-                        return true;
+                    if let Some(binding) = desk
+                        .team_runs
+                        .bindings()
+                        .find(|binding| binding.key == run.key)
+                    {
+                        if !kind.is_team() || desk.models.contains_key(&run.key.run) {
+                            return true;
+                        }
+                        // Exact ordinary prior cohort only. No project state,
+                        // live worker, result or previous terminal assertion.
+                        return !matches!(
+                            run.phase,
+                            RunPhase::Queued | RunPhase::DispatchUncertain
+                        ) || (run.phase == RunPhase::Queued) != run.fence.is_none()
+                            || run.result_id.is_some()
+                            || !desk
+                                .team_runs
+                                .read_execution(
+                                    &desk.workspace,
+                                    self.state.revision,
+                                    binding.task.task,
+                                )
+                                .is_ok_and(|prior| {
+                                    prior.is_some_and(|prior| {
+                                        prior.binding == *binding
+                                            && prior.run == *run
+                                            && prior.result.is_none()
+                                            && prior.termination.is_none()
+                                    })
+                                });
                     }
                     if let Some(binding) = desk.models.get(&run.key.run) {
                         return !kind.is_model()

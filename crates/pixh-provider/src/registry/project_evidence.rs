@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub mod owned_continuation_fixture;
 #[cfg(all(feature = "project-initial-e2e-rehearsal", target_os = "linux"))]
 pub mod owned_loopback_fixture;
+#[cfg(feature = "project-product-wire-preparation")]
+pub mod product_wire;
 #[cfg(feature = "persisted-activation")]
 use {
     super::{ProfileSetupTransport, protocol::Protocol},
@@ -119,6 +121,8 @@ pub struct VerifiedInitialPreparation {
     authentication: AuthenticationMode,
     transport: ProfileSetupTransport,
     canonical_destination: String,
+    #[cfg(feature = "project-product-wire-preparation")]
+    wire: crate::transport::PreparedRequestBody,
 }
 #[cfg(feature = "persisted-activation")]
 impl VerifiedInitialPreparation {
@@ -437,6 +441,16 @@ impl ProviderRegistry {
             &historical,
             &expected,
         )?;
+        #[cfg(feature = "project-product-wire-preparation")]
+        let wire = {
+            let wire =
+                crate::transport::PreparedRequestBody::from_request(prepared.request.request())
+                    .map_err(Error::Transport)?;
+            if wire.sha256() != expected.request_sha256 {
+                return Err(Error::BindingMismatch);
+            }
+            wire
+        };
         Ok(VerifiedInitialPreparation {
             prepared,
             historical,
@@ -445,6 +459,8 @@ impl ProviderRegistry {
             authentication: required.authentication,
             transport: required.transport,
             canonical_destination: required.canonical_destination.to_owned(),
+            #[cfg(feature = "project-product-wire-preparation")]
+            wire,
         })
     }
 
@@ -458,6 +474,10 @@ impl ProviderRegistry {
         verified: &VerifiedInitialPreparation,
     ) -> Result<(), Error> {
         verified.verify_actor_requirement(required, &verified.historical)?;
+        #[cfg(feature = "project-product-wire-preparation")]
+        if verified.wire.sha256() != verified.expected.request_sha256 {
+            return Err(Error::BindingMismatch);
+        }
         self.verify_native_project_prepared(
             authority,
             required,

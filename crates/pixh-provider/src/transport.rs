@@ -538,14 +538,67 @@ impl Transport {
         if <[u8; 32]>::from(Sha256::digest(&body)) != prepared.request_sha256() {
             return Err(Failure::before(FailureKind::InvalidRequest));
         }
+        self.stream_project_tool_serialized(endpoint, None, body, cancellation)
+            .await
+    }
+
+    /// Actual product wire path, confined to a native profile with a checked
+    /// transport policy. No public entrypoint or dispatch authority here.
+    #[cfg(feature = "project-product-wire-preparation")]
+    #[allow(dead_code)] // no actor-issued product dispatch caller yet
+    pub(crate) async fn stream_product_project_tool(
+        &self,
+        endpoint: &Endpoint,
+        key: Option<&str>,
+        policy: crate::registry::ProfileSetupTransport,
+        prepared: PreparedRequestBody,
+        expected_sha256: [u8; 32],
+        cancellation: &Cancellation,
+    ) -> Result<crate::project_tool::ParsedCall, Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        use crate::registry::ProfileSetupTransport;
+        let admitted = match policy {
+            ProfileSetupTransport::PublicHttps => {
+                Endpoint::https(endpoint.canonical_url().as_str())?
+            }
+            ProfileSetupTransport::LocalLoopbackAnonymous => {
+                if key.is_some() {
+                    return Err(Failure::before(FailureKind::InvalidCredential));
+                }
+                Endpoint::local_model_http(endpoint.canonical_url().as_str())?
+            }
+        };
+        if admitted.canonical_url() != endpoint.canonical_url()
+            || expected_sha256 == [0; 32]
+            || prepared.sha256() != expected_sha256
+        {
+            return Err(Failure::before(FailureKind::InvalidRequest));
+        }
+        self.stream_project_tool_serialized(endpoint, key, prepared.0, cancellation)
+            .await
+    }
+
+    #[cfg(all(
+        feature = "project-tool-response",
+        any(test, feature = "persisted-activation")
+    ))]
+    async fn stream_project_tool_serialized(
+        &self,
+        endpoint: &Endpoint,
+        key: Option<&str>,
+        body: Vec<u8>,
+        cancellation: &Cancellation,
+    ) -> Result<crate::project_tool::ParsedCall, Failure> {
+        let auth = auth_header(key)?;
+        let mut builder = self.post_sse(endpoint, body);
+        if let Some(auth) = auth {
+            builder = builder.header(header::AUTHORIZATION, auth);
+        }
         let mut decoder = crate::project_tool::ProjectToolDecoder::new();
-        self.drive_body(
-            self.post_sse(endpoint, body),
-            cancellation,
-            &mut decoder,
-            |_| {},
-        )
-        .await?;
+        self.drive_body(builder, cancellation, &mut decoder, |_| {})
+            .await?;
         decoder
             .finish()
             .map_err(|error| Failure::after(FailureKind::ProjectToolDecode(error)))

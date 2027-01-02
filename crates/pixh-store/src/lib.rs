@@ -1409,6 +1409,8 @@ enum CatalogWriteMode {
     CompatibleV7Local,
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
     CompatibleV7Model,
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+    CompatibleV7Team,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     InitialFixture,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
@@ -1665,8 +1667,14 @@ fn plan_tx_with_policy(
     let record = build(state)?;
     let body = record.body_bytes();
     let version = schema_version(tx)?;
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+    let ordinary_team = matches!(policy.mode, CatalogWriteMode::CompatibleV7Team);
+    #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-team")))]
+    let ordinary_team = false;
+    let _ = ordinary_team;
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
-    let ordinary_model = matches!(policy.mode, CatalogWriteMode::CompatibleV7Model);
+    let ordinary_model =
+        matches!(policy.mode, CatalogWriteMode::CompatibleV7Model) || ordinary_team;
     #[cfg(all(
         target_os = "linux",
         feature = "project-storage-ordinary-compat",
@@ -1698,6 +1706,11 @@ fn plan_tx_with_policy(
             Record::ModelComplete(_) | Record::ModelEnd(_) => ordinary_model && policy.local_only,
             Record::Transcript(write) => policy.local_only && write.reply_to.is_none(),
             Record::Team(_) => policy.local_only,
+            Record::TeamQueue(_)
+            | Record::TeamMemberProfile(_)
+            | Record::TeamSettlement(_)
+            | Record::TeamQueueCancel { .. } => ordinary_team && policy.local_only,
+            Record::TeamArm(_) => ordinary_team && !policy.local_only,
             _ => false,
         };
         if version != PRODUCT_TOOL_VERSION || requested.is_some() || !permitted {
@@ -1732,10 +1745,11 @@ fn plan_tx_with_policy(
     }
     #[cfg(any(
         all(test, feature = "project-tool-product"),
-        all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+        all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+        all(target_os = "linux", feature = "project-storage-ordinary-team")
     ))]
     let ordinary_v7_record = version == PRODUCT_TOOL_VERSION
-        && (cfg!(test) || policy.mode.initial_fixture())
+        && (cfg!(test) || policy.mode.initial_fixture() || ordinary_team)
         && match &record {
             Record::TeamQueue(_) | Record::TeamMemberProfile(_) => true,
             Record::TeamQueueCancel { key, .. } => !state
@@ -1759,7 +1773,8 @@ fn plan_tx_with_policy(
         any(test, feature = "team-execution-rehearsal"),
         not(any(
             all(test, feature = "project-tool-product"),
-            all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+            all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+            all(target_os = "linux", feature = "project-storage-ordinary-team")
         ))
     ))]
     let ordinary_v7_record = false;
@@ -2199,6 +2214,12 @@ impl CatalogStore {
             project_storage_compatible: None,
         })
     }
+    #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+    fn compatible_v7_team(&self) -> bool {
+        self.project_storage_compatible
+            .as_ref()
+            .is_some_and(|custody| custody.team_compatible())
+    }
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
     fn compatible_v7_model(&self) -> bool {
         self.project_storage_compatible
@@ -2229,6 +2250,10 @@ impl CatalogStore {
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if let Some(custody) = self.project_storage_compatible.as_ref() {
+            #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
+            if custody.team_compatible() {
+                return Ok(CatalogWriteMode::CompatibleV7Team);
+            }
             #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
             if custody.model_compatible() {
                 return Ok(CatalogWriteMode::CompatibleV7Model);
