@@ -16,6 +16,13 @@ export function validateWorkspace(s){
     if (own(c, "pinned") && typeof c.pinned !== "boolean") throw Error("invalid pin");
     for(const m of c.messages)if(!obj(m)||!validId(m.id)||m.kind!=="local-note"||!bounded(m.text,20000)||!bounded(m.createdAt,40))throw Error("invalid message");
   }
+  // Forks are always prepended. A parent must be older than its children.
+  const older = new Set();
+  for (let i = s.conversations.length - 1; i >= 0; i--) {
+    const c = s.conversations[i];
+    if (own(c, "branchParent") && !older.has(c.branchParent)) throw Error("invalid branch parent");
+    older.add(c.id);
+  }
   for(const t of s.tasks)if(!obj(t)||!validId(t.id)||!bounded(t.title,160)||!bounded(t.owner,80)||!TASK_STATES.includes(t.status))throw Error("invalid task");
   if(s.active!==null&&!s.conversations.some(c=>c.id===s.active))throw Error("invalid active conversation");
   return s;
@@ -23,7 +30,41 @@ export function validateWorkspace(s){
 export function addConversation(s,makeId=id){const c={id:makeId(),title:"新对话",messages:[]};return {...s,active:c.id,conversations:[c,...s.conversations]};}
 export function selectConversation(s,key){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");return {...s,active:key};}
 export function renameConversation(s,key,title){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");const nextTitle=text(title,80);return {...s,conversations:s.conversations.map(c=>c.id===key?{...c,title:nextTitle}:c)};}
-export function deleteConversation(s,key){if(!s.conversations.some(c=>c.id===key))throw Error("unknown conversation");const next=s.conversations.filter(c=>c.id!==key);const active=s.active===key?(next[0]?.id??null):s.active;return {...s,active,conversations:next};}
+export function deleteConversation(s, key) {
+  if (!s.conversations.some(c => c.id === key)) throw Error("unknown conversation");
+  // Direct children become independent roots. Never imply a different source.
+  const conversations = s.conversations.filter(c => c.id !== key).map(c => {
+    if (c.branchParent !== key) return c;
+    const {branchParent, ...root} = c;
+    return root;
+  });
+  const active = s.active === key ? conversations[0]?.id ?? null : s.active;
+  return {...s, active, conversations};
+}
+
+// Iterate even for deeply nested local histories. Older siblings stay first.
+export function branchTree(s) {
+  const byId = new Map(), children = new Map();
+  for (const c of s.conversations) {
+    byId.set(c.id, c);
+    if (!c.branchParent) continue;
+    if (!children.has(c.branchParent)) children.set(c.branchParent, []);
+    children.get(c.branchParent).push(c);
+  }
+  let root = byId.get(s.active);
+  if (!root) return [];
+  while (root.branchParent) root = byId.get(root.branchParent);
+  const pending = [{conversation: root, depth: 0}], rows = [];
+  while (pending.length) {
+    const row = pending.pop();
+    rows.push(row);
+    for (const child of children.get(row.conversation.id) ?? []) {
+      pending.push({conversation: child, depth: row.depth + 1});
+    }
+  }
+  return rows;
+}
+
 export function toggleConversationPin(s, key) {
   if (!s.conversations.some(c => c.id === key)) throw Error("unknown conversation");
   return {...s, conversations: s.conversations.map(c =>
@@ -73,6 +114,7 @@ export function forkConversation(s, messageId, makeId = id) {
   if (end < 0) throw Error("unknown branch point");
   const branch = {
     id: makeId(),
+    branchParent: source.id,
     title: "分支 · " + Array.from(source.title).slice(0, 36).join(""),
     messages: source.messages.slice(0, end + 1).map(m => ({...m, id: makeId()})),
   };

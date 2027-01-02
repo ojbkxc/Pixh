@@ -1,4 +1,4 @@
-import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,deleteConversation,toggleConversationPin,filterConversations,appendLocalNote,updateLocalNote,deleteLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
+import test from "node:test";import assert from "node:assert/strict";import {createWorkspace,addConversation,selectConversation,renameConversation,forkConversation,branchTree,deleteConversation,toggleConversationPin,filterConversations,appendLocalNote,updateLocalNote,deleteLocalNote,addTask,setTaskStatus,deleteTask,changeTheme,validateWorkspace,readLocal,writeLocal} from "./state.mjs";
 let seq=0;const id=()=>String(++seq);
 test("conversation history contains only actual local notes; never synthetic assistant replies",()=>{let s=appendLocalNote(createWorkspace(),"  real input  ",id,()=> "2026-12-31T00:00:00Z");const first=s.active;assert.equal(s.conversations[0].title,"real input");assert.equal(s.conversations[0].messages[0].kind,"local-note");s=addConversation(s,id);s=selectConversation(s,first);assert.equal(s.conversations.find(c=>c.id===first).messages[0].text,"real input");assert.doesNotThrow(()=>validateWorkspace(s));assert.throws(()=>selectConversation(s,"invalid"));assert.throws(()=>appendLocalNote(s," ",id));});
 test("team tasks support manual status, no agent execution",()=>{let s=addTask(createWorkspace(),"Audit","Sam",id);s=setTaskStatus(s,s.tasks[0].id,"doing");assert.equal(s.tasks[0].status,"doing");assert.throws(()=>setTaskStatus(s,s.tasks[0].id,"executed"));assert.throws(()=>setTaskStatus(s,"unknown","done"));});
@@ -106,4 +106,34 @@ test("deleteLocalNote removes only the targeted message and keeps conversation i
   assert.equal(empty.conversations.length, 1);
   assert.deepEqual(empty.conversations[0].messages, []);
   assert.doesNotThrow(() => validateWorkspace(empty));
+});
+
+test("local branch tree persists, isolates families and detaches deleted parents", () => {
+  let s = appendLocalNote(createWorkspace(), "root", id);
+  const root = s.active;
+  const fork = () => forkConversation(s, s.conversations.find(c => c.id === s.active).messages[0].id, id);
+  s = fork();
+  const first = s.active;
+  s = fork();
+  const nested = s.active;
+  s = selectConversation(s, root);
+  s = fork();
+  const sibling = s.active;
+  s = selectConversation(addConversation(s, id), nested);
+  s = validateWorkspace(JSON.parse(JSON.stringify(s)));
+  const tree = () => branchTree(s).map(row => [row.conversation.id, row.depth]);
+  assert.deepEqual(tree(), [[root,0],[first,1],[nested,2],[sibling,1]]);
+  s = validateWorkspace(deleteConversation(s, first));
+  assert.deepEqual(tree(), [[nested,0]]);
+  s = selectConversation(s, root);
+  assert.deepEqual(tree(), [[root,0],[sibling,1]]);
+});
+
+test("legacy notes load without ancestry and invalid parent chains are rejected", () => {
+  const s = appendLocalNote(createWorkspace(), "root", id);
+  assert.equal(branchTree(validateWorkspace(s)).length, 1);
+  for (const invalid of [s.active, "missing", null, 1]) {
+    s.conversations[0].branchParent = invalid;
+    assert.throws(() => validateWorkspace(s), /invalid branch parent/);
+  }
 });

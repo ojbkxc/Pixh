@@ -1473,3 +1473,22 @@ details[open] summary svg { transform: rotate(180deg); }
   #save-hint { margin-top: 6px; }
   #team-setup, #team-execution-setup, #team-prior-recovery { padding: 14px 0; }
 }
+
+#branch-nav:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0 0 12px;
+}
+#branch-choice {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--separator);
+  background: var(--surface);
+  color: var(--text);
+  text-overflow: ellipsis;
+}

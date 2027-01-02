@@ -10,6 +10,7 @@ import {
   selectConversation,
   renameConversation,
   forkConversation,
+  branchTree,
   deleteConversation,
   filterConversations,
   toggleConversationPin,
@@ -595,8 +596,27 @@ function renderHistory() {
   }
 }
 
+function renderBranches() {
+  const menu = $("branch-choice");
+  const rows = branchTree(state);
+  $("branch-nav").hidden = rows.length < 2;
+  menu.replaceChildren();
+  if (rows.length < 2) return;
+  for (const [index, {conversation, depth}] of rows.entries()) {
+    const prefix = depth ? "　".repeat(Math.min(depth, 5)) + "↳ " + index + " · " : "原对话 · ";
+    const option = el("option", prefix + conversation.title);
+    option.value = conversation.id;
+    option.selected = conversation.id === state.active;
+    menu.append(option);
+  }
+  menu.onchange = () => {
+    if (!switchConversation(selectConversation(state, menu.value))) menu.value = state.active;
+  };
+}
+
 function render() {
   renderHistory();
+  renderBranches();
   const conversation = state.conversations.find((c) => c.id === state.active);
   const messages = $("messages");
   messages.replaceChildren();
