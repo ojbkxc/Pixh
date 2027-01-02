@@ -41,6 +41,10 @@ Pixh 是面向 Windows、macOS 和 Linux 的独立 AI Agent 桌面工作台，�
 
 对外品牌及 GitHub 仓库统一为 **Pixh**（`ojbkxc/Pixh`）；应用标识 `com.ojbkxc.pixh` 与可执行文件名 `pixh` 保持不变。 / Pixh is the canonical brand and repository name; the app identifier and executable name remain stable.
 
+## 使用本机 pi / Local pi
+
+源码版支持通过 `/pixh` 连接已安装的 pi，在浏览器里查看当前分支、发送消息和停止运行。模型、工具和版本由本机 pi 管理。[启动步骤与权限说明](apps/pi/README.md)
+
 ## Development / 开发状态
 
 The v1.0.3 installers above were built, verified and published by the protected four-platform GitHub Actions workflow. The earlier v1.0.2 and v1.0.1 releases remain available and were not modified.

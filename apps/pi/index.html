@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixh · pi 工作台</title>
+<link rel="icon" href="/pixh.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><img src="/pixh.png" alt="" width="36" height="36"><strong>Pixh</strong><span id="model">正在连接 pi</span></header>
+<main>
+  <details><summary id="tools">当前会话工具</summary><p id="names"></p>
+    <p>使用 pi 已启用的工具和权限。发送和停止操作需在 pi 终端确认。使用 /pixh close 关闭连接。</p>
+  </details>
+  <section id="messages" aria-label="当前 pi 分支的近期消息"></section>
+</main>
+<footer>
+  <div id="status" role="status"></div>
+  <form>
+    <textarea id="draft" rows="3" maxlength="4000" aria-label="发送给 pi" placeholder="向 pi 提问，Ctrl / ⌘ + Enter 发送"></textarea>
+    <div><small>当前分支 · 近期记录</small><button id="stop" type="button" disabled>停止</button><button id="send" disabled>发送 ↗</button></div>
+  </form>
+</footer>
+<script type="module" src="/client.mjs"></script>
+</body>
+</html>

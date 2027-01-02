@@ -8,6 +8,7 @@ on:
       - 'apps/desktop/state.mjs'
       - 'apps/desktop/pi-session.test.mjs'
       - 'scripts/pi/**'
+      - 'apps/pi/**'
       - '.github/workflows/pi-upstream.yml'
   workflow_dispatch:
 permissions:
@@ -28,7 +29,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version-file: apps/desktop/.node-version
-      - run: node --test apps/desktop/pi-session.test.mjs
+      - run: node --test apps/desktop/pi-session.test.mjs apps/pi/*.test.mjs
       - name: Exercise the official pi SDK session tree in isolation
         env:
           PI_VERSION: ${{ matrix.version }}
@@ -40,4 +41,7 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund --save-exact "@earendil-works/pi-coding-agent@$PI_VERSION"
           npm ls --depth=0
           node check-session.mjs
+          printf '%s\n' '{"type":"get_commands","id":"1"}' |
+            timeout 30 node_modules/.bin/pi --mode rpc --no-tools --no-session --no-extensions --no-mcp --no-skills --no-context-files --no-approve -e "$GITHUB_WORKSPACE/apps/pi/extension.mjs" > commands.jsonl
+          node -e 'const rows=require("node:fs").readFileSync("commands.jsonl","utf8").trim().split("\n").map(JSON.parse);require("node:assert").ok(rows.some(r=>r.success && r.command==="get_commands" && r.data.commands.some(c=>c.name==="pixh")))'
           node -p '"Verified pi-coding-agent " + require("./package.json").dependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_STEP_SUMMARY"
