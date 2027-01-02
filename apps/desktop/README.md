@@ -52,3 +52,9 @@ The published unsigned v1.0.1 packages do not contain this product feature. Nati
 在启用模型服务后打开「设置 → 服务商与模型」。先填写完整的 Chat Completions 地址，再展开「查询可用模型」。例如，对话地址为 `https://api.example.com/v1/chat/completions` 时，查询地址应为 `https://api.example.com/v1/models`。两者必须使用相同的协议、主机、端口和路径前缀。仅支持用户明确填写的地址。
 
 查询可单独输入一次性 Bearer 密钥。本机回环 HTTP 只允许匿名查询。核对原生窗口中的 GET 地址和认证方式后再批准。查询不会复用已保存配置的密钥，不会发送工作区内容，也不会自动创建或切换配置。返回列表最多显示 512 个可保存的模型 ID。选择后仍需单独确认创建配置。如果服务没有该接口，可以直接填写模型 ID。
+
+## 查看 pi 会话
+
+在本地笔记输入框点「＋ → 预览本地文件」，选择 pi 的 v3 会话文件（`.jsonl`）。下拉框可以切换分支，查看共同历史、工具调用名称、结果和压缩摘要。结构化视图最多读取 1 MiB、4096 条记录。无法识别的文件会按普通文本预览，原文可能包含敏感内容。请先核对再复制。
+
+该视图只读，不执行工具，也不恢复模型运行。它是 v1.0.3 发布后的开发版功能。GitHub 的 `Pixh pi session compatibility` 每天用官方 `@earendil-works/pi-coding-agent` 基线版和 npm 最新稳定版分别生成会话，核对分支和摘要。SDK 只用于兼容性验证，不随当前安装包分发。

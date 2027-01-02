@@ -1,0 +1,43 @@
+name: Pixh pi session compatibility
+on:
+  schedule:
+    - cron: '23 5 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/desktop/state.mjs'
+      - 'apps/desktop/pi-session.test.mjs'
+      - 'scripts/pi/**'
+      - '.github/workflows/pi-upstream.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  session:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['1.12.0', latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version-file: apps/desktop/.node-version
+      - run: node --test apps/desktop/pi-session.test.mjs
+      - name: Exercise the official pi SDK session tree in isolation
+        env:
+          PI_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cp scripts/pi/check-session.mjs apps/desktop/state.mjs "$work/"
+          cd "$work"
+          npm install --ignore-scripts --no-audit --no-fund --save-exact "@earendil-works/pi-coding-agent@$PI_VERSION"
+          npm ls --depth=0
+          node check-session.mjs
+          node -p '"Verified pi-coding-agent " + require("./package.json").dependencies["@earendil-works/pi-coding-agent"]' >> "$GITHUB_STEP_SUMMARY"
