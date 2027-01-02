@@ -3,6 +3,26 @@
 use super::*;
 #[cfg(feature = "team-execution-product")]
 use pixh_core::Review;
+#[cfg(feature = "team-execution-wave-rehearsal")]
+mod team_wave;
+#[cfg(feature = "team-execution-wave-rehearsal")]
+pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveEntry};
+#[cfg(feature = "team-execution-product")]
+enum LiveTeamTargets {
+    None,
+    Single(TeamFencedTarget),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    Wave {
+        identity: Arc<()>,
+        targets: BTreeMap<RunKey, TeamFencedTarget>,
+    },
+}
+#[cfg(feature = "team-execution-product")]
+impl LiveTeamTargets {
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 use serde::Serialize;
 use std::sync::Arc;
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
@@ -233,7 +253,7 @@ pub struct HostService {
     #[cfg(feature = "team-execution-product")]
     team_execution_enabled: bool,
     #[cfg(feature = "team-execution-product")]
-    live_team_target: Option<TeamFencedTarget>,
+    live_team_target: LiveTeamTargets,
     #[cfg(feature = "team-execution-product")]
     prior_team_recovery: Option<BTreeMap<RunKey, TeamExecutionBinding>>,
     #[cfg(all(test, feature = "project-tool-product"))]
@@ -423,7 +443,7 @@ impl HostService {
                 #[cfg(feature = "team-execution-product")]
                 team_execution_enabled: false,
                 #[cfg(feature = "team-execution-product")]
-                live_team_target: None,
+                live_team_target: LiveTeamTargets::None,
                 #[cfg(feature = "team-execution-product")]
                 prior_team_recovery,
                 #[cfg(all(test, feature = "project-tool-product"))]
@@ -1083,7 +1103,7 @@ impl HostService {
             return Err(StoreError::OutcomeUnknown);
         }
         let target = TeamFencedTarget::from_binding(&binding, fence);
-        self.live_team_target = Some(target);
+        self.live_team_target = LiveTeamTargets::Single(target);
         let armed = self
             .team_execution_read_owned(auth, scope, receipt.revision, binding.task.task)
             .map_err(|_| StoreError::OutcomeUnknown)?
@@ -1108,7 +1128,7 @@ impl HostService {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
         if !self.team_execution_enabled
-            || self.live_team_target != Some(settlement.target())
+            || !matches!(&self.live_team_target, LiveTeamTargets::Single(target) if *target == settlement.target())
             || matches!(&settlement, TeamSettlement::Review { .. })
         {
             return Err(StoreError::CapabilitiesDisabled);
@@ -1127,7 +1147,7 @@ impl HostService {
             return Err(StoreError::OutcomeUnknown);
         }
         if terminal {
-            self.live_team_target = None;
+            self.live_team_target = LiveTeamTargets::None;
         }
         Ok(receipt)
     }
@@ -2322,6 +2342,12 @@ enum Message {
         TeamMemberProfilePreview,
         SyncSender<Result<(CommitReceipt, TeamMemberProfileBinding), StoreError>>,
     ),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    AdmitTeamWave(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
+    #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
+    AdmitTeamWaveTestFailure(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    SettleTeamWave(u64, team_wave::WaveToken, bool, SyncSender<Result<CommitReceipt, StoreError>>),
     #[cfg(feature = "team-execution-product")]
     AdmitTeamExecution(
         u64,
@@ -2674,6 +2700,26 @@ impl CatalogActor {
                                         .send(service.run_fixture_fault(
                                             &auth, expected, w, e, &call, after,
                                         ));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::AdmitTeamWave(scope, expected, entries, reply) => {
+                                let _ = reply
+                                    .send(service.admit_team_wave(&auth, scope, expected, entries));
+                            }
+                            #[cfg(all(test, feature = "team-execution-wave-rehearsal"))]
+                            Message::AdmitTeamWaveTestFailure(scope, expected, entries, reply) => {
+                                let _ = reply.send(service.admit_team_wave_internal(
+                                    &auth,
+                                    scope,
+                                    expected,
+                                    entries,
+                                    Some(1),
+                                ));
+                            }
+                            #[cfg(feature = "team-execution-wave-rehearsal")]
+                            Message::SettleTeamWave(expected, token, cancel, reply) => {
+                                let _ = reply
+                                    .send(service.settle_team_wave(&auth, expected, token, cancel));
                             }
                             #[cfg(feature = "team-execution-product")]
                             Message::AdmitTeamExecution(

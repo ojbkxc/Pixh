@@ -9,6 +9,15 @@ fn main() {
     let team_execution_product =
         std::env::var_os("CARGO_FEATURE_NATIVE_TEAM_EXECUTION_PRODUCT").is_some();
     let project_product = std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_PRODUCT").is_some();
+    let mac_metadata = std::env::var_os("CARGO_FEATURE_NATIVE_MACOS_PROJECT_METADATA").is_some();
+    assert!(
+        !mac_metadata
+            || (!project_product
+                && team_execution_product
+                && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("macos")
+                && std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_GRANT_REHEARSAL").is_none()),
+        "Mac metadata product requires its exclusive macOS native team execution setup"
+    );
     let project_rehearsal =
         std::env::var_os("CARGO_FEATURE_NATIVE_PROJECT_GRANT_REHEARSAL").is_some();
     assert!(
@@ -35,6 +44,7 @@ fn main() {
                 && !team_product
                 && !team_execution_product
                 && !project_product
+                && !mac_metadata
                 && !project_rehearsal
                 && std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("macos")),
         "private Mac Quit rehearsal requires native-model-runtime only on macOS"
@@ -53,6 +63,8 @@ fn main() {
             include_str!("tauri.macos-quit-rehearsal-overlay.json")
         } else if project_product {
             include_str!("tauri.project-product-overlay.json")
+        } else if mac_metadata {
+            include_str!("tauri.macos-project-metadata-overlay.json")
         } else if team_execution_product {
             include_str!("tauri.team-execution-product-overlay.json")
         } else if team_product {
@@ -71,6 +83,7 @@ fn main() {
                 && !overlay.contains("pixh-team-product")
                 && !overlay.contains("pixh-team-execution-product")
                 && !overlay.contains("pixh-project-product")
+                && !overlay.contains("pixh-macos-project-metadata")
                 && !overlay.contains("pixh-macos-quit-rehearsal")
                 && !overlay.contains("com.ojbkxc.pixh.macos-quit-rehearsal"),
             "model runtime capability requires native-model-runtime"
@@ -126,6 +139,7 @@ fn main() {
     println!("cargo:rerun-if-changed=tauri.team-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.team-execution-product-overlay.json");
     println!("cargo:rerun-if-changed=tauri.project-product-overlay.json");
+    println!("cargo:rerun-if-changed=tauri.macos-project-metadata-overlay.json");
     println!("cargo:rerun-if-changed=tauri.smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.transcript-smoke-overlay.json");
     println!("cargo:rerun-if-changed=tauri.runtime-smoke-overlay.json");
@@ -191,6 +205,13 @@ fn main() {
                 "get_project_grant",
                 "list_project_directory",
                 "read_project_text",
+                "revoke_project_grant"
+            )
+        } else if mac_metadata {
+            execution_manifest_commands!(
+                "choose_project_root",
+                "get_project_grant",
+                "list_project_directory",
                 "revoke_project_grant"
             )
         } else if team_execution_product {

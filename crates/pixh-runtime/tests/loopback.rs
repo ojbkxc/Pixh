@@ -2998,3 +2998,215 @@ fn ticket_preview_fixture(complete: bool) {
     no_request(&listen);
     Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
 }
+
+#[cfg(feature = "native-model-discovery")]
+#[test]
+fn native_models_probe_uses_persisted_worker_and_one_exact_reviewed_get() {
+    use pixh_provider::{
+        models::ModelsProbeResult,
+        registry::{ActivationCredential, ProfileSetupTransport},
+    };
+    use pixh_runtime::{
+        profile_activation::activate_current_profile_worker_for_transport_with_purge,
+        worker::{ModelsProbeRequest, WorkerError},
+    };
+    use pixh_store::{ApprovedProviderMetadata, ProfileMode, ProfileState, purge::PurgeSettings};
+    use std::sync::{Arc, RwLock};
+
+    let scratch = Scratch::new();
+    let actor =
+        Arc::new(CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap());
+    actor.enable_model_runtime(0).unwrap();
+    let listen = listener();
+    let chat = format!(
+        "http://{}/v1/chat/completions",
+        listen.local_addr().unwrap()
+    );
+    let endpoint = format!("http://{}/explicit/models", listen.local_addr().unwrap());
+    let created = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                &chat,
+                "fixture-model",
+                ProfileMode::Anonymous,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let enabled = actor
+        .set_provider_profile_state(
+            created.catalog_revision,
+            created.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+    let worker = activate_current_profile_worker_for_transport_with_purge(
+        actor.clone(),
+        enabled.catalog_revision,
+        enabled.version,
+        ActivationCredential::from_native_input(None),
+        worker_timeouts(),
+        Arc::new(RwLock::new(PurgeSettings::default())),
+        ProfileSetupTransport::LocalLoopbackAnonymous,
+    )
+    .unwrap();
+    let handle = worker.handle();
+    let catalog_revision = worker.catalog_revision();
+    let profile = worker.profile_version();
+    let before = actor.snapshot().unwrap();
+    let before_catalog = actor.provider_snapshot().unwrap();
+    let request = || ModelsProbeRequest {
+        catalog_revision,
+        profile,
+        destination: endpoint.clone(),
+    };
+    let stale = ModelsProbeRequest {
+        catalog_revision: catalog_revision - 1,
+        ..request()
+    };
+    assert!(matches!(
+        handle.preview_models_probe(stale),
+        Err(WorkerError::ConsentInactive)
+    ));
+    let different_origin = ModelsProbeRequest {
+        destination: "https://example.invalid/models".into(),
+        ..request()
+    };
+    assert!(handle.preview_models_probe(different_origin).is_err());
+    let denied = handle.preview_models_probe(request()).unwrap();
+    assert_eq!(denied.display().profile_destination, chat);
+    assert_eq!(denied.display().probe_destination, endpoint);
+    assert_eq!(denied.display().catalog_revision, catalog_revision);
+    assert_eq!(denied.display().profile, profile);
+    assert!(matches!(
+        handle.preview_models_probe(request()),
+        Err(WorkerError::Busy)
+    ));
+    handle.dismiss_models_probe(denied).unwrap();
+    no_request(&listen);
+    assert_eq!(actor.snapshot().unwrap(), before);
+    assert_eq!(actor.provider_snapshot().unwrap(), before_catalog);
+
+    let server_listener = listen.try_clone().unwrap();
+    let approved = handle.preview_models_probe(request()).unwrap();
+    no_request(&listen);
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match server_listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("fixture accept: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            stream.read_exact(&mut b).unwrap();
+            bytes.push(b[0]);
+            assert!(bytes.len() < 8192);
+        }
+        let header = String::from_utf8(bytes).unwrap();
+        assert!(header.starts_with("GET /explicit/models HTTP/1.1\r\n"));
+        assert!(!header.to_ascii_lowercase().contains("authorization:"));
+        let body =
+            r#"{"data":[{"id":"fixture-model"},{"id":"fixture-model"},{"id":"second-model"}]}"#;
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+    });
+    let result = handle.approve_models_probe_by_host(approved).unwrap();
+    let ModelsProbeResult::Listed(ids) = result else {
+        panic!("expected list");
+    };
+    assert_eq!(
+        ids.iter().map(ModelId::as_str).collect::<Vec<_>>(),
+        ["fixture-model", "second-model"]
+    );
+    server.join().unwrap();
+    no_request(&listen);
+    assert_eq!(actor.snapshot().unwrap(), before);
+    assert_eq!(actor.provider_snapshot().unwrap(), before_catalog);
+
+    // Independent durable profile change after preview invalidates the
+    // exact worker generation before any second wire request.
+    let stale = handle.preview_models_probe(request()).unwrap();
+    actor
+        .set_provider_profile_state(
+            catalog_revision,
+            pixh_store::ProviderVersion {
+                id: profile.id().get(),
+                revision: profile.revision(),
+            },
+            ProfileState::Disabled,
+        )
+        .unwrap();
+    assert!(handle.approve_models_probe_by_host(stale).is_err());
+    worker.shutdown().unwrap();
+    no_request(&listen);
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+}
+
+#[cfg(feature = "native-model-discovery")]
+#[test]
+fn native_models_probe_refuses_credentialed_profiles_before_prompt() {
+    use pixh_provider::registry::{ActivationCredential, ProfileSetupTransport};
+    use pixh_runtime::{
+        profile_activation::activate_current_profile_worker_for_transport_with_purge,
+        worker::{ModelsProbeRequest, WorkerError},
+    };
+    use pixh_store::{ApprovedProviderMetadata, ProfileMode, ProfileState, purge::PurgeSettings};
+    use std::sync::{Arc, RwLock};
+    let scratch = Scratch::new();
+    let actor =
+        Arc::new(CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap());
+    actor.enable_model_runtime(0).unwrap();
+    let created = actor
+        .create_provider_profile(
+            0,
+            ApprovedProviderMetadata::confirmed_by_host(
+                "https://example.invalid/chat",
+                "fixture-model",
+                ProfileMode::BearerRequired,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let enabled = actor
+        .set_provider_profile_state(
+            created.catalog_revision,
+            created.version,
+            ProfileState::Enabled,
+        )
+        .unwrap();
+    let worker = activate_current_profile_worker_for_transport_with_purge(
+        actor.clone(),
+        enabled.catalog_revision,
+        enabled.version,
+        ActivationCredential::from_native_input(Some("fixture-not-real-credential".to_owned())),
+        worker_timeouts(),
+        Arc::new(RwLock::new(PurgeSettings::default())),
+        ProfileSetupTransport::PublicHttps,
+    )
+    .unwrap();
+    let before = actor.provider_snapshot().unwrap();
+    let handle = worker.handle();
+    assert!(matches!(
+        handle.preview_models_probe(ModelsProbeRequest {
+            catalog_revision: worker.catalog_revision(),
+            profile: worker.profile_version(),
+            destination: "https://example.invalid/models".into()
+        }),
+        Err(WorkerError::ConsentInactive)
+    ));
+    assert_eq!(actor.provider_snapshot().unwrap(), before);
+    worker.shutdown().unwrap();
+    Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+}

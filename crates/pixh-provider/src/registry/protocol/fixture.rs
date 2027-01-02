@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::{
-    anthropic::{Event, Role, Usage},
+    anthropic::{Role, Usage},
     registry::ProfileId,
     transport::{
         ANTHROPIC_FIXTURE_KEY, Cancellation, Delivery, Failure, FailureKind, Transport,
@@ -16,8 +16,6 @@ use std::{
     io::{self, Write},
     net::TcpListener,
 };
-use zeroize::Zeroizing;
-
 const MODEL: &str = "fixture-model";
 const CONTEXT: [u8; 32] = [17; 32];
 const BODY: &str = concat!(
@@ -29,12 +27,8 @@ const BODY: &str = concat!(
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 );
 
-/// A fixture-only fresh key, owned separately from every existing
-/// ProviderProfile/Bearer and inseparable from the exact planning binding.
-struct FixtureOwner {
-    binding: ProfileBinding,
-    key: Zeroizing<String>,
-}
+/// Real shared native-bound owner, with fixed test-only loopback setup.
+type FixtureOwner = AnthropicBoundOwner;
 
 #[derive(Debug, PartialEq, Eq)]
 enum FixtureError {
@@ -52,16 +46,7 @@ impl From<Failure> for FixtureError {
     }
 }
 
-struct FixtureCompletion {
-    profile: ProfileVersion,
-    protocol: Protocol,
-    model: ModelId,
-    context_sha256: [u8; 32],
-    request_sha256: [u8; 32],
-    consent_sha256: [u8; 32],
-    usage: Usage,
-    text: String,
-}
+type FixtureCompletion = AnthropicCompletionEvidence;
 
 fn scope() -> ProfileVersion {
     ProfileVersion::new(ProfileId::from_raw(7).unwrap(), 1).unwrap()
@@ -83,10 +68,7 @@ impl FixtureOwner {
                 .unwrap()
                 .bind_after_native_approval(scope())
                 .unwrap();
-        Self {
-            binding,
-            key: Zeroizing::new(ANTHROPIC_FIXTURE_KEY.to_owned()),
-        }
+        Self::after_fixed_fixture_setup(binding).unwrap()
     }
 
     fn current(&self) -> CurrentRoute<'_> {
@@ -123,42 +105,21 @@ impl FixtureOwner {
         transport: &Transport,
         cancellation: &Cancellation,
     ) -> Result<FixtureCompletion, FixtureError> {
-        let plan = self
-            .binding
-            .confirm_dispatch_by_host(challenge, current, current_context)?;
-        let mut text = String::new();
-        let usage = transport
-            .stream_anthropic_fixture(
-                &self.binding.profile.endpoint,
-                &self.key,
-                plan.bytes,
-                cancellation,
-                |event| {
-                    if let Event::Text(delta) = event {
-                        text.push_str(&delta);
-                    }
-                },
-            )
-            .await?;
-        // A final local cancellation boundary, like the existing OpenAI
-        // completion evidence owner. Cancellation never implies a stopped
-        // provider or a refund.
-        if cancellation.is_cancelled() {
-            return Err(Failure {
-                kind: FailureKind::Cancelled,
-                delivery: Delivery::MayHaveReachedProvider,
+        self.execute_after_native_approval(
+            challenge,
+            current,
+            current_context,
+            transport,
+            cancellation,
+        )
+        .await
+        .map_err(|error| match error {
+            AnthropicExecutionError::Plan(plan) => FixtureError::Plan(plan),
+            AnthropicExecutionError::Profile(crate::profile::ProfileError::Transport(wire))
+            | AnthropicExecutionError::Reply(wire) => FixtureError::Wire(wire),
+            AnthropicExecutionError::Profile(crate::profile::ProfileError::Credential(_)) => {
+                panic!("fixed fixture credential refused")
             }
-            .into());
-        }
-        Ok(FixtureCompletion {
-            profile: plan.scope,
-            protocol: plan.protocol,
-            model: plan.model,
-            context_sha256: plan.context_sha256,
-            request_sha256: plan.request_sha256,
-            consent_sha256: plan.consent_sha256,
-            usage,
-            text,
         })
     }
 }

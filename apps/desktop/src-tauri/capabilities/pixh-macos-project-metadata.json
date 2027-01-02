@@ -1,0 +1,13 @@
+{
+  "identifier": "pixh-macos-project-metadata",
+  "description": "Explicit Mac local project metadata only. No file contents, writes, execution, or upload.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-choose-project-root",
+    "allow-get-project-grant",
+    "allow-list-project-directory",
+    "allow-revoke-project-grant"
+  ]
+}

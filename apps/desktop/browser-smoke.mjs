@@ -1506,6 +1506,81 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH project capability unavailable PASS (synthetic IPC)");
   }
+  // The metadata-only capability is distinct from full text-read access.
+  // These synthetic replies exercise the exact four-command ABI only; no
+  // real Mac/Windows picker, filesystem or product capability is asserted.
+  for(const [width,downgrade] of [[1280,false],[390,false],[320,true]]){
+    const context=await browser.newContext({viewport:{width,height:844}});
+    await context.addInitScript(downgrade=>{
+      const s={schema:1,revision:5,workspaces:[{id:"1",workspaceEpoch:"7",title:"Project"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true,projectReadOnly:downgrade,projectMetadata:!downgrade}};
+      const calls=[];let grant=null;
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:5});
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==5)throw Error("scope mismatch")};
+      window.__metadata={calls,downgrade(){s.capabilities.projectReadOnly=false;s.capabilities.projectMetadata=true}};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:[],nextAfterRevision:null}}
+        if(c==="get_project_grant"){check(p);return grant&&{...grant,...scope()}}
+        if(c==="choose_project_root"){check(p);if(Object.keys(p).length!==3)throw Error();grant={grantId:"22",displayName:"metadata-project"};return {status:"granted",...grant,...scope()}}
+        if(c==="list_project_directory"){
+          check(p);if(!grant||p.grantId!=="22"||Object.keys(p).length!==5)throw Error();
+          return {grantId:"22",...scope(),entries:p.components.length?[{name:"inside.txt",kind:"file",bytes:6}]:[{name:"src",kind:"directory",bytes:null},{name:"README.md",kind:"file",bytes:12}],excluded:0};
+        }
+        if(c==="read_project_text"&&s.capabilities.projectReadOnly===true){
+          check(p);if(!grant||p.grantId!=="22"||p.components.join("/")!=="README.md")throw Error();
+          return {grantId:"22",...scope(),text:"old preview",bytes:11};
+        }
+        if(c==="revoke_project_grant"){check(p);if(!grant||p.grantId!=="22")throw Error();grant=null;return {status:"revoked",grantId:"22",...scope()}}
+        throw Error("unexpected command");
+      }};
+    },downgrade);
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.locator("#project-files-summary").waitFor();
+    assert.equal(await page.locator('[data-mode-badge="native-chat"]').textContent(),downgrade?"受控只读项目":"仅目录信息");
+    const metadataStatus=page.locator("#capability-status-list .status-kv-row").filter({hasText:"项目目录信息（不读取内容）"}).locator("dd");
+    assert.equal(await metadataStatus.textContent(),downgrade?"未启用":"已启用");
+    assert.equal(await page.evaluate(()=>window.__metadata.calls.some(({c})=>c.includes("project"))),false);
+    await page.locator("#mode-tab-project").click();
+    assert.equal(await page.locator("#project-files").evaluate(e=>e.open),true);
+    assert.equal(await page.evaluate(()=>window.__metadata.calls.some(({c})=>c.includes("project"))),false);
+    await page.locator("#project-refresh").click();
+    await page.getByText("当前工作区没有项目授权。",{exact:true}).waitFor();await page.locator("#project-choose").click();
+    await page.getByText(downgrade?"已核验只读授权。不会自动读取文件或发送内容。":"已核验目录信息授权。不会读取或发送文件内容。",{exact:true}).waitFor();
+    await page.locator("#project-browse").click();
+    if(downgrade){
+      await page.getByRole("button",{name:"预览：README.md",exact:true}).click();
+      await page.getByText("old preview",{exact:true}).waitFor();
+      await page.evaluate(()=>window.__metadata.downgrade());
+      await page.locator("#transcript-refresh").click();
+      await page.getByText("项目文件（仅目录信息）",{exact:true}).waitFor();
+      assert.equal(await page.locator('[data-mode-badge="native-chat"]').textContent(),"仅目录信息");
+      assert.equal(await metadataStatus.textContent(),"已启用");
+      assert.equal(await page.locator("#project-preview-body").textContent(),"");
+      assert.equal(await page.locator("#project-files").evaluate(e=>e.open),false);
+      await page.locator("#project-files-summary").click();await page.locator("#project-refresh").click();
+      await page.getByText("当前目录信息授权已核验。可手动读取目录信息。",{exact:true}).waitFor();
+      await page.locator("#project-browse").click();
+    }
+    await page.getByText("README.md",{exact:true}).waitFor();
+    assert.equal(await page.locator("#project-files-summary").textContent(),"项目文件（仅目录信息）");
+    assert.equal(await page.getByRole("button",{name:"预览：README.md",exact:true}).count(),0);
+    assert.equal(await page.locator("#project-preview").isVisible(),false);
+    await page.getByRole("button",{name:"打开文件夹：src",exact:true}).click();
+    await page.getByText("inside.txt",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"预览：inside.txt",exact:true}).count(),0);
+    await page.locator("#project-root").click();await page.getByText("README.md",{exact:true}).waitFor();
+    await page.locator("#project-revoke").click();await page.getByText("已撤销当前工作区的文件夹授权。",{exact:true}).waitFor();
+    const commands=await page.evaluate(()=>window.__metadata.calls.filter(({c})=>c.includes("project")||c==="send_model_message"||c==="append_user_message").map(({c})=>c));
+    assert.deepEqual(commands,downgrade?
+      ["get_project_grant","choose_project_root","get_project_grant","list_project_directory","read_project_text","get_project_grant","list_project_directory","list_project_directory","list_project_directory","revoke_project_grant","get_project_grant"]:
+      ["get_project_grant","choose_project_root","get_project_grant","list_project_directory","list_project_directory","list_project_directory","revoke_project_grant","get_project_grant"]);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH explicit project metadata-only UI PASS (synthetic IPC)",width,downgrade);
+  }
   // Generic sidebar and palette entry must load only the actual selected
   // native workspace when its current transcript is absent or outdated.
   for(const [width,mode] of [[1280,"sidebar"],[390,"palette-deferred"],[320,"scope-drift"]]){
@@ -1720,6 +1795,72 @@ try{
     assert.equal(calls.filter(({c,p})=>c==="read_transcript_window"&&p.beforeRevision!==null).length,1);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic bounded native transcript window PASS",width,stale);
+  }
+  // A saved-only native record can be deliberately sent by its original
+  // user ID, only after exact fresh tail and null-binding readback. Synthetic
+  // IPC here proves the UI command sequence; no provider/OS-dialog claim.
+  for(const [width,windowed,refuse] of [[1280,false,false],[390,true,false],[320,true,true]]){
+    const context=await browser.newContext({viewport:{width,height:844}});
+    await context.addInitScript(windowed=>{
+      const s={schema:1,revision:2,workspaces:[{id:"1",workspaceEpoch:"7",title:"Saved message"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:false,transcript:true,modelSetup:true,...(windowed?{transcriptWindow:true}:{})}};
+      const rows=[],calls=[];let run=null;
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("scope mismatch")};
+      window.__saved={calls,refuse:false,finish(){
+        if(!run||run.phase!=="dispatch-uncertain")throw Error();
+        ++s.revision;const id=String(s.revision);
+        rows.push({id,revision:s.revision,role:"assistant",replyTo:run.userMessageId,text:"Actual saved-row fixture reply"});
+        run={...run,...scope(),phase:"closed",resultMessageId:id};s.runs[0].phase="closed";s.runs[0].resultState="unreviewed";
+      }};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,catalogRevision:3,
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="read_transcript"){check(p);return {...scope(),entries:rows.filter(e=>e.revision>p.afterRevision).slice(0,p.limit),nextAfterRevision:null}}
+        if(c==="read_transcript_window"){check(p);if(p.beforeRevision!==null)throw Error();const last=rows.at(-1);
+          return {...scope(),entries:structuredClone(rows),previousBeforeRevision:null,tail:last?{id:last.id,revision:last.revision}:null,priorUserRefs:[]}}
+        if(c==="append_user_message"){
+          check(p);if(rows.length||p.text!=="Saved row for explicit send")throw Error("duplicate save");
+          ++s.revision;rows.push({id:"3",revision:s.revision,role:"user",replyTo:null,text:p.text});
+          return {...scope(),messageId:"3"};
+        }
+        if(c==="read_model_run_status"){check(p);if(p.userMessageId!=="3"||window.__saved.refuse)throw Error("binding unknown");return run?{...run,...scope()}:null}
+        if(c==="send_model_message"){
+          check(p);if(p.userMessageId!=="3"||p.profileId!=="10"||p.profileRevision!==3||run||Object.hasOwn(p,"text"))throw Error();
+          ++s.revision;run={...scope(),userMessageId:"3",runId:"20",phase:"dispatch-uncertain",cancelRequested:false,termination:null,resultMessageId:null,profileId:"10",profileRevision:3};
+          s.runs=[{id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"}];
+          return {status:"admitted",revision:s.revision,runId:"20",userMessageId:"3"};
+        }
+        throw Error("unexpected command");
+      }};
+    },windowed);
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.locator("#transcript-input").fill("Saved row for explicit send");await page.locator("#transcript-save").click();
+    const saved=page.locator("#model-send-saved");await saved.waitFor();
+    assert.match(await saved.textContent(),/#3/);
+    assert.equal(await page.evaluate(()=>window.__saved.calls.filter(({c})=>c==="send_model_message").length),0);
+    if(refuse)await page.evaluate(()=>window.__saved.refuse=true);
+    await saved.click();
+    if(refuse){
+      await page.getByText("已保存消息尚未核验，本次未发送。请重新读取当前记录与模型配置。",{exact:true}).waitFor();
+      assert.equal(await saved.isVisible(),false);
+      assert.equal(await page.locator("#transcript-entries article").count(),1);
+    }else{
+      await page.getByText("已提交模型，等待真实回复…",{exact:true}).waitFor();
+      assert.equal(await saved.isVisible(),false);
+      await page.evaluate(()=>window.__saved.finish());
+      await page.getByText("已核验原生模型回复。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-entries article").count(),2);
+      assert.equal(await page.locator("#transcript-entries article").last().evaluate(e=>e.firstChild.textContent),"Actual saved-row fixture reply");
+    }
+    const calls=await page.evaluate(()=>window.__saved.calls);
+    assert.deepEqual(calls.filter(({c})=>["append_user_message","send_model_message"].includes(c)).map(({c})=>c),refuse?["append_user_message"]:["append_user_message","send_model_message"]);
+    if(!refuse){const index=calls.findIndex(({c})=>c==="send_model_message");assert.ok(calls.slice(0,index).some(({c,p})=>c==="read_model_run_status"&&p.userMessageId==="3"))}
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH explicit saved-row send PASS (synthetic IPC)",width,refuse);
   }
   // Local Markdown rendering, inline edit/delete with focus restoration,
   // task status filtering, scroll-to-bottom, and palette theme toggle.

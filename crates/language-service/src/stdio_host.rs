@@ -1,12 +1,9 @@
-//! Sandboxed LSP stdio child-process host.
-//!
-//! Spawns a validated, non-shell executable with a cleared environment containing
-//! only explicit allowlisted entries, piped `stdin`/`stdout`, and discarded `stderr`.
-//! Incoming bytes are framed strictly by [`crate::Decoder`], correlated via
-//! [`crate::lifecycle::Tracker`], and `textDocument/publishDiagnostics` notifications
-//! are buffered in a bounded FIFO queue. On drop or error the child is forcibly killed
-//! and reaped and the reader thread is joined.
-
+//! Trusted native LSP stdio child-process host. Linux uses directly held
+//! nonblocking pipes and an owned process group; this is NOT an OS sandbox.
+//! Untrusted programs/renderer-selected paths remain unavailable. Other
+//! platforms refuse until cancellable pipes and race-free owned process
+//! lifetime are implemented. A deliberately escaped descendant is outside
+//! process-group containment, but cannot block this parent's pipe cleanup.
 use crate::documents::PositionEncoding;
 use crate::jsonrpc::{parse, Id, Message, Outcome, ParseError};
 use crate::lifecycle::{Flow, Observation, Phase, Reply, StateError, Tracker};
@@ -16,21 +13,59 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::thread::{self, JoinHandle};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
-/// Maximum queued unread messages between the reader thread and client.
+#[cfg(target_os = "linux")]
+#[path = "stdio_linux.rs"]
+mod platform;
+#[cfg(not(target_os = "linux"))]
+mod platform {
+    use super::*;
+    fn unsupported() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "native LSP host unavailable",
+        )
+    }
+    pub(super) fn configure(_: &mut Command) -> std::io::Result<()> {
+        Err(unsupported())
+    }
+    pub(super) fn prepare_pipes(_: &ChildStdin, _: &ChildStdout) -> std::io::Result<()> {
+        Err(unsupported())
+    }
+    pub(super) fn wait_pipes(
+        _: Option<&ChildStdin>,
+        _: Option<&ChildStdout>,
+        _: Instant,
+    ) -> std::io::Result<(bool, bool)> {
+        Err(unsupported())
+    }
+    pub(super) fn exited(_: &Child) -> std::io::Result<bool> {
+        Err(unsupported())
+    }
+    pub(super) fn kill_and_reap(_: Child, _: Instant) -> std::io::Result<ExitStatus> {
+        Err(unsupported())
+    }
+}
+
+/// Maximum unread framed messages; aggregate payload is separately bounded.
 pub const MAX_READER_QUEUE: usize = 256;
 /// Maximum buffered `textDocument/publishDiagnostics` notifications.
 pub const MAX_DIAGNOSTICS_QUEUE: usize = 256;
 /// Reader scratch buffer size.
 const READ_CHUNK_BYTES: usize = 8 * 1024;
+const MAX_READER_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DIAGNOSTICS_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DRAIN_CHUNKS: usize = 256;
+const CLEANUP_WAIT: Duration = Duration::from_secs(2);
+const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Grace sleep between `try_wait()` polls during clean exit.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
-/// Declarative specification for spawning a sandboxed LSP stdio server.
+/// Declarative specification for a trusted native LSP executable. This
+/// validation is not a filesystem/process/network sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspServerSpec {
     pub program: PathBuf,
@@ -65,6 +100,10 @@ pub enum HostError {
     Disconnected,
     Closed,
     IdExhausted,
+    UnsupportedPlatform,
+    BufferLimit,
+    UnsupportedServerRequest,
+    CleanupUnconfirmed,
 }
 
 impl std::fmt::Display for HostError {
@@ -85,6 +124,14 @@ impl std::fmt::Display for HostError {
             Self::Disconnected => f.write_str("LSP server disconnected"),
             Self::Closed => f.write_str("LSP client is closed"),
             Self::IdExhausted => f.write_str("LSP request ID space exhausted"),
+            Self::UnsupportedPlatform => {
+                f.write_str("native LSP stdio host unavailable on this platform")
+            }
+            Self::BufferLimit => f.write_str("LSP buffered frame budget exceeded"),
+            Self::UnsupportedServerRequest => {
+                f.write_str("unsupported server initiated LSP request")
+            }
+            Self::CleanupUnconfirmed => f.write_str("LSP process cleanup unconfirmed"),
         }
     }
 }
@@ -94,8 +141,6 @@ impl std::error::Error for HostError {}
 enum ReaderEvent {
     Frame(String),
     Eof,
-    Failed(FrameError),
-    IoError(String),
 }
 
 fn has_nul(bytes: &[u8]) -> bool {
@@ -120,6 +165,9 @@ pub fn validate_spec(spec: &LspServerSpec) -> Result<(), HostError> {
     if has_nul(spec.program.as_os_str().as_encoded_bytes()) {
         return Err(HostError::InvalidSpec("program path contains NUL byte"));
     }
+    if !spec.program.is_absolute() {
+        return Err(HostError::InvalidSpec("program must be absolute"));
+    }
     if is_disallowed_shell(&spec.program) {
         return Err(HostError::InvalidSpec("shell executables are forbidden"));
     }
@@ -137,6 +185,9 @@ pub fn validate_spec(spec: &LspServerSpec) -> Result<(), HostError> {
     }
     if has_nul(spec.cwd.as_os_str().as_encoded_bytes()) {
         return Err(HostError::InvalidSpec("cwd path contains NUL byte"));
+    }
+    if !spec.cwd.is_absolute() {
+        return Err(HostError::InvalidSpec("cwd must be absolute"));
     }
     let cwd_meta = fs::symlink_metadata(&spec.cwd)
         .map_err(|_| HostError::InvalidSpec("cwd cannot be inspected"))?;
@@ -162,69 +213,44 @@ pub fn validate_spec(spec: &LspServerSpec) -> Result<(), HostError> {
             ));
         }
     }
-    if spec.request_timeout.is_zero() {
-        return Err(HostError::InvalidSpec("request_timeout must be non-zero"));
+    if spec.request_timeout.is_zero() || spec.request_timeout > MAX_REQUEST_TIMEOUT {
+        return Err(HostError::InvalidSpec(
+            "request_timeout outside bounded range",
+        ));
     }
     Ok(())
 }
 
-fn reader_loop(mut stdout: impl Read, tx: SyncSender<ReaderEvent>) {
-    let mut decoder = Decoder::new();
-    let mut buf = [0u8; READ_CHUNK_BYTES];
-    loop {
-        let n = match stdout.read(&mut buf) {
-            Ok(0) => {
-                let event = match decoder.finish() {
-                    Ok(()) => ReaderEvent::Eof,
-                    Err(err) => ReaderEvent::Failed(err),
-                };
-                let _ = tx.send(event);
-                return;
-            }
-            Ok(n) => n,
-            Err(err) => {
-                let _ = tx.send(ReaderEvent::IoError(err.to_string()));
-                return;
-            }
-        };
-        let mut send_closed = false;
-        let pushed = decoder.push(&buf[..n], |body| {
-            if !send_closed && tx.send(ReaderEvent::Frame(body.to_owned())).is_err() {
-                send_closed = true;
-            }
-        });
-        if let Err(err) = pushed {
-            let _ = tx.send(ReaderEvent::Failed(err));
-            return;
-        }
-        if send_closed {
-            return;
-        }
-    }
-}
-
-/// Real OS stdio client for a sandboxed LSP server child process.
+/// Real OS stdio client for a trusted, selected Linux LSP executable.
+/// No reader thread, shell dispatch, sandbox claim or arbitrary IPC.
 pub struct LspClient {
-    child: Child,
+    child: Option<Child>,
+    child_id: u32,
     stdin: Option<ChildStdin>,
-    events: Option<Receiver<ReaderEvent>>,
-    reader: Option<JoinHandle<()>>,
+    stdout: Option<ChildStdout>,
+    decoder: Decoder,
+    frames: VecDeque<ReaderEvent>,
+    framed_bytes: usize,
     tracker: Tracker,
-    diagnostics: VecDeque<PublishedDiagnostics>,
+    diagnostics: VecDeque<(PublishedDiagnostics, usize)>,
+    diagnostics_bytes: usize,
     request_timeout: Duration,
     start: Instant,
     last_tick: u64,
     next_id: i32,
-    reaped: bool,
     closed: bool,
+    terminal_error: Option<HostError>,
 }
-
 impl LspClient {
-    /// Validates `spec`, spawns the isolated child process, and starts the bounded reader thread.
+    /// Spawn a trusted native executable with direct nonblocking owned
+    /// Linux pipes. Caller validates executable authority; no OS sandbox.
     pub fn spawn(spec: LspServerSpec) -> Result<Self, HostError> {
+        if !cfg!(target_os = "linux") {
+            return Err(HostError::UnsupportedPlatform);
+        }
         validate_spec(&spec)?;
-
         let mut command = Command::new(&spec.program);
+        platform::configure(&mut command).map_err(|err| HostError::SpawnFailed(err.to_string()))?;
         command
             .args(&spec.args)
             .current_dir(&spec.cwd)
@@ -233,69 +259,62 @@ impl LspClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-
         let mut child = command
             .spawn()
             .map_err(|err| HostError::SpawnFailed(err.to_string()))?;
-
+        let child_id = child.id();
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
+            if platform::kill_and_reap(child, Instant::now() + CLEANUP_WAIT).is_err() {
+                return Err(HostError::CleanupUnconfirmed);
+            }
             return Err(HostError::SpawnFailed(
                 "failed to attach stdio pipes".to_owned(),
             ));
         };
-
-        let (tx, rx) = mpsc::sync_channel(MAX_READER_QUEUE);
-        let reader = match thread::Builder::new()
-            .name("pixh-lsp-reader".to_owned())
-            .spawn(move || reader_loop(stdout, tx))
-        {
-            Ok(handle) => handle,
-            Err(err) => {
-                drop(stdin);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HostError::SpawnFailed(format!(
-                    "failed to spawn reader thread: {err}"
-                )));
+        if let Err(err) = platform::prepare_pipes(&stdin, &stdout) {
+            drop(stdin);
+            drop(stdout);
+            if platform::kill_and_reap(child, Instant::now() + CLEANUP_WAIT).is_err() {
+                return Err(HostError::CleanupUnconfirmed);
             }
-        };
-
+            return Err(HostError::SpawnFailed(err.to_string()));
+        }
         Ok(Self {
-            child,
+            child: Some(child),
+            child_id,
             stdin: Some(stdin),
-            events: Some(rx),
-            reader: Some(reader),
+            stdout: Some(stdout),
+            decoder: Decoder::new(),
+            frames: VecDeque::new(),
+            framed_bytes: 0,
             tracker: Tracker::new(),
             diagnostics: VecDeque::new(),
+            diagnostics_bytes: 0,
             request_timeout: spec.request_timeout,
             start: Instant::now(),
             last_tick: 0,
             next_id: 1,
-            reaped: false,
             closed: false,
+            terminal_error: None,
         })
     }
 
-    /// Returns the spawned child process OS identifier.
     pub fn child_id(&self) -> u32 {
-        self.child.id()
+        self.child_id
     }
 
-    /// Reports whether the child process has not yet exited.
+    /// Observe without reaping the owned process-group leader, so later
+    /// group cleanup cannot accidentally signal a recycled identifier.
     pub fn is_alive(&mut self) -> bool {
-        if self.reaped {
-            return false;
-        }
-        match self.child.try_wait() {
-            Ok(Some(_)) => {
-                self.reaped = true;
-                false
-            }
-            Ok(None) => true,
-            Err(_) => false,
-        }
+        self.child
+            .as_ref()
+            .is_some_and(|child| matches!(platform::exited(child), Ok(false)))
+    }
+
+    /// Sticky fatal transport error, including failures discovered while
+    /// draining diagnostics. Existing diagnostics API remains unchanged.
+    pub fn terminal_error(&self) -> Option<&HostError> {
+        self.terminal_error.as_ref()
     }
 
     /// Returns the current lifecycle phase tracked by [`Tracker`].
@@ -388,59 +407,72 @@ impl LspClient {
         self.send_and_wait(method, params_json)
     }
 
-    /// Drains any ready inbound diagnostics notifications and returns all buffered entries.
+    /// Drains at most one bounded batch of inbound diagnostics. The first
+    /// fatal error is sticky and observable via terminal_error or the next
+    /// request; previously accepted diagnostic entries remain available.
     pub fn take_diagnostics(&mut self) -> Vec<PublishedDiagnostics> {
-        self.drain_ready();
-        self.diagnostics.drain(..).collect()
+        if !self.closed {
+            if let Err(err) = self.drain_ready() {
+                self.mark_terminal(err);
+            }
+        }
+        self.diagnostics_bytes = 0;
+        self.diagnostics.drain(..).map(|(entry, _)| entry).collect()
     }
 
-    /// Performs protocol `shutdown` + `exit`, closes stdin, waits up to `request_timeout`,
-    /// and ensures the child and reader thread are completely cleaned up.
+    /// Protocol shutdown+exit followed by bounded direct child/group
+    /// cleanup. If cleanup is not positively confirmed, report uncertainty.
     pub fn shutdown_and_exit(&mut self) -> Result<ExitStatus, HostError> {
         if self.closed {
-            return Err(HostError::Closed);
+            return Err(self.closed_error());
         }
-        let shutdown_res = self.send_and_wait("shutdown", None);
-        if let Err(err) = shutdown_res {
-            self.force_cleanup();
-            return Err(err);
+        if let Err(err) = self.send_and_wait("shutdown", None) {
+            return Err(self.mark_terminal(err));
         }
         if let Err(err) = self.send_notification("exit", None) {
-            self.force_cleanup();
-            return Err(err);
+            return Err(self.mark_terminal(err));
         }
-        // Close stdin so peers waiting for EOF exit cleanly after receiving `exit`.
         self.stdin.take();
-        self.closed = true;
-
         let deadline = Instant::now() + self.request_timeout;
-        let status = loop {
-            match self.child.try_wait() {
-                Ok(Some(status)) => {
-                    self.reaped = true;
-                    break status;
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        self.force_cleanup();
-                        return Err(HostError::Timeout);
-                    }
-                    thread::sleep(EXIT_POLL_INTERVAL);
-                }
-                Err(err) => {
-                    self.force_cleanup();
-                    return Err(HostError::Io(err.to_string()));
+        loop {
+            let Some(child) = self.child.as_ref() else {
+                return Err(self.mark_terminal(HostError::Disconnected));
+            };
+            match platform::exited(child) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(self.mark_terminal(HostError::Io(err.to_string()))),
+            }
+            // Drain bounded chunks while the peer exits; no pipe deadlock.
+            if let Err(err) = self.drain_ready() {
+                if err != HostError::Disconnected {
+                    return Err(self.mark_terminal(err));
                 }
             }
-        };
-
-        self.drain_ready();
-        self.events.take();
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(self.mark_terminal(HostError::Timeout));
+            };
+            thread::sleep(remaining.min(EXIT_POLL_INTERVAL));
         }
+        // Check one final bounded batch after observing leader exit.
+        // Descendants retaining stdout cannot force an EOF wait here.
+        if let Err(err) = self.drain_ready() {
+            if err != HostError::Disconnected {
+                return Err(self.mark_terminal(err));
+            }
+        }
+        self.closed = true;
+        self.stdout.take();
         self.tracker.transport_closed();
-        Ok(status)
+        let child = self.child.take().ok_or(HostError::Disconnected)?;
+        match platform::kill_and_reap(child, Instant::now() + CLEANUP_WAIT) {
+            Ok(status) => Ok(status),
+            Err(_) => {
+                self.terminal_error = Some(HostError::CleanupUnconfirmed);
+                Err(HostError::CleanupUnconfirmed)
+            }
+        }
     }
 
     fn current_tick(&mut self) -> u64 {
@@ -454,13 +486,114 @@ impl LspClient {
         self.request_timeout.as_millis().clamp(1, u64::MAX as u128) as u64
     }
 
-    fn write_frame(&mut self, body: &str) -> Result<(), HostError> {
+    fn closed_error(&self) -> HostError {
+        self.terminal_error.clone().unwrap_or(HostError::Closed)
+    }
+
+    /// Read one nonblocking chunk; Decoder's individual frame and the
+    /// aggregate queued payload have independent bounds.
+    fn read_once(&mut self) -> Result<bool, HostError> {
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Ok(false);
+        };
+        let mut buf = [0u8; READ_CHUNK_BYTES];
+        let n = match stdout.read(&mut buf) {
+            Ok(0) => {
+                self.stdout.take();
+                self.decoder.finish().map_err(HostError::Frame)?;
+                self.frames.push_back(ReaderEvent::Eof);
+                return Ok(true);
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
+            Err(e) => return Err(HostError::Io(e.to_string())),
+        };
+        let mut overflow = false;
+        self.decoder
+            .push(&buf[..n], |body| {
+                if overflow
+                    || self.frames.len() >= MAX_READER_QUEUE
+                    || self.framed_bytes.saturating_add(body.len()) > MAX_READER_BYTES
+                {
+                    overflow = true;
+                    return;
+                }
+                self.framed_bytes += body.len();
+                self.frames.push_back(ReaderEvent::Frame(body.to_owned()));
+            })
+            .map_err(HostError::Frame)?;
+        if overflow {
+            return Err(HostError::BufferLimit);
+        }
+        Ok(true)
+    }
+
+    fn pop_frame(&mut self) -> Option<ReaderEvent> {
+        let event = self.frames.pop_front()?;
+        if let ReaderEvent::Frame(ref body) = event {
+            self.framed_bytes -= body.len();
+        }
+        Some(event)
+    }
+
+    fn next_event(&mut self, deadline: Instant) -> Result<ReaderEvent, HostError> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(HostError::Timeout);
+            }
+            if let Some(event) = self.pop_frame() {
+                return Ok(event);
+            }
+            if self.stdout.is_none() {
+                return Err(HostError::Disconnected);
+            }
+            let (_, ready) = platform::wait_pipes(None, self.stdout.as_ref(), deadline)
+                .map_err(|e| HostError::Io(e.to_string()))?;
+            if !ready {
+                return Err(HostError::Timeout);
+            }
+            self.read_once()?;
+        }
+    }
+
+    fn write_frame(&mut self, body: &str, deadline: Instant) -> Result<(), HostError> {
         let frame = encode(body).map_err(HostError::Frame)?;
-        let stdin = self.stdin.as_mut().ok_or(HostError::Closed)?;
-        stdin
-            .write_all(&frame)
-            .and_then(|()| stdin.flush())
-            .map_err(|err| HostError::Io(err.to_string()))
+        let mut sent = 0;
+        while sent < frame.len() {
+            if Instant::now() >= deadline {
+                return Err(HostError::Timeout);
+            }
+            let stdin = self
+                .stdin
+                .as_mut()
+                .ok_or_else(|| self.terminal_error.clone().unwrap_or(HostError::Closed))?;
+            match stdin.write(&frame[sent..]) {
+                Ok(0) => return Err(HostError::Disconnected),
+                Ok(n) => {
+                    sent += n;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(HostError::Io(e.to_string())),
+            }
+            // Read while blocked on write: the server may produce output
+            // before consuming more input. Aggregate limits fail closed.
+            let (writable, readable) =
+                platform::wait_pipes(self.stdin.as_ref(), self.stdout.as_ref(), deadline)
+                    .map_err(|e| HostError::Io(e.to_string()))?;
+            if !writable && !readable {
+                return Err(HostError::Timeout);
+            }
+            if readable {
+                self.read_once()?;
+                if self.stdout.is_none() {
+                    return Err(HostError::Disconnected);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn send_notification(
@@ -469,8 +602,9 @@ impl LspClient {
         params_json: Option<&str>,
     ) -> Result<(), HostError> {
         if self.closed {
-            return Err(HostError::Closed);
+            return Err(self.closed_error());
         }
+        let deadline = Instant::now() + self.request_timeout;
         let method_json = serde_json::to_string(method)
             .map_err(|_| HostError::InvalidParams("invalid method string"))?;
         let body = match params_json {
@@ -485,9 +619,8 @@ impl LspClient {
         self.tracker
             .observe(Flow::ClientToServer, &message, None)
             .map_err(HostError::Lifecycle)?;
-        if let Err(err) = self.write_frame(&body) {
-            self.force_cleanup();
-            return Err(err);
+        if let Err(err) = self.write_frame(&body, deadline) {
+            return Err(self.mark_terminal(err));
         }
         Ok(())
     }
@@ -498,8 +631,9 @@ impl LspClient {
         params_json: Option<&str>,
     ) -> Result<Value, HostError> {
         if self.closed {
-            return Err(HostError::Closed);
+            return Err(self.closed_error());
         }
+        let wall_deadline = Instant::now() + self.request_timeout;
         let id = self.next_id;
         let next_id = id.checked_add(1).ok_or(HostError::IdExhausted)?;
         let method_json = serde_json::to_string(method)
@@ -518,72 +652,52 @@ impl LspClient {
             .observe(Flow::ClientToServer, &message, Some(deadline_tick))
             .map_err(HostError::Lifecycle)?;
         self.next_id = next_id;
-
-        if let Err(err) = self.write_frame(&body) {
-            self.tracker.cancel(Flow::ClientToServer, &Id::Number(id));
-            self.force_cleanup();
-            return Err(err);
-        }
-
         let target_id = Id::Number(id);
-        let wall_deadline = Instant::now() + self.request_timeout;
+        if let Err(err) = self.write_frame(&body, wall_deadline) {
+            self.tracker.cancel(Flow::ClientToServer, &target_id);
+            return Err(self.mark_terminal(err));
+        }
         loop {
-            let Some(remaining) = wall_deadline.checked_duration_since(Instant::now()) else {
-                let _ = self.tracker.advance(deadline_tick);
-                self.tracker.cancel(Flow::ClientToServer, &target_id);
-                return Err(HostError::Timeout);
-            };
-            let event = {
-                let Some(rx) = self.events.as_ref() else {
-                    return Err(HostError::Closed);
-                };
-                rx.recv_timeout(remaining)
-            };
-            match event {
+            match self.next_event(wall_deadline) {
                 Ok(ReaderEvent::Frame(frame_body)) => {
-                    if let Some(result) = self.handle_inbound(&frame_body, Some(&target_id))? {
-                        return result;
+                    match self.handle_inbound(&frame_body, Some(&target_id)) {
+                        Ok(Some(result)) => return result,
+                        Ok(None) => {}
+                        Err(err) => return Err(self.mark_terminal(err)),
                     }
                 }
-                Ok(ReaderEvent::Eof) => {
-                    self.tracker.cancel(Flow::ClientToServer, &target_id);
-                    return Err(HostError::Disconnected);
-                }
-                Ok(ReaderEvent::Failed(err)) => {
-                    self.force_cleanup();
-                    return Err(HostError::Frame(err));
-                }
-                Ok(ReaderEvent::IoError(err)) => {
-                    self.force_cleanup();
-                    return Err(HostError::Io(err));
-                }
-                Err(RecvTimeoutError::Timeout) => {
+                Ok(ReaderEvent::Eof) => return Err(self.mark_terminal(HostError::Disconnected)),
+                Err(HostError::Timeout) => {
                     let _ = self.tracker.advance(deadline_tick);
                     self.tracker.cancel(Flow::ClientToServer, &target_id);
-                    return Err(HostError::Timeout);
+                    // A timed-out server is not silently reused.
+                    return Err(self.mark_terminal(HostError::Timeout));
                 }
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.tracker.cancel(Flow::ClientToServer, &target_id);
-                    return Err(HostError::Disconnected);
-                }
+                Err(err) => return Err(self.mark_terminal(err)),
             }
         }
     }
 
-    fn drain_ready(&mut self) {
-        let mut frames = Vec::new();
-        if let Some(rx) = self.events.as_ref() {
-            while let Ok(event) = rx.try_recv() {
-                if let ReaderEvent::Frame(body) = event {
-                    frames.push(body);
-                } else {
+    fn drain_ready(&mut self) -> Result<(), HostError> {
+        let mut frames = 0;
+        let mut chunks = 0;
+        while frames < MAX_READER_QUEUE && chunks < MAX_DRAIN_CHUNKS {
+            if let Some(event) = self.pop_frame() {
+                frames += 1;
+                match event {
+                    ReaderEvent::Frame(body) => {
+                        self.handle_inbound(&body, None)?;
+                    }
+                    ReaderEvent::Eof => return Err(HostError::Disconnected),
+                }
+            } else {
+                chunks += 1;
+                if !self.read_once()? {
                     break;
                 }
             }
         }
-        for body in frames {
-            let _ = self.handle_inbound(&body, None);
-        }
+        Ok(())
     }
 
     fn handle_inbound(
@@ -611,15 +725,26 @@ impl LspClient {
                                 .get("diagnostics")
                                 .cloned()
                                 .unwrap_or_else(|| Value::Array(Vec::new()));
-                            if self.diagnostics.len() >= MAX_DIAGNOSTICS_QUEUE {
-                                self.diagnostics.pop_front();
+                            let bytes = body.len();
+                            while self.diagnostics.len() >= MAX_DIAGNOSTICS_QUEUE
+                                || self.diagnostics_bytes.saturating_add(bytes)
+                                    > MAX_DIAGNOSTICS_BYTES
+                            {
+                                let Some((_, removed)) = self.diagnostics.pop_front() else {
+                                    break;
+                                };
+                                self.diagnostics_bytes -= removed;
                             }
-                            self.diagnostics.push_back(PublishedDiagnostics {
-                                uri,
-                                version,
-                                diagnostics,
-                                raw: raw_value,
-                            });
+                            self.diagnostics_bytes += bytes;
+                            self.diagnostics.push_back((
+                                PublishedDiagnostics {
+                                    uri,
+                                    version,
+                                    diagnostics,
+                                    raw: raw_value,
+                                },
+                                bytes,
+                            ));
                         }
                     }
                 }
@@ -656,25 +781,31 @@ impl LspClient {
                 }
                 Ok(None)
             }
-            Message::Request { .. } | Message::UncorrelatedError(_) => Ok(None),
+            Message::Request { .. } => Err(HostError::UnsupportedServerRequest),
+            Message::UncorrelatedError(_) => Ok(None),
         }
+    }
+
+    fn mark_terminal(&mut self, error: HostError) -> HostError {
+        if self.terminal_error.is_none() {
+            self.terminal_error = Some(error);
+        }
+        self.force_cleanup();
+        self.closed_error()
     }
 
     fn force_cleanup(&mut self) {
         self.closed = true;
         self.stdin.take();
-        // Drop the receiver before joining the reader thread so a full bounded
-        // channel can never deadlock shutdown.
-        self.events.take();
-        if !self.reaped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            self.reaped = true;
-        }
-        if let Some(handle) = self.reader.take() {
-            let _ = handle.join();
-        }
+        self.stdout.take();
+        self.frames.clear();
+        self.framed_bytes = 0;
         self.tracker.transport_closed();
+        if let Some(child) = self.child.take() {
+            if platform::kill_and_reap(child, Instant::now() + CLEANUP_WAIT).is_err() {
+                self.terminal_error = Some(HostError::CleanupUnconfirmed);
+            }
+        }
     }
 }
 

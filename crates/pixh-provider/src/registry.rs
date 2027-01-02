@@ -665,6 +665,7 @@ mod tests {
 }
 
 pub mod execution;
+pub mod models_probe;
 #[cfg(feature = "project-tool-response")]
 pub mod project_evidence;
 

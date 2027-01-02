@@ -582,6 +582,7 @@ section {
 #project-list { list-style: none; padding: 0; margin: 8px 0; max-height: 190px; overflow: auto; overscroll-behavior: contain; }
 #project-list li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-block: 4px; }
 #project-list button { flex: 1 1 140px; text-align: left; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.project-metadata-file { flex: 1 1 140px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 #project-preview h3 { font-size: .875rem; margin: 0; overflow-wrap: anywhere; }
 #project-preview-body { white-space: pre-wrap; overflow-wrap: anywhere; font: .8rem/1.5 ui-monospace,monospace; max-height: 190px; overflow: auto; padding: 10px; border-radius: 8px; background: var(--bubble); }
 #transcript-status, #transcript-count, #model-status, #offline-help p {

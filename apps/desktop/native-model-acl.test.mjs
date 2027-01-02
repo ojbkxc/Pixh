@@ -16,7 +16,7 @@ test("normal, model, team, execution and Linux project product handlers, manifes
   const normalArm = build.match(/let commands: &'static \[&'static str\] = if model_runtime \{([\s\S]*?)\} else if team_webview_smoke/);
   const teamArm = build.match(/macro_rules! team_manifest_commands[\s\S]*?=> \{\s*model_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
   const executionArm=build.match(/macro_rules! execution_manifest_commands[\s\S]*?=> \{\s*team_manifest_commands!\(([\s\S]*?)\)\s*\};\s*\}/);
-  const projectArm=normalArm?.[1].match(/if project_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\} else if team_execution_product \{\s*execution_manifest_commands!\(\)\s*\} else if team_product \{\s*team_manifest_commands!\(\)\s*\} else \{\s*model_manifest_commands!\(\)\s*\}/);
+  const projectArm=normalArm?.[1].match(/if project_product \{\s*execution_manifest_commands!\(([\s\S]*?)\)\s*\} else if mac_metadata \{\s*execution_manifest_commands!\([\s\S]*?\)\s*\} else if team_execution_product \{\s*execution_manifest_commands!\(\)\s*\} else if team_product \{\s*team_manifest_commands!\(\)\s*\} else \{\s*model_manifest_commands!\(\)\s*\}/);
   const normalManifest=build.match(/\} else \{\s*&\[([^\]]+)\]\s*\}\s*;/);
   assert.ok(manifest && normalArm && teamArm && executionArm && projectArm && normalManifest,"exact model/team/execution/project manifest missing");
   const normalCommands=commands(normalManifest[1]),modelCommands=commands(manifest[1]),extraTeamCommands=commands(teamArm[1]),executionCommands=commands(executionArm[1]),projectCommands=commands(projectArm[1]);
@@ -26,7 +26,7 @@ test("normal, model, team, execution and Linux project product handlers, manifes
   const projectHandlers=main.match(/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(([\s\S]*?)\)\);/);
   const normalHandlers=main.match(/#\[cfg\(not\(feature = "native-model-runtime"\)\)\]\s+let builder = builder\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\);/);
   assert.ok(handler && teamHandlers && executionHandlers && projectHandlers && normalHandlers,"exact shared and project handler registry missing");
-  assert.match(main,/#\[cfg\(all\(\s*feature = "native-team-execution-product",\s*not\(feature = "native-project-product"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(\)\);/);
+  assert.match(main,/#\[cfg\(all\(\s*feature = "native-team-execution-product",\s*not\(feature = "native-project-product"\),\s*not\(feature = "native-macos-project-metadata"\)\s*\)\)\]\s+let builder = builder\.invoke_handler\(execution_native_handlers!\(\)\);/);
   assert.match(build,/!project_product\s*\|\| \(team_execution_product\s*&& std::env::var\("CARGO_CFG_TARGET_OS"\)\.ok\(\)\.as_deref\(\) == Some\("linux"\)\)/);
   assert.match(build,/!project_product \|\| !project_rehearsal/);
   assert.match(read("Cargo.toml"),/^native-project-product = \["native-team-execution-product", "dep:pixh-project"\]$/m);
@@ -82,8 +82,10 @@ test("normal, model, team, execution and Linux project product handlers, manifes
   assert.deepEqual(json("capabilities/pixh-project-product.json").permissions,projectExpected.map(permission));
   for(const command of projectExpected){
     assert.equal(commands(build.slice(normalArm.index+normalArm[0].length)).includes(command),false);
-    for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-project-product.json")
-      assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),false,name);
+    for(const name of readdirSync(new URL("capabilities/",native)))if(name.endsWith(".json")&&name!=="pixh-project-product.json") {
+      const expectedMacMetadata = name==="pixh-macos-project-metadata.json" && command!=="read_project_text";
+      assert.equal(json(`capabilities/${name}`).permissions.includes(permission(command)),expectedMacMetadata,name);
+    }
   }
   assert.match(build,/if project_product \{\s*include_str!\("tauri.project-product-overlay.json"\)/);
   assert.match(build,/!overlay.contains\("pixh-project-product"\)/);
@@ -183,10 +185,10 @@ test("actual injected product bridges admit only exact lifecycle, disconnect, pu
   assert.deepEqual(execution.calls,executionPayloads);
   assert.equal(normal.calls.length,0);
   assert.equal(product.calls.length,4);
-  const projectReplacement=main.match(/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s*fn project_bridge\(script: String\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
+  const projectReplacement=main.match(/#\[cfg\(any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-macos-project-metadata", target_os = "macos"\)\s*\)\)\]\s*fn project_bridge\(script: String\) -> String \{[\s\S]*?let replacement = r#"([\s\S]+?)"#;/)?.[1];
   assert.ok(projectReplacement);
   assert.equal(executionScript.split(" : null;").length,2);
-  assert.match(main,/#\[cfg\(all\(feature = "native-project-product", target_os = "linux"\)\)\]\s*let script = project_bridge\(script\);/);
+  assert.match(main,/#\[cfg\(any\(\s*all\(feature = "native-project-product", target_os = "linux"\),\s*all\(feature = "native-macos-project-metadata", target_os = "macos"\)\s*\)\)\]\s*let script = project_bridge\(script\);/);
   const project=instantiate(executionScript.replace(" : null;",projectReplacement));
   const scope={workspaceId:"1",workspaceEpoch:"7",expectedRevision:2},grant={...scope,grantId:"22"},path={...grant,components:["src","main.rs"]};
   const projectPayloads=[["choose_project_root",scope],["get_project_grant",scope],["list_project_directory",path],["read_project_text",path],["revoke_project_grant",grant]];
