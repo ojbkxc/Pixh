@@ -847,7 +847,7 @@ fn decode_record(
             Record::ProjectTeamQueue(project_queue::QueueRecord::decode(raw)?)
         }
         #[cfg(feature = "project-tool-product")]
-        24..=27 | 31 if version == PRODUCT_TOOL_VERSION => {
+        24..=29 | 31 if version == PRODUCT_TOOL_VERSION => {
             Record::ProjectStep(project_steps::Write::decode(raw, conn, request)?)
         }
         _ => return Err(StoreError::CorruptState),
@@ -5819,20 +5819,18 @@ mod tests {
         for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
             assert!(decode_record(&raw, &store.state, &store.conn, rid(90), version).is_err());
         }
-        for tag in 28..=30 {
-            let mut unimplemented = raw.clone();
-            unimplemented[0] = tag;
-            assert!(
-                decode_record(
-                    &unimplemented,
-                    &store.state,
-                    &store.conn,
-                    rid(90),
-                    PRODUCT_TOOL_VERSION
-                )
-                .is_err()
-            );
-        }
+        let mut unimplemented = raw.clone();
+        unimplemented[0] = 30;
+        assert!(
+            decode_record(
+                &unimplemented,
+                &store.state,
+                &store.conn,
+                rid(90),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
         for field in 0..4 {
             let mut invalid = write.clone();
             match field {
@@ -6002,6 +6000,7 @@ mod tests {
                 bytes: 5,
                 text: "hello".into(),
             },
+            None,
         );
     }
 
@@ -6027,17 +6026,43 @@ mod tests {
                 ],
                 excluded: 1,
             },
+            Some(pixh_tool_broker::project_protocol::CloseReason::ContinuationNotAttempted),
         );
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_stage_specific_closure_remains_remote_unknown() {
+        use pixh_provider::project_tool::Tool;
+        use pixh_tool_broker::project_protocol::{CloseReason, OutputBody};
+        for reason in [
+            CloseReason::DeniedBeforeAdmission,
+            CloseReason::LocalNotAttempted,
+            CloseReason::LocalOutcomeUnknown,
+            CloseReason::DisclosureDenied,
+            CloseReason::ContinuationOutcomeUnknown,
+        ] {
+            private_project_steps_fixture(
+                Tool::ReadText,
+                OutputBody::Text {
+                    bytes: 5,
+                    text: "hello".into(),
+                },
+                Some(reason),
+            );
+        }
     }
 
     #[cfg(feature = "project-tool-product")]
     fn private_project_steps_fixture(
         tool: pixh_provider::project_tool::Tool,
         output: pixh_tool_broker::project_protocol::OutputBody,
+        terminal_close: Option<pixh_tool_broker::project_protocol::CloseReason>,
     ) {
         use pixh_provider::project_tool::{ParsedCall, Tool, continuation_context_digest};
         use pixh_tool_broker::project_protocol::{
-            Admission, BodyRef, Disclosure, Header, Origin, OutputBody, Stage, TurnIdentity,
+            Admission, BodyRef, CloseReason, Disclosure, Header, Origin, OutputBody, Stage,
+            TurnIdentity,
         };
         use project_steps::Write;
         let scratch = Scratch::new();
@@ -6334,6 +6359,17 @@ mod tests {
             .unwrap();
         assert_eq!(replay_request.disposition, Disposition::AlreadyCommitted);
         assert!(replay_request.intent.is_none());
+        if terminal_close == Some(CloseReason::DeniedBeforeAdmission) {
+            private_project_terminal_fixture(
+                store,
+                &scratch,
+                &binding,
+                header,
+                terminal_close,
+                None,
+            );
+            return;
+        }
         let mut admit = Admission {
             header: Header {
                 expected_revision: 14,
@@ -6461,6 +6497,20 @@ mod tests {
         }
         assert_eq!(store.head, final_head);
 
+        if matches!(
+            terminal_close,
+            Some(CloseReason::LocalNotAttempted | CloseReason::LocalOutcomeUnknown)
+        ) {
+            private_project_terminal_fixture(
+                store,
+                &scratch,
+                &binding,
+                header,
+                terminal_close,
+                None,
+            );
+            return;
+        }
         let header = Header {
             expected_revision: 15,
             ..header
@@ -6708,6 +6758,17 @@ mod tests {
             .unwrap(),
         ));
         assert!(store.state.propose(rid(95), &duplicate).is_err());
+        if terminal_close == Some(CloseReason::DisclosureDenied) {
+            private_project_terminal_fixture(
+                store,
+                &scratch,
+                &binding,
+                header,
+                terminal_close,
+                None,
+            );
+            return;
+        }
         disclosure.header.expected_revision = 16;
         disclosure.review_sha256 = disclosure.expected_review_sha256();
         let mut wrong_context = disclosure;
@@ -6775,20 +6836,18 @@ mod tests {
                     .is_err()
             );
         }
-        for tag in 28..=30 {
-            let mut unimplemented = raw_disclosure.clone();
-            unimplemented[0] = tag;
-            assert!(
-                decode_record(
-                    &unimplemented,
-                    &store.state,
-                    &store.conn,
-                    rid(95),
-                    PRODUCT_TOOL_VERSION
-                )
-                .is_err()
-            );
-        }
+        let mut unimplemented = raw_disclosure.clone();
+        unimplemented[0] = 30;
+        assert!(
+            decode_record(
+                &unimplemented,
+                &store.state,
+                &store.conn,
+                rid(95),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
         let receipt = store
             .execute(Some(rid(95)), 16, |_| Ok(disclosure_record.clone()), true)
             .unwrap();
@@ -6836,6 +6895,433 @@ mod tests {
             assert!(replay.intent.is_none());
         }
         assert_eq!(store.head, final_head);
+        private_project_terminal_fixture(
+            store,
+            &scratch,
+            &binding,
+            header,
+            terminal_close,
+            Some(disclosure),
+        );
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    fn private_project_terminal_fixture(
+        mut store: CatalogStore,
+        scratch: &Scratch,
+        binding: &team_dispatch::Binding,
+        header: pixh_tool_broker::project_protocol::Header,
+        close: Option<pixh_tool_broker::project_protocol::CloseReason>,
+        disclosure: Option<pixh_tool_broker::project_protocol::Disclosure>,
+    ) {
+        use pixh_tool_broker::project_protocol::{
+            BodyRef, Close, CloseReason, Header, Stage, Terminal,
+        };
+        use project_steps::Write;
+        let expected = store.state.revision;
+        let header = Header {
+            expected_revision: expected,
+            ..header
+        };
+        let request = rid(96);
+        let text = "Synthetic fixture-only final task result 🙂";
+        let desk = &store.state.desks[&binding.key.workspace];
+        let prior = &desk.project_runs[&binding.key.run];
+        let wrong_stage = if prior.ledger.stage() == Stage::Requested {
+            CloseReason::ContinuationOutcomeUnknown
+        } else {
+            CloseReason::DeniedBeforeAdmission
+        };
+        assert!(
+            store
+                .state
+                .propose(
+                    request,
+                    &Record::ProjectStep(Write::Close(Close {
+                        header,
+                        reason: wrong_stage
+                    }))
+                )
+                .is_err()
+        );
+        for reason in [
+            CloseReason::CancelledBeforeAdmission,
+            CloseReason::GrantRevokedBeforeDisclosure,
+            CloseReason::PriorUnknown,
+        ] {
+            let wrong = Record::ProjectStep(Write::Close(Close { header, reason }));
+            assert!(matches!(
+                store.state.propose(request, &wrong),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert!(
+                decode_record(
+                    &encode_record(&wrong),
+                    &store.state,
+                    &store.conn,
+                    request,
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        let final_body = BodyRef::from_bytes(text.as_bytes()).unwrap();
+        let terminal = match close {
+            Some(reason) => {
+                assert!(
+                    disclosure.is_some()
+                        || !matches!(
+                            reason,
+                            CloseReason::ContinuationNotAttempted
+                                | CloseReason::ContinuationOutcomeUnknown
+                        )
+                );
+                Record::ProjectStep(Write::Close(Close { header, reason }))
+            }
+            None => {
+                let disclosure = disclosure.expect("fixture disclosure");
+                for invalid in ["", "  ", "bad\0body"] {
+                    assert!(
+                        project_steps::FinishRecord::from_text(
+                            header,
+                            disclosure.disclosure_sha256(),
+                            invalid
+                        )
+                        .is_err()
+                    );
+                }
+                assert!(
+                    project_steps::FinishRecord::from_text(
+                        header,
+                        disclosure.disclosure_sha256(),
+                        &"x".repeat(MAX_REPLY_BODY_BYTES + 1)
+                    )
+                    .is_err()
+                );
+                let wrong = Record::ProjectStep(Write::Finish(
+                    project_steps::FinishRecord::from_text(header, [99; 32], text).unwrap(),
+                ));
+                assert!(store.state.propose(request, &wrong).is_err());
+                Record::ProjectStep(Write::Finish(
+                    project_steps::FinishRecord::from_text(
+                        header,
+                        disclosure.disclosure_sha256(),
+                        text,
+                    )
+                    .unwrap(),
+                ))
+            }
+        };
+        let mut wrong_header = header;
+        wrong_header.turn.fence =
+            pixh_core::DispatchFence::from_persisted(header.turn.fence.get() + 1).unwrap();
+        let wrong = match close {
+            Some(reason) => Record::ProjectStep(Write::Close(Close {
+                header: wrong_header,
+                reason,
+            })),
+            None => Record::ProjectStep(Write::Finish(
+                project_steps::FinishRecord::from_text(
+                    wrong_header,
+                    disclosure.unwrap().disclosure_sha256(),
+                    text,
+                )
+                .unwrap(),
+            )),
+        };
+        assert!(store.state.propose(request, &wrong).is_err());
+        let wrong_header = Header {
+            expected_revision: expected - 1,
+            ..header
+        };
+        let stale = match close {
+            Some(reason) => Record::ProjectStep(Write::Close(Close {
+                header: wrong_header,
+                reason,
+            })),
+            None => Record::ProjectStep(Write::Finish(
+                project_steps::FinishRecord::from_text(
+                    wrong_header,
+                    disclosure.unwrap().disclosure_sha256(),
+                    text,
+                )
+                .unwrap(),
+            )),
+        };
+        assert!(store.state.propose(request, &stale).is_err());
+        let payload = encode_record(&terminal);
+        assert_eq!(payload[0], if close.is_some() { 29 } else { 28 });
+        assert_eq!(
+            terminal.body_bytes(),
+            if close.is_some() {
+                None
+            } else {
+                Some(text.as_bytes())
+            }
+        );
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(decode_record(&payload, &store.state, &store.conn, request, version).is_err());
+        }
+        let prior_state = store.state.clone();
+        let prior_head = store.head;
+        let count_before: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+            .unwrap();
+        if close.is_none() {
+            assert!(
+                decode_record(
+                    &payload,
+                    &store.state,
+                    &store.conn,
+                    request,
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        } else {
+            assert_eq!(
+                decode_record(
+                    &payload,
+                    &store.state,
+                    &store.conn,
+                    request,
+                    PRODUCT_TOOL_VERSION
+                )
+                .unwrap(),
+                terminal
+            );
+            for reason_code in [0, 2, 6, 9, 255] {
+                let mut invalid = payload.clone();
+                *invalid.last_mut().unwrap() = reason_code;
+                assert!(
+                    decode_record(
+                        &invalid,
+                        &store.state,
+                        &store.conn,
+                        request,
+                        PRODUCT_TOOL_VERSION
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let assert_terminal = |state: &Catalog| {
+            let desk = &state.desks[&binding.key.workspace];
+            let prior = &desk.project_runs[&binding.key.run];
+            let read = desk
+                .team_runs
+                .read_execution(&desk.workspace, state.revision, binding.task.task)
+                .unwrap()
+                .unwrap();
+            assert_eq!(prior.ledger.stage(), Stage::Terminal);
+            assert_eq!(read.run.phase, RunPhase::Closed);
+            assert_eq!(read.run.closed_by, Some(pixh_core::ClosedBy::ConfirmedExit));
+            assert_eq!(read.run.fence, Some(header.turn.fence));
+            assert_eq!(read.run.review, pixh_core::Review::Unreviewed);
+            assert_eq!(desk.transcript.len(), 1);
+            if let Some(reason) = close {
+                assert_eq!(prior.ledger.terminal(), Some(Terminal::Closed(reason)));
+                assert_eq!(read.termination, Some(ModelEndReason::RemoteOutcomeUnknown));
+                assert!(read.result.is_none() && read.run.result_id.is_none());
+            } else {
+                assert_eq!(
+                    prior.ledger.terminal(),
+                    Some(Terminal::Completed(final_body))
+                );
+                let id = pixh_core::ResultId::new(request.get()).unwrap();
+                assert_eq!(read.run.result_id, Some(id));
+                assert!(read.termination.is_none());
+                let result = read.result.unwrap();
+                assert_eq!(result.id, id);
+                assert_eq!(result.body, text);
+            }
+        };
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let staged = plan_tx(
+                &tx,
+                &store.state,
+                store.head,
+                Some(request),
+                expected,
+                |_| Ok(terminal.clone()),
+                true,
+            )
+            .unwrap();
+            let Plan::New(p) = staged else {
+                panic!("new terminal proposal")
+            };
+            assert_eq!(p.head.revision, expected + 1);
+            assert!(p.receipt.intent.is_none());
+            assert_terminal(&p.next);
+            assert_eq!(
+                decode_record(&payload, &store.state, &tx, request, PRODUCT_TOOL_VERSION).unwrap(),
+                terminal
+            );
+            tx.rollback().unwrap();
+        }
+        let (rolled, rolled_head) = reconstruct(&store.conn).unwrap();
+        assert_eq!(rolled, prior_state);
+        assert_eq!(rolled_head, prior_head);
+        let count_rolled: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_rolled, count_before);
+        let receipt = store
+            .execute(Some(request), expected, |_| Ok(terminal.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, expected + 1);
+        assert!(receipt.intent.is_none());
+        assert_eq!(store.head.entries, prior_head.entries + 1);
+        assert_terminal(&store.state);
+        let count_after: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            count_after,
+            count_before + if close.is_none() { 1 } else { 0 }
+        );
+        assert_eq!(
+            decode_record(
+                &payload,
+                &store.state,
+                &store.conn,
+                request,
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            terminal
+        );
+        for end in 0..payload.len() {
+            assert!(
+                decode_record(
+                    &payload[..end],
+                    &store.state,
+                    &store.conn,
+                    request,
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        let mut extra = payload.clone();
+        extra.push(0);
+        assert!(
+            decode_record(
+                &extra,
+                &store.state,
+                &store.conn,
+                request,
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        if close.is_none() {
+            assert_eq!(
+                transcript::read_body(&store.conn, request, u64::from(final_body.bytes)).unwrap(),
+                text.as_bytes()
+            );
+            // Bind each malformed replacement's exact length and hash too,
+            // to test strict final text grammar, not just digest mismatch.
+            for bad in [vec![0xff], b"   ".to_vec(), b"bad\0body".to_vec()] {
+                let mut rebound = payload.clone();
+                let offset = rebound.len() - 36;
+                rebound[offset..offset + 4].copy_from_slice(&(bad.len() as u32).to_le_bytes());
+                rebound[offset + 4..].copy_from_slice(&Sha256::digest(&bad));
+                let tx = store
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                tx.execute(
+                    "UPDATE transcript_body SET body=?1 WHERE request_id='96'",
+                    [&bad],
+                )
+                .unwrap();
+                assert!(
+                    decode_record(&rebound, &store.state, &tx, request, PRODUCT_TOOL_VERSION)
+                        .is_err()
+                );
+                tx.rollback().unwrap();
+            }
+            {
+                let mut tampered = text.as_bytes().to_vec();
+                tampered[0] ^= 1;
+                let tx = store
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                tx.execute(
+                    "UPDATE transcript_body SET body=?1 WHERE request_id='96'",
+                    [&tampered],
+                )
+                .unwrap();
+                assert!(
+                    decode_record(&payload, &store.state, &tx, request, PRODUCT_TOOL_VERSION)
+                        .is_err()
+                );
+                tx.rollback().unwrap();
+            }
+            let target = team_dispatch::FencedTarget::from_binding(binding, header.turn.fence);
+            let review = Record::TeamSettlement(team_dispatch::Settlement::Review {
+                target,
+                result: pixh_core::ResultId::new(request.get()).unwrap(),
+                accept: true,
+            });
+            assert!(matches!(
+                store.state.propose(rid(97), &review),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+        }
+        let target = team_dispatch::FencedTarget::from_binding(binding, header.turn.fence);
+        let end = Record::TeamSettlement(team_dispatch::Settlement::End {
+            target,
+            reason: ModelEndReason::NotAttempted,
+        });
+        assert!(matches!(
+            store.state.propose(rid(97), &end),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let terminal_head = store.head;
+        let terminal_state = store.state.clone();
+        drop(store);
+        let mut store = scratch.store();
+        assert_eq!(store.state, terminal_state);
+        assert_eq!(store.head, terminal_head);
+        assert_terminal(&store.state);
+        let duplicate = store
+            .execute(Some(request), expected, |_| Ok(terminal), true)
+            .unwrap();
+        assert_eq!(duplicate.disposition, Disposition::AlreadyCommitted);
+        assert!(duplicate.intent.is_none());
+        let conflict_reason = if close == Some(CloseReason::ContinuationOutcomeUnknown) {
+            CloseReason::ContinuationNotAttempted
+        } else {
+            CloseReason::ContinuationOutcomeUnknown
+        };
+        let conflict = Record::ProjectStep(Write::Close(Close {
+            header,
+            reason: conflict_reason,
+        }));
+        // A genuinely different payload cannot replace an existing terminal.
+        assert!(matches!(
+            store.execute(Some(request), expected, |_| Ok(conflict), true),
+            Err(StoreError::RequestConflict)
+        ));
+        let repeated = Record::ProjectStep(Write::Close(Close {
+            header: Header {
+                expected_revision: expected + 1,
+                ..header
+            },
+            reason: conflict_reason,
+        }));
+        assert!(store.state.propose(rid(97), &repeated).is_err());
+        assert_eq!(store.head, terminal_head);
     }
 
     #[cfg(feature = "project-tool-product")]

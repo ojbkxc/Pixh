@@ -1,4 +1,4 @@
-//! Inactive v7 project arm, requested, admission, output and disclosure codecs.
+//! Inactive v7 project arm, requested, admission, output, disclosure and terminal codecs.
 //! The only writers are disposable unit tests. Historical facts never
 //! recreate a live provider/ProjectGrant, native approval or read permit.
 use super::*;
@@ -9,8 +9,8 @@ use pixh_provider::project_tool::{
 use pixh_tool_broker::{
     durable::ProjectFact,
     project_protocol::{
-        self as protocol, Admission, BodyRef, CallRecord, Context, Disclosure, Header, LocalResult,
-        Origin, OutputBody, Requested, Stage, TurnIdentity,
+        self as protocol, Admission, BodyRef, CallRecord, Close, CloseReason, Context, Disclosure,
+        Finish, Header, LocalResult, Origin, OutputBody, Requested, Stage, Terminal, TurnIdentity,
     },
 };
 use project_queue::{HistoricalProjectMode, MODE_BYTES};
@@ -20,6 +20,8 @@ const REQUESTED: u8 = 24;
 const ADMIT: u8 = 25;
 const LOCAL_RESULT: u8 = 26;
 const DISCLOSURE_ARM: u8 = 27;
+const FINISH: u8 = 28;
+const CLOSE: u8 = 29;
 const ARM_BYTES: usize = 1 + 113 + MODE_BYTES;
 const HEADER_BYTES: usize = 146;
 const BODY_REF_BYTES: usize = 36;
@@ -27,6 +29,8 @@ const REQUEST_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
 const ADMIT_BYTES: usize = HEADER_BYTES + 32 + 48 + 32;
 const LOCAL_RESULT_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
 const DISCLOSURE_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES + 32 * 3;
+const FINISH_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
+const CLOSE_BYTES: usize = HEADER_BYTES + 1;
 const MAX_CALL_BODY: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,12 +144,80 @@ impl ResultRecord {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+pub(super) struct FinishRecord {
+    finish: Finish,
+    text: String,
+}
+impl FinishRecord {
+    fn parse(finish: Finish, bytes: Vec<u8>) -> Result<Self, StoreError> {
+        if bytes.is_empty()
+            || bytes.len() > MAX_REPLY_BODY_BYTES
+            || BodyRef::from_bytes(&bytes).map_err(|_| StoreError::CorruptState)?
+                != finish.final_body
+        {
+            return Err(StoreError::CorruptState);
+        }
+        let text = String::from_utf8(bytes).map_err(|_| StoreError::CorruptState)?;
+        if text.trim().is_empty() || text.contains('\0') {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(Self { finish, text })
+    }
+    #[cfg(test)]
+    pub(super) fn from_text(
+        header: Header,
+        disclosure_sha256: [u8; 32],
+        text: &str,
+    ) -> Result<Self, StoreError> {
+        let final_body = BodyRef::from_bytes(text.as_bytes()).map_err(|_| StoreError::Bound)?;
+        Self::parse(
+            Finish {
+                header,
+                disclosure_sha256,
+                final_body,
+            },
+            text.as_bytes().to_vec(),
+        )
+    }
+}
+
+// Reserve 2 (cancel observed), 6 (grant revocation observed), and 9
+// (exact prior lease recovery) until their independently retained facts exist.
+// A close constructor and its digest do not prove remote/no-effect status.
+fn close_code(reason: CloseReason) -> Option<u8> {
+    match reason {
+        CloseReason::DeniedBeforeAdmission => Some(1),
+        CloseReason::LocalNotAttempted => Some(3),
+        CloseReason::LocalOutcomeUnknown => Some(4),
+        CloseReason::DisclosureDenied => Some(5),
+        CloseReason::ContinuationNotAttempted => Some(7),
+        CloseReason::ContinuationOutcomeUnknown => Some(8),
+        CloseReason::CancelledBeforeAdmission
+        | CloseReason::GrantRevokedBeforeDisclosure
+        | CloseReason::PriorUnknown => None,
+    }
+}
+fn decode_close(code: u8) -> Result<CloseReason, StoreError> {
+    match code {
+        1 => Ok(CloseReason::DeniedBeforeAdmission),
+        3 => Ok(CloseReason::LocalNotAttempted),
+        4 => Ok(CloseReason::LocalOutcomeUnknown),
+        5 => Ok(CloseReason::DisclosureDenied),
+        7 => Ok(CloseReason::ContinuationNotAttempted),
+        8 => Ok(CloseReason::ContinuationOutcomeUnknown),
+        _ => Err(StoreError::CorruptState),
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub(super) enum Write {
     Arm(ArmRecord),
     Requested(RequestRecord),
     Admit(Admission),
     LocalResult(ResultRecord),
     DisclosureArm(Disclosure),
+    Finish(FinishRecord),
+    Close(Close),
 }
 impl std::fmt::Debug for Write {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -155,6 +227,8 @@ impl std::fmt::Debug for Write {
             Self::Admit(_) => "Admit",
             Self::LocalResult(_) => "LocalResult",
             Self::DisclosureArm(_) => "DisclosureArm",
+            Self::Finish(_) => "Finish",
+            Self::Close(_) => "Close",
         };
         f.debug_tuple("InactiveProjectStep")
             .field(&variant)
@@ -280,6 +354,7 @@ impl Write {
         match self {
             Self::Requested(r) => Some(&r.bytes),
             Self::LocalResult(r) => Some(&r.bytes),
+            Self::Finish(r) => Some(r.text.as_bytes()),
             _ => None,
         }
     }
@@ -315,6 +390,15 @@ impl Write {
                 out.extend_from_slice(&d.continuation_context_sha256);
                 out.extend_from_slice(&d.continuation_request_sha256);
                 out.extend_from_slice(&d.review_sha256);
+            }
+            Self::Finish(r) => {
+                encode_header(FINISH, r.finish.header, out);
+                out.extend_from_slice(&r.finish.disclosure_sha256);
+                encode_body_ref(r.finish.final_body, out);
+            }
+            Self::Close(c) => {
+                encode_header(CLOSE, c.header, out);
+                out.push(close_code(c.reason).unwrap_or(0));
             }
         }
     }
@@ -397,6 +481,24 @@ impl Write {
                 }
                 Self::DisclosureArm(d)
             }
+            Some(FINISH) if raw.len() == FINISH_BYTES => {
+                let header = decode_header(raw)?;
+                let disclosure_sha256 = digest(raw, HEADER_BYTES)?;
+                let final_body = decode_body_ref(raw, HEADER_BYTES + 32, MAX_REPLY_BODY_BYTES)?;
+                let bytes = transcript::read_body(conn, request, u64::from(final_body.bytes))?;
+                Self::Finish(FinishRecord::parse(
+                    Finish {
+                        header,
+                        disclosure_sha256,
+                        final_body,
+                    },
+                    bytes,
+                )?)
+            }
+            Some(CLOSE) if raw.len() == CLOSE_BYTES => Self::Close(Close {
+                header: decode_header(raw)?,
+                reason: decode_close(raw[HEADER_BYTES])?,
+            }),
             _ => return Err(StoreError::CorruptState),
         };
         let mut canonical = Vec::new();
@@ -546,10 +648,88 @@ fn apply_protocol(
         // immutable request and continuation bytes are independently rebuilt.
         // No native disclosure or dispatch permit is returned here.
     }
+    if let protocol::Record::Close(c) = record
+        && close_code(c.reason).is_none()
+    {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
+    let terminal = matches!(
+        record,
+        protocol::Record::Finish(_) | protocol::Record::Close(_)
+    );
+    if terminal && retained.ledger.output().is_some() != retained.local_result_request.is_some() {
+        return Err(StoreError::CorruptState);
+    }
     let next = retained
         .ledger
         .propose(ctx, record, body)
         .map_err(|_| StoreError::InvalidInput)?;
+    if terminal {
+        // Both transitions update the cloned Catalog proposal. The same
+        // global journal request identifies the body and actual parent result;
+        // no separate settlement record or intent can escape.
+        let target = team_dispatch::FencedTarget::from_binding(binding, fence);
+        let settlement = match record {
+            protocol::Record::Finish(f) => {
+                if next.terminal() != Some(Terminal::Completed(f.final_body)) {
+                    return Err(StoreError::CorruptState);
+                }
+                let text = std::str::from_utf8(body.ok_or(StoreError::CorruptState)?)
+                    .map_err(|_| StoreError::CorruptState)?;
+                team_dispatch::Settlement::Complete {
+                    target,
+                    body: text.to_owned(),
+                }
+            }
+            protocol::Record::Close(c) => {
+                if next.terminal() != Some(Terminal::Closed(c.reason)) {
+                    return Err(StoreError::CorruptState);
+                }
+                // An initial provider tool response already exists in this
+                // history. Local/continuation NotAttempted is never proof
+                // that the initial request had no remote effect.
+                team_dispatch::Settlement::End {
+                    target,
+                    reason: ModelEndReason::RemoteOutcomeUnknown,
+                }
+            }
+            _ => return Err(StoreError::CorruptState),
+        };
+        desk.team_runs
+            .settle(&mut desk.workspace, request, &settlement)?;
+        let read = desk
+            .team_runs
+            .read_execution(&desk.workspace, state.revision, task)?
+            .ok_or(StoreError::CorruptState)?;
+        if read.run.key != key
+            || read.run.fence != Some(fence)
+            || read.run.phase != RunPhase::Closed
+            || read.run.closed_by != Some(pixh_core::ClosedBy::ConfirmedExit)
+            || read.run.review != pixh_core::Review::Unreviewed
+        {
+            return Err(StoreError::CorruptState);
+        }
+        match settlement {
+            team_dispatch::Settlement::Complete { body, .. } => {
+                let id = pixh_core::ResultId::new(request.get()).ok_or(StoreError::CorruptState)?;
+                if read.run.result_id != Some(id)
+                    || read.termination.is_some()
+                    || read.result.is_none_or(|r| r.id != id || r.body != body)
+                {
+                    return Err(StoreError::CorruptState);
+                }
+            }
+            team_dispatch::Settlement::End { .. } => {
+                if read.run.result_id.is_some()
+                    || read.result.is_some()
+                    || read.termination != Some(ModelEndReason::RemoteOutcomeUnknown)
+                {
+                    return Err(StoreError::CorruptState);
+                }
+            }
+            _ => return Err(StoreError::CorruptState),
+        }
+    }
     let retained = desk
         .project_runs
         .get_mut(&key.run)
@@ -592,5 +772,15 @@ pub(super) fn apply(
             &protocol::Record::DisclosureArm(*d),
             None,
         ),
+        Write::Finish(r) => apply_protocol(
+            state,
+            request,
+            r.finish.header,
+            &protocol::Record::Finish(r.finish),
+            Some(r.text.as_bytes()),
+        ),
+        Write::Close(c) => {
+            apply_protocol(state, request, c.header, &protocol::Record::Close(*c), None)
+        }
     }
 }
