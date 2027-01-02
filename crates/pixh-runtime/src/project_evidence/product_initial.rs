@@ -1629,6 +1629,26 @@ mod actual_product_owner {
                 let provider_before = reopened.provider_snapshot().unwrap();
                 assert_eq!(provider_before.profiles.len(), 1);
                 let saved = provider_before.profiles[0].version;
+                reopened
+                    .check_project_existing_reactivation(provider_before.revision, saved)
+                    .unwrap();
+                assert!(
+                    reopened
+                        .check_project_existing_reactivation(provider_before.revision - 1, saved)
+                        .is_err()
+                );
+                assert!(
+                    reopened
+                        .check_project_existing_reactivation(
+                            provider_before.revision,
+                            ProviderVersion {
+                                id: saved.id + 1,
+                                revision: saved.revision,
+                            },
+                        )
+                        .is_err()
+                );
+                assert_eq!(reopened.provider_snapshot().unwrap(), provider_before);
                 assert!(
                     reopened
                         .create_provider_profile(

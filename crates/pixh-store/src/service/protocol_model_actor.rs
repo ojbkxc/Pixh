@@ -40,8 +40,26 @@ pub struct ProtocolModelAdmissionRequest {
     pub max_tokens: u32,
 }
 
+// Native process-local authority, never serialized, persisted or cloned
+// across the host's exclusive CatalogActor lease.
+#[derive(Clone)]
+pub(super) struct WorkerClaimIdentity {
+    actor: Arc<()>,
+    marker: Arc<()>,
+}
+pub struct ProtocolWorkerClaim(WorkerClaimIdentity);
+pub struct ProtocolWorkerAuthorization(WorkerClaimIdentity);
+impl ProtocolWorkerClaim {
+    /// A read/admission view held by the exact worker thread. It cannot
+    /// release its owner claim; only the move-only join guard can do so.
+    pub fn authorization(&self) -> ProtocolWorkerAuthorization {
+        ProtocolWorkerAuthorization(self.0.clone())
+    }
+}
+
 pub struct ProtocolModelAdmissionPreview {
     authority: Arc<()>,
+    worker: Option<WorkerClaimIdentity>,
     created: Instant,
     context: ModelContext,
     provider: ProviderVersion,
@@ -199,10 +217,80 @@ impl HostService {
         }
         ProviderCatalog::read_existing_enabled_anthropic(&self.store, catalog_revision, version)
     }
+    fn journal_worker_matches(
+        &self,
+        auth: &HostAuthority,
+        worker: Option<&WorkerClaimIdentity>,
+    ) -> bool {
+        match (&self.store.protocol_worker_claim, worker) {
+            // Existing private journal rehearsal seam, only without any
+            // claimed native worker. Claimed generations require the view.
+            (None, None) => true,
+            (Some(marker), Some(worker)) => {
+                Arc::ptr_eq(&auth.identity, &worker.actor) && Arc::ptr_eq(marker, &worker.marker)
+            }
+            _ => false,
+        }
+    }
+    fn journal_claim_worker(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        provider_revision: u64,
+        version: ProviderVersion,
+    ) -> Result<ProtocolWorkerClaim, StoreError> {
+        self.journal_active_generation(auth, expected, provider_revision, version)?;
+        if self.store.protocol_worker_claim.is_some()
+            || !self.live_protocol_runs.is_empty()
+            || !self.prior_protocol_recovery.is_empty()
+            || self.store.state.desks.values().any(|desk| {
+                desk.workspace
+                    .list()
+                    .any(|run| run.phase != RunPhase::Closed)
+            })
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let marker = Arc::new(());
+        self.store.protocol_worker_claim = Some(Arc::clone(&marker));
+        Ok(ProtocolWorkerClaim(WorkerClaimIdentity {
+            actor: Arc::clone(&auth.identity),
+            marker,
+        }))
+    }
+    fn journal_release_worker(
+        &mut self,
+        auth: &HostAuthority,
+        claim: ProtocolWorkerClaim,
+    ) -> Result<(), StoreError> {
+        self.verify_authority(auth)?;
+        if !self.journal_worker_matches(auth, Some(&claim.0)) {
+            return Err(StoreError::Unauthorized);
+        }
+        // Real worker stop/join is asserted by trusted native guard. Never
+        // release an unresolved durable protocol execution or poisoned lease.
+        if !self.live_protocol_runs.is_empty()
+            || self.store.state.desks.values().any(|desk| {
+                desk.protocol_models.keys().any(|id| {
+                    desk.models.get(id).is_none_or(|binding| {
+                        !desk
+                            .workspace
+                            .get(binding.key)
+                            .is_ok_and(|run| run.phase == RunPhase::Closed)
+                    })
+                })
+            })
+        {
+            return Err(StoreError::Unavailable);
+        }
+        self.store.protocol_worker_claim = None;
+        Ok(())
+    }
     fn journal_admission_preview(
         &self,
         auth: &HostAuthority,
         request: ProtocolModelAdmissionRequest,
+        worker: Option<&WorkerClaimIdentity>,
     ) -> Result<ProtocolModelAdmissionPreview, StoreError> {
         let ProtocolModelAdmissionRequest {
             scope,
@@ -214,6 +302,9 @@ impl HostService {
         } = request;
         self.journal_scope(auth, expected, PROTOCOL_MODEL_VERSION)?;
         self.model_runtime_authority(auth)?;
+        if !self.journal_worker_matches(auth, worker) {
+            return Err(StoreError::Unauthorized);
+        }
         if self.store.state.selected != Some(scope.workspace)
             || self.live_protocol_activation != Some((provider_catalog_revision, provider))
             || !self.live_protocol_runs.is_empty()
@@ -312,6 +403,7 @@ impl HostService {
             .propose(RequestId::new(1).expect("positive preflight ID"), &record)?;
         Ok(ProtocolModelAdmissionPreview {
             authority: Arc::clone(&auth.identity),
+            worker: worker.cloned(),
             created: Instant::now(),
             context,
             provider,
@@ -344,6 +436,7 @@ impl HostService {
                 provider: preview.provider,
                 max_tokens: preview.protocol.max_tokens,
             },
+            preview.worker.as_ref(),
         )?;
         if fresh.context != preview.context
             || fresh.selection != preview.selection
@@ -662,8 +755,16 @@ pub(super) enum JournalCommand {
         ProviderVersion,
         SyncSender<Result<ProtocolProviderMetadata, StoreError>>,
     ),
+    ClaimWorker(
+        u64,
+        u64,
+        ProviderVersion,
+        SyncSender<Result<ProtocolWorkerClaim, StoreError>>,
+    ),
+    ReleaseWorker(ProtocolWorkerClaim, SyncSender<Result<(), StoreError>>),
     PreviewAdmission(
         ProtocolModelAdmissionRequest,
+        Option<WorkerClaimIdentity>,
         SyncSender<Result<ProtocolModelAdmissionPreview, StoreError>>,
     ),
     Admit(
@@ -727,8 +828,20 @@ impl JournalCommand {
                     version,
                 ));
             }
-            Self::PreviewAdmission(request, reply) => {
-                let _ = reply.send(service.journal_admission_preview(auth, request));
+            Self::ClaimWorker(expected, provider_revision, version, reply) => {
+                let _ = reply.send(service.journal_claim_worker(
+                    auth,
+                    expected,
+                    provider_revision,
+                    version,
+                ));
+            }
+            Self::ReleaseWorker(claim, reply) => {
+                let _ = reply.send(service.journal_release_worker(auth, claim));
+            }
+            Self::PreviewAdmission(request, worker, reply) => {
+                let _ =
+                    reply.send(service.journal_admission_preview(auth, request, worker.as_ref()));
             }
             Self::Admit(preview, witness, reply) => {
                 let _ = reply.send(service.journal_admit(auth, *preview, witness));
@@ -802,11 +915,42 @@ impl CatalogActor {
             JournalCommand::ActiveGeneration(expected, catalog_revision, version, reply)
         })
     }
+    /// Claim the one native protocol worker for an actually activated,
+    /// idle exact generation. Never auto-released by token Drop.
+    pub fn claim_protocol_worker(
+        &self,
+        expected: u64,
+        provider_revision: u64,
+        version: ProviderVersion,
+    ) -> Result<ProtocolWorkerClaim, StoreError> {
+        self.protocol_journal_send(|reply| {
+            JournalCommand::ClaimWorker(expected, provider_revision, version, reply)
+        })
+    }
+    /// Trusted native guard invokes only AFTER real worker stop/join. An
+    /// ambiguous or unresolved lease cannot be force-unlocked.
+    pub fn release_protocol_worker_after_join(
+        &self,
+        claim: ProtocolWorkerClaim,
+    ) -> Result<(), StoreError> {
+        self.protocol_journal_send(|reply| JournalCommand::ReleaseWorker(claim, reply))
+    }
+    pub fn preview_protocol_model_admission_for_worker(
+        &self,
+        authorization: &ProtocolWorkerAuthorization,
+        request: ProtocolModelAdmissionRequest,
+    ) -> Result<ProtocolModelAdmissionPreview, StoreError> {
+        self.protocol_journal_send(|reply| {
+            JournalCommand::PreviewAdmission(request, Some(authorization.0.clone()), reply)
+        })
+    }
+    /// Standalone private journal rehearsal only when no native protocol
+    /// owner is claimed. Never bypasses a real worker claim.
     pub fn preview_protocol_model_admission(
         &self,
         request: ProtocolModelAdmissionRequest,
     ) -> Result<ProtocolModelAdmissionPreview, StoreError> {
-        self.protocol_journal_send(|reply| JournalCommand::PreviewAdmission(request, reply))
+        self.protocol_journal_send(|reply| JournalCommand::PreviewAdmission(request, None, reply))
     }
     /// Trusted native approval only. Journal receipt is not permission to
     /// retransmit on loss, a transport, or a renderer-controlled operation.
@@ -1231,15 +1375,40 @@ mod tests {
             .commit_anthropic_provider_change_after_host_approval(plan)
             .unwrap()
             .commit();
+        let claim = actor
+            .claim_protocol_worker(user.revision, active.catalog_revision, active.version)
+            .unwrap();
+        assert!(matches!(
+            actor.claim_protocol_worker(user.revision, active.catalog_revision, active.version),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let authorization = claim.authorization();
+        let request = ProtocolModelAdmissionRequest {
+            scope,
+            user_message: user.request_id,
+            expected_revision: user.revision,
+            provider_catalog_revision: active.catalog_revision,
+            provider: active.version,
+            max_tokens: 128,
+        };
+        assert!(matches!(
+            actor.preview_protocol_model_admission(request),
+            Err(StoreError::Unauthorized)
+        ));
+        let mutation = actor
+            .preview_anthropic_provider_change(
+                user.revision,
+                active.catalog_revision,
+                active.version,
+                ProtocolActorOperation::ChangeState(ProfileState::Disabled),
+            )
+            .unwrap();
+        assert!(matches!(
+            actor.commit_anthropic_provider_change_after_host_approval(mutation),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
         let preview = actor
-            .preview_protocol_model_admission(ProtocolModelAdmissionRequest {
-                scope,
-                user_message: user.request_id,
-                expected_revision: user.revision,
-                provider_catalog_revision: active.catalog_revision,
-                provider: active.version,
-                max_tokens: 128,
-            })
+            .preview_protocol_model_admission_for_worker(&authorization, request)
             .unwrap();
         let owner = fixture_owner(&preview);
         let (challenge, witness) = fixture_preparation(
@@ -1276,6 +1445,13 @@ mod tests {
         assert_eq!(read.model.termination, Some(ModelEndReason::NotAttempted));
         assert_eq!(read.model.run.phase, RunPhase::Closed);
         assert!(read.model.run.result_id.is_none());
+        // This test has no spawned worker: its exact local preparation is
+        // already consumed. Native runtime separately proves actual join.
+        actor.release_protocol_worker_after_join(claim).unwrap();
+        let next = actor
+            .claim_protocol_worker(closed.revision, active.catalog_revision, active.version)
+            .unwrap();
+        actor.release_protocol_worker_after_join(next).unwrap();
         actor.shutdown().unwrap();
         let actor = CatalogActor::open_protocol_model_journal(scratch.profile()).unwrap();
         assert_eq!(
@@ -1503,7 +1679,13 @@ mod tests {
             actor.read_protocol_model_for_user(scope, old_user.request_id, user.revision),
             Err(StoreError::CapabilitiesDisabled)
         ));
-        let reviewed = actor.preview_protocol_model_admission(request).unwrap();
+        let claim = actor
+            .claim_protocol_worker(user.revision, active.catalog_revision, active.version)
+            .unwrap();
+        let authorization = claim.authorization();
+        let reviewed = actor
+            .preview_protocol_model_admission_for_worker(&authorization, request)
+            .unwrap();
         assert_eq!(reviewed.destination(), URL);
         assert_eq!(reviewed.selection().model, MODEL);
         assert_eq!(reviewed.message_count(), 3);
@@ -1513,7 +1695,9 @@ mod tests {
         );
         let selection = reviewed.selection().clone();
         let protocol = reviewed.protocol().clone();
-        let second_preview = actor.preview_protocol_model_admission(request).unwrap();
+        let second_preview = actor
+            .preview_protocol_model_admission_for_worker(&authorization, request)
+            .unwrap();
         assert_eq!(second_preview.protocol(), &protocol);
         let turns = [
             Turn {
@@ -1616,6 +1800,16 @@ mod tests {
         // custody loss. Restart must conservatively recover Unknown.
         drop(challenge);
         drop(owner);
+        // No terminal evidence reached the actor: a dropped or joined
+        // process must not unlock this unresolved claim.
+        assert!(matches!(
+            actor.release_protocol_worker_after_join(claim),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(matches!(
+            actor.claim_protocol_worker(admitted.revision, active.catalog_revision, active.version),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
         actor.shutdown().unwrap();
 
         let root = scratch.0.join("app").join("profile-v1");

@@ -507,3 +507,25 @@ impl MacMetadataOwner {
         Ok(())
     }
 }
+
+// The standalone native-conformance target intentionally cannot open the
+// production account's app root or drive NSOpenPanel. Compile-check the
+// exact native owner entrypoints here, and exercise a real early refusal
+// without creating an app root, obtaining a grant or invoking a dialog.
+// Actual held-root/session fixtures live in pixh-project; this is not a
+// functional native picker acceptance receipt.
+#[cfg(all(test, feature = "native-macos-project-metadata"))]
+#[test]
+fn production_metadata_owner_contract_refuses_impossible_root_without_snapshot() {
+    let _open: fn(Arc<ReadSnapshot>, &Path) -> Result<MacMetadataOwner, Error> =
+        MacMetadataOwner::open;
+    let _ready: fn(&MacMetadataOwner) -> bool = MacMetadataOwner::ready;
+    let _close: fn(&MacMetadataOwner) = MacMetadataOwner::begin_shutdown;
+    let _choose = MacMetadataOwner::choose;
+    let _current = MacMetadataOwner::current;
+    let _list = MacMetadataOwner::list;
+    let _revoke = MacMetadataOwner::revoke;
+    let _shutdown = MacMetadataOwner::shutdown;
+    let snapshot: Arc<ReadSnapshot> = Arc::new(|| panic!("invalid root must not access snapshot"));
+    assert!(MacMetadataOwner::open(snapshot, Path::new("/")).is_err());
+}

@@ -449,6 +449,27 @@ impl ModelHost {
         Ok(json!({"status":"activated", "catalogRevision":revision,
             "profileId":active.id().get().to_string(), "profileRevision":active.revision()}))
     }
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    fn project_profile_preflight(
+        actor: &CatalogActor,
+        existing: Option<(u64, ProviderVersion)>,
+    ) -> Result<(), &'static str> {
+        let revision = actor.snapshot().map_err(|_| UNAVAILABLE)?.revision;
+        match actor.project_product_policy(revision) {
+            Ok(policy) if policy.setup_allowed => Ok(()),
+            Ok(_) => {
+                let (expected, version) = existing.ok_or(REFUSED)?;
+                actor
+                    .check_project_existing_reactivation(expected, version)
+                    .map_err(|_| REFUSED)
+            }
+            // This exact actor method returns CapabilitiesDisabled only
+            // when the retained storage mode is not ProjectInitial.
+            Err(StoreError::CapabilitiesDisabled) => Ok(()),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
     fn create(
         &self,
         window: &WebviewWindow,
@@ -462,6 +483,8 @@ impl ModelHost {
         let actor = owned.as_ref().ok_or(UNAVAILABLE)?;
         safe_revision(expected.checked_add(3).ok_or(REFUSED)?)?;
         Self::guard_change(actor, &session, expected)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_profile_preflight(actor, None)?;
         let draft = setup_draft(
             &payload.endpoint,
             &payload.model,
@@ -474,6 +497,8 @@ impl ModelHost {
             return Ok(json!({"status":"denied"}));
         }
         Self::guard_change(actor, &session, expected)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_profile_preflight(actor, None)?;
         // Validate both durable grammar and credential before replacing the
         // old worker. Consume the exact draft only after actual approval.
         let approved = draft.into_parts_after_native_approval();
@@ -555,6 +580,8 @@ impl ModelHost {
         safe_revision(expected.checked_add(1).ok_or(REFUSED)?)?;
         safe_revision(version.revision.checked_add(1).ok_or(REFUSED)?)?;
         Self::guard_change(actor, &session, expected)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_profile_preflight(actor, Some((expected, version)))?;
         let metadata = actor
             .enabled_provider_metadata(expected, version)
             .map_err(|_| REFUSED)?;
@@ -570,6 +597,8 @@ impl ModelHost {
             return Ok(json!({"status":"denied"}));
         }
         Self::guard_change(actor, &session, expected)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_profile_preflight(actor, Some((expected, version)))?;
         let current = actor
             .enabled_provider_metadata(expected, version)
             .map_err(|_| REFUSED)?;
@@ -677,6 +706,8 @@ impl ModelHost {
             return Err(REFUSED);
         }
         let snapshot = Self::guard_change(actor, session, expected)?;
+        #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+        Self::project_profile_preflight(actor, None)?;
         if let Some(worker) = session.worker.as_ref() {
             let active = worker.profile_version();
             let version = ProviderVersion {

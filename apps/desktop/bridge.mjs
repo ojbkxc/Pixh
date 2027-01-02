@@ -19,6 +19,7 @@ export function validateSnapshot(s){
     typeof s.capabilities.teamWaveMutationBlocked!=="boolean":
     "teamWaveMutationBlocked" in s.capabilities)invalid();
   const c=s.capabilities;
+  if("nativeLsp" in c&&typeof c.nativeLsp!=="boolean")invalid();
   for(const key of ["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"])
     if(key in c&&typeof c[key]!=="boolean")invalid();
   if(c.storageCompatibleV7Team===true&&c.storageCompatibleV7ProjectInitial===true)invalid();
@@ -34,7 +35,7 @@ export function validateSnapshot(s){
   if(s.selectedWorkspaceId!==null&&!workspaceIds.has(s.selectedWorkspaceId))invalid();
   for(const r of s.runs){if(!record(r)||!validId(r.id)||runIds.has(r.id)||(!workspaceIds.has(r.workspaceId)||workspaceIds.get(r.workspaceId)!==r.workspaceEpoch)||!["queued","dispatch-uncertain","running","stopping","closed"].includes(r.phase)||typeof r.cancelRequested!=="boolean"||!["none","unreviewed","accepted","rejected"].includes(r.resultState))invalid();runIds.add(r.id)}
   // Copy only known fields; never expose incidental host metadata to view.
-  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("transcriptWindow" in s.capabilities?{transcriptWindow:s.capabilities.transcriptWindow}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelDiscovery" in s.capabilities?{modelDiscovery:s.capabilities.modelDiscovery}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("projectReadOnly" in s.capabilities?{projectReadOnly:s.capabilities.projectReadOnly}:{}),...("projectMetadata" in s.capabilities?{projectMetadata:s.capabilities.projectMetadata}:{}),...("projectOwnedArea" in s.capabilities?{projectOwnedArea:s.capabilities.projectOwnedArea}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("pluginManagement" in s.capabilities?{pluginManagement:s.capabilities.pluginManagement}:{}),...("teamExecutionWave" in s.capabilities?{teamExecutionWave:s.capabilities.teamExecutionWave}:{}),...("teamWaveMutationBlocked" in s.capabilities?{teamWaveMutationBlocked:s.capabilities.teamWaveMutationBlocked}:{}),...Object.fromEntries(["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"].filter(key=>key in s.capabilities).map(key=>[key,s.capabilities[key]])),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
+  return {schema:1,revision:s.revision,workspaces:s.workspaces.map(w=>({id:w.id,workspaceEpoch:w.workspaceEpoch,title:w.title})),selectedWorkspaceId:s.selectedWorkspaceId,runs:s.runs.map(r=>({id:r.id,workspaceId:r.workspaceId,workspaceEpoch:r.workspaceEpoch,phase:r.phase,cancelRequested:r.cancelRequested,resultState:r.resultState})),capabilities:{runtime:s.capabilities.runtime,teams:s.capabilities.teams,...("workspaces" in s.capabilities?{workspaces:s.capabilities.workspaces}:{}),...("transcript" in s.capabilities?{transcript:s.capabilities.transcript}:{}),...("transcriptWindow" in s.capabilities?{transcriptWindow:s.capabilities.transcriptWindow}:{}),...("teamCatalog" in s.capabilities?{teamCatalog:s.capabilities.teamCatalog}:{}),...("modelSetup" in s.capabilities?{modelSetup:s.capabilities.modelSetup}:{}),...("modelRecovery" in s.capabilities?{modelRecovery:s.capabilities.modelRecovery}:{}),...("modelLocalTransport" in s.capabilities?{modelLocalTransport:s.capabilities.modelLocalTransport}:{}),...("modelDisconnect" in s.capabilities?{modelDisconnect:s.capabilities.modelDisconnect}:{}),...("modelDiscovery" in s.capabilities?{modelDiscovery:s.capabilities.modelDiscovery}:{}),...("modelProfileLifecycle" in s.capabilities?{modelProfileLifecycle:s.capabilities.modelProfileLifecycle}:{}),...("projectReadOnly" in s.capabilities?{projectReadOnly:s.capabilities.projectReadOnly}:{}),...("projectMetadata" in s.capabilities?{projectMetadata:s.capabilities.projectMetadata}:{}),...("projectOwnedArea" in s.capabilities?{projectOwnedArea:s.capabilities.projectOwnedArea}:{}),...("teamExecutionActions" in s.capabilities?{teamExecutionActions:s.capabilities.teamExecutionActions}:{}),...("pluginManagement" in s.capabilities?{pluginManagement:s.capabilities.pluginManagement}:{}),...("nativeLsp" in s.capabilities?{nativeLsp:s.capabilities.nativeLsp}:{}),...("teamExecutionWave" in s.capabilities?{teamExecutionWave:s.capabilities.teamExecutionWave}:{}),...("teamWaveMutationBlocked" in s.capabilities?{teamWaveMutationBlocked:s.capabilities.teamWaveMutationBlocked}:{}),...Object.fromEntries(["storageCompatibleV7Team","storageCompatibleV7ProjectInitial","projectTaskExecution","projectTaskMutationBlocked","projectTaskSetupAllowed","projectTaskRunIdle","projectTaskReactivationAllowed"].filter(key=>key in s.capabilities).map(key=>[key,s.capabilities[key]])),...("teamExecutionSetup" in s.capabilities?{teamExecutionSetup:s.capabilities.teamExecutionSetup}:{}),...("teamSetup" in s.capabilities?{teamSetup:s.capabilities.teamSetup}:{}),...("teamManualLifecycle" in s.capabilities?{teamManualLifecycle:s.capabilities.teamManualLifecycle}:{})}};
 }
 export const waveMutationBlocked=s=>s?.capabilities?.teamWaveMutationBlocked===true;
 export const projectInitialMode=s=>s?.capabilities?.storageCompatibleV7ProjectInitial===true;
@@ -419,6 +420,45 @@ function projectTaskReceipt(value,s,taskId){
   }else c5Error();
   return {...value};
 }
+// Native LSP is an explicitly reviewed, local process owner (not a
+// renderer-addressable shell or a sandbox). No commands, paths, documents,
+// approval booleans or model requests are sent through this adapter.
+const lspError=()=>{throw Error("invalid native language-service state")};
+export function nativeLspScope(s){
+  if(s?.capabilities?.nativeLsp!==true)return null;
+  const w=s.workspaces.find(row=>row.id===s.selectedWorkspaceId);
+  return w?{workspaceId:w.id,workspaceEpoch:w.workspaceEpoch,expectedRevision:s.revision}:null;
+}
+const lspPhases=["idle","unknown","selecting","active","document_review","document_ready","querying","stopping"];
+function lspText(value,max){
+  return typeof value==="string"&&transcriptTextBytes(value)<=max&&
+    !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value);
+}
+function lspRelative(value){
+  return lspText(value,1024)&&value.length>0&&!/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value)&&
+    value.split("/").every(part=>part.length>0&&part!=="."&&part!=="..");
+}
+export function validateNativeLspStatus(value,s){
+  if(s?.capabilities?.nativeLsp!==true||
+    !exact(value,["phase","sessionId","workspaceId","workspaceEpoch","revision","document","hoverSupported"])||
+    !lspPhases.includes(value.phase)||typeof value.hoverSupported!=="boolean")lspError();
+  if(["idle","unknown"].includes(value.phase)){
+    if(value.sessionId!==null||value.workspaceId!==null||value.workspaceEpoch!==null||value.revision!==null||value.document!==null||value.hoverSupported)lspError();
+  }else{
+    const scope=nativeLspScope(s);
+    if(!scope||!teamScopeMatch(value,scope)||!validId(value.sessionId)||
+      value.document!==null&&!lspRelative(value.document)||
+      ["selecting","active","document_review"].includes(value.phase)&&value.document!==null||
+      ["selecting","document_review","querying","stopping"].includes(value.phase)&&value.hoverSupported)lspError();
+  }
+  return {...value};
+}
+function lspSessionPayload(s,known,phase){
+  known=validateNativeLspStatus(known,s);const scope=nativeLspScope(s);
+  if(!scope||!validId(known.sessionId)||(phase&&known.phase!==phase))lspError();
+  return {sessionId:known.sessionId,...scope};
+}
+const lspPosition=x=>Number.isInteger(x)&&x>=0&&x<=2147483647;
 const projectStem=new Set(["con","prn","aux","nul","conin$","conout$","credentials","credential","secrets","secret","passwords","password","id_rsa","id_dsa","id_ed25519","id_ecdsa","auth","token","tokens","apikey","api-key","api_key","api_keys","api-keys","private_key","private-key","service-account","service_account"]);
 const projectExt=new Set(["pem","key","p12","pfx","kdbx","ppk"]);
 function projectName(name){
@@ -813,6 +853,45 @@ export function createBridge(host){
       pluginCap(s);known=validatePluginInventory(known);
       const value=await invoke("close_plugin_management",{sessionId:known.sessionId});
       if(!exact(value,["managementOnly","sessionClosed"])||value.managementOnly!==true||value.sessionClosed!==true)pluginError();
+      return {...value};
+    },
+    async nativeLspStatus(s){
+      s=validateSnapshot(s);if(s.capabilities.nativeLsp!==true)lspError();
+      return validateNativeLspStatus(await invoke("get_native_lsp_status",{}),s);
+    },
+    async startNativeLsp(s,known){
+      s=validateSnapshot(s);const scope=nativeLspScope(s);
+      if(!scope||validateNativeLspStatus(known,s).phase!=="idle")lspError();
+      const value=validateNativeLspStatus(await invoke("start_native_lsp",scope),s);
+      if(value.phase!=="active"||value.document!==null)lspError();
+      return value;
+    },
+    async chooseNativeLspDocument(s,known){
+      s=validateSnapshot(s);const payload=lspSessionPayload(s,known,"active");
+      const value=validateNativeLspStatus(await invoke("choose_native_lsp_document",payload),s);
+      if(value.phase!=="document_ready"||value.sessionId!==known.sessionId||!value.document)lspError();
+      return value;
+    },
+    async queryNativeLspHover(s,known,line,character){
+      s=validateSnapshot(s);const payload=lspSessionPayload(s,known,"document_ready");
+      if(!known.document||!known.hoverSupported||!lspPosition(line)||!lspPosition(character))lspError();
+      const value=await invoke("query_native_lsp_hover",{...payload,line,character});
+      const scope=nativeLspScope(s);
+      if(!exact(value,["sessionId","workspaceId","workspaceEpoch","revision","line","character","text"])||
+        !teamScopeMatch(value,scope)||value.sessionId!==known.sessionId||value.line!==line||value.character!==character||
+        value.text!==null&&!lspText(value.text,32768))lspError();
+      return {...value};
+    },
+    async stopNativeLsp(s,origin,known){
+      s=validateSnapshot(s);origin=validateSnapshot(origin);
+      const current=nativeLspScope(s),payload=lspSessionPayload(origin,known);
+      if(!current||current.workspaceId!==payload.workspaceId||current.workspaceEpoch!==payload.workspaceEpoch||known.phase==="stopping")lspError();
+      // Native stop uses the original retained session fence, not a new
+      // catalog revision guessed by the renderer.
+      const value=await invoke("stop_native_lsp",payload);
+      if(!exact(value,["phase","stoppedSessionId","workspaceId","workspaceEpoch","revision","cleanupConfirmed"])||
+        value.phase!=="idle"||value.stoppedSessionId!==payload.sessionId||value.workspaceId!==payload.workspaceId||
+        value.workspaceEpoch!==payload.workspaceEpoch||value.revision!==payload.expectedRevision||value.cleanupConfirmed!==true)lspError();
       return {...value};
     },
     async projectTaskSetup(s){

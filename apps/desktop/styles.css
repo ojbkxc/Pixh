@@ -1507,3 +1507,7 @@ details[open] summary svg { transform: rotate(180deg); }
 
 #project-task-run, #project-task-choice { max-width: 100%; }
 #project-task-result-body { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; padding: 12px; border: 1px solid var(--separator); border-radius: 10px; }
+
+
+#native-lsp-hover-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; padding: 12px; border: 1px solid var(--separator); border-radius: 10px; }
+#native-lsp-line,#native-lsp-character { max-width: 100%; }

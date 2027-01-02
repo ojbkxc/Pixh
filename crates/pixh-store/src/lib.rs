@@ -2362,6 +2362,8 @@ struct CatalogStore {
     head: Head,
     poisoned: bool,
     profile: HostProfile,
+    #[cfg(feature = "provider-protocol-journal")]
+    protocol_worker_claim: Option<std::sync::Arc<()>>,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     initial_fixture: Option<std::sync::Arc<project_fixture_custody::FixtureCustody>>,
     #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2406,6 +2408,8 @@ impl CatalogStore {
             head,
             poisoned: false,
             profile,
+            #[cfg(feature = "provider-protocol-journal")]
+            protocol_worker_claim: None,
             #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
             initial_fixture: None,
             #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2431,6 +2435,8 @@ impl CatalogStore {
             state,
             head,
             poisoned: false,
+            #[cfg(feature = "provider-protocol-journal")]
+            protocol_worker_claim: None,
             #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
             initial_fixture: None,
             project_storage_readonly: Some(custody),
@@ -2892,7 +2898,7 @@ pub use protocol_model::{Binding as ProtocolModelBinding, ProtocolModelReadback}
 #[cfg(feature = "provider-protocol-journal")]
 pub use service::{
     ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest, ProtocolModelMigrationPreview,
-    ProtocolModelRecoveryPreview,
+    ProtocolModelRecoveryPreview, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
 };
 pub mod purge;
 mod transcript;

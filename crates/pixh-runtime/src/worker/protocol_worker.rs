@@ -17,7 +17,8 @@ use pixh_provider::{
 };
 use pixh_store::{
     Disposition, ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest,
-    ProtocolModelReadback, ProviderCredentialPolicy, ProviderProtocol, ProviderVersion,
+    ProtocolModelReadback, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
+    ProviderCredentialPolicy, ProviderProtocol, ProviderVersion,
 };
 use tokio::sync::oneshot;
 
@@ -135,7 +136,21 @@ impl NativeRuntimeHandle {
     }
 }
 
+// Only the actual worker owner retains this move-only custody until join.
+pub(super) struct WorkerClaimGuard {
+    actor: Arc<CatalogActor>,
+    claim: ProtocolWorkerClaim,
+}
+impl WorkerClaimGuard {
+    pub(super) fn release_after_join(self) -> Result<(), WorkerError> {
+        self.actor
+            .release_protocol_worker_after_join(self.claim)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+}
+
 struct Owner {
+    authorization: Option<ProtocolWorkerAuthorization>,
     provider: AnthropicBoundOwner,
     generation: ProviderVersion,
     catalog_revision: u64,
@@ -180,14 +195,19 @@ impl Owner {
         }
         self.verify(actor, request.expected_revision)?;
         let preview = actor
-            .preview_protocol_model_admission(ProtocolModelAdmissionRequest {
-                scope: request.scope,
-                user_message: request.user_message,
-                expected_revision: request.expected_revision,
-                provider_catalog_revision: request.provider_catalog_revision,
-                provider: request.provider,
-                max_tokens: request.max_tokens,
-            })
+            .preview_protocol_model_admission_for_worker(
+                self.authorization
+                    .as_ref()
+                    .ok_or(WorkerError::RuntimeDisabled)?,
+                ProtocolModelAdmissionRequest {
+                    scope: request.scope,
+                    user_message: request.user_message,
+                    expected_revision: request.expected_revision,
+                    provider_catalog_revision: request.provider_catalog_revision,
+                    provider: request.provider,
+                    max_tokens: request.max_tokens,
+                },
+            )
             .map_err(WorkerError::Store)?;
         // Reuse existing exact paged transcript bounds and identity checks.
         // Governance is explicitly refused for this first protocol owner.
@@ -299,6 +319,7 @@ fn activate_owner(
         AnthropicBoundOwner::activate_https_after_native_approval(profile, &current, credential)
             .map_err(|_| WorkerError::Runtime(RuntimeError::CredentialMissing))?;
     let owner = Owner {
+        authorization: None,
         provider,
         generation,
         catalog_revision: provider_catalog_revision,
@@ -333,8 +354,8 @@ impl NativeRuntimeWorker {
             generation,
             credential,
         )?;
-        Self::spawn_owned(timeouts, move |transport, identity, receiver, stop| {
-            run_protocol_worker(actor, owner, transport, identity, receiver, stop, purge)
+        Self::spawn_claimed_protocol_owner(actor, owner, expected_revision, purge, move || {
+            Transport::new(timeouts)
         })
     }
 
@@ -363,12 +384,47 @@ impl NativeRuntimeWorker {
         if owner.destination != factory.destination() || owner.model.as_str() != factory.model() {
             return Err(binding());
         }
-        Self::spawn_owned_with_transport(
-            move || factory.build(timeouts),
-            move |transport, identity, receiver, stop| {
-                run_protocol_worker(actor, owner, transport, identity, receiver, stop, purge)
-            },
-        )
+        Self::spawn_claimed_protocol_owner(actor, owner, expected_revision, purge, move || {
+            factory.build(timeouts)
+        })
+    }
+
+    fn spawn_claimed_protocol_owner<B>(
+        actor: Arc<CatalogActor>,
+        mut owner: Owner,
+        expected_revision: u64,
+        purge: Arc<RwLock<PurgeSettings>>,
+        build: B,
+    ) -> Result<Self, WorkerError>
+    where
+        B: FnOnce() -> Result<Transport, pixh_provider::transport::Failure> + Send + 'static,
+    {
+        let claim = actor
+            .claim_protocol_worker(expected_revision, owner.catalog_revision, owner.generation)
+            .map_err(|error| match error {
+                StoreError::OutcomeUnknown => WorkerError::OutcomeUnknown,
+                other => WorkerError::Store(other),
+            })?;
+        owner.authorization = Some(claim.authorization());
+        let guard = WorkerClaimGuard {
+            actor: actor.clone(),
+            claim,
+        };
+        match Self::spawn_owned_with_transport(build, move |transport, identity, receiver, stop| {
+            run_protocol_worker(actor, owner, transport, identity, receiver, stop, purge)
+        }) {
+            Ok(mut worker) => {
+                worker.protocol_claim = Some(guard);
+                Ok(worker)
+            }
+            // Abnormal join is uncertain; never unlock this actor by dropping a token.
+            Err(WorkerError::Join) => Err(WorkerError::Join),
+            Err(error) => {
+                // Startup failure either never spawned or has actually joined.
+                guard.release_after_join()?;
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1101,7 +1157,32 @@ mod tests {
             Err(WorkerError::RuntimeDisabled)
         ));
         purge.write().unwrap().enabled = false;
-        let worker = worker(actor.clone(), request, purge).unwrap();
+        let worker = worker(actor.clone(), request, purge.clone()).unwrap();
+        assert!(matches!(
+            NativeRuntimeWorker::start_protocol_after_host_approval(
+                actor.clone(),
+                request.expected_revision,
+                request.provider_catalog_revision,
+                request.provider,
+                FreshAnthropicCredential::from_native_input("second-synthetic-fixture-key".into()),
+                timeouts(),
+                purge.clone(),
+            ),
+            Err(WorkerError::Store(
+                pixh_store::StoreError::CapabilitiesDisabled
+            ))
+        ));
+        assert!(matches!(
+            actor.preview_protocol_model_admission(ProtocolModelAdmissionRequest {
+                scope: request.scope,
+                user_message: request.user_message,
+                expected_revision: request.expected_revision,
+                provider_catalog_revision: request.provider_catalog_revision,
+                provider: request.provider,
+                max_tokens: request.max_tokens,
+            }),
+            Err(StoreError::Unauthorized)
+        ));
         let handle = worker.handle();
         let prompt = handle.preview_protocol_consent(request).unwrap();
         assert_eq!(prompt.display().destination, URL);
@@ -1149,6 +1230,17 @@ mod tests {
         assert_eq!(terminal.model.run.phase, RunPhase::Closed);
         assert!(terminal.model.run.cancel_requested && terminal.model.run.result_id.is_none());
         worker.shutdown().unwrap();
+        let replacement = NativeRuntimeWorker::start_protocol_after_host_approval(
+            actor.clone(),
+            terminal.model.revision,
+            request.provider_catalog_revision,
+            request.provider,
+            FreshAnthropicCredential::from_native_input("replacement-synthetic-fixture-key".into()),
+            timeouts(),
+            purge,
+        )
+        .unwrap();
+        replacement.shutdown().unwrap();
         Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
     }
 }

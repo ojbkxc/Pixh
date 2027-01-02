@@ -66,7 +66,7 @@ pub use project_storage_readonly_actor::ProjectStorageReadback;
 #[cfg(feature = "provider-protocol-journal")]
 pub use protocol_model_actor::{
     ProtocolModelAdmissionPreview, ProtocolModelAdmissionRequest, ProtocolModelMigrationPreview,
-    ProtocolModelRecoveryPreview,
+    ProtocolModelRecoveryPreview, ProtocolWorkerAuthorization, ProtocolWorkerClaim,
 };
 #[cfg(feature = "provider-protocol-activation")]
 pub use provider_protocol_actor::{
@@ -844,6 +844,58 @@ impl HostService {
         self.actor_provider_profiles(auth)?.snapshot()
     }
 
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_existing_reactivation_metadata(
+        &self,
+        auth: &HostAuthority,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<ApprovedProviderMetadata, StoreError> {
+        if !self.store.compatible_v7_project_initial()
+            || self.store.state.project_initial_setup_idle()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        self.model_runtime_authority(auth)?;
+        if !self.store.state.project_initial_run_idle()
+            || self.live_project_initial_product.is_some()
+            || self.live_team_target.is_some()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let metadata = self.actor_enabled_provider_metadata(auth, expected, version)?;
+        // At least one exact still-configured member owns this prior
+        // profile ID/model. No arbitrary existing profile may take
+        // over closed project history.
+        let selected = self.store.state.selected.ok_or(StoreError::InvalidInput)?;
+        let desk = self
+            .store
+            .state
+            .desks
+            .get(&selected)
+            .ok_or(StoreError::CorruptState)?;
+        let scope = pixh_team::Scope {
+            workspace: selected,
+            epoch: desk.workspace.epoch(),
+        };
+        let team = self.team_read(auth, scope, self.store.state.revision)?;
+        if !desk.member_profiles.values().any(|binding| {
+            binding.scope == scope
+                && binding.profile.id == version.id
+                && binding.profile.revision <= version.revision
+                && binding.provider_catalog_revision <= expected
+                && binding.model == metadata.model()
+                && team.members.iter().any(|member| {
+                    member.id == binding.member
+                        && member.config_revision == binding.member_revision
+                        && member.kind == pixh_team::MemberKind::AgentSeat
+                })
+        }) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Ok(metadata)
+    }
+
     #[cfg(feature = "provider-profile-metadata")]
     fn actor_activate_provider_profile(
         &mut self,
@@ -855,43 +907,7 @@ impl HostService {
         if self.store.compatible_v7_project_initial()
             && !self.store.state.project_initial_setup_idle()
         {
-            self.model_runtime_authority(auth)?;
-            if !self.store.state.project_initial_run_idle()
-                || self.live_project_initial_product.is_some()
-                || self.live_team_target.is_some()
-            {
-                return Err(StoreError::CapabilitiesDisabled);
-            }
-            let metadata = self.actor_enabled_provider_metadata(auth, expected, version)?;
-            // At least one exact still-configured member owns this prior
-            // profile ID/model. No arbitrary existing profile may take
-            // over closed project history.
-            let selected = self.store.state.selected.ok_or(StoreError::InvalidInput)?;
-            let desk = self
-                .store
-                .state
-                .desks
-                .get(&selected)
-                .ok_or(StoreError::CorruptState)?;
-            let scope = pixh_team::Scope {
-                workspace: selected,
-                epoch: desk.workspace.epoch(),
-            };
-            let team = self.team_read(auth, scope, self.store.state.revision)?;
-            if !desk.member_profiles.values().any(|binding| {
-                binding.scope == scope
-                    && binding.profile.id == version.id
-                    && binding.profile.revision <= version.revision
-                    && binding.provider_catalog_revision <= expected
-                    && binding.model == metadata.model()
-                    && team.members.iter().any(|member| {
-                        member.id == binding.member
-                            && member.config_revision == binding.member_revision
-                            && member.kind == pixh_team::MemberKind::AgentSeat
-                    })
-            }) {
-                return Err(StoreError::CapabilitiesDisabled);
-            }
+            let metadata = self.project_existing_reactivation_metadata(auth, expected, version)?;
             // Existing metadata must still be exact at the activation
             // transaction. No namespace allocation, route or model edit.
             return ProviderCatalog::open_existing_project_metadata(&mut self.store)?
@@ -2512,6 +2528,12 @@ enum Message {
         ProviderVersion,
         SyncSender<Result<ProviderCommit, StoreError>>,
     ),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    CheckProjectExistingReactivation(
+        u64,
+        ProviderVersion,
+        SyncSender<Result<(), StoreError>>,
+    ),
     #[cfg(feature = "provider-profile-metadata")]
     ProviderMetadata(
         u64,
@@ -3395,6 +3417,19 @@ impl CatalogActor {
                                         .actor_activate_provider_profile(&auth, expected, version),
                                 );
                             }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::CheckProjectExistingReactivation(expected, version, reply) => {
+                                let _ = reply.send(
+                                    service
+                                        .project_existing_reactivation_metadata(
+                                            &auth, expected, version,
+                                        )
+                                        .map(|_| ()),
+                                );
+                            }
                             #[cfg(feature = "provider-profile-metadata")]
                             Message::ProviderMetadata(expected, version, reply) => {
                                 let _ = reply.send(
@@ -3593,6 +3628,21 @@ impl CatalogActor {
         self.send(Message::ProviderActivate(expected, version, tx))?;
         receive(rx)
     }
+    /// Native-only read-only preflight. The activation commit independently
+    /// repeats all selected-member, profile, revision and idle checks.
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    pub fn check_project_existing_reactivation(
+        &self,
+        expected: u64,
+        version: ProviderVersion,
+    ) -> Result<(), StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::CheckProjectExistingReactivation(
+            expected, version, tx,
+        ))?;
+        receive(rx)
+    }
+
     /// Native-only exact version readback. Destination must never be logged
     /// or marshalled to renderer; no credential is present.
     #[cfg(feature = "provider-profile-metadata")]

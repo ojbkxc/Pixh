@@ -542,6 +542,10 @@ impl<'a> ProviderCatalog<'a> {
         let floor = history_floor(&owner.state)?;
         let root = owner.profile.root();
         let present = check_paths(root)?;
+        #[cfg(feature = "provider-protocol-journal")]
+        if !present && owner.protocol_worker_claim.is_some() {
+            return Err(StoreError::CorruptState);
+        }
         if !present && !permit_creation {
             return Err(StoreError::Unavailable);
         }
@@ -722,6 +726,10 @@ impl<'a> ProviderCatalog<'a> {
         &mut self,
         plan: ProtocolMigrationPlan,
     ) -> Result<ProtocolMigrationReceipt, StoreError> {
+        #[cfg(feature = "provider-protocol-journal")]
+        if self.owner.protocol_worker_claim.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if self.owner.write_mode()?.initial_fixture() {
             return Err(StoreError::CapabilitiesDisabled);
         }
@@ -1199,6 +1207,10 @@ impl<'a> ProviderCatalog<'a> {
         receipt: ProviderCommit,
         before_digest: [u8; 32],
     ) -> Result<ProviderCommit, StoreError> {
+        #[cfg(feature = "provider-protocol-journal")]
+        if self.owner.protocol_worker_claim.is_some() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         state.validate(&self.owner.state)?;
         let row = state
             .rows

@@ -504,6 +504,30 @@
           <p class="section-hint">仅展示当前原生服务实际支持的入口。进入页面不会自动授权、连接模型、发送任务或安装插件。</p>
           <ul class="native-feature-nav-list" id="native-feature-nav-list" aria-label="当前原生入口"></ul>
         </section>
+        <section class="settings-card" id="native-lsp-card" data-settings-group="security" hidden aria-labelledby="native-lsp-heading">
+          <h2 id="native-lsp-heading">本机语言服务</h2>
+          <p class="section-hint">仅启动你通过原生选择并明确批准的本机语言服务进程。该受信进程不是沙箱，可具有当前用户权限。启动时需分别选择可执行文件、根目录及允许的启动参数；选定文档还需另行原生确认。本入口不接收命令、路径、文档正文或模型权限，不自动启动、重试或发送给模型。</p>
+          <p id="native-lsp-status" role="status" aria-live="polite"></p>
+          <div class="catalog-actions">
+            <button id="native-lsp-read" type="button">读取原生语言服务状态</button>
+            <button id="native-lsp-start" type="button" disabled>原生选择并确认启动</button>
+            <button id="native-lsp-document" type="button" disabled hidden>原生选择并确认打开文档</button>
+            <button id="native-lsp-stop" type="button" disabled hidden>停止已核验会话</button>
+          </div>
+          <p id="native-lsp-document-status" class="section-hint" hidden></p>
+          <form id="native-lsp-hover-form" hidden>
+            <p class="section-hint">仅对已独立批准的文档读取悬停信息。坐标从 0 开始；字符位置使用本次语言服务约定的 UTF-16 单元，原生会核验实际边界。不会读取其他文件或修改文档。</p>
+            <label for="native-lsp-line">行位置（从 0 开始）</label>
+            <input id="native-lsp-line" type="number" min="0" max="2147483647" step="1" required value="0">
+            <label for="native-lsp-character">字符位置（UTF-16，从 0 开始）</label>
+            <input id="native-lsp-character" type="number" min="0" max="2147483647" step="1" required value="0">
+            <button id="native-lsp-hover" type="submit" disabled>读取该位置的悬停信息</button>
+          </form>
+          <section id="native-lsp-hover-result" hidden aria-labelledby="native-lsp-hover-heading">
+            <h3 id="native-lsp-hover-heading">原生悬停结果（纯文本）</h3>
+            <pre id="native-lsp-hover-text" tabindex="0" aria-label="实际语言服务悬停结果"></pre>
+          </section>
+        </section>
         <div class="settings-card status-card" id="security-status-card" data-settings-group="security">
           <h2>凭据与权限状态</h2>
           <p class="section-hint">只读状态视图，反映当前会话的真实密钥托管策略与原生能力标志，不提供伪造开关。</p>

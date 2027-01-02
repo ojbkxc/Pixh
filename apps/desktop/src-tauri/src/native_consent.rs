@@ -960,7 +960,11 @@ impl ConsentText {
         accept: bool,
     ) -> Option<Self> {
         use std::fmt::Write;
-        if view.body.bytes as usize != view.text.len() || view.body.sha256 == [0; 32] {
+        if pixh_tool_broker::project_protocol::BodyRef::from_bytes(view.text.as_bytes()).ok()
+            != Some(view.body)
+            || view.key.workspace != view.scope.workspace
+            || view.key.epoch != view.scope.epoch
+        {
             return None;
         }
         let mut digest = String::with_capacity(64);
@@ -1517,6 +1521,62 @@ fn show_platform(_parent: &WebviewWindow, _text: ConsentText, sink: DecisionSink
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
+    #[test]
+    fn project_result_review_is_exact_local_terminal_body_identity() {
+        use pixh_core::{DispatchFence, ResultId, RunId, RunKey, WorkspaceEpoch, WorkspaceId};
+        use pixh_store::ProjectResultReviewView;
+        use pixh_team::{Scope, TaskId};
+        use pixh_tool_broker::project_protocol::BodyRef;
+        let scope = Scope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(2).unwrap(),
+        };
+        let text = "synthetic final content; not native prompt text".to_owned();
+        let mut view = ProjectResultReviewView {
+            scope,
+            task: TaskId::new(3).unwrap(),
+            key: RunKey {
+                workspace: scope.workspace,
+                epoch: scope.epoch,
+                run: RunId::new(4).unwrap(),
+            },
+            fence: DispatchFence::from_persisted(5).unwrap(),
+            revision: 6,
+            result_id: ResultId::new(7).unwrap(),
+            body: BodyRef::from_bytes(text.as_bytes()).unwrap(),
+            text,
+        };
+        let approved = ConsentText::project_result_review(&view, true).unwrap();
+        assert!(approved.0.contains("accept"));
+        assert!(approved.0.contains("Task: 3"));
+        assert!(approved.0.contains("Run: 4 / fence 5"));
+        assert!(approved.0.contains("Result: 7"));
+        assert!(approved.0.contains("SHA-256:"));
+        assert!(approved.0.contains("No local project data is read or sent"));
+        assert!(!approved.0.contains(view.text.as_str()));
+        assert_eq!(approved.1.affirmative(), "Confirm review");
+        let rejected = ConsentText::project_result_review(&view, false).unwrap();
+        assert!(rejected.0.contains("reject"));
+        assert!(
+            rejected
+                .0
+                .contains("does not satisfy declared task dependencies")
+        );
+        view.body.sha256[0] ^= 1;
+        assert!(ConsentText::project_result_review(&view, true).is_none());
+        view.body = BodyRef::from_bytes(view.text.as_bytes()).unwrap();
+        view.key.epoch = WorkspaceEpoch::new(9).unwrap();
+        assert!(ConsentText::project_result_review(&view, true).is_none());
+        assert_eq!(
+            ConsentKind::ProjectToolInitial.title(),
+            "Pixh - Confirm project task initial request"
+        );
+        assert_eq!(
+            ConsentKind::ProjectToolInitial.affirmative(),
+            "Send initial task once"
+        );
+    }
     #[cfg(feature = "native-model-discovery")]
     #[test]
     fn model_list_prompt_is_exact_anonymous_get_and_never_truncated() {

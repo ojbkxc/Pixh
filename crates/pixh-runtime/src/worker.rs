@@ -716,6 +716,8 @@ pub struct NativeRuntimeWorker {
     handle: NativeRuntimeHandle,
     stop: watch::Sender<bool>,
     thread: Option<JoinHandle<()>>,
+    #[cfg(feature = "native-protocol-worker")]
+    protocol_claim: Option<protocol_worker::WorkerClaimGuard>,
 }
 impl NativeRuntimeWorker {
     /// Takes the preconfigured trusted registry by ownership, sharing only
@@ -880,6 +882,8 @@ impl NativeRuntimeWorker {
             },
             stop,
             thread: Some(thread),
+            #[cfg(feature = "native-protocol-worker")]
+            protocol_claim: None,
         };
         match ready_rx.recv_timeout(ACK_WAIT) {
             Ok(Ok(())) => Ok(worker),
@@ -902,8 +906,20 @@ impl NativeRuntimeWorker {
     fn stop_and_join(&mut self) -> Result<(), WorkerError> {
         self.handle.accepting.store(false, Ordering::Release);
         self.stop.send_replace(true);
-        if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| WorkerError::Join)?;
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            // No automatic unlock after an abnormal join. Dropping the
+            // move-only token deliberately leaves the actor claim locked.
+            #[cfg(feature = "native-protocol-worker")]
+            {
+                let _ = self.protocol_claim.take();
+            }
+            return Err(WorkerError::Join);
+        }
+        #[cfg(feature = "native-protocol-worker")]
+        if let Some(claim) = self.protocol_claim.take() {
+            claim.release_after_join()?;
         }
         Ok(())
     }

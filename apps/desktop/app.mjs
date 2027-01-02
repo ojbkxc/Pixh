@@ -1,6 +1,6 @@
 import {renderMarkdown} from "./markdown.mjs";
 import {manualTaskMutable} from "./team-manual-lifecycle.mjs";
-import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, teamWaveScope, projectTaskScope, projectScope, projectAccessMode, projectComponents, pluginChangeSpec, pluginApplyReadback, pluginErrorKind } from "./bridge.mjs";
+import { createBridge, cancellationAllowed, queueAllowed, workspaceManagementAllowed, workspaceTitle, selectAllowed, transcriptScope, transcriptText, transcriptTextBytes, teamCatalogScope, teamCatalogIndex, teamEditPayload, activeModelProfile, providerCredentialIssue, providerInputIssue, teamMemberBindingReadback, teamActionScope, teamWaveScope, projectTaskScope, nativeLspScope, projectScope, projectAccessMode, projectComponents, pluginChangeSpec, pluginApplyReadback, pluginErrorKind } from "./bridge.mjs";
 import {
   validateWorkspace,
   createWorkspace,
@@ -43,7 +43,7 @@ let workspaceTitleDraft = "";
 let workspaceChoice = null;
 let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette, projectView;
 let syncChatScrollBottom, syncTranscriptScrollBottom, syncProviderPresets, syncPurgeTemplates, syncModeStrip, syncSettingsStatus;
-let modelDiscoveryView, pluginManagementView, projectTaskView;
+let modelDiscoveryView, pluginManagementView, projectTaskView, nativeLspView;
 const viewComposerDrafts = new Map();
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 // The host projects actual live actor ownership. A lost batch submission
@@ -430,6 +430,7 @@ function show(next, focus = true) {
   providerView?.update();
   if(typeof modelDiscoveryView!=="undefined")modelDiscoveryView?.update();
   if(typeof pluginManagementView!=="undefined")pluginManagementView?.update();
+  if(typeof nativeLspView!=="undefined")nativeLspView?.update();
   purgeView?.update();
   syncProviderPresets?.();
   syncPurgeTemplates?.();
@@ -790,6 +791,7 @@ function renderNative(){
   providerView?.update();
   if(typeof modelDiscoveryView!=="undefined")modelDiscoveryView?.update();
   if(typeof pluginManagementView!=="undefined")pluginManagementView?.update();
+  if(typeof nativeLspView!=="undefined")nativeLspView?.update();
   purgeView?.update();
   syncProviderPresets?.();
   syncPurgeTemplates?.();
@@ -3926,6 +3928,139 @@ function createProjectTaskView(){
   return {update};
 }
 
+/** One explicitly reviewed native language-service owner. No automatic
+ * session creation, path/command inputs, document bytes or model calls. */
+function createNativeLspView(){
+  const panel=$("native-lsp-card"),status=$("native-lsp-status"),read=$("native-lsp-read"),start=$("native-lsp-start"),
+    choose=$("native-lsp-document"),stop=$("native-lsp-stop"),documentStatus=$("native-lsp-document-status"),
+    form=$("native-lsp-hover-form"),line=$("native-lsp-line"),character=$("native-lsp-character"),
+    hover=$("native-lsp-hover"),resultPanel=$("native-lsp-hover-result"),resultText=$("native-lsp-hover-text");
+  const phases={idle:"当前原生未开启会话",unknown:"原生会话或清理状态不确定；请重启后核对",
+    selecting:"原生正在选择或确认进程",active:"原生进程已核验；尚未打开文档",document_review:"原生正在选择或确认文档",
+    document_ready:"原生文档会话已核验",querying:"原生正在读取悬停信息",stopping:"原生正在停止会话"};
+  let known=null,origin=null,result=null,message="",uncertain=false,operation=null,auxiliary=false,ownedBusy=false,stopping=false,epoch=0,stopAttempt=null;
+  const cap=s=>s?.capabilities?.nativeLsp===true;
+  const visible=()=>cap(snapshot)&&view==="settings"&&!panel.hidden;
+  const scopeKey=s=>{const scope=nativeLspScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch,scope.expectedRevision]):null};
+  const workspaceKey=s=>{const scope=nativeLspScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch]):null};
+  const current=()=>!!known&&cap(snapshot)&&cap(origin)&&scopeKey(snapshot)===scopeKey(origin);
+  const sessionKey=known=>known?.sessionId?JSON.stringify([known.sessionId,known.workspaceId,known.workspaceEpoch,known.revision]):null;
+  const canStop=()=>!!known?.sessionId&&cap(snapshot)&&workspaceKey(snapshot)===workspaceKey(origin)&&
+    known.phase!=="stopping"&&stopAttempt!==sessionKey(known);
+  const ordinaryIdle=()=>!ownedBusy&&!bridgeBusy&&!bridgeUncertain&&!c5Conflict()&&!waveConflict();
+  const pos=input=>{if(!/^(0|[1-9][0-9]{0,9})$/.test(input.value))return null;const n=Number(input.value);return Number.isInteger(n)&&n<=2147483647?n:null;};
+  function setKnown(value,s){
+    if(sessionKey(value)!==sessionKey(known)||value.document!==known?.document||value.phase!=="document_ready")result=null;
+    known=value;origin=s;uncertain=value.phase==="unknown";
+  }
+  function update(){
+    if(!visible()||!current()||known?.phase!=="document_ready")result=null;
+    const available=visible(),same=current(),phase=same?known.phase:null,canRead=available&&!auxiliary&&(!bridgeBusy||ownedBusy);
+    read.disabled=!canRead;
+    start.disabled=!available||!ordinaryIdle()||uncertain||!same||phase!=="idle"||!nativeLspScope(snapshot);
+    choose.hidden=phase!=="active";choose.disabled=choose.hidden||!ordinaryIdle()||uncertain;
+    stop.hidden=!canStop()&&!stopping;stop.disabled=!canRead||!canStop()||stopping;
+    documentStatus.hidden=!same||!known?.document;
+    documentStatus.textContent=documentStatus.hidden?"":"已核验相对文档："+known.document;
+    form.hidden=phase!=="document_ready"||!known?.document||!known.hoverSupported;
+    line.disabled=character.disabled=!ordinaryIdle()||uncertain||form.hidden;
+    hover.disabled=line.disabled||pos(line)===null||pos(character)===null;
+    resultPanel.hidden=!result||!same||result.text===null;
+    resultText.textContent=resultPanel.hidden?"":result.text;
+    status.textContent=stopping?"等待实际原生停止与清理回执…":operation?
+      (same?phases[phase]+"。 ":"")+"等待原生操作回执；不会自动重发。":
+      !cap(snapshot)?"当前版本或会话未提供原生语言服务。":
+      uncertain?message||"操作状态未确认。只读取核对，不自动重试、重新启动或选择其他文档。":
+      message||(!same?"请读取当前原生语言服务状态。":phases[phase]+(phase==="document_ready"&&!known.hoverSupported?"；未确认可用的悬停能力。":"。"));
+    status.setAttribute("aria-label",status.textContent);
+  }
+  function begin(){
+    if(!ownedBusy&&bridgeBusy)return false;
+    ownedBusy=true;bridgeBusy=true;renderNative();return true;
+  }
+  function finish(){
+    if(!operation&&!auxiliary&&!stopping){ownedBusy=false;bridgeBusy=false;}
+    renderNative();
+  }
+  function requireSnapshot(next,pin,wholeRevision=true){
+    if(!cap(next)||(wholeRevision?scopeKey(next)!==pin:workspaceKey(next)!==pin))throw Error();
+    if(snapshot&&workspaceKey(next)===workspaceKey(snapshot)&&next.revision<snapshot.revision)throw Error();
+    snapshot=next;return next;
+  }
+  async function readBack(s,expected=null){
+    const actual=await bridge.nativeLspStatus(s);
+    if(expected&&JSON.stringify(actual)!==JSON.stringify(expected))throw Error();
+    return actual;
+  }
+  read.onclick=async()=>{
+    if(read.disabled||!visible()||auxiliary)return;
+    const pin=workspaceKey(snapshot),focus=nativeActionFocus(panel),observingEpoch=epoch,observingOperation=operation;
+    auxiliary=true;if(!begin()){auxiliary=false;focus.finish(read);return;}
+    try{
+      const next=requireSnapshot(await bridge.snapshot(),pin,false);
+      const actual=await readBack(next);
+      if(observingEpoch!==epoch||stopping||observingOperation!==operation)return;
+      setKnown(actual,next);message=actual.phase==="unknown"?"原生清理或会话状态不确定；不能继续原生操作，请重启核对。":
+        phases[actual.phase]+"。只依据实际状态，不自动执行。";
+    }catch{if(observingEpoch===epoch&&!stopping&&observingOperation===operation){uncertain=true;result=null;message="语言服务状态未核验；仅可重新读取状态，不自动启动或重试。";}}
+    finally{auxiliary=false;finish();focus.finish(read);}
+  };
+  function errorHint(error){
+    const reason=typeof error==="string"?error:error instanceof Error?error.message:"";
+    return reason==="native LSP approval denied"?"未批准原生语言服务操作。":reason==="native LSP cancelled"?"原生操作已取消。":
+      reason==="native LSP scope changed"?"原生会话范围或文件已变更。":reason==="native LSP selection refused"?"原生文件或根目录选择未通过校验。":
+      reason==="native LSP executable unsupported"?"原生可执行文件不受支持。":"原生语言服务操作结果未确认。";
+  }
+  async function operate(kind,position){
+    if(!visible()||!ordinaryIdle()||uncertain||!current())return;
+    const before=snapshot,previous=known,pin=scopeKey(before),token=++epoch,focus=nativeActionFocus(panel);
+    operation={kind,token};result=null;message="";
+    if(!begin()){operation=null;focus.finish(read);return;}
+    try{
+      const next=requireSnapshot(await bridge.snapshot(),pin);
+      const actual=await readBack(next,previous);
+      if(token!==epoch)return;
+      let receipt;
+      if(kind==="start")receipt=await bridge.startNativeLsp(next,actual);
+      else if(kind==="document")receipt=await bridge.chooseNativeLspDocument(next,actual);
+      else receipt=await bridge.queryNativeLspHover(next,actual,position.line,position.character);
+      if(token!==epoch)return;
+      const after=requireSnapshot(await bridge.snapshot(),pin);
+      const verified=await readBack(after,kind==="hover"?actual:receipt);
+      if(token!==epoch)return;
+      setKnown(verified,after);
+      if(kind==="hover"&&view==="settings"&&!panel.hidden)result=receipt;
+      message=kind==="start"?"实际语言服务会话已核验。独立文档选择仍需原生确认。":
+        kind==="document"?"已核验原生打开的选定文档。不会自动查询。":
+        receipt.text===null?"实际语言服务未返回悬停信息。":"已核验该位置的实际悬停结果（纯文本）。";
+    }catch(error){
+      if(token===epoch){uncertain=true;result=null;message=errorHint(error)+" 请读取实际会话状态核对，不自动重试。";}
+    }finally{
+      if(operation?.token===token)operation=null;
+      finish();focus.finish(read);
+    }
+  }
+  start.onclick=()=>{if(!start.disabled)return operate("start")};
+  choose.onclick=()=>{if(!choose.disabled)return operate("document")};
+  line.oninput=character.oninput=()=>{result=null;update()};
+  form.onsubmit=e=>{e.preventDefault();if(!hover.disabled)return operate("hover",{line:pos(line),character:pos(character)});};
+  stop.onclick=async()=>{
+    if(stop.disabled||!canStop())return;
+    const prior=known,priorOrigin=origin,pin=workspaceKey(snapshot),focus=nativeActionFocus(panel);
+    stopAttempt=sessionKey(prior);++epoch;stopping=true;auxiliary=true;result=null;
+    if(!begin()){stopping=false;auxiliary=false;focus.finish(read);return;}
+    try{
+      const next=requireSnapshot(await bridge.snapshot(),pin,false);
+      await bridge.stopNativeLsp(next,priorOrigin,prior);
+      const after=requireSnapshot(await bridge.snapshot(),pin,false),actual=await readBack(after);
+      if(actual.phase!=="idle")throw Error();
+      setKnown(actual,after);operation=null;message="原生已确认停止原会话并完成清理。";
+    }catch{uncertain=true;message="原生停止或清理回执未确认。仅可读取状态核对，不自动重复停止或重启。";}
+    finally{stopping=false;auxiliary=false;finish();focus.finish(read);}
+  };
+  return {update};
+}
+
 function createModelDiscoveryView(){
   const panel=$("model-discovery"),form=$("model-discovery-form"),input=$("model-discovery-destination"),
     submit=$("model-discovery-submit"),status=$("model-discovery-status"),list=$("model-discovery-results");
@@ -4082,6 +4217,7 @@ function setupSettingsCategories() {
     ["teamExecutionActions", "团队执行动作", "支持 · 需配置"],
     ["teamExecutionWave", "显式并发任务批次（最多 6 项）", "支持 · 需确认"],
     ["pluginManagement", "原生签名插件管理（不执行）", "支持 · 需信任"],
+    ["nativeLsp", "本机受信语言服务（原生确认）", "支持 · 需确认"],
     ["storageCompatibleV7ProjectInitial", "专用项目任务存储模式", "已打开"],
     ["storageCompatibleV7Team", "兼容团队存储模式", "已打开"],
     ["projectTaskExecution", "受控项目任务（独立原生确认）", "支持 · 需配置与授权"],
@@ -4118,6 +4254,7 @@ function setupSettingsCategories() {
       focus(heading?.getClientRects().length?"team-wave-heading":snapshot?.capabilities?.teamSetup===true?"team-setup-refresh":"catalog-refresh");
     });
     if(c.projectTaskExecution===true&&c5Mode(s))add("project-task","受控项目任务","仅实际选定任务；初次请求、受控本机读取及结果披露分别由原生确认。",()=>{show("team");focus("project-task-verify")});
+    if(c.nativeLsp===true)add("lsp","本机语言服务","受信进程不是沙箱；启动与文档均需独立原生确认。",()=>{applyFilter("security");focus("native-lsp-read")});
     if(c.pluginManagement===true)add("plugins","签名插件管理","需明确选择本次信任来源；仅管理，不执行插件。",()=>{
       applyFilter("plugins");focus("plugin-management-refresh");
     });
@@ -4177,7 +4314,7 @@ function setupSettingsCategories() {
     }
     for (const card of cards) {
       const matches = activeFilter === "all" || card.dataset.settingsGroup === activeFilter;
-      const supported=card.id==="native-feature-nav-card"?routes.length>0:card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
+      const supported=card.id==="native-feature-nav-card"?routes.length>0:card.id==="native-lsp-card"?snapshot?.capabilities?.nativeLsp===true:card.id!=="plugin-management-card"||snapshot?.capabilities?.pluginManagement===true;
       card.hidden = !matches||!supported;
       const hiddenByOffline = offline && card.id === "purge-card";
       if (matches && supported && !hiddenByOffline) visibleCount++;
@@ -4185,6 +4322,7 @@ function setupSettingsCategories() {
     if (emptyHint) emptyHint.hidden = visibleCount > 0;
     renderCapabilities();
     renderNativeRoutes(routes);
+    if(typeof nativeLspView!=="undefined")nativeLspView?.update();
   };
 
   for (const pill of pills) {
@@ -4205,6 +4343,7 @@ projectTaskView=createProjectTaskView();
 providerView=createProviderView();
 modelDiscoveryView=createModelDiscoveryView();
 pluginManagementView=createPluginManagementView();
+nativeLspView=createNativeLspView();
 purgeView=createPurgeView();
 nativeHistoryView=createNativeHistoryView();
 commandPalette=createCommandPalette();

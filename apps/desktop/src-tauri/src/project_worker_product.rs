@@ -390,10 +390,7 @@ fn validate_outcome(
                                     && status.stage == ProjectProductStage::ClosedUnknown
                                     && status.result_id.is_none()
                             })
-                }) =>
-        {
-            ()
-        }
+                }) => {}
         NativeProjectOutcome::Terminal(receipt)
             if phase_index == 5 && run == Some((receipt.key, receipt.fence)) =>
         {

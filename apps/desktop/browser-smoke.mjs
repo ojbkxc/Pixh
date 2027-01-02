@@ -1239,6 +1239,116 @@ try{
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH native C5 project workbench PASS (synthetic IPC)",width,scenario);
   }
+  // Native LSP workbench uses exact synthetic local owner DTOs only.
+  // No process launch, files, shell, actual LSP server, OS consent or model.
+  for(const [width,scenario] of [[1280,"normal"],[390,"denied"],[320,"lost"],[390,"stop-selecting"],[320,"absent"],[390,"stale-fence"],[320,"no-workspace"]]){
+    const context=await browser.newContext({viewport:{width,height:900}});
+    await context.addInitScript(scenario=>{
+      const s={schema:1,revision:8,workspaces:scenario==="no-workspace"?[]:[{id:"1",workspaceEpoch:"7",title:"LSP"}],selectedWorkspaceId:scenario==="no-workspace"?null:"1",runs:[],
+        capabilities:{runtime:false,teams:false,workspaces:true,transcript:true,modelSetup:true,...(scenario==="absent"?{}:{nativeLsp:true})}};
+      const calls=[];let phase="idle",document=null,session=0,originRevision=8,release=null;
+      const idle=()=>({phase:"idle",sessionId:null,workspaceId:null,workspaceEpoch:null,revision:null,document:null,hoverSupported:false});
+      const status=()=>phase==="idle"?idle():{phase,sessionId:String(session),workspaceId:"1",workspaceEpoch:"7",revision:originRevision,document,hoverSupported:["active","document_ready"].includes(phase)};
+      const check=(p,hasSession=true)=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==(hasSession?originRevision:s.revision)||
+        (hasSession&&p.sessionId!==String(session)))throw Error("incorrect native LSP scope")};
+      window.__lsp={calls,waiting:()=>!!release,advance(){s.revision++}};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});
+        if(c==="get_snapshot")return structuredClone(s);
+        if(c==="get_provider_profiles")return {runtimeEnabled:false,transcriptBody:false,catalogRevision:null,profiles:[],activeProfileId:null,activeProfileRevision:null};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="read_transcript")return {workspaceId:"1",workspaceEpoch:"7",revision:s.revision,entries:[],nextAfterRevision:null};
+        if(scenario==="absent")throw Error("unexpected language-service call");
+        if(c==="get_native_lsp_status"){if(Object.keys(p).length)throw Error();return status()}
+        if(c==="start_native_lsp"){
+          check(p,false);if(Object.keys(p).length!==3||phase!=="idle")throw Error();session++;originRevision=s.revision;
+          if(scenario==="denied")throw "native LSP approval denied";
+          if(scenario==="stop-selecting"){
+            phase="selecting";await new Promise(resolve=>release=resolve);release=null;throw "native LSP cancelled";
+          }
+          phase="active";if(scenario==="lost")throw Error("lost start acknowledgement");return status();
+        }
+        if(c==="choose_native_lsp_document"){
+          check(p);if(Object.keys(p).length!==4||phase!=="active")throw Error();
+          phase="document_ready";document="src/fixture.rs";return status();
+        }
+        if(c==="query_native_lsp_hover"){
+          check(p);if(Object.keys(p).length!==6||phase!=="document_ready"||p.line!==0||p.character!==2)throw Error();
+          return {sessionId:String(session),workspaceId:"1",workspaceEpoch:"7",revision:originRevision,line:0,character:2,text:"<b>literal hover</b>"};
+        }
+        if(c==="stop_native_lsp"){
+          check(p);if(Object.keys(p).length!==4||phase==="idle")throw Error();
+          phase="idle";document=null;if(release){release();release=null}
+          return {phase:"idle",stoppedSessionId:String(session),workspaceId:"1",workspaceEpoch:"7",revision:originRevision,cleanupConfirmed:true};
+        }
+        throw Error("unexpected native command");
+      }};
+    },scenario);
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生状态已读取",{exact:true}).waitFor();
+    await page.locator("#mode-tab-settings").click();
+    await page.locator('[data-settings-filter="security"]').click();
+    const card=page.locator("#native-lsp-card"),read=page.locator("#native-lsp-read"),start=page.locator("#native-lsp-start"),choose=page.locator("#native-lsp-document"),stop=page.locator("#native-lsp-stop");
+    const lspCalls=()=>page.evaluate(()=>window.__lsp.calls.filter(({c})=>c.includes("native_lsp")));
+    assert.deepEqual(await lspCalls(),[]); // opening settings never starts or reads
+    if(scenario==="absent")assert.equal(await card.isVisible(),false);
+    else{
+      await card.waitFor();assert.equal(await start.isEnabled(),false);
+      assert.equal(await page.locator("#native-lsp-status").getAttribute("aria-label"),"请读取当前原生语言服务状态。");
+      await read.focus();await page.keyboard.press("Enter");
+      await page.getByText("当前原生未开启会话。只依据实际状态，不自动执行。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#native-lsp-status").getAttribute("aria-label"),"当前原生未开启会话。只依据实际状态，不自动执行。");
+      if(scenario==="no-workspace"){assert.equal(await start.isEnabled(),false);}
+      else{
+        assert.equal(await start.isEnabled(),true);await start.focus();await page.keyboard.press("Enter");
+        if(scenario==="denied"){
+          await page.getByText("未批准原生语言服务操作。 请读取实际会话状态核对，不自动重试。",{exact:true}).waitFor();
+          assert.equal(await start.isEnabled(),false);await read.click();
+          await page.getByText("当前原生未开启会话。只依据实际状态，不自动执行。",{exact:true}).waitFor();
+          assert.equal(await start.isEnabled(),true);
+        }else if(scenario==="stop-selecting"){
+          await page.waitForFunction(()=>window.__lsp.waiting());
+          assert.equal(await stop.isVisible(),false);
+          await read.click();await page.getByText("原生正在选择或确认进程。 等待原生操作回执；不会自动重发。",{exact:true}).waitFor();
+          assert.equal(await stop.isEnabled(),true);await stop.click();
+          await page.getByText("原生已确认停止原会话并完成清理。",{exact:true}).waitFor();
+          assert.equal(await start.isEnabled(),true);
+        }else if(scenario==="stale-fence"){
+          await page.getByText("实际语言服务会话已核验。独立文档选择仍需原生确认。",{exact:true}).waitFor();
+          await page.evaluate(()=>window.__lsp.advance());await page.locator("#mode-tab-team").click();
+          await page.locator('[data-native-action="refresh"]').click();await page.locator("#mode-tab-settings").click();
+          assert.equal(await choose.isVisible(),false);assert.equal(await stop.isEnabled(),true);await stop.click();
+          await page.getByText("原生已确认停止原会话并完成清理。",{exact:true}).waitFor();
+        }else{
+          if(scenario==="lost"){
+            await page.getByText("原生语言服务操作结果未确认。 请读取实际会话状态核对，不自动重试。",{exact:true}).waitFor();
+            assert.equal(await start.isEnabled(),false);await read.click();
+            await page.getByText("原生进程已核验；尚未打开文档。只依据实际状态，不自动执行。",{exact:true}).waitFor();
+          }else await page.getByText("实际语言服务会话已核验。独立文档选择仍需原生确认。",{exact:true}).waitFor();
+          assert.equal(await start.isEnabled(),false);assert.equal(await choose.isEnabled(),true);await choose.click();
+          await page.getByText("已核验原生打开的选定文档。不会自动查询。",{exact:true}).waitFor();
+          await page.locator("#native-lsp-character").fill("2");await page.locator("#native-lsp-hover").click();
+          await page.locator("#native-lsp-hover-result").waitFor();
+          assert.equal(await page.locator("#native-lsp-hover-text").textContent(),"<b>literal hover</b>");
+          assert.equal(await page.locator("#native-lsp-hover-text b").count(),0);
+          await page.locator('[data-settings-filter="data"]').click();
+          assert.equal(await page.locator("#native-lsp-hover-text").textContent(),"");
+          await page.locator('[data-settings-filter="security"]').click();assert.equal(await page.locator("#native-lsp-hover-result").isVisible(),false);
+          await stop.click();await page.getByText("原生已确认停止原会话并完成清理。",{exact:true}).waitFor();
+        }
+      }
+    }
+    const calls=await lspCalls(),actions=calls.filter(({c})=>c!=="get_native_lsp_status");
+    const expected=["absent","no-workspace"].includes(scenario)?[]:scenario==="denied"?["start_native_lsp"]:
+      ["stop-selecting","stale-fence"].includes(scenario)?["start_native_lsp","stop_native_lsp"]:["start_native_lsp","choose_native_lsp_document","query_native_lsp_hover","stop_native_lsp"];
+    assert.deepEqual(actions.map(({c})=>c),expected);
+    assert.ok(calls.every(({p})=>!p||!Object.keys(p).some(key=>["path","command","args","approved","text","credential"].includes(key))));
+    if(scenario==="stale-fence")assert.equal(actions.at(-1).p.expectedRevision,8);
+    assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("literal hover")),false);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH native LSP workbench PASS (synthetic IPC)",width,scenario);
+  }
   // Combined capability navigation: real renderer routes only, no action,
   // permission, trust, provider request or hidden-platform inference.
   for(const [width,mode] of [[1280,"text"],[390,"owned"],[320,"metadata"],[390,"offline"]]){
