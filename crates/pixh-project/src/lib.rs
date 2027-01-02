@@ -15,6 +15,16 @@ mod darwin_rehearsal;
 #[cfg(all(target_os = "macos", feature = "native-macos-project-core"))]
 pub use darwin_rehearsal::{DarwinProjectCandidate, DarwinProjectGrant, DarwinProtectedRootPolicy};
 
+#[cfg(all(target_os = "windows", feature = "private-windows-project-rehearsal"))]
+extern crate self as pixh_project;
+#[cfg(all(target_os = "windows", feature = "private-windows-project-rehearsal"))]
+mod windows_ntfs;
+#[cfg(all(target_os = "windows", feature = "private-windows-project-rehearsal"))]
+mod windows_owned_grant;
+#[cfg(all(target_os = "windows", feature = "private-windows-project-rehearsal"))]
+#[doc(hidden)]
+pub use windows_owned_grant::WindowsOwnedGrant;
+
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 16;
 pub const MAX_PATH_BYTES: usize = 2048;
@@ -92,7 +102,8 @@ impl Binding {
     #[cfg(any(
         target_os = "linux",
         test,
-        all(target_os = "macos", feature = "native-macos-project-core")
+        all(target_os = "macos", feature = "native-macos-project-core"),
+        all(target_os = "windows", feature = "private-windows-project-rehearsal")
     ))]
     fn check(self, selected: CurrentWorkspace, request: AccessRequest) -> Result<(), Error> {
         if selected.revision > MAX_REVISION || request.expected_revision > MAX_REVISION {
@@ -349,7 +360,8 @@ impl ProjectGrant {
 #[cfg(any(
     target_os = "linux",
     test,
-    all(target_os = "macos", feature = "native-macos-project-core")
+    all(target_os = "macos", feature = "native-macos-project-core"),
+    all(target_os = "windows", feature = "private-windows-project-rehearsal")
 ))]
 fn valid_component(name: &str) -> bool {
     if name.is_empty()
@@ -428,7 +440,8 @@ fn valid_component(name: &str) -> bool {
 #[cfg(any(
     target_os = "linux",
     test,
-    all(target_os = "macos", feature = "native-macos-project-core")
+    all(target_os = "macos", feature = "native-macos-project-core"),
+    all(target_os = "windows", feature = "private-windows-project-rehearsal")
 ))]
 fn validate_relative(components: &[String], allow_empty: bool) -> Result<(), Error> {
     if (!allow_empty && components.is_empty())

@@ -1,6 +1,8 @@
 //! Private Windows fixture-only read/list feasibility tests.
 //! All entry points create their own scratch; never a user-specified root.
-use super::windows_ntfs::{MAX_LIST, MAX_READ, ReadOnlyRoot, Refusal, parse_batch, path_component};
+use super::windows_ntfs::read_list::{
+    MAX_LIST, MAX_READ, ReadOnlyRoot, Refusal, parse_batch, path_component,
+};
 use super::*;
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 2;
@@ -22,11 +24,11 @@ fn mark_fixture_hidden(path: &Path) {
     );
 }
 
-fn fixture_root(scratch: &Scratch) -> windows_ntfs::Result<ReadOnlyRoot> {
+fn fixture_root(scratch: &Scratch) -> windows_ntfs::read_list::Result<ReadOnlyRoot> {
     let anchor =
         native_open(None, native_absolute(&scratch.0), false).map_err(|_| Refusal::Unavailable)?;
     let volume = prove_ntfs(&anchor);
-    ReadOnlyRoot::from_held_anchor(anchor, "project", volume)
+    ReadOnlyRoot::from_held_anchor(anchor, "project", volume, None)
 }
 
 fn guard() {
@@ -72,9 +74,25 @@ fn private_fixture_bounded_read_list_and_refusal() {
         Ok("inside".into())
     );
     let (names, excluded) = root.list(&[]).unwrap();
-    assert_eq!(names, ["bad.txt", "embedded-nul.txt", "huge.txt", "nested"]);
+    assert_eq!(
+        names
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>(),
+        ["bad.txt", "embedded-nul.txt", "huge.txt", "nested"]
+    );
     assert_eq!(excluded, 6);
-    assert_eq!(root.list(&["nested"]), Ok((vec!["inside.txt".into()], 0)));
+    assert_eq!(
+        root.list(&["nested"]),
+        Ok((
+            vec![pixh_project::Entry {
+                name: "inside.txt".into(),
+                kind: pixh_project::EntryKind::File,
+                bytes: Some(6)
+            }],
+            0
+        ))
+    );
     assert_eq!(root.read(&["bad.txt"], || {}, || {}), Err(Refusal::NonText));
     assert_eq!(
         root.read(&["embedded-nul.txt"], || {}, || {}),
@@ -222,4 +240,258 @@ fn private_fixture_directory_record_bounds() {
     bad[0..4].copy_from_slice(&0u32.to_le_bytes());
     bad[60..64].copy_from_slice(&3u32.to_le_bytes());
     assert!(parse_batch(&bad, &mut Vec::new()).is_err());
+}
+
+// Real synthetic ACL preparation only; never a library operation. Restrict
+// every owned fixture node explicitly so the private grant cannot assume that
+// inherited or merely readable ACLs constitute authorization.
+#[repr(C)]
+struct FixtureTokenUser {
+    sid: *mut c_void,
+    attributes: u32,
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> Handle;
+}
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(p: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(
+        token: Handle,
+        class: i32,
+        buffer: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn InitializeAcl(acl: *mut c_void, len: u32, revision: u32) -> i32;
+    fn AddAccessAllowedAce(acl: *mut c_void, revision: u32, mask: u32, sid: *const c_void) -> i32;
+    fn SetSecurityInfo(
+        handle: Handle,
+        object: i32,
+        flags: u32,
+        owner: *const c_void,
+        group: *const c_void,
+        dacl: *mut c_void,
+        sacl: *const c_void,
+    ) -> u32;
+}
+fn private_fixture_acl(path: &Path, foreign: bool) {
+    use std::{os::windows::io::FromRawHandle, ptr::null};
+    let mut token = null_mut();
+    assert_ne!(
+        unsafe { OpenProcessToken(GetCurrentProcess(), 8, &mut token) },
+        0
+    );
+    assert!(!token.is_null());
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut size = 0u32;
+    assert_eq!(
+        unsafe { GetTokenInformation(token.as_raw_handle(), 1, null_mut(), 0, &mut size) },
+        0
+    );
+    assert!((size_of::<FixtureTokenUser>() as u32..=4096).contains(&size));
+    let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    let mut returned = 0;
+    assert_ne!(
+        unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                1,
+                buffer.as_mut_ptr().cast(),
+                size,
+                &mut returned,
+            )
+        },
+        0
+    );
+    assert!(returned <= size && returned >= size_of::<FixtureTokenUser>() as u32);
+    // Actual OS buffer; only passed back to Windows ACL API, never shown.
+    let user = unsafe { &*buffer.as_ptr().cast::<FixtureTokenUser>() };
+    assert!(!user.sid.is_null());
+    let mut acl = [0u32; 128];
+    let ptr = acl.as_mut_ptr().cast();
+    assert_ne!(
+        unsafe { InitializeAcl(ptr, size_of::<[u32; 128]>() as u32, 2) },
+        0
+    );
+    assert_ne!(
+        unsafe { AddAccessAllowedAce(ptr, 2, 0x001f01ff, user.sid) },
+        0
+    );
+    // Fixed LocalSystem SID is deliberately foreign to this ordinary runner
+    // user; it receives only attribute-read on a disposable synthetic FILE.
+    // Never modify any real folder. The grant must refuse even this ACE.
+    if foreign {
+        let system_sid = [0x00000101u32, 0x05000000, 18];
+        assert_ne!(
+            unsafe { AddAccessAllowedAce(ptr, 2, 0x80, system_sid.as_ptr().cast()) },
+            0
+        );
+    }
+    let h = fs::OpenOptions::new()
+        .access_mode(0x00080000 | 0x00040000 | 0x00020000 | 0x80)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap();
+    assert_eq!(
+        unsafe {
+            SetSecurityInfo(
+                h.as_raw_handle(),
+                1,
+                0x80000000 | 1 | 4,
+                user.sid,
+                null(),
+                ptr,
+                null(),
+            )
+        },
+        0
+    );
+}
+fn fixture_anchor(path: &Path) -> OwnedHandle {
+    fs::OpenOptions::new()
+        .access_mode(0x00020000 | 0x00100000 | 0x80)
+        .share_mode(1)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .unwrap()
+        .into()
+}
+
+#[test]
+#[ignore = "explicit disposable native Windows NTFS feasibility job only"]
+fn private_owned_grant_scope_and_real_protected_acl() {
+    use pixh_project::{
+        AccessRequest, CurrentWorkspace, Entry, EntryKind, Error, TextFile, WindowsOwnedGrant,
+    };
+    guard();
+    let (scratch, project, outside) = fixture();
+    let nested = project.join("nested");
+    let inside = nested.join("inside.txt");
+    let foreign = project.join("foreign.txt");
+    fs::write(&foreign, "fixture only").unwrap();
+    for p in [&scratch.0, &project, &nested, &inside] {
+        private_fixture_acl(p, false);
+    }
+    private_fixture_acl(&foreign, true);
+    // Same-volume hard link and reparse object must never gain authorization,
+    // including when the destination happens to have our fixture's ACL.
+    fs::hard_link(outside.join("inside.txt"), project.join("hard.txt")).unwrap();
+    symlink_dir(&outside, project.join("link")).unwrap();
+    let scope = CurrentWorkspace {
+        workspace_id: 1,
+        workspace_epoch: 7,
+        revision: 9,
+    };
+    let request = AccessRequest {
+        grant_id: 3,
+        workspace_id: 1,
+        workspace_epoch: 7,
+        expected_revision: 9,
+    };
+    private_fixture_acl(&scratch.0, true);
+    assert!(matches!(
+        WindowsOwnedGrant::from_owned_anchor(3, scope, fixture_anchor(&scratch.0), "project"),
+        Err(Error::UnsafePath)
+    ));
+    private_fixture_acl(&scratch.0, false);
+    let grant =
+        WindowsOwnedGrant::from_owned_anchor(3, scope, fixture_anchor(&scratch.0), "project")
+            .unwrap();
+    let names = grant.list(scope, request, &[]).unwrap();
+    assert_eq!(
+        names.entries,
+        vec![Entry {
+            name: "nested".into(),
+            kind: EntryKind::Directory,
+            bytes: None
+        }]
+    );
+    assert_eq!(names.excluded, 3);
+    let listing = grant.list(scope, request, &["nested".into()]).unwrap();
+    assert_eq!(
+        listing.entries,
+        vec![Entry {
+            name: "inside.txt".into(),
+            kind: EntryKind::File,
+            bytes: Some(6)
+        }]
+    );
+    let parts = ["nested".into(), "inside.txt".into()];
+    assert_eq!(
+        grant.read_text(scope, request, &parts),
+        Ok(TextFile {
+            bytes: 6,
+            text: "inside".into()
+        })
+    );
+    assert_eq!(
+        grant.read_text(
+            scope,
+            AccessRequest {
+                expected_revision: 8,
+                ..request
+            },
+            &parts
+        ),
+        Err(Error::ScopeMismatch)
+    );
+    assert_eq!(
+        grant.read_text(
+            CurrentWorkspace {
+                workspace_epoch: 8,
+                ..scope
+            },
+            request,
+            &parts
+        ),
+        Err(Error::ScopeMismatch)
+    );
+    assert_eq!(
+        grant.read_text(
+            scope,
+            AccessRequest {
+                grant_id: 4,
+                ..request
+            },
+            &parts
+        ),
+        Err(Error::ScopeMismatch)
+    );
+    for name in ["foreign.txt", "hard.txt", "link", "..", "inside.txt:stream"] {
+        assert!(grant.read_text(scope, request, &[name.into()]).is_err());
+    }
+    // Introduce a foreign ACE after acquisition; all future IO must refuse,
+    // not assume that initial ownership is permanent.
+    private_fixture_acl(&inside, true);
+    assert_eq!(
+        grant.read_text(scope, request, &parts),
+        Err(Error::UnsafePath)
+    );
+    private_fixture_acl(&inside, false);
+    assert_eq!(
+        grant.read_text(scope, request, &parts),
+        Ok(TextFile {
+            bytes: 6,
+            text: "inside".into()
+        })
+    );
+    private_fixture_acl(&project, true);
+    assert!(grant.revalidate_native_candidate(scope, request).is_err());
+    private_fixture_acl(&project, false);
+    // If NTFS permits actual rename of a held root, the old exact anchor
+    // binding cannot read it. Otherwise keep the native refusal honest.
+    let moved = scratch.0.join("moved");
+    match fs::rename(&project, &moved) {
+        Ok(()) => {
+            assert!(grant.revalidate_native_candidate(scope, request).is_err());
+        }
+        Err(error) => {
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+            assert!(grant.revalidate_native_candidate(scope, request).is_ok());
+        }
+    }
+    drop(grant);
 }

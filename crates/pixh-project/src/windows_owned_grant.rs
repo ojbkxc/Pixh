@@ -1,0 +1,442 @@
+//! Private Windows owned-anchor feasibility, not a chooser or product grant.
+//! The native owner must independently authorize the held anchor and selected
+//! child. Ordinary ProjectGrant remains unsupported on Windows. No path or
+//! credential is returned, serialized, logged or accepted from a renderer.
+use crate::{
+    AccessRequest, Binding, CurrentWorkspace, DirectoryListing, Error, TextFile, valid_component,
+    validate_relative,
+    windows_ntfs::{
+        GetVolumeInformationByHandleW, Handle,
+        read_list::{CustodyPolicy, ReadOnlyRoot, Refusal, Result as NativeResult, file_identity},
+    },
+};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::null_mut,
+};
+
+const TOKEN_QUERY: u32 = 8;
+const TOKEN_USER: i32 = 1;
+const SE_FILE_OBJECT: i32 = 1;
+const OWNER_SECURITY_INFORMATION: u32 = 1;
+const DACL_SECURITY_INFORMATION: u32 = 4;
+const SE_DACL_PRESENT: u16 = 4;
+const SE_DACL_PROTECTED: u16 = 0x1000;
+const ACL_SIZE_INFORMATION: i32 = 2;
+const MAX_ACES: u32 = 32;
+const DRIVE_FIXED: u32 = 3;
+const MAX_ANCHOR_PATH: usize = 2048;
+
+#[repr(C)]
+struct TokenUser {
+    sid: *mut c_void,
+    attributes: u32,
+}
+#[repr(C)]
+struct AclSize {
+    ace_count: u32,
+    used: u32,
+    free: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> Handle;
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    fn GetFinalPathNameByHandleW(handle: Handle, path: *mut u16, len: u32, flags: u32) -> u32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+}
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(
+        token: Handle,
+        class: i32,
+        data: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn GetSecurityInfo(
+        handle: Handle,
+        object_type: i32,
+        flags: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        sd: *mut *mut c_void,
+    ) -> u32;
+    fn GetSecurityDescriptorControl(sd: *mut c_void, control: *mut u16, revision: *mut u32) -> i32;
+    fn IsValidAcl(acl: *mut c_void) -> i32;
+    fn GetAclInformation(acl: *mut c_void, output: *mut c_void, len: u32, class: i32) -> i32;
+    fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+    fn IsValidSid(sid: *const c_void) -> i32;
+    fn GetLengthSid(sid: *const c_void) -> u32;
+    fn EqualSid(left: *const c_void, right: *const c_void) -> i32;
+}
+
+struct Sid(Vec<u32>);
+impl Sid {
+    fn pointer(&self) -> *const c_void {
+        self.0.as_ptr().cast()
+    }
+    fn matches(&self, other: *const c_void) -> bool {
+        !other.is_null()
+            && unsafe { IsValidSid(other) != 0 && EqualSid(self.pointer(), other) != 0 }
+    }
+}
+
+// SID is byte header plus at most 15 DWORD subauthorities. Check buffer
+// containment before dereferencing a returned SID, including token pointers.
+fn sid_within(sid: *const c_void, base: usize, len: usize) -> NativeResult<usize> {
+    let start = sid as usize;
+    let end = base.checked_add(len).ok_or(Refusal::Unsafe)?;
+    if start < base || start.checked_add(8).is_none_or(|n| n > end) || !start.is_multiple_of(4) {
+        return Err(Refusal::Unsafe);
+    }
+    let count = unsafe { *sid.cast::<u8>().add(1) } as usize;
+    let size = 8 + 4 * count;
+    if count > 15
+        || start.checked_add(size).is_none_or(|n| n > end)
+        || unsafe { IsValidSid(sid) == 0 || GetLengthSid(sid) as usize != size }
+    {
+        return Err(Refusal::Unsafe);
+    }
+    Ok(size)
+}
+
+fn process_user() -> NativeResult<Sid> {
+    let mut raw = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0
+        || raw.is_null()
+        || raw as isize == -1
+    {
+        return Err(Refusal::Unavailable);
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut len = 0;
+    // Query bounded length, then only read the actual token's returned bytes.
+    let first =
+        unsafe { GetTokenInformation(token.as_raw_handle(), TOKEN_USER, null_mut(), 0, &mut len) };
+    if first != 0 || len < size_of::<TokenUser>() as u32 || len > 4096 {
+        return Err(Refusal::Unavailable);
+    }
+    let mut buffer = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+    let mut returned = 0;
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TOKEN_USER,
+            buffer.as_mut_ptr().cast(),
+            len,
+            &mut returned,
+        )
+    } == 0
+        || returned < size_of::<TokenUser>() as u32
+        || returned > len
+    {
+        return Err(Refusal::Unavailable);
+    }
+    let user = unsafe { &*buffer.as_ptr().cast::<TokenUser>() };
+    let size = sid_within(user.sid, buffer.as_ptr() as usize, returned as usize)?;
+    let mut sid = vec![0u32; size / 4];
+    unsafe {
+        std::ptr::copy_nonoverlapping(user.sid.cast::<u8>(), sid.as_mut_ptr().cast::<u8>(), size)
+    };
+    Ok(Sid(sid))
+}
+
+struct Descriptor(*mut c_void);
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+fn verify_acl(handle: &OwnedHandle, user: &Sid) -> NativeResult<()> {
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let mut sd = Descriptor(null_mut());
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut sd.0,
+        )
+    };
+    if status != 0 || sd.0.is_null() {
+        return Err(Refusal::Unavailable);
+    }
+    let mut control = 0;
+    let mut revision = 0;
+    // No NULL, inherited/unprotected, foreign, deny, callback, object or
+    // unsupported ACE. This is intentionally more restrictive than Windows
+    // access-check semantics; unsupported ACLs simply cannot make a grant.
+    if !user.matches(owner)
+        || acl.is_null()
+        || unsafe { IsValidAcl(acl) } == 0
+        || unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0
+        || revision != 1
+        || control & (SE_DACL_PRESENT | SE_DACL_PROTECTED) != (SE_DACL_PRESENT | SE_DACL_PROTECTED)
+    {
+        return Err(Refusal::Unsafe);
+    }
+    let mut size = AclSize {
+        ace_count: 0,
+        used: 0,
+        free: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            acl,
+            (&mut size as *mut AclSize).cast(),
+            size_of::<AclSize>() as u32,
+            ACL_SIZE_INFORMATION,
+        )
+    } == 0
+        || size.ace_count == 0
+        || size.ace_count > MAX_ACES
+        || !(8..=65535).contains(&size.used)
+    {
+        return Err(Refusal::Unsafe);
+    }
+    let base = acl as usize;
+    let end = base
+        .checked_add(size.used as usize)
+        .ok_or(Refusal::Unsafe)?;
+    for index in 0..size.ace_count {
+        let mut ace = null_mut();
+        if unsafe { GetAce(acl, index, &mut ace) } == 0 {
+            return Err(Refusal::Unsafe);
+        }
+        let start = ace as usize;
+        if start < base.checked_add(8).ok_or(Refusal::Unsafe)?
+            || start.checked_add(16).is_none_or(|n| n > end)
+            || !start.is_multiple_of(4)
+        {
+            return Err(Refusal::Unsafe);
+        }
+        let p = ace.cast::<u8>();
+        let (kind, flags, ace_len, mask) = unsafe {
+            (
+                *p,
+                *p.add(1),
+                u16::from_le_bytes([*p.add(2), *p.add(3)]) as usize,
+                u32::from_le_bytes([*p.add(4), *p.add(5), *p.add(6), *p.add(7)]),
+            )
+        };
+        if kind != 0
+            || flags != 0
+            || mask == 0
+            || ace_len < 16
+            || start.checked_add(ace_len).is_none_or(|n| n > end)
+        {
+            return Err(Refusal::Unsafe);
+        }
+        let sid = unsafe { p.add(8) }.cast::<c_void>();
+        let len = sid_within(sid, start, ace_len)?;
+        if len + 8 != ace_len || !user.matches(sid) {
+            return Err(Refusal::Unsafe);
+        }
+    }
+    Ok(())
+}
+
+fn final_local_path(anchor: &OwnedHandle) -> NativeResult<Vec<u16>> {
+    let mut path = vec![0u16; MAX_ANCHOR_PATH + 1];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            anchor.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if n == 0 || n >= path.len() {
+        return Err(Refusal::Unavailable);
+    }
+    path.truncate(n);
+    let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+    // Refuse drive root, UNC, remote/removable and ambiguous DOS devices.
+    if !path.starts_with(&prefix)
+        || path.len() <= 7
+        || !matches!(path[4],65..=90|97..=122)
+        || path[5] != 58
+        || path[6] != 92
+        || path.contains(&0)
+    {
+        return Err(Refusal::Unsafe);
+    }
+    let drive = [path[4], 58, 92, 0];
+    if unsafe { GetDriveTypeW(drive.as_ptr()) } != DRIVE_FIXED {
+        return Err(Refusal::Unsafe);
+    }
+    Ok(path)
+}
+
+fn ntfs_volume(anchor: &OwnedHandle) -> NativeResult<u64> {
+    let mut filesystem = [0u16; 32];
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            anchor.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            filesystem.as_mut_ptr(),
+            filesystem.len() as u32,
+        )
+    } == 0
+        || filesystem[..5] != [78, 84, 70, 83, 0]
+    {
+        return Err(Refusal::Unsafe);
+    }
+    let id = file_identity(anchor)?;
+    if id.volume == 0 || id.id == [0; 16] {
+        return Err(Refusal::Unsafe);
+    }
+    Ok(id.volume)
+}
+
+struct OwnerPolicy {
+    user: Sid,
+    anchor_path: Vec<u16>,
+    volume: u64,
+}
+impl CustodyPolicy for OwnerPolicy {
+    fn verify(&self, handle: &OwnedHandle, anchor: bool) -> NativeResult<()> {
+        if anchor
+            && (final_local_path(handle)? != self.anchor_path
+                || ntfs_volume(handle)? != self.volume
+                || !self.user.matches(process_user()?.pointer()))
+        {
+            return Err(Refusal::Changed);
+        }
+        verify_acl(handle, &self.user)
+    }
+}
+
+fn map(error: Refusal) -> Error {
+    match error {
+        Refusal::Path => Error::InvalidPath,
+        Refusal::Unsafe => Error::UnsafePath,
+        Refusal::Changed => Error::Changed,
+        Refusal::Unavailable => Error::Unavailable,
+        Refusal::TooLarge => Error::TooLarge,
+        Refusal::TooMany => Error::TooManyEntries,
+        Refusal::NonText => Error::NonText,
+    }
+}
+
+/// Private held-anchor candidate; ordinary Windows ProjectGrant stays
+/// unavailable. This constructor is NOT native picker/consent authority.
+/// Caller must already own a trusted native anchor and approve the exact
+/// child. Read-only handles must permit READ_CONTROL, and no path strings
+/// are accepted for the anchor. The retained policy is checked per IO.
+pub struct WindowsOwnedGrant {
+    root: ReadOnlyRoot,
+    binding: Binding,
+}
+impl WindowsOwnedGrant {
+    pub fn from_owned_anchor(
+        grant_id: u64,
+        selected: CurrentWorkspace,
+        anchor: OwnedHandle,
+        root_name: &str,
+    ) -> Result<Self, Error> {
+        let binding = Binding::new(grant_id, selected)?;
+        if !valid_component(root_name) {
+            return Err(Error::InvalidPath);
+        }
+        let policy = OwnerPolicy {
+            user: process_user().map_err(map)?,
+            anchor_path: final_local_path(&anchor).map_err(map)?,
+            volume: ntfs_volume(&anchor).map_err(map)?,
+        };
+        let root = ReadOnlyRoot::from_held_anchor(
+            anchor,
+            root_name,
+            policy.volume,
+            Some(Box::new(policy)),
+        )
+        .map_err(map)?;
+        Ok(Self { root, binding })
+    }
+    pub fn revalidate_native_candidate(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+    ) -> Result<(), Error> {
+        self.binding.check(selected, request)?;
+        self.root.check_root().map_err(map)
+    }
+    pub fn list(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+        components: &[String],
+    ) -> Result<DirectoryListing, Error> {
+        self.binding.check(selected, request)?;
+        validate_relative(components, true)?;
+        let parts: Vec<_> = components.iter().map(String::as_str).collect();
+        let (entries, excluded) = self.root.list(&parts).map_err(map)?;
+        Ok(DirectoryListing { entries, excluded })
+    }
+    pub fn read_text(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+        components: &[String],
+    ) -> Result<TextFile, Error> {
+        self.binding.check(selected, request)?;
+        validate_relative(components, false)?;
+        let parts: Vec<_> = components.iter().map(String::as_str).collect();
+        let text = self.root.read(&parts, || {}, || {}).map_err(map)?;
+        Ok(TextFile {
+            bytes: text.len(),
+            text,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sid_bounds_and_foreign_identity_are_exact() {
+        // Fixed synthetic S-1-5-18 and S-1-5-19, not the host's account SID.
+        let a = Sid(vec![0x00000101, 0x05000000, 18]);
+        let b = Sid(vec![0x00000101, 0x05000000, 19]);
+        let len = a.0.len() * size_of::<u32>();
+        let base = a.pointer() as usize;
+        assert_eq!(sid_within(a.pointer(), base, len), Ok(len));
+        assert_eq!(sid_within(a.pointer(), base, len - 1), Err(Refusal::Unsafe));
+        assert_eq!(
+            sid_within(a.pointer(), base + 1, len - 1),
+            Err(Refusal::Unsafe)
+        );
+        assert!(a.matches(a.pointer()));
+        assert!(!a.matches(b.pointer()));
+        // More than 15 subauthorities must refuse before native SID read.
+        let invalid = [0x00002001u32, 0, 0];
+        assert_eq!(
+            sid_within(
+                invalid.as_ptr().cast(),
+                invalid.as_ptr() as usize,
+                size_of::<[u32; 3]>()
+            ),
+            Err(Refusal::Unsafe)
+        );
+    }
+}

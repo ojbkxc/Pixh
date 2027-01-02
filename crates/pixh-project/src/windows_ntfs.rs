@@ -1,6 +1,6 @@
-//! Internal Windows NTFS read/list kernel. At this stage linked only by the
-//! existing feature-gated disposable integration proof, not ProjectGrant.
-//! The caller still owes trusted-anchor ownership, ACL and native consent.
+//! Internal Windows NTFS read/list kernel. Feature-gated rehearsal and
+//! private owned-anchor adapter only; ordinary ProjectGrant is unsupported.
+//! The caller must still supply independently authorized native custody.
 //! No arbitrary path canonicalization, write, filesystem mutation or OS policy.
 use std::{
     ffi::c_void,
@@ -120,8 +120,17 @@ unsafe extern "system" {
 
 pub(crate) fn native_open(
     parent: Option<&OwnedHandle>,
+    name: Vec<u16>,
+    data: bool,
+) -> std::result::Result<OwnedHandle, i32> {
+    native_open_with_control(parent, name, data, false)
+}
+
+fn native_open_with_control(
+    parent: Option<&OwnedHandle>,
     mut name: Vec<u16>,
     data: bool,
+    read_control: bool,
 ) -> std::result::Result<OwnedHandle, i32> {
     assert!(!name.contains(&0));
     let length = u16::try_from(name.len() * 2).unwrap();
@@ -150,7 +159,10 @@ pub(crate) fn native_open(
     let result = unsafe {
         NtCreateFile(
             &mut raw,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE | if data { FILE_READ_DATA } else { 0 },
+            FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | if data { FILE_READ_DATA } else { 0 }
+                | if read_control { 0x20000 } else { 0 },
             &mut attrs,
             &mut status,
             null(),
@@ -192,7 +204,7 @@ pub(crate) fn component(name: &str) -> Option<Vec<u16>> {
     }
 }
 #[cfg(feature = "private-windows-project-rehearsal")]
-mod read_list {
+pub(crate) mod read_list {
     use super::*;
     use std::{
         collections::BTreeSet,
@@ -282,6 +294,10 @@ mod read_list {
         Ok(unsafe { v.assume_init() })
     }
 
+    pub(crate) fn file_identity(h: &OwnedHandle) -> Result<FileIdInfo> {
+        query(h, 18)
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Stamp {
         id: FileIdInfo,
@@ -295,7 +311,7 @@ mod read_list {
     fn stamp(h: &OwnedHandle, volume: u64) -> Result<Stamp> {
         let t: FileAttributeTagInfo = query(h, 9)?;
         let s: FileStandardInfo = query(h, 1)?;
-        let i: FileIdInfo = query(h, 18)?;
+        let i = file_identity(h)?;
         let b: FileBasicInfo = query(h, 0)?;
         if unsafe { GetFileType(h.as_raw_handle()) } != FILE_TYPE_DISK
             || t.attributes & REJECT_ATTRIBUTES != 0
@@ -361,8 +377,19 @@ mod read_list {
         }
         Ok(w)
     }
-    fn relative(parent: &OwnedHandle, name: &str, data: bool) -> Result<OwnedHandle> {
-        native_open(Some(parent), path_component(name)?, data).map_err(|_| Refusal::Unavailable)
+    fn relative(
+        parent: &OwnedHandle,
+        name: &str,
+        data: bool,
+        checked: bool,
+    ) -> Result<OwnedHandle> {
+        let path = path_component(name)?;
+        if checked {
+            native_open_with_control(Some(parent), path, data, true)
+        } else {
+            native_open(Some(parent), path, data)
+        }
+        .map_err(|_| Refusal::Unavailable)
     }
     fn validate_path(parts: &[&str], empty: bool) -> Result<()> {
         if (!empty && parts.is_empty())
@@ -377,46 +404,80 @@ mod read_list {
         Ok(())
     }
 
+    /// Sealed by crate-private constructors. The existing fixture has no
+    /// policy; the scoped owned grant must check actual owner/DACL on every
+    /// handle, including reopened data, before and after content/metadata IO.
+    pub(crate) trait CustodyPolicy {
+        fn verify(&self, handle: &OwnedHandle, anchor: bool) -> Result<()>;
+    }
+
+    fn checked_stamp(
+        h: &OwnedHandle,
+        volume: u64,
+        policy: Option<&dyn CustodyPolicy>,
+        anchor: bool,
+    ) -> Result<Stamp> {
+        let before = stamp(h, volume)?;
+        if let Some(policy) = policy {
+            policy.verify(h, anchor)?;
+            if stamp(h, volume)? != before {
+                return Err(Refusal::Changed);
+            }
+        }
+        Ok(before)
+    }
+
     struct Held {
         h: OwnedHandle,
         stamp: Stamp,
     }
-    // Internal read/list kernel only. Caller must hold and separately authorize a
-    // trusted anchor (Stage 2). Only the disposable fixture currently invokes it.
-    // No arbitrary path constructor, no product ProjectGrant or native consent edge.
+    // Internal read/list kernel only. The disposable feasibility test and
+    // private ACL-checked adapter hold separately authorized native anchors.
+    // No arbitrary path constructor, no product ProjectGrant or consent edge.
     pub(crate) struct ReadOnlyRoot {
         anchor: OwnedHandle,
         anchor_id: FileIdInfo,
         root: Held,
         volume: u64,
         root_name: String,
+        custody: Option<Box<dyn CustodyPolicy>>,
     }
     impl ReadOnlyRoot {
         pub(crate) fn from_held_anchor(
             anchor: OwnedHandle,
             root_name: &str,
             volume: u64,
+            custody: Option<Box<dyn CustodyPolicy>>,
         ) -> Result<Self> {
-            let a = stamp(&anchor, volume)?;
+            let a = checked_stamp(&anchor, volume, custody.as_deref(), true)?;
             if !a.directory {
                 return Err(Refusal::Unsafe);
             }
-            let h = relative(&anchor, root_name, false)?;
-            let s = stamp(&h, volume)?;
+            let h = relative(&anchor, root_name, false, custody.is_some())?;
+            let s = checked_stamp(&h, volume, custody.as_deref(), false)?;
             if !s.directory {
                 return Err(Refusal::Unsafe);
             }
-            Ok(Self {
+            let result = Self {
                 anchor,
                 anchor_id: a.id,
                 root: Held { h, stamp: s },
                 volume,
                 root_name: root_name.to_owned(),
-            })
+                custody,
+            };
+            result.check_root()?;
+            Ok(result)
         }
-        fn check_root(&self) -> Result<()> {
-            let anchor = stamp(&self.anchor, self.volume)?;
-            let root = stamp(&self.root.h, self.volume)?;
+        fn checked(&self, h: &OwnedHandle) -> Result<Stamp> {
+            checked_stamp(h, self.volume, self.custody.as_deref(), false)
+        }
+        fn relative(&self, parent: &OwnedHandle, name: &str, data: bool) -> Result<OwnedHandle> {
+            relative(parent, name, data, self.custody.is_some())
+        }
+        pub(crate) fn check_root(&self) -> Result<()> {
+            let anchor = checked_stamp(&self.anchor, self.volume, self.custody.as_deref(), true)?;
+            let root = self.checked(&self.root.h)?;
             if !anchor.directory
                 || !root.directory
                 || anchor.id != self.anchor_id
@@ -424,9 +485,16 @@ mod read_list {
             {
                 return Err(Refusal::Changed);
             }
-            let h = relative(&self.anchor, &self.root_name, false).map_err(|_| Refusal::Changed)?;
-            let current = stamp(&h, self.volume)?;
+            let h = self
+                .relative(&self.anchor, &self.root_name, false)
+                .map_err(|_| Refusal::Changed)?;
+            let current = self.checked(&h)?;
             if !current.directory || current.id != self.root.stamp.id {
+                return Err(Refusal::Changed);
+            }
+            if checked_stamp(&self.anchor, self.volume, self.custody.as_deref(), true)?.id
+                != self.anchor_id
+            {
                 return Err(Refusal::Changed);
             }
             Ok(())
@@ -437,8 +505,8 @@ mod read_list {
             let mut held: Vec<Held> = Vec::with_capacity(parts.len());
             for (i, name) in parts.iter().enumerate() {
                 let parent = held.last().map_or(&self.root.h, |p| &p.h);
-                let h = relative(parent, name, false)?;
-                let s = stamp(&h, self.volume)?;
+                let h = self.relative(parent, name, false)?;
+                let s = self.checked(&h)?;
                 if s.directory != (directory || i + 1 < parts.len()) {
                     return Err(Refusal::Unsafe);
                 }
@@ -457,9 +525,11 @@ mod read_list {
             let mut fresh: Vec<OwnedHandle> = Vec::with_capacity(parts.len());
             for (name, old) in parts.iter().zip(held) {
                 let parent = fresh.last().unwrap_or(&self.root.h);
-                let h = relative(parent, name, false).map_err(|_| Refusal::Changed)?;
-                let now = stamp(&h, self.volume).map_err(|_| Refusal::Changed)?;
-                let retained = stamp(&old.h, self.volume).map_err(|_| Refusal::Changed)?;
+                let h = self
+                    .relative(parent, name, false)
+                    .map_err(|_| Refusal::Changed)?;
+                let now = self.checked(&h).map_err(|_| Refusal::Changed)?;
+                let retained = self.checked(&old.h).map_err(|_| Refusal::Changed)?;
                 if now != old.stamp || retained != old.stamp {
                     return Err(Refusal::Changed);
                 }
@@ -485,8 +555,8 @@ mod read_list {
                 .checked_sub(2)
                 .and_then(|i| held.get(i))
                 .map_or(&self.root.h, |p| &p.h);
-            let data = relative(parent, parts.last().ok_or(Refusal::Path)?, true)?;
-            if stamp(&data, self.volume)? != leaf.stamp {
+            let data = self.relative(parent, parts.last().ok_or(Refusal::Path)?, true)?;
+            if self.checked(&data)? != leaf.stamp {
                 return Err(Refusal::Changed);
             }
             self.revalidate(parts, &held)?;
@@ -497,7 +567,7 @@ mod read_list {
                 .read_to_end(&mut bytes)
                 .map_err(|_| Refusal::Unavailable)?;
             let data: OwnedHandle = file.into();
-            if stamp(&data, self.volume)? != leaf.stamp || bytes.len() as i64 != leaf.stamp.length {
+            if self.checked(&data)? != leaf.stamp || bytes.len() as i64 != leaf.stamp.length {
                 return Err(Refusal::Changed);
             }
             // Fixture hook permits mutation after the read while metadata
@@ -513,7 +583,7 @@ mod read_list {
             }
             String::from_utf8(bytes).map_err(|_| Refusal::NonText)
         }
-        pub(crate) fn list(&self, parts: &[&str]) -> Result<(Vec<String>, usize)> {
+        pub(crate) fn list(&self, parts: &[&str]) -> Result<(Vec<pixh_project::Entry>, usize)> {
             let held = self.chain(parts, true)?;
             let dir = held.last().unwrap_or(&self.root);
             let (parent, name) = if parts.is_empty() {
@@ -529,15 +599,16 @@ mod read_list {
             };
             // FILE_LIST_DIRECTORY uses the same bit as FILE_READ_DATA; do not
             // acquire it until actual type-neutral metadata proved a directory.
-            let cursor = relative(parent, name, true)?;
-            let cursor_stamp = stamp(&cursor, self.volume)?;
-            let dir_stamp = stamp(&dir.h, self.volume)?;
+            let cursor = self.relative(parent, name, true)?;
+            let cursor_stamp = self.checked(&cursor)?;
+            let dir_stamp = self.checked(&dir.h)?;
             if cursor_stamp != dir_stamp || !cursor_stamp.directory {
                 return Err(Refusal::Changed);
             }
             self.revalidate(parts, &held)?;
             let names = enumerate(&cursor)?;
             let mut allowed = Vec::new();
+            let mut confirmed = Vec::new();
             let mut excluded = 0;
             let mut seen = BTreeSet::new();
             for (name, id, attributes, tag) in names {
@@ -554,25 +625,55 @@ mod read_list {
                 }
                 // Re-open by the enumerated single name; never trust listing
                 // metadata alone. Disappeared/changed entries fail whole list.
-                let h = relative(&dir.h, &name, false).map_err(|_| Refusal::Changed)?;
-                match stamp(&h, self.volume) {
+                let h = self
+                    .relative(&dir.h, &name, false)
+                    .map_err(|_| Refusal::Changed)?;
+                match self.checked(&h) {
                     Ok(s) if s.id.id == id && s.attributes == attributes => {
                         if allowed.len() >= MAX_LIST {
                             return Err(Refusal::TooMany);
                         }
-                        allowed.push(name);
+                        confirmed.push((name.clone(), Held { h, stamp: s }));
+                        allowed.push(pixh_project::Entry {
+                            name,
+                            kind: if s.directory {
+                                pixh_project::EntryKind::Directory
+                            } else {
+                                pixh_project::EntryKind::File
+                            },
+                            bytes: if s.directory {
+                                None
+                            } else {
+                                Some(s.length as u64)
+                            },
+                        });
                     }
                     Err(Refusal::Unsafe) => excluded += 1,
                     _ => return Err(Refusal::Changed),
                 }
             }
-            if stamp(&cursor, self.volume)? != cursor_stamp
-                || stamp(&dir.h, self.volume)? != dir_stamp
-            {
+            if self.checked(&cursor)? != cursor_stamp || self.checked(&dir.h)? != dir_stamp {
                 return Err(Refusal::Changed);
             }
             self.revalidate(parts, &held)?;
-            allowed.sort();
+            // Returning typed entry metadata requires the same currently
+            // permitted child identity; don't assume a directory timestamp
+            // covers security-descriptor changes on individual entries.
+            for (name, old) in &confirmed {
+                let reopened = self
+                    .relative(&dir.h, name, false)
+                    .map_err(|_| Refusal::Changed)?;
+                if self.checked(&reopened).map_err(|_| Refusal::Changed)? != old.stamp
+                    || self.checked(&old.h).map_err(|_| Refusal::Changed)? != old.stamp
+                {
+                    return Err(Refusal::Changed);
+                }
+            }
+            if self.checked(&cursor)? != cursor_stamp || self.checked(&dir.h)? != dir_stamp {
+                return Err(Refusal::Changed);
+            }
+            self.revalidate(parts, &held)?;
+            allowed.sort_by(|left, right| left.name.cmp(&right.name));
             Ok((allowed, excluded))
         }
     }
@@ -657,8 +758,3 @@ mod read_list {
         Err(Refusal::TooMany)
     }
 }
-
-#[cfg(feature = "private-windows-project-rehearsal")]
-pub(crate) use read_list::{
-    MAX_LIST, MAX_READ, ReadOnlyRoot, Refusal, Result, parse_batch, path_component,
-};
