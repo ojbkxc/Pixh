@@ -2052,31 +2052,44 @@ function createTeamCatalogView(){
   async function readTask(next,taskId,withPrerequisites){
     const as=teamActionScope(next);if(!as)throw Error();
     const row=await bridge.readTeamExecution(next,taskId);
-    let eligible=null;
-    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!next.runs.some(r=>r.phase!=="closed")){
+    let eligible=null,blocker=null;
+    const busy=next.runs.some(r=>r.phase!=="closed");
+    if(withPrerequisites&&next.capabilities.teamCatalog===true&&!busy){
       await readExecution(next,true);
     }
-    if(withPrerequisites&&row===null&&next.capabilities.runtime&&!next.runs.some(r=>r.phase!=="closed")){
+    if(withPrerequisites&&row===null){
       const task=loaded?.tasks.find(t=>t.id===taskId&&t.kind==="planned-execution"),
         member=loaded?.members.find(m=>m.id===task?.assignee&&m.kind==="agent-seat"),
         profile=activeModelProfile(bindingProviders),binding=bindings?.bindings.find(b=>b.memberId===member?.id);
-      if(task&&member&&profile&&binding&&sameCurrentBinding(member,profile,binding)&&executionSetup?.executionSetupEnabled){
-        let all=true;
+      // Only describe prerequisites witnessed by this actual scoped read.
+      // Catalog labels alone are not evidence of execution eligibility.
+      if(busy)blocker={kind:"busy"};
+      else if(!executionSetup?.executionSetupEnabled)blocker={kind:"setup"};
+      else if(!task)blocker={kind:"unverified"};
+      else if(!member)blocker={kind:"assignment"};
+      else if(!next.capabilities.runtime)blocker={kind:"model"};
+      else if(!bindingProviders||bindingProviders.sessionUncertain===true)blocker={kind:"model-unverified"};
+      else if(!profile)blocker={kind:"model"};
+      else if(!binding||!sameCurrentBinding(member,profile,binding))
+        blocker={kind:"binding",memberId:member.id};
+      else {
         // A planned dependency only counts when its own durable actual result
         // was accepted. The catalog's old prerequisite-only label is not proof.
         for(const dep of task.dependencies){
           const other=loaded.tasks.find(t=>t.id===dep);
-          if(other?.kind==="human-manual"){if(other.manualCompletedRevision===null)all=false}
-          else if(other?.kind==="planned-execution"){
+          if(other?.kind==="human-manual"){
+            if(other.manualCompletedRevision===null)blocker={kind:"human-dependency",taskId:dep};
+          }else if(other?.kind==="planned-execution"){
             const actual=await bridge.readTeamExecution(next,dep);
-            if(!actual||actual.phase!=="closed"||actual.cancelRequested||actual.result?.review!=="accepted")all=false;
-          }else all=false;
-          if(!all)break;
+            if(!actual||actual.phase!=="closed"||actual.cancelRequested||actual.result?.review!=="accepted")
+              blocker={kind:"planned-dependency",taskId:dep};
+          }else blocker={kind:"unverified"};
+          if(blocker)break;
         }
-        if(all)eligible={bindingRevision:binding.bindingRevision,providerCatalogRevision:binding.providerCatalogRevision,profileId:profile.id,profileRevision:profile.revision,model:profile.model};
+        if(!blocker)eligible={bindingRevision:binding.bindingRevision,providerCatalogRevision:binding.providerCatalogRevision,profileId:profile.id,profileRevision:profile.revision,model:profile.model};
       }
     }
-    return {key:keyOf(as),revision:next.revision,taskId,row,eligible};
+    return {key:keyOf(as),revision:next.revision,taskId,row,eligible,blocker};
   }
   async function refreshTask(taskId){
     if(!actionAvailable()||bridgeBusy)return;
@@ -2133,6 +2146,58 @@ function createTeamCatalogView(){
   const phaseLabels={"queued":"已排队","dispatch-uncertain":"执行结果待确认","closed":"已关闭"},
     terminationLabels={"not-attempted":"未发出请求","remote-outcome-unknown":"远端结果未知","cancelled-before-dispatch":"派发前已取消"},
     reviewLabels={unreviewed:"待审核",accepted:"已接受",rejected:"已拒绝"};
+  function renderTaskBlocker(t,info,detail){
+    const blocker=info?.blocker;
+    if(!blocker||!actionFresh()||actionUnknown)return;
+    const dep=loaded?.tasks.find(item=>item.id===blocker.taskId);
+    const reason={
+      busy:"有未结束的原生任务，请先核对该运行。",
+      setup:"尚未启用原生执行配置。",
+      assignment:"请先为此任务分配计划智能体席位。",
+      model:"尚无已连接的模型；请启用模型服务并连接配置。",
+      "model-unverified":"当前模型配置尚未核验，请读取模型配置。",
+      binding:"负责人的模型绑定缺失或不再匹配当前已连接模型，请重新绑定。",
+      "human-dependency":dep?"等待人工依赖："+dep.title+" · #"+dep.id+"（尚未完成人工记录）。":"人工依赖尚未完成。",
+      "planned-dependency":dep?"等待计划依赖："+dep.title+" · #"+dep.id+"（实际结果尚未获审核接受）。":"计划依赖的实际结果尚未获审核接受。",
+      unverified:"当前任务条件尚未核验，请读取目录与运行状态。",
+    }[blocker.kind];
+    if(!reason)return;
+    detail.append(el("p",reason,"section-hint"));
+    const navigate=(label,handler,enabled=true)=>{
+      const control=button(label,"team-action-blocker-"+t.id,()=>{
+        if(actionLock()||!actionFresh()||actionRead!==info||!enabled)return;
+        handler();
+      });
+      control.disabled=actionLock()||!enabled;detail.append(control);
+    };
+    if(blocker.kind==="assignment"){
+      navigate("分配计划智能体席位",()=>begin("assign",t),!locked());
+    }else if(["model","model-unverified"].includes(blocker.kind)&&snapshot?.capabilities?.modelSetup===true){
+      navigate("前往模型配置",()=>{
+        show("settings");
+        const enable=$("provider-enable"),choice=$("provider-choice"),endpoint=$("provider-endpoint");
+        const target=[enable,choice,endpoint].find(field=>field&&!field.disabled&&!field.hidden&&field.getClientRects().length);
+        (target??$("provider-refresh")).focus();
+      });
+    }else if(blocker.kind==="binding"){
+      const member=loaded?.members.find(item=>item.id===blocker.memberId&&item.kind==="agent-seat");
+      navigate("为负责人配置模型",()=>{
+        if(!profileFresh()||!member||bindingPanel.hidden||memberChoice.disabled)return;
+        bindingPanel.open=true;memberChoice.value=member.id;
+        // Explicitly leave choosing and saving a model to the user.
+        updateExecution();profileChoice.focus();
+      },!!member&&profileFresh()&&!bindingPanel.hidden&&!memberChoice.disabled);
+    }else if(blocker.kind==="setup"&&executionAvailable()){
+      navigate("查看执行配置",()=>{
+        const target=executionEnable.hidden||executionEnable.disabled?executionRefresh:executionEnable;
+        target.focus();
+      });
+    }else if(blocker.kind==="planned-dependency"&&dep){
+      navigate("查看依赖任务运行",()=>{void refreshTask(dep.id).finally(()=>{
+        if(view==="team"&&!bridgeBusy&&actionTask===dep.id)$("team-action-read-"+dep.id)?.focus();
+      })});
+    }
+  }
   function renderTaskActions(t,content,actions){
     if(!actionAvailable()||t.kind!=="planned-execution")return;
     const selected=actionTask===t.id,info=selected&&actionFresh()?actionRead:null,row=info?.row;
@@ -2156,7 +2221,7 @@ function createTeamCatalogView(){
       }
     }else if(activeEligibility(info)){
       const run=button("运行任务","team-action-send-"+t.id,()=>mutateTask("send"));run.disabled=actionLock()||durableBusy();actions.append(run);
-    }
+    }else renderTaskBlocker(t,info,detail);
     content.append(detail);
   }
   // Prior-run recovery has to be outside the catalog panel: on restart the

@@ -10,8 +10,10 @@ mod linux;
 pub use linux::ProtectedRootPolicy;
 #[cfg(all(target_os = "linux", feature = "private-linux-project-read-fixture"))]
 pub use linux::owned_read_fixture::{FIXTURE_PROJECT_TEXT, OwnedProjectReadFixture};
-#[cfg(all(test, target_os = "macos", feature = "private-macos-project-rehearsal"))]
+#[cfg(all(target_os = "macos", feature = "native-macos-project-core"))]
 mod darwin_rehearsal;
+#[cfg(all(target_os = "macos", feature = "native-macos-project-core"))]
+pub use darwin_rehearsal::{DarwinProjectCandidate, DarwinProjectGrant, DarwinProtectedRootPolicy};
 
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATH_COMPONENTS: usize = 16;
@@ -19,7 +21,7 @@ pub const MAX_PATH_BYTES: usize = 2048;
 pub const MAX_LIST_ENTRIES: usize = 256;
 #[cfg(any(
     target_os = "linux",
-    all(test, target_os = "macos", feature = "private-macos-project-rehearsal")
+    all(target_os = "macos", feature = "native-macos-project-core")
 ))]
 const MAX_SCAN_ENTRIES: usize = 4096;
 const MAX_REVISION: u64 = 9_007_199_254_740_991;
@@ -87,7 +89,11 @@ impl Binding {
         })
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(
+        target_os = "linux",
+        test,
+        all(target_os = "macos", feature = "native-macos-project-core")
+    ))]
     fn check(self, selected: CurrentWorkspace, request: AccessRequest) -> Result<(), Error> {
         if selected.revision > MAX_REVISION || request.expected_revision > MAX_REVISION {
             return Err(Error::InvalidScope);
@@ -340,7 +346,11 @@ impl ProjectGrant {
 /// Conservative cross-platform path vocabulary. Not a content secret
 /// classifier. Excludes hidden/system/likely credential files in this first
 /// product slice; never implies remaining file contents are safe to upload.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(
+    target_os = "linux",
+    test,
+    all(target_os = "macos", feature = "native-macos-project-core")
+))]
 fn valid_component(name: &str) -> bool {
     if name.is_empty()
         || name.len() > 255
@@ -415,7 +425,11 @@ fn valid_component(name: &str) -> bool {
     true
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(
+    target_os = "linux",
+    test,
+    all(target_os = "macos", feature = "native-macos-project-core")
+))]
 fn validate_relative(components: &[String], allow_empty: bool) -> Result<(), Error> {
     if (!allow_empty && components.is_empty())
         || components.len() > MAX_PATH_COMPONENTS

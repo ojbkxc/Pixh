@@ -1,11 +1,14 @@
-//! Private macOS APFS descriptor rehearsal, not a production grant.
+//! Shared non-default Darwin APFS read-only core and private fixture tests.
+//! Ordinary ProjectGrant remains unsupported on macOS. This module exposes
+//! a trusted native candidate/approval boundary only, with no IPC or picker.
 //! Directory opens use single validated components and O_DIRECTORY.
 //! File data can only come from a regular descriptor already held by the
 //! trusted disposable fixture: Darwin has no reviewed O_PATH-style
 //! type-atomic regular-file reopen here. No path-based byte-open is exposed.
 use super::{
-    DirectoryListing, Entry, EntryKind, Error, MAX_LIST_ENTRIES, MAX_SCAN_ENTRIES, MAX_TEXT_BYTES,
-    TextFile, valid_component, validate_relative,
+    AccessRequest, Binding, CurrentWorkspace, DirectoryListing, Entry, EntryKind, Error,
+    MAX_LIST_ENTRIES, MAX_SCAN_ENTRIES, MAX_TEXT_BYTES, TextFile, valid_component,
+    validate_relative,
 };
 use std::{
     ffi::{CString, OsStr},
@@ -21,6 +24,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     ptr::NonNull,
+    sync::Arc,
 };
 
 const DIRECTORY_FLAGS: libc::c_int =
@@ -173,11 +177,11 @@ fn local_mount(file: &File) -> Result<LocalMount, Error> {
     })
 }
 
-// This accepts only a canonical path from the owned test fixture, not a
-// user/renderer path. Walk from "/" component by component, never following
-// symlinks even before acquiring the root. Crossing the APFS system/data
-// volumes here is possible; below the chosen root it is forbidden.
-fn open_fixture_root(path: &Path) -> Result<(File, Vec<Stamp>), Error> {
+// Trusted native OS-resolved absolute path (or an owned test fixture).
+// Walk from "/" component by component, never following symlinks before
+// acquiring the root. Crossing the APFS system/data volumes here is possible;
+// below the selected account home/project root it is forbidden.
+fn open_absolute_root(path: &Path) -> Result<(File, Vec<Stamp>), Error> {
     let mut parts = path.components();
     if parts.next() != Some(Component::RootDir) {
         return Err(Error::InvalidPath);
@@ -216,6 +220,342 @@ fn open_fixture_root(path: &Path) -> Result<(File, Vec<Stamp>), Error> {
     Ok((dir, chain))
 }
 
+// Native account policy, not an environment-derived or renderer authority.
+// This first slice accepts the ordinary /Users/<account> APFS home and the
+// default local Pixh application path only. No other volume, network home,
+// symlinked layout, application data, or broad standard home root.
+fn native_home() -> Result<(libc::uid_t, PathBuf), Error> {
+    // SAFETY: getter calls have no pointer arguments.
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 || uid != unsafe { libc::getuid() } {
+        return Err(Error::UnsafePath);
+    }
+    let mut passwd = MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0u8; 16384];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: typed passwd and bounded writable buffer live through the
+    // call, and the returned string is checked against this exact buffer.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            passwd.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result != passwd.as_mut_ptr() {
+        return Err(Error::Unavailable);
+    }
+    // SAFETY: successful lookup returned the initialized caller structure.
+    let passwd = unsafe { passwd.assume_init() };
+    if passwd.pw_uid != uid {
+        return Err(Error::UnsafePath);
+    }
+    let offset = (passwd.pw_dir as usize)
+        .checked_sub(buffer.as_ptr() as usize)
+        .ok_or(Error::Unavailable)?;
+    let bytes = buffer.get(offset..).ok_or(Error::Unavailable)?;
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or(Error::Unavailable)?;
+    let home = PathBuf::from(OsStr::from_bytes(&bytes[..end]));
+    let mut parts = home.components();
+    if parts.next() != Some(Component::RootDir)
+        || parts.next() != Some(Component::Normal(OsStr::new("Users")))
+    {
+        return Err(Error::UnsafePath);
+    }
+    let Some(Component::Normal(name)) = parts.next() else {
+        return Err(Error::UnsafePath);
+    };
+    if parts.next().is_some()
+        || !name.to_str().is_some_and(valid_component)
+        || Path::new("/Users").join(name).as_os_str() != home.as_os_str()
+    {
+        return Err(Error::UnsafePath);
+    }
+    Ok((uid, home))
+}
+
+const PRIVATE_HOME_DIRS: &[&str] = &["Library", "Applications"];
+const BROAD_HOME_DIRS: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+];
+
+fn protected_components(home: &Path, selected: &Path) -> Result<Vec<String>, Error> {
+    let path = selected.strip_prefix(home).map_err(|_| Error::UnsafePath)?;
+    let mut exact = home.to_owned();
+    let mut components = Vec::new();
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            return Err(Error::UnsafePath);
+        };
+        let name = name.to_str().ok_or(Error::InvalidPath)?;
+        if !valid_component(name) {
+            return Err(Error::UnsafePath);
+        }
+        exact.push(name);
+        components.push(name.to_owned());
+    }
+    if exact.as_os_str() != selected.as_os_str() || components.is_empty() {
+        return Err(Error::UnsafePath);
+    }
+    validate_relative(&components, false)?;
+    let first = &components[0];
+    if PRIVATE_HOME_DIRS
+        .iter()
+        .any(|name| first.eq_ignore_ascii_case(name))
+        || (components.len() == 1
+            && BROAD_HOME_DIRS
+                .iter()
+                .any(|name| first.eq_ignore_ascii_case(name)))
+    {
+        return Err(Error::UnsafePath);
+    }
+    Ok(components)
+}
+
+/// Trusted OS policy for the non-default native Darwin core. Normal Mac
+/// application startup does not instantiate it or expose a renderer grant.
+pub struct DarwinProtectedRootPolicy {
+    home_path: PathBuf,
+    app_path: PathBuf,
+    home: File,
+    app: File,
+    home_identity: Stamp,
+    app_identity: Stamp,
+    volume: LocalMount,
+    uid: libc::uid_t,
+}
+
+impl DarwinProtectedRootPolicy {
+    /// Native host only, after its actual app-local profile exists. The
+    /// account comes from getpwuid_r, not HOME or renderer input.
+    pub fn current_user(app_root: &Path) -> Result<Self, Error> {
+        let (uid, home) = native_home()?;
+        Self::from_paths(home, app_root.to_owned(), uid)
+    }
+
+    // Tests inject only an owned scratch home, never a real user account.
+    fn from_paths(home_path: PathBuf, app_path: PathBuf, uid: libc::uid_t) -> Result<Self, Error> {
+        if uid == 0
+            || app_path.as_os_str()
+                != home_path
+                    .join("Library/Application Support/com.ojbkxc.pixh")
+                    .as_os_str()
+        {
+            return Err(Error::UnsafePath);
+        }
+        let (home, _) = open_absolute_root(&home_path)?;
+        let (app, _) = open_absolute_root(&app_path)?;
+        let home_identity = stamp(&home)?;
+        let app_identity = stamp(&app)?;
+        if !home_identity.directory()
+            || !app_identity.directory()
+            || home_identity.uid != uid
+            || app_identity.uid != uid
+            || home_identity.mode & 0o022 != 0
+            || app_identity.mode & 0o022 != 0
+            || app_identity.dev != home_identity.dev
+        {
+            return Err(Error::UnsafePath);
+        }
+        let volume = local_mount(&home)?;
+        if local_mount(&app)? != volume {
+            return Err(Error::UnsafePath);
+        }
+        let policy = Self {
+            home_path,
+            app_path,
+            home,
+            app,
+            home_identity,
+            app_identity,
+            volume,
+            uid,
+        };
+        policy.check()?;
+        Ok(policy)
+    }
+
+    fn account_directory(&self, file: &File, value: Stamp) -> Result<(), Error> {
+        if !value.directory()
+            || value.uid != self.uid
+            || value.mode & 0o022 != 0
+            || value.dev != self.home_identity.dev
+            || local_mount(file)? != self.volume
+        {
+            return Err(Error::UnsafePath);
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        let (home_now, _) = open_absolute_root(&self.home_path)?;
+        let (app_now, _) = open_absolute_root(&self.app_path)?;
+        for (held, current, identity) in [
+            (&self.home, &home_now, self.home_identity),
+            (&self.app, &app_now, self.app_identity),
+        ] {
+            let before = stamp(held)?;
+            let now = stamp(current)?;
+            self.account_directory(held, before)?;
+            self.account_directory(current, now)?;
+            if !identity.same_identity(before) || before != now {
+                return Err(Error::Changed);
+            }
+        }
+        Ok(())
+    }
+
+    // Compare actual first-level identities too: APFS may be case insensitive
+    // or normalize a spelling, so the lexical protected names alone are not
+    // a sufficient deny predicate. Never inspect contents of those folders.
+    fn reject_protected_first(&self, selected: Stamp, entire_first: bool) -> Result<(), Error> {
+        for protected in PRIVATE_HOME_DIRS
+            .iter()
+            .chain(BROAD_HOME_DIRS.iter().filter(|_| entire_first))
+        {
+            let name = component(OsStr::new(protected))?;
+            match stamp_at(self.home.as_raw_fd(), &name) {
+                Ok(value) if value.ino == selected.ino && value.dev == selected.dev => {
+                    return Err(Error::UnsafePath);
+                }
+                Ok(_) | Err(Error::Changed) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn open_selection(&self, selected: &Path) -> Result<(File, Vec<Stamp>), Error> {
+        let components = protected_components(&self.home_path, selected)?;
+        self.check()?;
+        let mut dir = open_child_directory(&self.home, &CString::new(".").expect("literal"))?;
+        let home = stamp(&dir)?;
+        if !self.home_identity.same_identity(home) {
+            return Err(Error::Changed);
+        }
+        self.account_directory(&dir, home)?;
+        for (index, value) in components.iter().enumerate() {
+            let name = component(OsStr::new(value))?;
+            let expected = stamp_at(dir.as_raw_fd(), &name)?;
+            if !expected.directory() || expected.dev != self.home_identity.dev {
+                return Err(Error::UnsafePath);
+            }
+            if index == 0 {
+                self.reject_protected_first(expected, components.len() == 1)?;
+            }
+            let child = open_child_directory(&dir, &name)?;
+            let actual = stamp(&child)?;
+            self.account_directory(&child, actual)?;
+            if expected != actual || stamp_at(dir.as_raw_fd(), &name)? != actual {
+                return Err(Error::Changed);
+            }
+            dir = child;
+        }
+        // Verify the absolute pathname still resolves to the exact directory
+        // already held beneath the account handle, not a stale rename/alias.
+        let (absolute, identities) = open_absolute_root(selected)?;
+        let selected_meta = stamp(&dir)?;
+        if stamp(&absolute)? != selected_meta {
+            return Err(Error::Changed);
+        }
+        self.account_directory(&absolute, selected_meta)?;
+        self.check()?;
+        Ok((dir, identities))
+    }
+}
+
+/// Native folder selection is a candidate, not approval. No operations or
+/// root pathname are exposed to a renderer. The trusted native host must
+/// only construct it from a real local OS picker, show its separate human
+/// approval, then revalidate the exact selected workspace before admission.
+pub struct DarwinProjectCandidate {
+    binding: Binding,
+    selected: CurrentWorkspace,
+    root: Root,
+}
+
+impl DarwinProjectCandidate {
+    pub fn from_native_selection(
+        grant_id: u64,
+        selected: CurrentWorkspace,
+        path: &Path,
+        policy: Arc<DarwinProtectedRootPolicy>,
+    ) -> Result<Self, Error> {
+        let binding = Binding::new(grant_id, selected)?;
+        let root = Root::open_protected(path, policy)?;
+        Ok(Self {
+            binding,
+            selected,
+            root,
+        })
+    }
+
+    /// Trusted native host method only, after actual affirmative OS
+    /// consent. This type has no renderer-supplied confirmation boolean.
+    /// Drop the candidate on denial, scope change or unknown outcome.
+    pub fn approve_after_native_confirmation(
+        self,
+        current: CurrentWorkspace,
+    ) -> Result<DarwinProjectGrant, Error> {
+        if current != self.selected {
+            return Err(Error::ScopeMismatch);
+        }
+        self.root.check_root()?;
+        Ok(DarwinProjectGrant {
+            binding: self.binding,
+            root: self.root,
+        })
+    }
+}
+
+/// Non-default Mac read-only core. Path-based byte opening is deliberately
+/// absent: Darwin has no reviewed Linux O_PATH-style type-atomic reopen.
+/// A future trusted native file chooser can supply an already-held regular
+/// descriptor for explicit preview; never open a racing renderer path here.
+/// No storage, provider request, tool execution or default product IPC.
+pub struct DarwinProjectGrant {
+    binding: Binding,
+    root: Root,
+}
+
+impl DarwinProjectGrant {
+    pub fn list(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+        components: &[String],
+    ) -> Result<DirectoryListing, Error> {
+        self.binding.check(selected, request)?;
+        self.root.list_with_observation(components, || {})
+    }
+
+    /// The descriptor must already be owned by the trusted local native
+    /// host, never from a renderer number/path. Core independently binds
+    /// the actual regular inode to the exact scoped path and rechecks after
+    /// the bounded read. No ordinary Mac path-only read is offered.
+    pub fn read_held_text(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+        components: &[String],
+        held: &File,
+    ) -> Result<TextFile, Error> {
+        self.binding.check(selected, request)?;
+        self.root.read_held_regular(components, held, || {})
+    }
+}
+
 struct Root {
     path: PathBuf,
     retained: File,
@@ -223,13 +563,15 @@ struct Root {
     volume: LocalMount,
     device: libc::dev_t,
     uid: libc::uid_t,
+    policy: Option<Arc<DarwinProtectedRootPolicy>>,
 }
 
 impl Root {
+    #[cfg(test)]
     fn open_fixture(path: &Path) -> Result<Self, Error> {
         // SAFETY: geteuid has no side effects or pointers.
         let uid = unsafe { libc::geteuid() };
-        let (retained, identities) = open_fixture_root(path)?;
+        let (retained, identities) = open_absolute_root(path)?;
         let root = *identities.last().ok_or(Error::InvalidPath)?;
         if uid == 0 || root.uid != uid || root.mode & 0o077 != 0 {
             return Err(Error::UnsafePath);
@@ -242,6 +584,23 @@ impl Root {
             volume,
             device: root.dev,
             uid,
+            policy: None,
+        })
+    }
+
+    fn open_protected(path: &Path, policy: Arc<DarwinProtectedRootPolicy>) -> Result<Self, Error> {
+        let (retained, identities) = policy.open_selection(path)?;
+        let root = *identities.last().ok_or(Error::InvalidPath)?;
+        policy.account_directory(&retained, root)?;
+        let volume = local_mount(&retained)?;
+        Ok(Self {
+            path: path.to_owned(),
+            retained,
+            identities,
+            volume,
+            device: root.dev,
+            uid: policy.uid,
+            policy: Some(policy),
         })
     }
 
@@ -256,7 +615,10 @@ impl Root {
     }
 
     fn check_root(&self) -> Result<(), Error> {
-        let (current, chain) = open_fixture_root(&self.path)?;
+        let (current, chain) = match &self.policy {
+            Some(policy) => policy.open_selection(&self.path)?,
+            None => open_absolute_root(&self.path)?,
+        };
         let retained = stamp(&self.retained)?;
         let expected = self.identities.last().ok_or(Error::InvalidPath)?;
         let resolved = stamp(&current)?;
@@ -508,6 +870,7 @@ impl Drop for Directory {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -578,6 +941,148 @@ mod tests {
 
     fn relative(value: &str) -> Vec<String> {
         value.split('/').map(str::to_owned).collect()
+    }
+
+    fn protected_fixture(fixture: &Fixture) -> (PathBuf, Arc<DarwinProtectedRootPolicy>) {
+        let home = fixture.directory("home");
+        fixture.directory("home/Library");
+        fixture.directory("home/Library/Application Support");
+        let app = fixture.directory("home/Library/Application Support/com.ojbkxc.pixh");
+        fixture.directory("home/Projects");
+        let selected = fixture.directory("home/Projects/sample");
+        fixture.directory("home/Documents");
+        fixture.directory("home/Applications");
+        // SAFETY: current test account's uid, no real home lookup.
+        let uid = unsafe { libc::geteuid() };
+        let policy = Arc::new(DarwinProtectedRootPolicy::from_paths(home, app, uid).unwrap());
+        (selected, policy)
+    }
+
+    fn selected(revision: u64) -> CurrentWorkspace {
+        CurrentWorkspace {
+            workspace_id: 1,
+            workspace_epoch: 2,
+            revision,
+        }
+    }
+
+    fn scoped_request(revision: u64) -> AccessRequest {
+        AccessRequest {
+            grant_id: 41,
+            workspace_id: 1,
+            workspace_epoch: 2,
+            expected_revision: revision,
+        }
+    }
+
+    #[test]
+    fn protected_native_candidate_exact_scope_and_held_preview() {
+        let fixture = Fixture::new();
+        let (path, policy) = protected_fixture(&fixture);
+        let held = fixture.regular("home/Projects/sample/note.txt", b"native fixture");
+        let wrong = fixture.regular("home/Projects/sample/other.txt", b"other");
+        let candidate =
+            DarwinProjectCandidate::from_native_selection(41, selected(10), &path, policy.clone())
+                .unwrap();
+        // No renderer operation exists on Candidate. Native approval must
+        // still read the same selected scope and revision.
+        assert!(matches!(
+            candidate.approve_after_native_confirmation(selected(11)),
+            Err(Error::ScopeMismatch)
+        ));
+        let grant = DarwinProjectCandidate::from_native_selection(41, selected(10), &path, policy)
+            .unwrap()
+            .approve_after_native_confirmation(selected(10))
+            .unwrap();
+        assert_eq!(
+            grant
+                .list(selected(10), scoped_request(10), &[])
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        assert_eq!(
+            grant
+                .read_held_text(
+                    selected(11),
+                    scoped_request(11),
+                    &relative("note.txt"),
+                    &held
+                )
+                .unwrap()
+                .text,
+            "native fixture"
+        );
+        assert_eq!(
+            grant.read_held_text(
+                selected(11),
+                scoped_request(11),
+                &relative("note.txt"),
+                &wrong
+            ),
+            Err(Error::Changed)
+        );
+        assert_eq!(
+            grant.list(selected(11), scoped_request(10), &[]),
+            Err(Error::ScopeMismatch)
+        );
+        let mut foreign = scoped_request(11);
+        foreign.workspace_epoch = 3;
+        assert_eq!(
+            grant.list(selected(11), foreign, &[]),
+            Err(Error::ScopeMismatch)
+        );
+        let renamed = fixture.0.join("home/Projects/former");
+        fs::rename(&path, &renamed).unwrap();
+        fixture.directory("home/Projects/sample");
+        assert_eq!(
+            grant.list(selected(11), scoped_request(11), &[]),
+            Err(Error::Changed)
+        );
+    }
+
+    #[test]
+    fn protected_candidate_refuses_broad_home_application_and_unsafe_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = Fixture::new();
+        let (path, policy) = protected_fixture(&fixture);
+        let outside = fixture.directory("outside");
+        let writable = fixture.directory("home/Projects/writable");
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+        symlink("sample", fixture.0.join("home/Projects/alias")).unwrap();
+        for forbidden in [
+            fixture.0.join("home"),
+            fixture.0.join("home/Documents"),
+            fixture.0.join("home/Library"),
+            fixture
+                .0
+                .join("home/Library/Application Support/com.ojbkxc.pixh"),
+            fixture.0.join("home/Applications"),
+            fixture.0.join("home/Projects/alias"),
+            outside,
+            writable,
+        ] {
+            assert!(
+                DarwinProjectCandidate::from_native_selection(
+                    41,
+                    selected(10),
+                    &forbidden,
+                    policy.clone(),
+                )
+                .is_err()
+            );
+        }
+        // Retained candidate cannot be approved when its path moved between
+        // selection and the human decision. Actual scratch files only.
+        let candidate =
+            DarwinProjectCandidate::from_native_selection(41, selected(10), &path, policy).unwrap();
+        fs::rename(&path, fixture.0.join("home/Projects/former")).unwrap();
+        fixture.directory("home/Projects/sample");
+        assert!(matches!(
+            candidate.approve_after_native_confirmation(selected(10)),
+            Err(Error::Changed)
+        ));
     }
 
     #[test]
