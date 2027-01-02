@@ -13,7 +13,11 @@ use pixh_store::{
     ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectLocalProductChallenge,
     ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectProductStage,
 };
-use std::sync::mpsc as sync;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc as sync,
+};
 
 const NATIVE_WAIT: Duration = Duration::from_secs(80);
 const CANCEL_POLL: Duration = Duration::from_millis(25);
@@ -128,6 +132,7 @@ pub enum NativeProjectPhase {
 }
 pub enum NativeProjectOutcome {
     DeniedBeforeAdmission,
+    CancelledBeforeAdmission,
     ClosedUnknown { key: RunKey, revision: u64 },
     Terminal(ProjectContinuationTerminalReceipt),
 }
@@ -139,6 +144,7 @@ pub struct NativeProjectOperation {
     phases: sync::Receiver<NativeProjectPhase>,
     completion: sync::Receiver<Result<NativeProjectOutcome, WorkerError>>,
     cancel: Cancellation,
+    explicit_cancel: Arc<AtomicBool>,
 }
 impl NativeProjectOperation {
     pub fn next_phase(&self, timeout: Duration) -> Result<Option<NativeProjectPhase>, WorkerError> {
@@ -155,7 +161,13 @@ impl NativeProjectOperation {
         self.cancel.is_cancelled()
     }
     pub fn cancellation_handle(&self) -> NativeProjectCancellation {
-        NativeProjectCancellation(self.cancel.clone())
+        NativeProjectCancellation {
+            cancel: self.cancel.clone(),
+            explicit_cancel: self.explicit_cancel.clone(),
+        }
+    }
+    pub fn explicit_cancel_requested(&self) -> bool {
+        self.explicit_cancel.load(Ordering::Acquire)
     }
     pub fn wait(self, timeout: Duration) -> Result<NativeProjectOutcome, WorkerError> {
         self.wait_completion(timeout)?
@@ -175,10 +187,19 @@ impl NativeProjectOperation {
 /// Native session can retain a cancellation-only handle during blocking
 /// OS review. No grant, credential, approval or receipt; never claims undo.
 #[derive(Clone)]
-pub struct NativeProjectCancellation(Cancellation);
+pub struct NativeProjectCancellation {
+    cancel: Cancellation,
+    explicit_cancel: Arc<AtomicBool>,
+}
 impl NativeProjectCancellation {
     pub fn cancel(&self) {
-        self.0.cancel();
+        self.cancel.cancel();
+    }
+    /// Only the exact authenticated, user-requested native cancellation
+    /// IPC may set this distinct marker. Shutdown/revocation do not.
+    pub fn request_by_native(&self) {
+        self.explicit_cancel.store(true, Ordering::Release);
+        self.cancel.cancel();
     }
 }
 impl Drop for NativeProjectOperation {
@@ -195,6 +216,7 @@ pub(crate) struct ProductOperationStart {
     phases: sync::SyncSender<NativeProjectPhase>,
     completion: sync::SyncSender<Result<NativeProjectOutcome, WorkerError>>,
     cancel: Cancellation,
+    explicit_cancel: Arc<AtomicBool>,
 }
 impl ProductOperationStart {
     pub(crate) fn new(
@@ -206,6 +228,7 @@ impl ProductOperationStart {
         let (phases, phase_rx) = sync::sync_channel(1);
         let (completion, completion_rx) = sync::sync_channel(1);
         let cancel = Cancellation::new();
+        let explicit_cancel = Arc::new(AtomicBool::new(false));
         (
             Self {
                 scope,
@@ -215,11 +238,13 @@ impl ProductOperationStart {
                 phases,
                 completion,
                 cancel: cancel.clone(),
+                explicit_cancel: explicit_cancel.clone(),
             },
             NativeProjectOperation {
                 phases: phase_rx,
                 completion: completion_rx,
                 cancel,
+                explicit_cancel,
             },
         )
     }
@@ -249,6 +274,19 @@ impl ProductOperationStart {
             .await;
         if admission_attempted && outcome.is_err() {
             outcome = Err(WorkerError::OutcomeUnknown);
+        } else if !admission_attempted
+            && outcome.is_err()
+            && self.explicit_cancel.load(Ordering::Acquire)
+            && self.cancel.is_cancelled()
+            && matches!(
+                actor.project_product_task_status(self.scope, self.task, self.expected),
+                Ok(None)
+            )
+        {
+            // No arm was even attempted, and the same actor's exact
+            // current task link is absent. This is not inferred from
+            // a missing receipt or treated as user denial.
+            outcome = Ok(NativeProjectOutcome::CancelledBeforeAdmission);
         }
         // Release the actual unique grant and phase sender BEFORE emitting
         // completion. Receipt delivery therefore proves local quiescence,

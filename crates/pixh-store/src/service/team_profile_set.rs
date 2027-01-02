@@ -4,6 +4,11 @@
 use super::*;
 use crate::provider_profiles::team_activation::{ActivatedSetCustody, MAX_TEAM_ACTIVATION_SET};
 use pixh_provider::registry::{ConfirmedProfileSetup, ProfileSetupTransport, ProfileSummary};
+pub(super) mod worker_claim;
+pub use worker_claim::{
+    ClaimedTeamProfileSet, TeamProfileSetReadWitness, TeamProfileSetReadback,
+    TeamProfileSetWorkerClaim,
+};
 
 /// Move-only native receipt. Keys and the newly composed registry remain
 /// private; dropping the receipt (including a lost actor reply) drops all
@@ -39,6 +44,7 @@ impl TeamProfileSetActivation {
 }
 
 pub(super) enum TeamProfileSetMessage {
+    Worker(Box<worker_claim::WorkerMessage>),
     Activate {
         scope: pixh_team::Scope,
         global_revision: u64,
@@ -128,6 +134,7 @@ impl HostService {
             .record_team_profile_activation_set(catalog_revision, entries, fail_after_profile_id)?;
         let slot = Arc::new(());
         self.pending_team_profile_set = Some(slot.clone());
+        self.store.team_profile_set_lock = true;
         let receipt = TeamProfileSetActivation {
             actor: self.identity.clone(),
             slot,
@@ -151,7 +158,9 @@ impl HostService {
         receipt: TeamProfileSetActivation,
     ) -> Result<TeamProfileSetActivation, StoreError> {
         self.verify_authority(auth)?;
-        if !Arc::ptr_eq(&self.identity, &receipt.actor)
+        if !self.store.team_profile_set_lock
+            || self.active_team_profile_set.is_some()
+            || !Arc::ptr_eq(&self.identity, &receipt.actor)
             || !self
                 .pending_team_profile_set
                 .as_ref()
@@ -210,6 +219,9 @@ impl HostService {
                 if reply.send(result).is_err() && committed {
                     self.store.poisoned = true;
                 }
+            }
+            TeamProfileSetMessage::Worker(message) => {
+                self.handle_team_profile_set_worker_message(auth, *message)
             }
             TeamProfileSetMessage::Verify(receipt, reply) => {
                 let _ = reply.send(self.verify_team_profile_set(auth, receipt));
@@ -625,6 +637,88 @@ mod tests {
             actor.shutdown().unwrap();
             assert_eq!(fs::read(&database).unwrap(), v7_bytes);
             assert_eq!(fs::read(&backup).unwrap(), predecessor);
+        }
+    }
+
+    #[test]
+    fn actual_set_claim_drop_and_missing_release_ack_retain_lock() {
+        for drop_claim in [true, false] {
+            let scratch = Scratch::new();
+            let (actor, versions, rev) = enabled(&scratch, 2);
+            let receipt = actor
+                .activate_team_profile_set(scope(), 2, rev, entries(&versions))
+                .unwrap();
+            let catalog = receipt.catalog_revision();
+            let current = receipt
+                .profiles()
+                .iter()
+                .map(|summary| ProviderVersion {
+                    id: summary.version.id().get(),
+                    revision: summary.version.revision(),
+                })
+                .collect::<Vec<_>>();
+            let (claim, registry) = actor
+                .claim_team_profile_set_worker(receipt)
+                .unwrap()
+                .into_worker_parts();
+            let witness = claim.witness();
+            assert_eq!(
+                actor
+                    .read_claimed_team_profile_set(&witness, scope(), 2)
+                    .unwrap()
+                    .profiles,
+                registry.list()
+            );
+            // No actual provider worker was started. Dropping local custody
+            // does NOT stand in for joining any worker.
+            drop(registry);
+            if drop_claim {
+                drop(claim);
+            } else {
+                // Simulate a lost release acknowledgement. The actor can
+                // prove the exact release target but must never unlock
+                // without the positive, bounded acknowledgement.
+                let (preview, preview_rx) = mpsc::sync_channel(1);
+                let (ack, ack_rx) = mpsc::sync_channel(1);
+                let (finished, finished_rx) = mpsc::sync_channel(1);
+                drop(ack);
+                actor
+                    .send(Message::TeamProfileSet(Box::new(
+                        TeamProfileSetMessage::Worker(Box::new(
+                            worker_claim::WorkerMessage::Release {
+                                claim,
+                                preview,
+                                ack: ack_rx,
+                                finished,
+                            },
+                        )),
+                    )))
+                    .unwrap();
+                receive(preview_rx).unwrap();
+                assert!(receive(finished_rx).is_err());
+            }
+            assert_eq!(
+                actor
+                    .read_claimed_team_profile_set(&witness, scope(), 2)
+                    .unwrap()
+                    .catalog_revision,
+                catalog
+            );
+            assert!(matches!(
+                actor.activate_provider_profile(catalog, current[0]),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert_eq!(actor.provider_snapshot().unwrap().revision, catalog);
+            actor.shutdown().unwrap();
+            let reopened = scratch.open();
+            enable(&reopened);
+            assert_eq!(reopened.provider_snapshot().unwrap().revision, catalog);
+            assert!(
+                reopened
+                    .read_claimed_team_profile_set(&witness, scope(), 2)
+                    .is_err()
+            );
+            reopened.shutdown().unwrap();
         }
     }
 

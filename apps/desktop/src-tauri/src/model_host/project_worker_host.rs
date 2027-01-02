@@ -113,16 +113,22 @@ impl RunPayload {
         })
     }
 }
-fn exact_selected(actor: &CatalogActor, scope: Scope, revision: u64) -> Result<(), &'static str> {
+fn actual_selected_revision(actor: &CatalogActor, scope: Scope) -> Result<u64, &'static str> {
     let snapshot = actor.snapshot().map_err(|_| UNAVAILABLE)?;
     let workspace = scope.workspace.get().to_string();
-    if snapshot.revision != revision
-        || snapshot.selected_workspace_id.as_deref() != Some(workspace.as_str())
+    if snapshot.selected_workspace_id.as_deref() != Some(workspace.as_str())
         || !snapshot
             .workspaces
             .iter()
             .any(|row| row.id == workspace && row.workspace_epoch == scope.epoch.get().to_string())
     {
+        return Err(REFUSED);
+    }
+    safe_revision(snapshot.revision)?;
+    Ok(snapshot.revision)
+}
+fn exact_selected(actor: &CatalogActor, scope: Scope, revision: u64) -> Result<(), &'static str> {
+    if actual_selected_revision(actor, scope)? != revision {
         return Err(REFUSED);
     }
     Ok(())
@@ -137,6 +143,31 @@ fn actual_project(window: &WebviewWindow) -> Result<NativeProject, &'static str>
         .ok_or(UNAVAILABLE)
 }
 
+/// Called only after the real active native owner, selected scope and
+/// current exact epoch are verified under the session guard.
+fn request_cancellation(
+    scope: Scope,
+    task: TaskId,
+    expected: u64,
+    current: u64,
+    request: impl FnOnce(),
+) -> Result<Value, &'static str> {
+    if current > expected {
+        // The exact active native scope/task still exists; only the
+        // supplied global revision is stale. No latch was invoked.
+        return Ok(
+            json!({"status":"stale-no-request","workspaceId":scope.workspace.get().to_string(),"workspaceEpoch":scope.epoch.get().to_string(),"taskId":task.get().to_string(),"expectedRevision":expected,"revision":current}),
+        );
+    }
+    if current != expected {
+        return Err(REFUSED);
+    }
+    request();
+    Ok(
+        json!({"status":"local-cancellation-requested","workspaceId":scope.workspace.get().to_string(),"workspaceEpoch":scope.epoch.get().to_string(),"taskId":task.get().to_string(),"revision":expected}),
+    )
+}
+
 fn wire(outcome: NativeProjectOutcome, scope: Scope, task: TaskId, expected: u64) -> Value {
     let workspace = scope.workspace.get().to_string();
     let epoch = scope.epoch.get().to_string();
@@ -144,6 +175,9 @@ fn wire(outcome: NativeProjectOutcome, scope: Scope, task: TaskId, expected: u64
     match outcome {
         NativeProjectOutcome::DeniedBeforeAdmission => {
             json!({"status":"denied-before-admission","workspaceId":workspace,"workspaceEpoch":epoch,"taskId":task,"revision":expected})
+        }
+        NativeProjectOutcome::CancelledBeforeAdmission => {
+            json!({"status":"cancelled-before-admission","workspaceId":workspace,"workspaceEpoch":epoch,"taskId":task,"revision":expected})
         }
         NativeProjectOutcome::ClosedUnknown { key, revision } => {
             json!({"status":"closed-unknown","workspaceId":workspace,"workspaceEpoch":epoch,"taskId":task,"runId":key.run.get().to_string(),"revision":revision})
@@ -346,13 +380,11 @@ impl ModelHost {
             .filter(|active| active.scope == scope && active.task == task)
             .ok_or(REFUSED)?;
         let owned = self.actor()?;
-        exact_selected(owned.as_deref().ok_or(UNAVAILABLE)?, scope, expected)?;
+        let current = actual_selected_revision(owned.as_deref().ok_or(UNAVAILABLE)?, scope)?;
         self.require_open()?;
-        active.cancel();
-        Ok(
-            json!({"status":"local-cancellation-requested","workspaceId":scope.workspace.get().to_string(),
-            "workspaceEpoch":scope.epoch.get().to_string(),"taskId":task.get().to_string(),"revision":expected}),
-        )
+        request_cancellation(scope, task, expected, current, || {
+            active.cancel.request_by_native()
+        })
     }
 
     fn project_status_owned(
@@ -649,6 +681,38 @@ pub(crate) async fn review_project_task_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_cancel_receipt_never_calls_native_latch() {
+        use std::cell::Cell;
+        let scope = Scope {
+            workspace: pixh_core::WorkspaceId::new(1).unwrap(),
+            epoch: pixh_core::WorkspaceEpoch::new(2).unwrap(),
+        };
+        let task = TaskId::new(4).unwrap();
+        let calls = Cell::new(0);
+        let request = || calls.set(calls.get() + 1);
+        assert_eq!(
+            request_cancellation(scope, task, 3, 5, request).unwrap(),
+            json!({"status":"stale-no-request","workspaceId":"1","workspaceEpoch":"2","taskId":"4","expectedRevision":3,"revision":5})
+        );
+        assert_eq!(calls.get(), 0);
+        assert!(request_cancellation(scope, task, 5, 3, request).is_err());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            request_cancellation(scope, task, 5, 5, request).unwrap()["status"],
+            "local-cancellation-requested"
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            wire(
+                NativeProjectOutcome::CancelledBeforeAdmission,
+                scope,
+                task,
+                3
+            ),
+            json!({"status":"cancelled-before-admission","workspaceId":"1","workspaceEpoch":"2","taskId":"4","revision":3})
+        );
+    }
     #[test]
     fn project_ipc_requires_exact_scope_and_never_decodes_approval_or_grant_authority() {
         let keys = [

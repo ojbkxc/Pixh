@@ -26,6 +26,7 @@ const PATH: &str = "/v1/messages";
 const KEY: &str = "pixh-anthropic-fixture-only";
 const MODEL: &str = "fixture-anthropic";
 const QUESTION: &str = "fixture question";
+const NEXT_QUESTION: &str = "fixture next question after denial";
 const REPLY_TEXT: &str = "fixture TLS reply";
 const MAX_TOKENS: u32 = 128;
 const RESPONSE: &str = concat!(
@@ -83,16 +84,23 @@ fn der(hex: &str) -> Result<Vec<u8>, TlsFixtureError> {
 }
 
 fn expected_request() -> Result<Vec<u8>, TlsFixtureError> {
+    expected_fixed_request(false)
+}
+fn expected_fixed_request(after_denial: bool) -> Result<Vec<u8>, TlsFixtureError> {
     let model = ModelId::new(MODEL).map_err(|_| TlsFixtureError::Wire)?;
-    let body = anthropic::request_body(
-        &model,
-        &[Message {
+    let rows = [
+        Message {
             role: Role::User,
             text: QUESTION,
-        }],
-        MAX_TOKENS,
-    )
-    .map_err(|_| TlsFixtureError::Wire)?;
+        },
+        Message {
+            role: Role::User,
+            text: NEXT_QUESTION,
+        },
+    ];
+    let count = if after_denial { 2 } else { 1 };
+    let body = anthropic::request_body(&model, &rows[..count], MAX_TOKENS)
+        .map_err(|_| TlsFixtureError::Wire)?;
     request_bytes(&body).map_err(|_| TlsFixtureError::Wire)
 }
 
@@ -186,12 +194,21 @@ impl OwnedAnthropicTlsTransport {
 
 pub struct OwnedAnthropicTlsFixture {
     destination: String,
+    after_denial: bool,
     factory: Option<OwnedAnthropicTlsTransport>,
     stopped: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<TlsFixtureReceipt, TlsFixtureError>>>,
 }
 impl OwnedAnthropicTlsFixture {
     pub fn start() -> Result<Self, TlsFixtureError> {
+        Self::start_fixed(false)
+    }
+    /// Separate fixed synthetic case: first saved user was denied, then a
+    /// new explicit user message. No arbitrary body or credential input.
+    pub fn start_after_denial() -> Result<Self, TlsFixtureError> {
+        Self::start_fixed(true)
+    }
+    fn start_fixed(after_denial: bool) -> Result<Self, TlsFixtureError> {
         let certificate = CertificateDer::from(der(LEAF_DER)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der(PUBLIC_FIXTURE_LEAF_KEY_DER)?));
         #[allow(
@@ -216,7 +233,11 @@ impl OwnedAnthropicTlsFixture {
             return Err(TlsFixtureError::Bind);
         }
         let destination = format!("https://{HOST}:{}{PATH}", addr.port());
-        let body = expected_request()?;
+        let body = if after_denial {
+            expected_fixed_request(true)?
+        } else {
+            expected_request()?
+        };
         let body_sha256 = Sha256::digest(&body).into();
         let claimed = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
@@ -246,6 +267,7 @@ impl OwnedAnthropicTlsFixture {
             .map_err(|_| TlsFixtureError::Thread)?;
         Ok(Self {
             destination,
+            after_denial,
             factory: Some(factory),
             stopped,
             thread: Some(thread),
@@ -259,6 +281,9 @@ impl OwnedAnthropicTlsFixture {
     }
     pub fn question(&self) -> &'static str {
         QUESTION
+    }
+    pub fn followup_question(&self) -> Option<&'static str> {
+        self.after_denial.then_some(NEXT_QUESTION)
     }
     pub fn reply_text(&self) -> &'static str {
         REPLY_TEXT

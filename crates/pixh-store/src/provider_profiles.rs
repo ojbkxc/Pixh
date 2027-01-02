@@ -548,6 +548,10 @@ impl<'a> ProviderCatalog<'a> {
         if !present && owner.protocol_worker_claim.is_some() {
             return Err(StoreError::CorruptState);
         }
+        #[cfg(feature = "team-profile-set-activation")]
+        if !present && owner.team_profile_set_lock {
+            return Err(StoreError::CorruptState);
+        }
         if !present && !permit_creation {
             return Err(StoreError::Unavailable);
         }
@@ -728,6 +732,10 @@ impl<'a> ProviderCatalog<'a> {
         &mut self,
         plan: ProtocolMigrationPlan,
     ) -> Result<ProtocolMigrationReceipt, StoreError> {
+        #[cfg(feature = "team-profile-set-activation")]
+        if self.owner.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(feature = "provider-protocol-journal")]
         if self.owner.protocol_worker_claim.is_some() {
             return Err(StoreError::CapabilitiesDisabled);
@@ -1209,6 +1217,10 @@ impl<'a> ProviderCatalog<'a> {
         receipt: ProviderCommit,
         before_digest: [u8; 32],
     ) -> Result<ProviderCommit, StoreError> {
+        #[cfg(feature = "team-profile-set-activation")]
+        if self.owner.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(feature = "provider-protocol-journal")]
         if self.owner.protocol_worker_claim.is_some() {
             return Err(StoreError::CapabilitiesDisabled);

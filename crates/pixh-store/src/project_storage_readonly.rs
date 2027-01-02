@@ -696,6 +696,8 @@ impl VerifiedReadOnlyProjectStorage {
             poisoned: false,
             #[cfg(feature = "provider-protocol-journal")]
             protocol_worker_claim: None,
+            #[cfg(feature = "team-profile-set-activation")]
+            team_profile_set_lock: false,
             #[cfg(feature = "project-initial-e2e-rehearsal")]
             initial_fixture: None,
             project_storage_readonly: None,

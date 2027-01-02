@@ -1189,7 +1189,7 @@ mod actual_product_owner {
         let timeout = Duration::from_secs(10);
         // Explicit synthetic native owner decisions only, not real OS GUI
         // proof. All admitted effects use genuine actual worker/actor/HTTP.
-        for case in 0..6 {
+        for case in 0..7 {
             let mut reopen = None;
             let scratch = Scratch::new();
             let (actor, scope, task, revision) = create_product_actor(&scratch);
@@ -1327,6 +1327,43 @@ mod actual_product_owner {
                 let _ = prompt.approve_by_native();
                 assert!(operation.wait(timeout).is_err());
                 assert!(actor.snapshot().unwrap().runs.is_empty());
+            } else if case == 6 {
+                operation.cancellation_handle().request_by_native();
+                let _ = prompt.approve_by_native();
+                assert!(matches!(
+                    operation.wait(timeout).unwrap(),
+                    NativeProjectOutcome::CancelledBeforeAdmission
+                ));
+                assert_eq!(actor.snapshot().unwrap().revision, revision);
+                assert!(actor.snapshot().unwrap().runs.is_empty());
+                assert!(
+                    actor
+                        .project_product_task_status(scope, task, revision)
+                        .unwrap()
+                        .is_none()
+                );
+                no_request(&listener);
+                // Delivered completion released the exact lease and owner.
+                // A subsequent fresh explicit attempt can obtain a new prompt.
+                let fresh = handle
+                    .start_project_product(
+                        scope,
+                        task,
+                        revision,
+                        fixture.begin_operation().unwrap(),
+                    )
+                    .unwrap();
+                let Some(NativeProjectPhase::InitialConsent(prompt)) =
+                    fresh.next_phase(timeout).unwrap()
+                else {
+                    panic!("fresh explicit native review missing");
+                };
+                prompt.deny_by_native().unwrap();
+                assert!(matches!(
+                    fresh.wait(timeout).unwrap(),
+                    NativeProjectOutcome::DeniedBeforeAdmission
+                ));
+                no_request(&listener);
             } else {
                 prompt.approve_by_native().unwrap();
                 let Some(NativeProjectPhase::InitialAdmission(ack)) =

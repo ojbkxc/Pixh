@@ -275,6 +275,21 @@ impl NativeHost {
         }
         #[cfg(feature = "native-model-runtime")]
         let legacy_model = self.model.legacy_model_available();
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        {
+            if capabilities
+                .insert("protocolModelSetup".to_owned(), true.into())
+                .is_some()
+            {
+                return Err("native snapshot capability collision");
+            }
+            // Existing runtime wire bit denotes the legacy OpenAI IPC path.
+            // Actual v8 session permission is separately read from its own
+            // native setup command; never expose the old send path as ready.
+            if !legacy_model {
+                capabilities.insert("runtime".to_owned(), false.into());
+            }
+        }
         // Never expose the legacy provider UI or legacy model recovery
         // controls for a selected v8 journal. The protocol controls require
         // their own actual native IPC and separate renderer integration.

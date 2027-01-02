@@ -2364,6 +2364,8 @@ struct CatalogStore {
     profile: HostProfile,
     #[cfg(feature = "provider-protocol-journal")]
     protocol_worker_claim: Option<std::sync::Arc<()>>,
+    #[cfg(feature = "team-profile-set-activation")]
+    team_profile_set_lock: bool,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     initial_fixture: Option<std::sync::Arc<project_fixture_custody::FixtureCustody>>,
     #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2410,6 +2412,8 @@ impl CatalogStore {
             profile,
             #[cfg(feature = "provider-protocol-journal")]
             protocol_worker_claim: None,
+            #[cfg(feature = "team-profile-set-activation")]
+            team_profile_set_lock: false,
             #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
             initial_fixture: None,
             #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
@@ -2437,6 +2441,8 @@ impl CatalogStore {
             poisoned: false,
             #[cfg(feature = "provider-protocol-journal")]
             protocol_worker_claim: None,
+            #[cfg(feature = "team-profile-set-activation")]
+            team_profile_set_lock: false,
             #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
             initial_fixture: None,
             project_storage_readonly: Some(custody),
@@ -2549,6 +2555,25 @@ impl CatalogStore {
                 return Err(error);
             }
         };
+        #[cfg(feature = "team-profile-set-activation")]
+        let set_locked = self.team_profile_set_lock;
+        #[cfg(feature = "team-profile-set-activation")]
+        let build = |state: &Catalog| {
+            let record = build(state)?;
+            // This read-only set claim has no generic dispatch authority.
+            // Allow only local Team edits/bindings and historical review.
+            if set_locked
+                && !matches!(
+                    &record,
+                    Record::Team(_)
+                        | Record::TeamMemberProfile(_)
+                        | Record::TeamSettlement(team_dispatch::Settlement::Review { .. })
+                )
+            {
+                return Err(StoreError::CapabilitiesDisabled);
+            }
+            Ok(record)
+        };
         let result = transact(
             &mut self.conn,
             &self.state,
@@ -2659,6 +2684,10 @@ impl CatalogStore {
         target: OpenMode,
         authority: SchemaMigrationAuthority,
     ) -> Result<(), StoreError> {
+        #[cfg(feature = "team-profile-set-activation")]
+        if self.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
         let explicit_project = matches!(authority, SchemaMigrationAuthority::ExplicitV5Project);
         #[cfg(not(all(target_os = "linux", feature = "project-storage-migration")))]
@@ -2912,11 +2941,14 @@ mod team;
 pub use pixh_team as team_domain;
 pub use team::{TeamAction, TeamCommit};
 mod service;
-#[cfg(feature = "team-profile-set-activation")]
-pub use service::TeamProfileSetActivation;
 pub use service::{
     CatalogActor, CommittedTransition, HostAuthority, HostCapabilities, HostService, HostSnapshot,
     SnapshotRun, SnapshotWorkspace, TeamCatalogSetupState,
+};
+#[cfg(feature = "team-profile-set-activation")]
+pub use service::{
+    ClaimedTeamProfileSet, TeamProfileSetActivation, TeamProfileSetReadWitness,
+    TeamProfileSetReadback, TeamProfileSetWorkerClaim,
 };
 #[cfg(feature = "provider-profile-metadata")]
 pub use service::{ModelRuntimeSetupState, PriorModelRecoveryCandidate};

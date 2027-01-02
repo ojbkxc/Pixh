@@ -214,10 +214,10 @@ impl Inner {
     }
     fn cleanup(&self) -> Result<(), &'static str> {
         let active = self.session.lock().map_err(|_| UNAVAILABLE)?.take();
-        if let Some(active) = active {
-            if active.session.stop().is_err() {
-                self.uncertain.store(true, Ordering::Release);
-            }
+        if let Some(active) = active
+            && active.session.stop().is_err()
+        {
+            self.uncertain.store(true, Ordering::Release);
         }
         *self.control.lock().map_err(|_| UNAVAILABLE)? = None;
         if self.uncertain.load(Ordering::Acquire) {

@@ -44,6 +44,10 @@ test("C5 task receipt has no raw approval/grant/body authority, and exact termin
   }
   reply={status:"denied-before-admission",workspaceId:"1",workspaceEpoch:"7",taskId:"5",revision:8};
   assert.deepEqual(await b.sendProjectTask(s,setup,"5",emptyLink),reply);
+  reply={...reply,status:"cancelled-before-admission"};
+  assert.deepEqual(await b.sendProjectTask(s,setup,"5",emptyLink),reply);
+  for(const bad of [{...reply,runId:"20"},{...reply,revision:9}]){reply=bad;await assert.rejects(b.sendProjectTask(s,setup,"5",emptyLink));}
+
   reply=terminal;assert.deepEqual(await b.readProjectTaskStatus(closed,"20"),terminal);
   assert.deepEqual(calls.at(-1),["read_project_task_status",{...scope,expectedRevision:16,runId:"20"}]);
   reply=result;assert.deepEqual(await b.readProjectTaskResult(closed,terminal),result);
@@ -66,6 +70,12 @@ test("C5 durable local/result/disclosure observations are not completion; local 
   assert.deepEqual(await b.cancelProjectTask(active,"5"),reply);
   assert.deepEqual(calls.at(-1),["cancel_project_task",{...scope,expectedRevision:13,taskId:"5"}]);
   reply={...reply,revision:14};await assert.rejects(b.cancelProjectTask(active,"5"));
+  reply={status:"stale-no-request",workspaceId:"1",workspaceEpoch:"7",taskId:"5",expectedRevision:13,revision:14};
+  assert.deepEqual(await b.cancelProjectTask(active,"5"),reply);
+  for(const bad of [{...reply,expectedRevision:12},{...reply,revision:13},{...reply,taskId:"6"},{...reply,cancelled:true}]){
+    reply=bad;await assert.rejects(b.cancelProjectTask(active,"5"));
+  }
+
   reply={...observed,stage:"completed",resultId:"21"};await assert.rejects(b.readProjectTaskStatus(active,"20"));
 });
 

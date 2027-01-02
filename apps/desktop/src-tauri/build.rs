@@ -225,6 +225,8 @@ fn main() {
             include_str!("tauri.workspace-windows-overlay.json")
         } else if workspace_macos {
             include_str!("tauri.workspace-macos-overlay.json")
+        } else if anthropic_runtime {
+            include_str!("tauri.model-protocol-overlay.json")
         } else if model_discovery {
             include_str!("tauri.model-discovery-overlay.json")
         } else if plugin_management {
@@ -469,6 +471,22 @@ fn main() {
             execution_manifest_commands!()
         } else if team_product {
             team_manifest_commands!()
+        } else if anthropic_runtime {
+            model_manifest_commands!(
+                "get_protocol_model_setup",
+                "migrate_protocol_model_storage",
+                "enable_protocol_model_runtime",
+                "get_protocol_provider_profiles",
+                "migrate_protocol_provider_profiles",
+                "create_protocol_provider_profile",
+                "set_protocol_provider_state",
+                "activate_protocol_provider_profile",
+                "disconnect_protocol_provider_profile",
+                "send_protocol_model_message",
+                "read_protocol_model_run_status",
+                "cancel_protocol_model_run",
+                "close_prior_protocol_model_run"
+            )
         } else if model_discovery {
             model_manifest_commands!("discover_provider_models")
         } else if lsp_reviewed {

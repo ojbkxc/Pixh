@@ -10,7 +10,10 @@ pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, Team
 #[cfg(feature = "team-profile-set-activation")]
 mod team_profile_set;
 #[cfg(feature = "team-profile-set-activation")]
-pub use team_profile_set::TeamProfileSetActivation;
+pub use team_profile_set::{
+    ClaimedTeamProfileSet, TeamProfileSetActivation, TeamProfileSetReadWitness,
+    TeamProfileSetReadback, TeamProfileSetWorkerClaim,
+};
 #[cfg(feature = "team-execution-product")]
 enum LiveTeamTargets {
     None,
@@ -318,6 +321,8 @@ pub struct HostService {
     live_team_target: LiveTeamTargets,
     #[cfg(feature = "team-profile-set-activation")]
     pending_team_profile_set: Option<Arc<()>>,
+    #[cfg(feature = "team-profile-set-activation")]
+    active_team_profile_set: Option<Arc<team_profile_set::worker_claim::ClaimFacts>>,
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     live_project_initial_product: Option<project_initial_actor::LiveProductInitial>,
     #[cfg(feature = "team-execution-product")]
@@ -531,6 +536,8 @@ impl HostService {
                 live_team_target: LiveTeamTargets::None,
                 #[cfg(feature = "team-profile-set-activation")]
                 pending_team_profile_set: None,
+                #[cfg(feature = "team-profile-set-activation")]
+                active_team_profile_set: None,
                 #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
                 live_project_initial_product: None,
                 #[cfg(feature = "team-execution-product")]

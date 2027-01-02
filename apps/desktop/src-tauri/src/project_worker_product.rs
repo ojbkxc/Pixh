@@ -89,6 +89,7 @@ fn ask(
     window: &WebviewWindow,
     text: native_consent::ConsentText,
     operation: &NativeProjectOperation,
+    modal_pending: &mut bool,
 ) -> Result<NativeDecision, HostError> {
     window_ok(project, window)?;
     if operation.is_cancelled() {
@@ -96,6 +97,7 @@ fn ask(
     }
     let (tx, rx) = mpsc::sync_channel(1);
     let deadline = Instant::now() + Duration::from_secs(75);
+    *modal_pending = true;
     native_consent::request_dialog(
         window,
         text,
@@ -106,16 +108,23 @@ fn ask(
     );
     loop {
         window_ok(project, window)?;
-        if operation.is_cancelled() || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(HostError::Unavailable);
         }
+        // An explicit cancel cannot approve a dialog. If one was already
+        // scheduled, however, only its actual callback proves modal drain.
+        // Keep the original bounded wait, never open another dialog.
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(NativeDecision::Unavailable) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(HostError::Unavailable);
             }
             Ok(decision) => {
+                *modal_pending = false;
                 window_ok(project, window)?;
-                if operation.is_cancelled() || Instant::now() >= deadline {
+                if operation.is_cancelled()
+                    || Instant::now() >= deadline
+                    || decision == NativeDecision::Unavailable
+                {
                     return Err(HostError::Unavailable);
                 }
                 return Ok(decision);
@@ -204,6 +213,7 @@ fn drive_phases(
     task: TaskId,
     expected: u64,
     operation: &NativeProjectOperation,
+    modal_pending: &mut bool,
 ) -> Result<(usize, Option<(pixh_core::RunKey, pixh_core::DispatchFence)>), HostError> {
     window_ok(project, window)?;
     // Initial + local + disclosure are independently verified; exact phase
@@ -222,7 +232,7 @@ fn drive_phases(
         match (phase_index, phase) {
             (0, NativeProjectPhase::InitialConsent(prompt)) => {
                 let text = initial_text(actor, scope, task, expected, prompt.display())?;
-                let result = ask(project, window, text, operation)?;
+                let result = ask(project, window, text, operation, modal_pending)?;
                 // Re-read exact context after actual OS answer. Never ask
                 // a stale or unrelated prompt to authorize another request.
                 initial_text(actor, scope, task, expected, prompt.display())?;
@@ -267,7 +277,7 @@ fn drive_phases(
                     challenge.call(),
                 )
                 .ok_or(HostError::Refused)?;
-                let decision = ask(project, window, text, operation)?;
+                let decision = ask(project, window, text, operation, modal_pending)?;
                 check_status(
                     actor,
                     challenge.key(),
@@ -299,7 +309,7 @@ fn drive_phases(
                     prompt.review(),
                 )
                 .ok_or(HostError::Refused)?;
-                let decision = ask(project, window, text, operation)?;
+                let decision = ask(project, window, text, operation, modal_pending)?;
                 check_status(
                     actor,
                     view.key,
@@ -352,13 +362,34 @@ pub(crate) fn drive(
     expected: u64,
     operation: NativeProjectOperation,
 ) -> DriveResult {
-    let phases = drive_phases(project, actor, window, scope, task, expected, &operation);
+    let mut modal_pending = false;
+    let phases = drive_phases(
+        project,
+        actor,
+        window,
+        scope,
+        task,
+        expected,
+        &operation,
+        &mut modal_pending,
+    );
     if phases.is_err() {
         operation.cancel();
     }
     let completion = operation.wait_completion(Duration::from_secs(35));
     let drained = completion.is_ok();
     let outcome = match (phases, completion) {
+        (_, Ok(Ok(NativeProjectOutcome::CancelledBeforeAdmission)))
+            if operation.explicit_cancel_requested()
+                && !modal_pending
+                && window_ok(project, window).is_ok()
+                && matches!(
+                    actor.project_product_task_status(scope, task, expected),
+                    Ok(None)
+                ) =>
+        {
+            Ok(NativeProjectOutcome::CancelledBeforeAdmission)
+        }
         (Ok((phase_index, run)), Ok(Ok(outcome))) => {
             validate_outcome(project, actor, window, phase_index, run, outcome)
         }

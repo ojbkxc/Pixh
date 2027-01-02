@@ -52,6 +52,8 @@ mod models_probe;
 #[cfg(feature = "native-model-discovery")]
 pub use models_probe::{ModelsProbeDisplay, ModelsProbePrompt, ModelsProbeRequest};
 
+#[cfg(feature = "native-team-profile-set-worker")]
+mod team_profile_set;
 #[cfg(feature = "native-team-wave-rehearsal")]
 mod team_wave;
 #[cfg(feature = "native-team-wave-rehearsal")]
@@ -391,6 +393,12 @@ enum Message {
     Dismiss(ConsentIdentity, Reply<()>),
     Cancel(RunKey, u64, Reply<CommitReceipt>),
     Profiles(Reply<Vec<ProfileSummary>>),
+    #[cfg(feature = "native-team-profile-set-worker")]
+    TeamProfileSetRead(
+        pixh_store::team_domain::Scope,
+        u64,
+        Reply<pixh_store::TeamProfileSetReadback>,
+    ),
     #[cfg(feature = "native-team-wave-rehearsal")]
     Wave(team_wave::WaveMessage),
     #[cfg(feature = "native-model-discovery")]
@@ -450,6 +458,10 @@ impl Message {
             Self::Probe(message) => message.reject(error),
             #[cfg(feature = "native-team-wave-rehearsal")]
             Self::Wave(message) => message.reject(error),
+            #[cfg(feature = "native-team-profile-set-worker")]
+            Self::TeamProfileSetRead(_, _, reply) => {
+                let _ = reply.send(Err(error));
+            }
             Self::Profiles(reply) => {
                 let _ = reply.send(Err(error));
             }
@@ -718,6 +730,8 @@ pub struct NativeRuntimeWorker {
     thread: Option<JoinHandle<()>>,
     #[cfg(feature = "native-protocol-worker")]
     protocol_claim: Option<protocol_worker::WorkerClaimGuard>,
+    #[cfg(feature = "native-team-profile-set-worker")]
+    team_profile_set_claim: Option<team_profile_set::TeamProfileSetClaimGuard>,
 }
 impl NativeRuntimeWorker {
     /// Takes the preconfigured trusted registry by ownership, sharing only
@@ -884,6 +898,8 @@ impl NativeRuntimeWorker {
             thread: Some(thread),
             #[cfg(feature = "native-protocol-worker")]
             protocol_claim: None,
+            #[cfg(feature = "native-team-profile-set-worker")]
+            team_profile_set_claim: None,
         };
         match ready_rx.recv_timeout(ACK_WAIT) {
             Ok(Ok(())) => Ok(worker),
@@ -915,7 +931,15 @@ impl NativeRuntimeWorker {
             {
                 let _ = self.protocol_claim.take();
             }
+            #[cfg(feature = "native-team-profile-set-worker")]
+            {
+                let _ = self.team_profile_set_claim.take();
+            }
             return Err(WorkerError::Join);
+        }
+        #[cfg(feature = "native-team-profile-set-worker")]
+        if let Some(claim) = self.team_profile_set_claim.take() {
+            claim.release_after_join()?;
         }
         #[cfg(feature = "native-protocol-worker")]
         if let Some(claim) = self.protocol_claim.take() {
@@ -1241,6 +1265,11 @@ async fn run_worker(
                 message.reject(WorkerError::RuntimeDisabled);
                 continue;
             }
+            #[cfg(feature = "native-team-profile-set-worker")]
+            Message::TeamProfileSetRead(_, _, reply) => {
+                let _ = reply.send(Err(WorkerError::RuntimeDisabled));
+                continue;
+            }
             Message::Profiles(reply) => {
                 let _ = reply.send(generation.verify_current(&actor).map(|_| registry.list()));
                 continue;
@@ -1462,6 +1491,8 @@ async fn run_worker(
                         Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                         #[cfg(feature = "native-protocol-worker")]
                         Some(Message::Protocol(message))=>message.reject(WorkerError::Busy),
+                    #[cfg(feature = "native-team-profile-set-worker")]
+                    Some(Message::TeamProfileSetRead(_,_,reply))=>{let _=reply.send(Err(WorkerError::RuntimeDisabled));},
                         #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
                         Some(Message::ProjectProduct(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
@@ -1576,6 +1607,8 @@ async fn execute_team_owned(
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     #[cfg(feature = "native-protocol-worker")]
                     Some(Message::Protocol(message))=>message.reject(WorkerError::Busy),
+                    #[cfg(feature = "native-team-profile-set-worker")]
+                    Some(Message::TeamProfileSetRead(_,_,reply))=>{let _=reply.send(Err(WorkerError::RuntimeDisabled));},
                     #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
                     Some(Message::ProjectProduct(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
@@ -1751,6 +1784,8 @@ async fn execute_project_initial_fixture_owned(
                     Some(Message::TeamDismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     #[cfg(feature = "native-protocol-worker")]
                     Some(Message::Protocol(message))=>message.reject(WorkerError::Busy),
+                    #[cfg(feature = "native-team-profile-set-worker")]
+                    Some(Message::TeamProfileSetRead(_,_,reply))=>{let _=reply.send(Err(WorkerError::RuntimeDisabled));},
                     #[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
                     Some(Message::ProjectProduct(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::ProjectInitialFixture(fixture,_,_,reply))=>reject_initial_fixture(*fixture,reply,WorkerError::Busy),

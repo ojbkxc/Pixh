@@ -13,6 +13,9 @@ pub(crate) mod project_storage_migration;
 #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
 #[path = "model_host/project_worker_host.rs"]
 pub(crate) mod project_worker_host;
+#[cfg(feature = "native-anthropic-model-runtime")]
+#[path = "model_host/protocol_host.rs"]
+pub(crate) mod protocol_host;
 #[cfg(feature = "native-team-execution-product")]
 #[path = "model_host/team_execution_host.rs"]
 pub(crate) mod team_execution_host;
@@ -71,6 +74,8 @@ const MAX_PURGE_FILE_BYTES: usize = 256 * 1024;
 struct Session {
     worker: Option<ActivatedProfileWorker>,
     active_ticket: Option<RunTicket>,
+    #[cfg(feature = "native-anthropic-model-runtime")]
+    protocol: protocol_host::ProtocolSession,
     #[cfg(all(target_os = "linux", feature = "native-project-worker-product"))]
     project_active: Option<project_worker_host::ActiveProjectTask>,
     // An unconfirmed admission/configuration must not be replaced/replayed
@@ -172,6 +177,8 @@ impl ModelHost {
             .worker
             .take()
             .is_none_or(|worker| worker.shutdown().is_ok());
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        let worker_closed = session.protocol.stop().is_ok() && worker_closed;
         // No retained managed clone has independent catalog ownership.
         // Wait for in-flight ordinary read guards, revoke the sole actor,
         // and join it only after the model worker's actual thread join.

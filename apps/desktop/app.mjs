@@ -3934,13 +3934,14 @@ function createProjectTaskView(){
   }
   async function reconcileReceipt(receipt,before,pin){
     const next=requireFresh(await bridge.snapshot(),pin);
-    if(receipt.status==="denied-before-admission"){
+    if(["denied-before-admission","cancelled-before-admission"].includes(receipt.status)){
       if(next.revision!==before.revision||JSON.stringify(next.runs)!==JSON.stringify(before.runs))throw Error();
       if((await observeLink(next,pending.taskId,pin)).run!==null)throw Error();
       // This exact native denial + unchanged snapshot + null binding is
       // the sole proof that the next explicit submission is a new attempt.
       cancelAttempts.delete(cancelKey(pin,pending.taskId));
-      message="未批准初次请求；未记录本次项目任务运行。";pending=null;knownReceipt=null;selectionPin=null;
+      message=receipt.status==="cancelled-before-admission"?"已核验在准入前取消；未记录本次项目任务运行，不会自动重发。":"未批准初次请求；未记录本次项目任务运行。";
+      pending=null;knownReceipt=null;selectionPin=null;
       return;
     }
     if(next.revision<receipt.revision)throw Error();
@@ -3987,7 +3988,7 @@ function createProjectTaskView(){
   };
   cancel.onclick=async()=>{
     if(cancel.disabled||!cancellable()||auxiliary)return;
-    const id=taskId(),pin=scopeKey,expected=pending,focus=nativeActionFocus(panel);
+    const id=taskId(),pin=scopeKey,expected=pending,originalLink=freshLink()?link:null,focus=nativeActionFocus(panel);
     cancelAttempts.add(cancelKey(pin,id));auxiliary=true;
     if(!begin()){auxiliary=false;focus.finish(read);return;}
     cancelMessage="等待原生本地取消回执…";update();
@@ -3999,9 +4000,28 @@ function createProjectTaskView(){
         if(!bound.run||bound.run.runId!==link?.run?.runId||["completed","closed-unknown"].includes(bound.run.stage)||
           bound.run.cancelObserved||!next.capabilities.projectTaskMutationBlocked)throw Error();
       }
-      await bridge.cancelProjectTask(next,id);
-      cancelMessage="原生已接收本地取消请求；不代表已持久记录或远端已停止。";
-    }catch{cancelMessage="本地取消未确认；不会自动重试。请核对实际运行状态。";}
+      const receipt=await bridge.cancelProjectTask(next,id);
+      if(receipt.status==="stale-no-request"){
+        // The native active-task CAS proved that this cancellation signal
+        // never ran. A later explicit user click is allowed only if this
+        // exact same still-active task/owner is independently observed.
+        cancelMessage="状态已变化，本次未发出本地取消请求。正在核对同一原生活动任务。";
+        const observed=requireFresh(await bridge.snapshot(),pin);
+        if(observed.revision<receipt.revision||!observed.capabilities.projectTaskMutationBlocked)throw Error();
+        const actual=await bridge.readProjectTaskLink(observed,id);
+        const pendingSame=sending&&sendIssued&&expected!==null&&pending===expected&&expected.key===pin&&expected.taskId===id;
+        const sameBound=!!originalLink?.run&&actual.run?.runId===originalLink.run.runId;
+        // Before arm, null linkage is not authority on its own. Only our
+        // same still-pending in-session native send plus exact stale-no-request
+        // receipt and observed blocked native owner may permit a fresh click.
+        const activeLink=actual.run&&!["completed","closed-unknown"].includes(actual.run.stage)&&!actual.run.cancelObserved;
+        if(!(pendingSame&&(actual.run===null||activeLink&&(!originalLink?.run||sameBound))||sameBound&&activeLink))throw Error();
+        if(actual.run){await readRun(observed,actual.run.runId,pin);if(JSON.stringify(actualStatus)!==JSON.stringify(actual.run))throw Error();}
+        if(pendingSame&&(!sending||!sendIssued||pending!==expected)||key(snapshot)!==pin||snapshot.revision!==observed.revision)throw Error();
+        link=actual;cancelAttempts.delete(cancelKey(pin,id));
+        cancelMessage="本次未发出本地取消请求；已核验同一活动任务，可重新明确请求取消。不会自动重试。";
+      }else cancelMessage="原生已接收本地取消请求；不代表已持久记录或远端已停止。";
+    }catch{cancelMessage=cancelMessage.startsWith("状态已变化，本次未发出")?"已确认本次未发出本地取消请求，但当前活动任务未核验；不会自动重复，请读取实际状态。":"本地取消未确认；不会自动重试。请核对实际运行状态。";}
     finally{auxiliary=false;finish();focus.finish(read);}
   };
   linkRead.onclick=async()=>{

@@ -1033,13 +1033,28 @@ mod tests {
     #[cfg(feature = "native-protocol-worker-tls-fixture")]
     #[test]
     fn real_owned_tls_worker_approved_admission_one_post_durable_reply_and_reopen() {
+        verify_owned_tls_worker_after_denial(false);
+    }
+
+    #[cfg(feature = "native-protocol-worker-tls-fixture")]
+    #[test]
+    fn real_owned_tls_worker_new_user_after_denial_sends_both_original_rows_once() {
+        verify_owned_tls_worker_after_denial(true);
+    }
+
+    #[cfg(feature = "native-protocol-worker-tls-fixture")]
+    fn verify_owned_tls_worker_after_denial(followup: bool) {
         use pixh_provider::transport::OwnedAnthropicTlsFixture;
         use pixh_store::TranscriptRead;
         // Existing ordinary HTTPS metadata and v8 actor/worker. The only
         // substituted link is the explicit owned synthetic TLS transport.
         // It cannot send arbitrary text, route or real credentials.
         let scratch = Scratch::new();
-        let mut fixture = OwnedAnthropicTlsFixture::start().unwrap();
+        let mut fixture = if followup {
+            OwnedAnthropicTlsFixture::start_after_denial().unwrap()
+        } else {
+            OwnedAnthropicTlsFixture::start().unwrap()
+        };
         let (actor, request) = setup_for(
             &scratch,
             fixture.destination(),
@@ -1076,13 +1091,44 @@ mod tests {
                 .is_none()
         );
 
+        let denied_request = request;
+        let request = if let Some(next) = fixture.followup_question() {
+            // A new durable user row after the denied prompt, not a replay
+            // and not a fabricated assistant reply. The actual listener
+            // accepts only the exact two-row synthetic conversation.
+            let user = actor
+                .append_user_message_body_local(request.expected_revision, request.scope, next)
+                .unwrap();
+            assert_ne!(user.request_id, request.user_message);
+            assert!(
+                actor
+                    .read_protocol_model_for_user(
+                        request.scope,
+                        request.user_message,
+                        user.revision
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            ProtocolConsentRequest {
+                user_message: user.request_id,
+                expected_revision: user.revision,
+                ..request
+            }
+        } else {
+            request
+        };
         // Fixture test attestation only (not a claimed actual OS dialog).
         // Normal public native approval path acknowledges real ticket.
         let prompt = handle.preview_protocol_consent(request).unwrap();
         let expected_request_sha = prompt.display().request_sha256;
         let expected_consent_sha = prompt.display().consent_sha256;
-        assert_eq!(prompt.display().message_count, 1);
-        assert_eq!(prompt.display().content_bytes, fixture.question().len());
+        let expected_messages = if followup { 2 } else { 1 };
+        assert_eq!(prompt.display().message_count, expected_messages);
+        assert_eq!(
+            prompt.display().content_bytes,
+            fixture.question().len() + fixture.followup_question().map_or(0, str::len)
+        );
         let ticket = handle.approve_protocol_consent_by_host(prompt).unwrap();
         let key = ticket.admission.key;
         let result = ticket.wait(Duration::from_secs(8)).unwrap();
@@ -1099,12 +1145,26 @@ mod tests {
                 limit: 10,
             })
             .unwrap();
-        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries.len(), expected_messages + 1);
         assert_eq!(page.entries[0].text, fixture.question());
-        assert_eq!(page.entries[1].role, "assistant");
-        assert_eq!(page.entries[1].text, fixture.reply_text());
+        if let Some(next) = fixture.followup_question() {
+            assert_eq!(page.entries[1].role, "user");
+            assert_eq!(page.entries[1].text, next);
+            assert!(
+                actor
+                    .read_protocol_model_for_user(
+                        request.scope,
+                        denied_request.user_message,
+                        result.model.revision
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(page.entries[expected_messages].role, "assistant");
+        assert_eq!(page.entries[expected_messages].text, fixture.reply_text());
         assert_eq!(
-            page.entries[1].reply_to.as_deref(),
+            page.entries[expected_messages].reply_to.as_deref(),
             Some(request.user_message.get().to_string().as_str())
         );
         let replay = ProtocolConsentRequest {

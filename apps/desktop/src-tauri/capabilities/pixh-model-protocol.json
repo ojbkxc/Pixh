@@ -1,0 +1,22 @@
+{
+  "identifier": "pixh-model-protocol",
+  "description": "Explicit local Anthropic protocol model setup and one-shot native consent. No automatic request.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-protocol-model-setup",
+    "allow-migrate-protocol-model-storage",
+    "allow-enable-protocol-model-runtime",
+    "allow-get-protocol-provider-profiles",
+    "allow-migrate-protocol-provider-profiles",
+    "allow-create-protocol-provider-profile",
+    "allow-set-protocol-provider-state",
+    "allow-activate-protocol-provider-profile",
+    "allow-disconnect-protocol-provider-profile",
+    "allow-send-protocol-model-message",
+    "allow-read-protocol-model-run-status",
+    "allow-cancel-protocol-model-run",
+    "allow-close-prior-protocol-model-run"
+  ]
+}

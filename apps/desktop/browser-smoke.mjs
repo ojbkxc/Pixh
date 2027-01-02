@@ -1209,7 +1209,7 @@ try{
   // C5 only: actual typed native setup, one explicit send, independent local
   // cancellation and exact final-ledger readbacks. Synthetic IPC, no real
   // model, OS approval, file read or disclosure.
-  for(const [width,scenario] of [[1280,"completed"],[390,"denied"],[320,"cancel"],[390,"lost"],[320,"absent"],[390,"review-lost"],[390,"deny-cancel-retry"]]){
+  for(const [width,scenario] of [[1280,"completed"],[390,"denied"],[320,"cancel"],[390,"lost"],[320,"absent"],[390,"review-lost"],[390,"deny-cancel-retry"],[320,"cancel-before"],[390,"stale-cancel-c5"]]){
     const context=await browser.newContext({viewport:{width,height:900}});
     await context.addInitScript(scenario=>{
       const caps={runtime:true,teams:true,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,modelLocalTransport:true,
@@ -1218,7 +1218,7 @@ try{
       const s={schema:1,revision:8,workspaces:[{id:"1",workspaceEpoch:"7",title:"C5"},{id:"2",workspaceEpoch:"8",title:"Other"}],selectedWorkspaceId:"1",runs:[],capabilities:caps};
       const task={id:"5",kind:"planned-execution",title:"Project fixture",description:"Fixture only",assignee:"4",assignmentRevision:6,dependencies:[],dependencyRevision:5,modifiedRevision:6,manualCompletedRevision:null,status:"execution-prerequisites-met",blockedBy:[]};
       const member={id:"4",kind:"agent-seat",name:"Fixture seat",roleLabel:"Plan",configRevision:3};
-      const calls=[];let release=null,stage=null,cancelled=false,grantReady=false,reviewState="unreviewed",reviewId=null,reviewCalls=0;
+      const calls=[];let release=null,stage=null,cancelled=false,grantReady=false,reviewState="unreviewed",reviewId=null,reviewCalls=0,staleCancel=false;
       const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:s.revision});
       const actualStatus=()=>stage?{...scope(),runId:"20",stage,cancelObserved:cancelled&&stage==="closed-unknown",revocationObserved:false,resultId:stage==="completed"?"21":null,review:reviewState,reviewId}:null;
       const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==s.revision)throw Error("scope changed")};
@@ -1242,11 +1242,11 @@ try{
         if(c==="send_project_task"){
           check(p);if(Object.keys(p).length!==4||p.taskId!=="5"||!grantReady||s.runs.length)throw Error();
           if(scenario==="denied")return {status:"denied-before-admission",...scope(),taskId:"5"};
-          if(scenario==="deny-cancel-retry"){
+          if(["deny-cancel-retry","cancel-before"].includes(scenario)){
             caps.projectTaskMutationBlocked=true;caps.projectTaskSetupAllowed=false;caps.projectTaskRunIdle=false;cancelled=false;
             await new Promise(resolve=>release=resolve);
             caps.projectTaskMutationBlocked=false;caps.projectTaskSetupAllowed=true;caps.projectTaskRunIdle=true;
-            return {status:"denied-before-admission",...scope(),taskId:"5"};
+            return {status:scenario==="cancel-before"?"cancelled-before-admission":"denied-before-admission",...scope(),taskId:"5"};
           }
           s.revision+=2;caps.projectTaskMutationBlocked=true;caps.projectTaskSetupAllowed=false;caps.projectTaskRunIdle=false;
           s.runs.push({id:"20",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"});stage="local-result-recorded";
@@ -1258,6 +1258,8 @@ try{
         }
         if(c==="cancel_project_task"){
           check(p);if(Object.keys(p).length!==4||p.taskId!=="5"||!caps.projectTaskMutationBlocked||cancelled)throw Error();
+          if(scenario==="stale-cancel-c5"&&!staleCancel){staleCancel=true;const expectedRevision=s.revision;s.revision++;
+            return {status:"stale-no-request",...scope(),taskId:"5",expectedRevision};}
           cancelled=true;return {status:"local-cancellation-requested",...scope(),taskId:"5"};
         }
         if(c==="read_project_task_link"){
@@ -1306,7 +1308,7 @@ try{
       await page.evaluate(()=>window.__c5.grant());await verify.click();
       await page.waitForFunction(()=>!document.getElementById("project-task-send").disabled);
       await send.focus();await page.keyboard.press("Enter");
-      if(scenario==="deny-cancel-retry"){
+      if(["deny-cancel-retry","cancel-before"].includes(scenario)){
         // An explicit denied-before-admission receipt plus unchanged actual
         // snapshot and null typed binding retire only that local cancel key.
         for(let attempt=0;attempt<2;attempt++){
@@ -1314,7 +1316,7 @@ try{
           const cancel=page.locator("#project-task-cancel");assert.equal(await cancel.isEnabled(),true);await cancel.click();
           await page.getByText("原生已接收本地取消请求；不代表已持久记录或远端已停止。",{exact:true}).waitFor();
           await page.evaluate(()=>window.__c5.finish());
-          await page.getByText("未批准初次请求；未记录本次项目任务运行。",{exact:true}).waitFor();
+          await page.getByText(scenario==="cancel-before"?"已核验在准入前取消；未记录本次项目任务运行，不会自动重发。":"未批准初次请求；未记录本次项目任务运行。",{exact:true}).waitFor();
           if(attempt===0){await verify.click();await page.waitForFunction(()=>!document.getElementById("project-task-send").disabled);await send.click();}
         }
       }else if(scenario==="denied"){
@@ -1325,8 +1327,14 @@ try{
         assert.equal(await send.isEnabled(),false);
         await link.click();await page.getByText("实际运行 #20 · 已记录本机结果（不代表已披露）",{exact:true}).waitFor();
         assert.equal(await page.locator("#project-task-result").isVisible(),false);
-        if(scenario==="cancel"){
+        if(["cancel","stale-cancel-c5"].includes(scenario)){
           await page.locator("#project-task-cancel").click();
+          if(scenario==="stale-cancel-c5"){
+            await page.getByText("本次未发出本地取消请求；已核验同一活动任务，可重新明确请求取消。不会自动重试。",{exact:true}).waitFor();
+            assert.equal(await page.evaluate(()=>window.__c5.calls.filter(({c})=>c==="cancel_project_task").length),1);
+            assert.equal(await page.locator("#project-task-cancel").isEnabled(),true);
+            await page.locator("#project-task-cancel").click();
+          }
           await page.getByText("原生已接收本地取消请求；不代表已持久记录或远端已停止。",{exact:true}).waitFor();
           assert.equal(await page.locator("#project-task-cancel").isEnabled(),false);
         }
@@ -1337,7 +1345,7 @@ try{
           await link.click();await page.locator("#project-task-result").waitFor();
           await page.getByText("已核验所选任务的实际终态记录；不会重发原请求。",{exact:true}).waitFor();
           assert.equal(await send.isEnabled(),false);
-        }else if(scenario==="cancel"){
+        }else if(["cancel","stale-cancel-c5"].includes(scenario)){
           await page.getByText("本地运行已关闭；远端结果不确定，未生成虚构回复。",{exact:true}).waitFor();
           assert.equal(await page.locator("#project-task-result").isVisible(),false);
           await page.getByText("已观察到原生取消记录；不代表远端已停止。",{exact:true}).waitFor();
@@ -1361,7 +1369,7 @@ try{
     }
     const calls=await page.evaluate(()=>window.__c5.calls);
     const writes=calls.filter(({c})=>["send_project_task","cancel_project_task","review_project_task_result","send_model_message","send_team_task","send_team_wave","append_user_message","queue_run","create_workspace","select_workspace","choose_project_root","read_project_text"].includes(c));
-    assert.deepEqual(writes.map(({c})=>c),scenario==="absent"?[]:scenario==="cancel"?["send_project_task","cancel_project_task"]:scenario==="deny-cancel-retry"?["send_project_task","cancel_project_task","send_project_task","cancel_project_task"]:scenario==="completed"?["send_project_task","review_project_task_result","review_project_task_result"]:scenario==="review-lost"?["send_project_task","review_project_task_result"]:["send_project_task"]);
+    assert.deepEqual(writes.map(({c})=>c),scenario==="absent"?[]:scenario==="cancel"?["send_project_task","cancel_project_task"]:["deny-cancel-retry","cancel-before"].includes(scenario)?["send_project_task","cancel_project_task","send_project_task","cancel_project_task"]:scenario==="stale-cancel-c5"?["send_project_task","cancel_project_task","cancel_project_task"]:scenario==="completed"?["send_project_task","review_project_task_result","review_project_task_result"]:scenario==="review-lost"?["send_project_task","review_project_task_result"]:["send_project_task"]);
     assert.ok(calls.every(({p})=>!p||!Object.keys(p).some(key=>["approved","grantId","rootPath","credential","toolArguments"].includes(key))));
     assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("Fixture final")),false);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);

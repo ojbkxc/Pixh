@@ -10,6 +10,9 @@ use std::{
     },
 };
 use tauri::WebviewWindow;
+#[cfg(feature = "native-anthropic-model-runtime")]
+#[path = "native_consent/protocol.rs"]
+mod protocol;
 #[cfg(all(target_os = "linux", feature = "native-compatible-v7-startup"))]
 #[path = "native_consent/startup_v7.rs"]
 mod startup_v7;

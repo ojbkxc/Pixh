@@ -1829,8 +1829,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Preserve tag8 as well, in a second workspace so the future
-        // Anthropic context remains strictly alternating.
+        // Preserve tag8 as well in a second workspace to test isolation of
+        // legacy closed history from the selected Anthropic conversation.
         let second_scope = TranscriptScope {
             workspace: WorkspaceId::new(2).unwrap(),
             epoch: WorkspaceEpoch::new(1).unwrap(),

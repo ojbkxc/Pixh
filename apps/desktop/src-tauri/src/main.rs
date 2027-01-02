@@ -361,6 +361,31 @@ fn model_bridge() -> String {
     BRIDGE.replace(TAIL, replacement)
 }
 
+#[cfg(feature = "native-anthropic-model-runtime")]
+fn model_protocol_bridge(script: String) -> String {
+    const TAIL: &str = " : null;";
+    let replacement = r#" :
+                command === 'get_protocol_model_setup' ? [] :
+                command === 'migrate_protocol_model_storage' ? ['expectedRevision'] :
+                command === 'enable_protocol_model_runtime' ? ['expectedRevision'] :
+                command === 'get_protocol_provider_profiles' ? ['expectedRevision'] :
+                command === 'migrate_protocol_provider_profiles' ? ['expectedRevision','expectedCatalogRevision'] :
+                command === 'create_protocol_provider_profile' ? ['expectedRevision','expectedCatalogRevision','destination','model'] :
+                command === 'set_protocol_provider_state' ? ['expectedRevision','expectedCatalogRevision','profileId','profileRevision','state'] :
+                command === 'activate_protocol_provider_profile' ? ['expectedRevision','expectedCatalogRevision','profileId','profileRevision','credential'] :
+                command === 'disconnect_protocol_provider_profile' ? ['expectedRevision','expectedCatalogRevision','profileId','profileRevision'] :
+                command === 'send_protocol_model_message' ? ['expectedRevision','expectedCatalogRevision','profileId','profileRevision','workspaceId','workspaceEpoch','userMessageId','maxTokens'] :
+                command === 'read_protocol_model_run_status' ? ['expectedRevision','workspaceId','workspaceEpoch','userMessageId'] :
+                command === 'cancel_protocol_model_run' ? ['expectedRevision','workspaceId','workspaceEpoch','runId'] :
+                command === 'close_prior_protocol_model_run' ? ['expectedRevision','workspaceId','workspaceEpoch','userMessageId','runId'] : null;"#;
+    assert_eq!(
+        script.matches(TAIL).count(),
+        1,
+        "protocol model bridge anchor changed"
+    );
+    script.replace(TAIL, replacement)
+}
+
 #[cfg(feature = "native-model-discovery")]
 fn model_discovery_bridge(script: String) -> String {
     const TAIL: &str = " : null;";
@@ -563,9 +588,26 @@ fn main() {
         not(feature = "native-team-product"),
         not(feature = "native-model-discovery"),
         not(feature = "native-plugin-management"),
-        not(feature = "native-lsp-reviewed-host")
+        not(feature = "native-lsp-reviewed-host"),
+        not(feature = "native-anthropic-model-runtime")
     ))]
     let builder = builder.invoke_handler(model_native_handlers!());
+    #[cfg(feature = "native-anthropic-model-runtime")]
+    let builder = builder.invoke_handler(model_native_handlers!(
+        model_host::protocol_host::get_protocol_model_setup,
+        model_host::protocol_host::migrate_protocol_model_storage,
+        model_host::protocol_host::enable_protocol_model_runtime,
+        model_host::protocol_host::get_protocol_provider_profiles,
+        model_host::protocol_host::migrate_protocol_provider_profiles,
+        model_host::protocol_host::create_protocol_provider_profile,
+        model_host::protocol_host::set_protocol_provider_state,
+        model_host::protocol_host::activate_protocol_provider_profile,
+        model_host::protocol_host::disconnect_protocol_provider_profile,
+        model_host::protocol_host::send_protocol_model_message,
+        model_host::protocol_host::read_protocol_model_run_status,
+        model_host::protocol_host::cancel_protocol_model_run,
+        model_host::protocol_host::close_prior_protocol_model_run
+    ));
     #[cfg(all(
         feature = "native-model-discovery",
         not(feature = "native-workspace-combined")
@@ -749,6 +791,8 @@ fn main() {
         app.manage(native_project::NativeProject::open(&app_root));
         #[cfg(feature = "native-model-runtime")]
         let script = model_bridge();
+        #[cfg(feature = "native-anthropic-model-runtime")]
+        let script = model_protocol_bridge(script);
         #[cfg(feature = "native-model-discovery")]
         let script = model_discovery_bridge(script);
         #[cfg(all(feature = "native-plugin-management", target_os = "linux"))]

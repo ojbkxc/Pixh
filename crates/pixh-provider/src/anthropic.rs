@@ -138,7 +138,10 @@ pub struct Message<'a> {
     pub text: &'a str,
 }
 
-/// Text-only, alternating conversation ending in the approved user's turn.
+/// Text-only conversation beginning and ending in a user turn.
+/// The Messages API combines adjacent same-role turns server-side. Keep
+/// the exact durable rows separate, including prior denied/failed user
+/// messages, so binding/digests authorize the unchanged input bytes.
 /// The body intentionally has no URL, API key, arbitrary headers, tools or
 /// implicit system prompt. The caller must authorize its exact bytes.
 pub fn request_body(
@@ -149,20 +152,15 @@ pub fn request_body(
     if !(1..=MAX_TOKENS).contains(&max_tokens)
         || messages.is_empty()
         || messages.len() > MAX_MESSAGES
+        || messages.first().is_none_or(|m| m.role != Role::User)
         || messages.last().is_none_or(|m| m.role != Role::User)
     {
         return Err(Error::InvalidEvent);
     }
     let mut total = 0usize;
     let mut rows = Vec::with_capacity(messages.len());
-    for (i, message) in messages.iter().enumerate() {
-        let expected = if i % 2 == 0 {
-            Role::User
-        } else {
-            Role::Assistant
-        };
-        if message.role != expected || message.text.trim().is_empty() || message.text.contains('\0')
-        {
+    for message in messages {
+        if message.text.trim().is_empty() || message.text.contains('\0') {
             return Err(Error::InvalidEvent);
         }
         total = total.checked_add(message.text.len()).ok_or(Error::Limit)?;
@@ -659,6 +657,57 @@ mod tests {
         assert_eq!(request_body(&m, &rows, 0), Err(Error::InvalidEvent));
         assert_eq!(KEY_HEADER, "x-api-key");
     }
+    #[test]
+    fn adjacent_same_role_rows_remain_exact_without_synthetic_turns() {
+        let m = ModelId::new("fixture-model").unwrap();
+        let rows = [
+            Message {
+                role: Role::User,
+                text: "prior saved",
+            },
+            Message {
+                role: Role::User,
+                text: "next saved",
+            },
+            Message {
+                role: Role::Assistant,
+                text: "confirmed reply",
+            },
+            Message {
+                role: Role::Assistant,
+                text: "second confirmed reply",
+            },
+            Message {
+                role: Role::User,
+                text: "new question",
+            },
+        ];
+        let body = request_body(&m, &rows, 128).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role":"user","content":"prior saved"},
+                {"role":"user","content":"next saved"},
+                {"role":"assistant","content":"confirmed reply"},
+                {"role":"assistant","content":"second confirmed reply"},
+                {"role":"user","content":"new question"}
+            ])
+        );
+        assert_eq!(
+            validate_request_bytes(&serde_json::to_vec(&body).unwrap()),
+            Ok(())
+        );
+        assert_eq!(request_body(&m, &rows[2..], 128), Err(Error::InvalidEvent));
+        assert_eq!(request_body(&m, &rows[..4], 128), Err(Error::InvalidEvent));
+        assert_eq!(
+            request_body(&m, &rows[..2], 128).unwrap()["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
     #[test]
     fn exact_raw_text_only_request_rejects_hidden_tools_and_noncanonical_members() {
         let m = ModelId::new("fixture-model").unwrap();

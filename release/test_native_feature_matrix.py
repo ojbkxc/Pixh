@@ -32,6 +32,7 @@ class NativeFeatureMatrixPolicy(unittest.TestCase):
         platforms = {"linux-x64", "windows-x64", "macos-x64", "macos-arm64"}
         expected = {(p, "native-model-discovery", "tauri.model-discovery-overlay.json", "discovery") for p in platforms}
         expected |= {(p, "native-team-wave-product", "tauri.team-wave-product-overlay.json", "wave") for p in platforms}
+        expected |= {(p, "native-anthropic-model-runtime", "tauri.model-protocol-overlay.json", "anthropic") for p in platforms}
         expected |= {("linux-x64", "native-plugin-management", "tauri.plugin-management-overlay.json", "plugin"),
                      ("windows-x64", "native-windows-project-product", "tauri.project-product-overlay.json", "windows-area"),
                      ("linux-x64", "native-team-wave-product,native-compatible-v7-startup", "tauri.team-wave-product-overlay.json", "v7-wave"),

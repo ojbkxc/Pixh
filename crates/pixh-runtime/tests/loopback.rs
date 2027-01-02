@@ -4187,3 +4187,262 @@ fn native_v7_bootstrap_retains_same_lease_denies_without_write_and_team_starts_d
         );
     }
 }
+
+#[cfg(feature = "native-team-profile-set-worker")]
+#[test]
+fn actual_set_worker_claim_reads_two_profiles_updates_bindings_and_joins_without_post() {
+    use pixh_provider::registry::{ActivationCredential, ProfileSetupDraft, ProfileSetupTransport};
+    use pixh_runtime::{
+        team_product::TeamConsentRequest,
+        worker::{NativeRuntimeWorker, WorkerError},
+    };
+    use pixh_store::{
+        ApprovedProviderMetadata, ProfileState, ProviderVersion, StoreError, TeamAction,
+        TeamMemberProfileRequest,
+        team_domain::{Command as T, MemberKind},
+    };
+    let scratch = Scratch::new();
+    let listeners = [listener(), listener()];
+    let (actor, scope, first, dependent, revision) = team_fixture_setup(&scratch);
+    let actor = std::sync::Arc::new(actor);
+    actor.enable_team_execution(revision).unwrap();
+    actor.enable_model_runtime(revision).unwrap();
+    let mut catalog_revision = 0;
+    let mut versions = Vec::new();
+    for (index, listen) in listeners.iter().enumerate() {
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listen.local_addr().unwrap()
+        );
+        let model = format!("fixture-model-{index}");
+        let created = actor
+            .create_provider_profile(
+                catalog_revision,
+                ApprovedProviderMetadata::confirmed_local_anonymous_by_host(&endpoint, &model)
+                    .unwrap(),
+            )
+            .unwrap();
+        let enabled = actor
+            .set_provider_profile_state(
+                created.catalog_revision,
+                created.version,
+                ProfileState::Enabled,
+            )
+            .unwrap();
+        catalog_revision = enabled.catalog_revision;
+        versions.push(enabled.version);
+    }
+    let entries = versions
+        .iter()
+        .copied()
+        .zip(listeners.iter())
+        .enumerate()
+        .map(|(index, (version, listen))| {
+            let endpoint = format!(
+                "http://{}/v1/chat/completions",
+                listen.local_addr().unwrap()
+            );
+            let model = format!("fixture-model-{index}");
+            (
+                version,
+                ProfileSetupDraft::local_anonymous_with_credential(
+                    &endpoint,
+                    &model,
+                    ActivationCredential::from_native_input(None),
+                )
+                .unwrap()
+                .into_parts_after_native_approval(),
+            )
+        })
+        .collect();
+    let activated = actor
+        .activate_team_profile_set(scope, revision, catalog_revision, entries)
+        .unwrap();
+    let final_catalog = activated.catalog_revision();
+    assert_eq!(final_catalog, catalog_revision + 2);
+    let summaries = activated.profiles();
+    let profiles = summaries
+        .iter()
+        .map(|summary| ProviderVersion {
+            id: summary.version.id().get(),
+            revision: summary.version.revision(),
+        })
+        .collect::<Vec<_>>();
+    let worker =
+        NativeRuntimeWorker::start_team_profile_set(actor.clone(), activated, worker_timeouts())
+            .unwrap();
+    let handle = worker.handle();
+    let read = handle
+        .read_claimed_team_profile_set(scope, revision)
+        .unwrap();
+    assert_eq!(read.profiles, summaries);
+    assert_eq!(
+        read.transports,
+        profiles
+            .iter()
+            .copied()
+            .map(|version| (version, ProfileSetupTransport::LocalLoopbackAnonymous))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(read.catalog_revision, final_catalog);
+    assert_eq!(handle.profiles().unwrap(), summaries);
+    let mut foreign = scope;
+    foreign.epoch = pixh_core::WorkspaceEpoch::new(scope.epoch.get() + 1).unwrap();
+    assert!(
+        handle
+            .read_claimed_team_profile_set(foreign, revision)
+            .is_err()
+    );
+    assert!(
+        handle
+            .read_claimed_team_profile_set(scope, revision - 1)
+            .is_err()
+    );
+    // Neither the previous single-profile worker nor generic catalog
+    // dispatch can enter this claimed read-only set; status remains usable.
+    assert!(matches!(
+        actor.activate_provider_profile(final_catalog, profiles[0]),
+        Err(StoreError::CapabilitiesDisabled)
+    ));
+    assert!(matches!(
+        actor.select_workspace(revision, None),
+        Err(StoreError::CapabilitiesDisabled)
+    ));
+    assert!(matches!(
+        actor.append_user_message_body_local(
+            revision,
+            TranscriptScope {
+                workspace: scope.workspace,
+                epoch: scope.epoch
+            },
+            "no generic append"
+        ),
+        Err(StoreError::CapabilitiesDisabled)
+    ));
+    assert_eq!(actor.snapshot().unwrap().revision, revision);
+    let team = actor.read_team(scope, revision).unwrap();
+    let one = team.members.first().unwrap().clone();
+    let first_binding = actor
+        .preview_team_member_profile(TeamMemberProfileRequest {
+            scope,
+            expected_revision: revision,
+            member: one.id,
+            member_revision: one.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: final_catalog,
+            profile: profiles[0],
+        })
+        .unwrap();
+    let (first_receipt, first_binding) = actor.bind_team_member_profile(first_binding).unwrap();
+    let created = actor
+        .mutate_team(
+            scope,
+            first_receipt.revision,
+            TeamAction::CreateMember {
+                kind: MemberKind::AgentSeat,
+                name: "Second fixture seat".into(),
+                role_label: "Writer".into(),
+            },
+        )
+        .unwrap();
+    let two = created
+        .snapshot
+        .members
+        .iter()
+        .find(|member| member.id != one.id)
+        .unwrap();
+    let dependent_row = created
+        .snapshot
+        .tasks
+        .iter()
+        .find(|row| row.task.id == dependent)
+        .unwrap();
+    let assigned = actor
+        .mutate_team(
+            scope,
+            created.receipt.revision,
+            TeamAction::Change(T::Assign {
+                task: dependent,
+                expected_assignment_revision: dependent_row.task.assignment_revision,
+                member: Some(two.id),
+            }),
+        )
+        .unwrap();
+    let second_binding = actor
+        .preview_team_member_profile(TeamMemberProfileRequest {
+            scope,
+            expected_revision: assigned.receipt.revision,
+            member: two.id,
+            member_revision: two.config_revision,
+            expected_binding_revision: None,
+            provider_catalog_revision: final_catalog,
+            profile: profiles[1],
+        })
+        .unwrap();
+    let (second_receipt, second_binding) = actor.bind_team_member_profile(second_binding).unwrap();
+    let current = second_receipt.revision;
+    assert_eq!(first_binding.profile, profiles[0]);
+    assert_eq!(second_binding.profile, profiles[1]);
+    assert!(
+        handle
+            .read_claimed_team_profile_set(scope, revision)
+            .is_err()
+    );
+    assert_eq!(
+        handle
+            .read_claimed_team_profile_set(scope, current)
+            .unwrap()
+            .profiles,
+        summaries
+    );
+    let request = TeamConsentRequest {
+        scope,
+        task: first,
+        expected_revision: current,
+        binding_revision: first_binding.binding_revision,
+    };
+    assert!(matches!(
+        handle.preview_team_consent(request),
+        Err(WorkerError::RuntimeDisabled)
+    ));
+    #[cfg(feature = "native-team-wave-rehearsal")]
+    assert!(matches!(
+        handle.preview_team_wave(vec![request]),
+        Err(WorkerError::RuntimeDisabled)
+    ));
+    assert!(matches!(
+        handle.preview_consent(
+            TranscriptScope {
+                workspace: scope.workspace,
+                epoch: scope.epoch
+            },
+            RequestId::new(1).unwrap(),
+            current,
+            summaries[0].version
+        ),
+        Err(WorkerError::RuntimeDisabled)
+    ));
+    assert!(actor.snapshot().unwrap().runs.is_empty());
+    for listen in &listeners {
+        no_request(listen);
+    }
+    worker.shutdown().unwrap(); // actual thread join and actor release ACK
+    assert!(
+        handle
+            .read_claimed_team_profile_set(scope, current)
+            .is_err()
+    );
+    let changed = actor
+        .activate_provider_profile(final_catalog, profiles[0])
+        .unwrap();
+    assert_eq!(changed.catalog_revision, final_catalog + 1);
+    assert_eq!(actor.snapshot().unwrap().revision, current);
+    for listen in &listeners {
+        no_request(listen);
+    }
+    std::sync::Arc::try_unwrap(actor)
+        .ok()
+        .unwrap()
+        .shutdown()
+        .unwrap();
+}

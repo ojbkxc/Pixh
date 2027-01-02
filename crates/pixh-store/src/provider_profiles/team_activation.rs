@@ -75,6 +75,9 @@ impl ProviderCatalog<'_> {
         #[cfg(test)] fail_after_profile_id: Option<u64>,
         #[cfg(not(test))] _fail_after_profile_id: Option<u64>,
     ) -> Result<ActivatedSetCustody, StoreError> {
+        if self.owner.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if !(2..=MAX_TEAM_ACTIVATION_SET).contains(&entries.len()) {
             return Err(StoreError::Bound);
         }

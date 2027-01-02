@@ -432,7 +432,7 @@ function projectTaskReceipt(value,s,taskId){
   if(!scope||!validId(taskId)||!record(value)||value.taskId!==taskId||!validRevision(value.revision)||
     value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch)c5Error();
   const common=["status","workspaceId","workspaceEpoch","taskId","revision"];
-  if(value.status==="denied-before-admission"){
+  if(["denied-before-admission","cancelled-before-admission"].includes(value.status)){
     if(!exact(value,common)||value.revision!==s.revision)c5Error();
   }else if(["closed-unknown","completed"].includes(value.status)){
     if(!exact(value,[...common,"runId",...(value.status==="completed"?["resultId"]:[])])||
@@ -952,6 +952,11 @@ export function createBridge(host){
       s=validateSnapshot(s);const scope=projectTaskScope(s);
       if(!scope||!validId(taskId))c5Error();
       const value=await invoke("cancel_project_task",{...scope,taskId});
+      if(exact(value,["status","workspaceId","workspaceEpoch","taskId","expectedRevision","revision"])&&value.status==="stale-no-request"){
+        if(value.workspaceId!==scope.workspaceId||value.workspaceEpoch!==scope.workspaceEpoch||value.taskId!==taskId||
+          value.expectedRevision!==s.revision||!validRevision(value.revision)||value.revision<=s.revision)c5Error();
+        return {...value};
+      }
       if(!exact(value,["status","workspaceId","workspaceEpoch","taskId","revision"])||
         value.status!=="local-cancellation-requested"||!teamScopeMatch(value,scope)||value.taskId!==taskId)c5Error();
       return {...value};
