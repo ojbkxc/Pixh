@@ -521,10 +521,7 @@ async fn models_fetch_openai_and_anthropic_shapes_sanitize_and_cap() {
     let (endpoint, handle) = serve_once("/v1/models", |mut socket| {
         let (header, body) = read_http_request(&mut socket);
         assert!(header.starts_with("GET /v1/models HTTP/1.1\r\n"));
-        assert_eq!(
-            header_values(&header, "authorization"),
-            vec![format!("Bearer {TEST_OPENAI_KEY}").as_str()]
-        );
+        assert!(header_values(&header, "authorization").is_empty());
         assert!(header_values(&header, "x-api-key").is_empty());
         assert!(body.is_empty());
         let payload = serde_json::json!({
@@ -547,7 +544,7 @@ async fn models_fetch_openai_and_anthropic_shapes_sanitize_and_cap() {
     let result = fetch_models(
         &test_transport(),
         &endpoint,
-        ModelsProbeAuth::Bearer(TEST_OPENAI_KEY),
+        ModelsProbeAuth::Anonymous,
         &Cancellation::new(),
     )
     .await
@@ -561,17 +558,11 @@ async fn models_fetch_openai_and_anthropic_shapes_sanitize_and_cap() {
     );
     handle.join().unwrap();
 
-    // Anthropic shape uses x-api-key + anthropic-version.
+    // Anthropic response shape also parses on the anonymous local fixture.
     let (endpoint, handle) = serve_once("/v1/models", |mut socket| {
         let (header, _) = read_http_request(&mut socket);
-        assert_eq!(
-            header_values(&header, "x-api-key"),
-            vec![TEST_ANTHROPIC_KEY]
-        );
-        assert_eq!(
-            header_values(&header, "anthropic-version"),
-            vec![API_VERSION]
-        );
+        assert!(header_values(&header, "x-api-key").is_empty());
+        assert!(header_values(&header, "anthropic-version").is_empty());
         assert!(header_values(&header, "authorization").is_empty());
         let payload = serde_json::json!({
             "data": [
@@ -589,7 +580,7 @@ async fn models_fetch_openai_and_anthropic_shapes_sanitize_and_cap() {
     let result = fetch_models(
         &test_transport(),
         &endpoint,
-        ModelsProbeAuth::AnthropicApiKey(TEST_ANTHROPIC_KEY),
+        ModelsProbeAuth::Anonymous,
         &Cancellation::new(),
     )
     .await
@@ -711,7 +702,7 @@ async fn models_fetch_unsupported_empty_oversize_auth_cancel_and_probe() {
         fetch_models(
             &test_transport(),
             &endpoint,
-            ModelsProbeAuth::Bearer(TEST_OPENAI_KEY),
+            ModelsProbeAuth::Anonymous,
             &Cancellation::new(),
         )
         .await,
@@ -911,4 +902,41 @@ async fn reviewed_local_listing_gets_only_the_exact_anonymous_route() {
     let models = query.fetch_after_native_approval().await.unwrap();
     server.join().unwrap();
     assert_eq!(models, vec![ModelId::new("fixture").unwrap()]);
+}
+
+#[tokio::test]
+async fn unbound_model_queries_refuse_all_keys_before_network_io() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = Endpoint::local_model_http(&format!(
+        "http://{}/v1/models",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let client = test_transport();
+    let cancel = Cancellation::new();
+    for auth in [
+        ModelsProbeAuth::Bearer(TEST_OPENAI_KEY),
+        ModelsProbeAuth::AnthropicApiKey(TEST_ANTHROPIC_KEY),
+    ] {
+        let error = fetch_models(&client, &endpoint, auth, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, FailureKind::InvalidCredential);
+        assert_eq!(error.delivery, Delivery::NotAttempted);
+    }
+    let error = probe_endpoint(
+        &client,
+        &endpoint,
+        ModelsProbeAuth::Bearer(TEST_OPENAI_KEY),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, FailureKind::InvalidCredential);
+    assert_eq!(error.delivery, Delivery::NotAttempted);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
 }

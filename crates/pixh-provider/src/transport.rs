@@ -14,6 +14,15 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+#[cfg(feature = "anthropic-worker-tls-fixture")]
+mod tls_fixture;
+#[cfg(feature = "anthropic-worker-tls-fixture")]
+mod tls_fixture_material;
+#[cfg(feature = "anthropic-worker-tls-fixture")]
+pub use tls_fixture::{
+    OwnedAnthropicTlsFixture, OwnedAnthropicTlsTransport, TlsFixtureError, TlsFixtureReceipt,
+};
+
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WALL_TIME: Duration = Duration::from_secs(900);
@@ -290,6 +299,8 @@ fn auth_header(key: Option<&str>) -> Result<Option<header::HeaderValue>, Failure
 pub struct Transport {
     client: Client,
     timeouts: Timeouts,
+    #[cfg(feature = "anthropic-worker-tls-fixture")]
+    fixture: Option<tls_fixture::FixtureGuard>,
 }
 
 /// The HTTP body driver owns framing lifecycle, cancellation and error
@@ -364,11 +375,25 @@ impl Transport {
         if !timeouts.valid() {
             return Err(Failure::before(FailureKind::InvalidConfiguration));
         }
+        // Normal public trust and resolver remain exactly as before.
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Self::with_roots_and_resolver(timeouts, resolver, roots)
+    }
+
+    // Private shared client construction. The only alternate roots/resolver
+    // are an explicitly compiled owned synthetic loopback TLS fixture.
+    fn with_roots_and_resolver(
+        timeouts: Timeouts,
+        resolver: impl reqwest::dns::Resolve + 'static,
+        roots: rustls::RootCertStore,
+    ) -> Result<Self, Failure> {
+        if !timeouts.valid() {
+            return Err(Failure::before(FailureKind::InvalidConfiguration));
+        }
         // reqwest 0.13 has no WebPKI-only feature. Provide an explicit pinned
         // rustls config instead of accepting OS roots or adding a second TLS
         // backend. Ring is selected per client, not globally.
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         // Ring is already shared by PIXH's other dependencies. Rustls 0.23.49
         // warns because this provider has no post-quantum algorithms, not
         // because conventional verified TLS 1.2/1.3 is disabled. Revisit
@@ -398,7 +423,22 @@ impl Transport {
             .pool_max_idle_per_host(4)
             .build()
             .map_err(|_| Failure::before(FailureKind::ClientInitialization))?;
-        Ok(Self { client, timeouts })
+        Ok(Self {
+            client,
+            timeouts,
+            #[cfg(feature = "anthropic-worker-tls-fixture")]
+            fixture: None,
+        })
+    }
+
+    /// The alternate owned fixture client is never an ordinary GET/OpenAI/
+    /// project transport. Reject before constructing any outbound request.
+    pub(crate) fn ordinary_request_guard(&self) -> Result<(), Failure> {
+        #[cfg(feature = "anthropic-worker-tls-fixture")]
+        if self.fixture.is_some() {
+            return Err(Failure::before(FailureKind::DestinationDenied));
+        }
+        Ok(())
     }
 
     /// Returns success only on valid stream terminal marker followed by clean
@@ -447,6 +487,7 @@ impl Transport {
         cancellation: &Cancellation,
         emit: impl FnMut(Event),
     ) -> Result<(), Failure> {
+        self.ordinary_request_guard()?;
         let auth = auth_header(key)?;
         let mut builder = self.post_sse(endpoint, body);
         if let Some(auth) = auth {
@@ -499,9 +540,16 @@ impl Transport {
         if prepared_bytes.is_empty() || prepared_bytes.len() > MAX_REQUEST_BYTES {
             return Err(Failure::before(FailureKind::InvalidRequest));
         }
-        // Reject noncanonical bodies before sending any key or request bytes.
+        // Low-level legacy callers cannot bypass the exact text-only body
+        // grammar with arbitrary JSON. Native typed plans use these bytes.
         crate::anthropic::validate_request_bytes(&prepared_bytes)
             .map_err(|_| Failure::before(FailureKind::InvalidRequest))?;
+        #[cfg(feature = "anthropic-worker-tls-fixture")]
+        if let Some(guard) = &self.fixture {
+            // Exact reserved host, owned port/path, fixed synthetic key and
+            // single approved POST. No other request reaches this client.
+            guard.claim(endpoint, api_key, &prepared_bytes)?;
+        }
         let key = anthropic_key_header(api_key)?;
         let builder = self
             .post_sse(endpoint, prepared_bytes)
@@ -645,6 +693,7 @@ impl Transport {
         body: Vec<u8>,
         cancellation: &Cancellation,
     ) -> Result<crate::project_tool::ParsedCall, Failure> {
+        self.ordinary_request_guard()?;
         let auth = auth_header(key)?;
         let mut builder = self.post_sse(endpoint, body);
         if let Some(auth) = auth {

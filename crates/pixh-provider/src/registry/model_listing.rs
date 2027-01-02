@@ -2,7 +2,7 @@
 use super::{ActivationCredential, ModelId, ProfileSetupTransport};
 use crate::{
     custody::valid_bearer,
-    models::{ModelsProbeAuth, ModelsProbeResult, fetch_models},
+    models::{ModelsProbeAuth, ModelsProbeResult, fetch_models_bound},
     transport::{Cancellation, Endpoint, Timeouts, Transport},
 };
 use std::time::Duration;
@@ -69,15 +69,12 @@ impl ModelListing {
         .ok()?;
         let key = self.credential.0.as_ref().map(|value| value.as_str());
         let auth = key.map_or(ModelsProbeAuth::Anonymous, ModelsProbeAuth::Bearer);
-        match fetch_models(&client, &self.endpoint, auth, &Cancellation::new())
+        match fetch_models_bound(&client, &self.endpoint, auth, &Cancellation::new())
             .await
             .ok()?
         {
-            ModelsProbeResult::Listed(mut ids) => {
-                // Never return a reflected token as an identifier.
-                ids.retain(|id| key.is_none_or(|secret| !id.as_str().contains(secret)));
-                Some(ids)
-            }
+            // Decoder rejects a reflected credential before returning any IDs.
+            ModelsProbeResult::Listed(ids) => Some(ids),
             ModelsProbeResult::UnsupportedOrEmpty { .. } => Some(Vec::new()),
         }
     }

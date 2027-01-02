@@ -1,8 +1,10 @@
 //! Explicit non-fixture native project wire custody. The actual provider
 //! registry owns credentials and immutable request bytes. These public
 //! comparison objects are NOT actor receipts, native consent, local IO or
-//! dispatch authority. Until C5 supplies an actor-issued consumed arm, the
-//! sealed transport constructors remain private (unit tests exercise them).
+//! dispatch authority. The initial low-level transport is for the trusted
+//! feature-only runtime owner, not an actor permission. Continuation has
+//! the same trusted substrate boundary and requires a separate actual
+//! owner disclosure permit in its sole runtime composition.
 use super::*;
 use crate::{
     profile::ProfileError,
@@ -98,6 +100,27 @@ impl ProductContinuationCandidate {
     pub fn preparation(&self) -> &ContinuationPreparation {
         &self.preparation
     }
+    /// The exact parsed tool call and canonical bytes already present in
+    /// the immutable candidate. Presentation only; no admission or effect.
+    pub fn call(&self) -> &crate::project_tool::ParsedCall {
+        self.initial.call()
+    }
+    pub fn canonical_tool_result(&self) -> Option<&[u8]> {
+        let message = self
+            .preparation
+            .request()
+            .get("messages")?
+            .as_array()?
+            .last()?
+            .as_object()?;
+        if message.len() != 3
+            || message.get("role")?.as_str()? != "tool"
+            || message.get("tool_call_id")?.as_str()? != self.call().id()
+        {
+            return None;
+        }
+        Some(message.get("content")?.as_str()?.as_bytes())
+    }
     pub fn witness(&self) -> ProductContinuationWitness {
         ProductContinuationWitness {
             registry: Arc::clone(&self.initial.evidence.prepared.incarnation),
@@ -139,31 +162,37 @@ impl ProductContinuationCandidate {
     }
 }
 
-// No non-test constructor exists. The eventual runtime owner must consume
-// the exact C5 actor permit and positive receipt, not expose these seals.
-#[allow(dead_code)]
-struct ProductInitialDispatch(VerifiedInitialPreparation);
-#[allow(dead_code)]
+// Trusted Rust substrate, not a durable admission/consent entry point.
+// The provider crate cannot depend on the store that already depends on
+// it. Only its explicitly gated native runtime owner may reach this
+// method after consuming the actual actor slot, positive ACK and fresh
+// owner/grant checks. Privileged Rust callers are not sandboxed by crate
+// visibility. No renderer, default route, or generic approval parameter.
 impl ProviderRegistry {
-    async fn execute_native_product_initial(
+    pub async fn execute_product_initial_substrate(
         &self,
         authority: &NativeProjectAuthority,
         required: &ProjectProviderRequirement<'_>,
-        dispatch: ProductInitialDispatch,
+        verified: VerifiedInitialPreparation,
         transport: &Transport,
         cancellation: &Cancellation,
-    ) -> Result<InitialToolRequestEvidence, Error> {
-        self.verify_native_project_initial_comparison(authority, required, &dispatch.0)?;
-        let VerifiedInitialPreparation { prepared, wire, .. } = dispatch.0;
+    ) -> Result<VerifiedInitialToolRequest, Error> {
+        self.verify_native_project_initial_comparison(authority, required, &verified)?;
+        let VerifiedInitialPreparation {
+            prepared,
+            wire,
+            historical,
+            expected,
+            ..
+        } = verified;
         let entry = self.checked_project_initial(&prepared)?;
-        let expected = prepared.binding().request_sha256;
         let call = entry
             .profile
             .stream_product_project_tool(
                 transport,
                 required.transport,
                 wire,
-                expected,
+                expected.request_sha256,
                 cancellation,
             )
             .await
@@ -179,15 +208,19 @@ impl ProviderRegistry {
                 delivery: Delivery::MayHaveReachedProvider,
             }));
         }
-        Ok(InitialToolRequestEvidence { prepared, call })
+        self.verify_native_project_authorized_evidence(
+            authority,
+            required,
+            InitialToolRequestEvidence { prepared, call },
+            historical,
+            expected,
+        )
     }
 }
 
-/// Private move-only continuation dispatch seal: only the module's tests
-/// construct this until real actor-issued disclosure receipt integration.
-#[allow(dead_code)]
+/// Private move-only execution handoff, constructed only after the
+/// exact current candidate/registry comparison in the substrate.
 pub(in crate::registry) struct ProductContinuationDispatch(ProductContinuationCandidate);
-#[allow(dead_code)]
 impl ProductContinuationDispatch {
     pub(in crate::registry) fn into_payload(
         self,
@@ -201,47 +234,124 @@ impl ProductContinuationDispatch {
     }
 }
 
-#[allow(dead_code)]
-struct ProductContinuationReceipt {
+/// Actual strict text completion of one exact continuation. No public
+/// constructor, raw request/credentials, Clone, Debug or serialization.
+/// The actor must compare its own retained witness and durable slot.
+pub struct ProductContinuationReceipt {
     evidence: CompletionEvidence,
     witness: ProductContinuationWitness,
 }
-#[allow(dead_code)]
+impl ProductContinuationReceipt {
+    pub fn binding(&self) -> &ProductContinuationBinding {
+        &self.witness.binding
+    }
+    pub fn matches_witness(&self, witness: &ProductContinuationWitness) -> bool {
+        self.witness.matches(witness)
+    }
+    pub fn body(&self) -> &str {
+        self.evidence.body()
+    }
+    /// Only after independent exact actor settlement comparison.
+    pub fn into_body(self) -> String {
+        self.evidence.into_body()
+    }
+}
 #[derive(Debug)]
-enum ProductContinuationFailure {
+pub enum ProductContinuationFailure {
     Comparison(Error),
     Execution(ExecutionFailure),
 }
-#[allow(dead_code)]
+
+/// Opaque actual terminal failure of the consumed candidate. The public
+/// diagnostic enum alone is never actor settlement evidence. No caller
+/// constructor or Clone, and Debug omits all binding/body/route facts.
+pub struct ProductContinuationFailureReceipt {
+    failure: ProductContinuationFailure,
+    witness: ProductContinuationWitness,
+}
+impl ProductContinuationFailureReceipt {
+    pub fn binding(&self) -> &ProductContinuationBinding {
+        &self.witness.binding
+    }
+    pub fn matches_witness(&self, witness: &ProductContinuationWitness) -> bool {
+        self.witness.matches(witness)
+    }
+    pub fn failure(&self) -> &ProductContinuationFailure {
+        &self.failure
+    }
+}
+impl std::fmt::Debug for ProductContinuationFailureReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let class = match &self.failure {
+            ProductContinuationFailure::Comparison(_) => "comparison",
+            ProductContinuationFailure::Execution(_) => "execution",
+        };
+        f.debug_tuple("ProductContinuationFailureReceipt")
+            .field(&class)
+            .finish()
+    }
+}
 impl ProviderRegistry {
-    async fn execute_native_product_continuation(
+    /// Trusted Rust transport substrate only, never itself the durable
+    /// tag27 or fresh native disclosure permission. The runtime owner
+    /// separately consumes a real actor-issued disclosure arm and bounded
+    /// positive ACK and rechecks current held grant/actor/provider state
+    /// immediately before polling this future. Rust crate visibility does
+    /// not sandbox deliberately privileged callers. No renderer/default
+    /// route, arbitrary body, fallback, retry or third tool continuation.
+    pub async fn execute_product_continuation_substrate(
         &self,
         authority: &NativeProjectAuthority,
         required: &ProjectProviderRequirement<'_>,
-        dispatch: ProductContinuationDispatch,
+        candidate: ProductContinuationCandidate,
         transport: &Transport,
         cancellation: &Cancellation,
-    ) -> Result<ProductContinuationReceipt, ProductContinuationFailure> {
-        dispatch
-            .0
-            .verify_current(self, authority, required)
-            .map_err(ProductContinuationFailure::Comparison)?;
-        let witness = dispatch.0.witness();
-        let evidence = self
-            .execute_project_product_continuation(dispatch, transport, cancellation)
+    ) -> Result<ProductContinuationReceipt, ProductContinuationFailureReceipt> {
+        // Capture the exact candidate's private incarnation and identity
+        // before consuming it; even a comparison failure returns a bound
+        // terminal receipt, not a caller-authorable diagnostic.
+        let witness = candidate.witness();
+        if let Err(error) = candidate.verify_current(self, authority, required) {
+            return Err(ProductContinuationFailureReceipt {
+                failure: ProductContinuationFailure::Comparison(error),
+                witness,
+            });
+        }
+        let evidence = match self
+            .execute_project_product_continuation(
+                ProductContinuationDispatch(candidate),
+                transport,
+                cancellation,
+            )
             .await
-            .map_err(ProductContinuationFailure::Execution)?;
+        {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                return Err(ProductContinuationFailureReceipt {
+                    failure: ProductContinuationFailure::Execution(error),
+                    witness,
+                });
+            }
+        };
         let binding = &witness.binding;
         if !evidence.belongs_to(self)
             || evidence.profile_version() != binding.initial.profile
             || evidence.model() != &binding.initial.model
             || evidence.context_sha256() != binding.continuation.context_sha256
             || evidence.request_sha256() != binding.continuation.request_sha256
+            || cancellation.is_cancelled()
         {
-            return Err(ProductContinuationFailure::Execution(ExecutionFailure {
-                kind: super::super::execution::ExecutionErrorKind::InvalidRequest,
-                delivery: Delivery::MayHaveReachedProvider,
-            }));
+            return Err(ProductContinuationFailureReceipt {
+                failure: ProductContinuationFailure::Execution(ExecutionFailure {
+                    kind: if cancellation.is_cancelled() {
+                        super::super::execution::ExecutionErrorKind::Cancelled
+                    } else {
+                        super::super::execution::ExecutionErrorKind::InvalidRequest
+                    },
+                    delivery: Delivery::MayHaveReachedProvider,
+                }),
+                witness,
+            });
         }
         Ok(ProductContinuationReceipt { evidence, witness })
     }
@@ -375,10 +485,10 @@ mod tests {
                 cancel.cancel();
                 assert!(matches!(
                     registry
-                        .execute_native_product_initial(
+                        .execute_product_initial_substrate(
                             &authority,
                             &required,
-                            ProductInitialDispatch(verified),
+                            verified,
                             &normal_transport(),
                             &cancel
                         )
@@ -397,25 +507,16 @@ mod tests {
                 tool_response(),
             );
             let actual = registry
-                .execute_native_product_initial(
+                .execute_product_initial_substrate(
                     &authority,
                     &required,
-                    ProductInitialDispatch(verified),
+                    verified,
                     &normal_transport(),
                     &cancel,
                 )
                 .await
                 .unwrap();
             let listener = first.join().unwrap();
-            let actual = registry
-                .verify_native_project_authorized_evidence(
-                    &authority,
-                    &required,
-                    actual,
-                    initial(),
-                    expected,
-                )
-                .unwrap();
             assert!(actual.matches_preparation_witness(&initial_witness));
             assert_eq!(actual.call().tool(), Tool::ListDirectory);
             assert_eq!(actual.call().components(), ["src"]);
@@ -445,8 +546,17 @@ mod tests {
             )
             .unwrap();
             assert!(candidate.matches_initial(&initial_witness));
+            assert_eq!(candidate.canonical_tool_result(), Some(output.as_slice()));
+            assert_eq!(candidate.call().tool(), Tool::ListDirectory);
             let witness = candidate.witness();
             assert!(candidate.matches_witness(&witness));
+            // An independently allocated witness with identical scalar
+            // binding cannot authorize terminal settlement.
+            let other_witness = ProductContinuationWitness {
+                registry: witness.registry.clone(),
+                slot: Arc::new(()),
+                binding: witness.binding.clone(),
+            };
             let foreign = ProviderRegistry::from_persisted_activation(
                 profile,
                 ApprovedProfile::confirmed_by_host(
@@ -469,8 +579,8 @@ mod tests {
                 no_request(&listener);
                 continue;
             }
-            // Synthetic test-only seal; real application must instead wait for
-            // the actor's actual independently approved disclosure arm.
+            // Synthetic substrate test; real application separately
+            // consumes the independently approved actor disclosure arm.
             let second = phase(
                 listener,
                 serde_json::to_vec(comparison.request()).unwrap(),
@@ -481,10 +591,10 @@ mod tests {
                 },
             );
             let result = registry
-                .execute_native_product_continuation(
+                .execute_product_continuation_substrate(
                     &authority,
                     &required,
-                    ProductContinuationDispatch(candidate),
+                    candidate,
                     &normal_transport(),
                     &cancel,
                 )
@@ -493,15 +603,21 @@ mod tests {
             no_request(&listener);
             if action == 3 {
                 let receipt = result.unwrap();
-                assert!(receipt.witness.matches(&witness));
-                assert_eq!(receipt.evidence.body(), "Observed project listing.");
+                assert!(receipt.matches_witness(&witness));
+                assert!(!receipt.matches_witness(&other_witness));
+                assert_eq!(receipt.body(), "Observed project listing.");
             } else {
+                let Err(failure) = result else {
+                    panic!("expected bound continuation failure")
+                };
+                assert!(failure.matches_witness(&witness));
+                assert!(!failure.matches_witness(&other_witness));
                 assert!(matches!(
-                    result,
-                    Err(ProductContinuationFailure::Execution(ExecutionFailure {
+                    failure.failure(),
+                    ProductContinuationFailure::Execution(ExecutionFailure {
                         delivery: Delivery::MayHaveReachedProvider,
                         ..
-                    }))
+                    })
                 ));
             }
         }

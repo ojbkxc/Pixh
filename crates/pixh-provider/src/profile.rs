@@ -27,8 +27,10 @@ impl std::fmt::Display for ProfileError {
 impl std::error::Error for ProfileError {}
 
 /// Memory-only profile. Endpoint and authentication mode never change:
-/// rotating a key requires exclusive access, and no API copies a key to a
-/// different endpoint. There is no Clone, Debug, Display or serialization of
+/// rotating a key requires exclusive access. The native registry may
+/// authorize one explicit same-origin GET to a separately displayed exact
+/// probe URL; the key stays in the borrowed profile, never copied between
+/// profiles or exposed to the renderer. No Clone, Debug, Display or serialization of
 /// this object. The caller may expose only CredentialStatus to user interfaces.
 pub struct ProviderProfile {
     endpoint: Endpoint,
@@ -125,6 +127,45 @@ impl ProviderProfile {
             )
             .await
             .map_err(ProfileError::Transport)
+    }
+
+    // The registry is the only caller and must consume an exact native
+    // challenge before this method. Recheck same origin and HTTP anonymous
+    // policy at the credential boundary too; never copy raw key out.
+    pub(crate) async fn approved_models_probe(
+        &self,
+        transport: &Transport,
+        endpoint: &Endpoint,
+        operation: crate::models::ModelsProbeOperation,
+        cancellation: &Cancellation,
+    ) -> Result<crate::models::ModelsProbeOutcome, ProfileError> {
+        use crate::models::{self, ModelsProbeAuth, ModelsProbeOperation, ModelsProbeOutcome};
+        if !models::same_origin(&self.endpoint, endpoint) {
+            return Err(ProfileError::Transport(Failure::before(
+                FailureKind::InvalidEndpoint,
+            )));
+        }
+        let key = self.request_key(cancellation)?;
+        if endpoint.canonical_url().scheme() == "http" && key.is_some() {
+            return Err(ProfileError::Transport(Failure::before(
+                FailureKind::InvalidCredential,
+            )));
+        }
+        let auth = key.map_or(ModelsProbeAuth::Anonymous, ModelsProbeAuth::Bearer);
+        match operation {
+            ModelsProbeOperation::ListModels => {
+                models::fetch_models_bound(transport, endpoint, auth, cancellation)
+                    .await
+                    .map(ModelsProbeOutcome::Models)
+                    .map_err(ProfileError::Transport)
+            }
+            ModelsProbeOperation::Reachability => {
+                models::probe_endpoint_bound(transport, endpoint, auth, cancellation)
+                    .await
+                    .map(ModelsProbeOutcome::Reachability)
+                    .map_err(ProfileError::Transport)
+            }
+        }
     }
 
     fn request_key(&self, cancellation: &Cancellation) -> Result<Option<&str>, ProfileError> {

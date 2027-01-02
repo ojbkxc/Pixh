@@ -667,8 +667,13 @@ mod tests {
 pub mod execution;
 #[cfg(feature = "persisted-activation")]
 pub mod model_listing;
+pub mod models_probe;
 #[cfg(feature = "project-tool-response")]
 pub mod project_evidence;
+#[cfg(feature = "persisted-team-profile-set")]
+mod team_profile_set;
+#[cfg(feature = "persisted-team-profile-set")]
+pub use team_profile_set::TeamProfileSetRegistryWitness;
 
 #[cfg(feature = "persisted-activation")]
 mod setup;
