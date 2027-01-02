@@ -4,6 +4,8 @@ use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub mod credentials;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROFILE: &str = "profile-v1";
 const LOCK: &str = "host.lock";
