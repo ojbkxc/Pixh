@@ -57,6 +57,7 @@ pub(super) struct ProjectState {
     pub(super) mode: HistoricalProjectMode,
     pub(super) armed_revision: Option<u64>,
     pub(super) ledger: Ledger,
+    pub(super) local_result_request: Option<RequestId>,
 }
 impl std::fmt::Debug for ProjectState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -141,6 +142,7 @@ pub(super) fn apply(state: &mut Catalog, write: &QueueRecord) -> Result<(), Stor
                 mode: write.mode,
                 armed_revision: None,
                 ledger: Ledger::default(),
+                local_result_request: None,
             },
         )
         .is_some()

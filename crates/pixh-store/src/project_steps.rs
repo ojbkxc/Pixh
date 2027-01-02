@@ -1,14 +1,16 @@
-//! Inactive v7 project arm, requested, and local admission codecs.
+//! Inactive v7 project arm, requested, admission, output and disclosure codecs.
 //! The only writers are disposable unit tests. Historical facts never
 //! recreate a live provider/ProjectGrant, native approval or read permit.
 use super::*;
 use pixh_core::DispatchFence;
-use pixh_provider::project_tool::ParsedCall;
+use pixh_provider::project_tool::{
+    MAX_PROJECT_TOOL_OUTPUT_BYTES, ParsedCall, Tool, continuation_context_digest,
+};
 use pixh_tool_broker::{
     durable::ProjectFact,
     project_protocol::{
-        self as protocol, Admission, BodyRef, CallRecord, Context, Header, Origin, Requested,
-        Stage, TurnIdentity,
+        self as protocol, Admission, BodyRef, CallRecord, Context, Disclosure, Header, LocalResult,
+        Origin, OutputBody, Requested, Stage, TurnIdentity,
     },
 };
 use project_queue::{HistoricalProjectMode, MODE_BYTES};
@@ -16,11 +18,15 @@ use project_queue::{HistoricalProjectMode, MODE_BYTES};
 const ARM: u8 = 31;
 const REQUESTED: u8 = 24;
 const ADMIT: u8 = 25;
+const LOCAL_RESULT: u8 = 26;
+const DISCLOSURE_ARM: u8 = 27;
 const ARM_BYTES: usize = 1 + 113 + MODE_BYTES;
 const HEADER_BYTES: usize = 146;
 const BODY_REF_BYTES: usize = 36;
 const REQUEST_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
 const ADMIT_BYTES: usize = HEADER_BYTES + 32 + 48 + 32;
+const LOCAL_RESULT_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
+const DISCLOSURE_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES + 32 * 3;
 const MAX_CALL_BODY: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,10 +94,58 @@ impl RequestRecord {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+pub(super) struct ResultRecord {
+    result: LocalResult,
+    bytes: Vec<u8>,
+}
+impl ResultRecord {
+    fn parse(result: LocalResult, bytes: Vec<u8>) -> Result<Self, StoreError> {
+        if bytes.is_empty()
+            || bytes.len() > MAX_PROJECT_TOOL_OUTPUT_BYTES
+            || BodyRef::from_bytes(&bytes).map_err(|_| StoreError::CorruptState)? != result.output
+        {
+            return Err(StoreError::CorruptState);
+        }
+        let output: OutputBody =
+            serde_json::from_slice(&bytes).map_err(|_| StoreError::CorruptState)?;
+        // Decode only the typed canonical grammar. The prior historical call
+        // is separately checked by Ledger::propose; this is not tool authority.
+        let tool = match &output {
+            OutputBody::Text { .. } => Tool::ReadText,
+            OutputBody::Directory { .. } => Tool::ListDirectory,
+        };
+        let (canonical, reference) = output.encode(tool).map_err(|_| StoreError::CorruptState)?;
+        if canonical != bytes || reference != result.output {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(Self { result, bytes })
+    }
+    #[cfg(test)]
+    pub(super) fn from_output(
+        header: Header,
+        admission_sha256: [u8; 32],
+        tool: Tool,
+        output: &OutputBody,
+    ) -> Result<Self, StoreError> {
+        let (bytes, reference) = output.encode(tool).map_err(|_| StoreError::InvalidInput)?;
+        Self::parse(
+            LocalResult {
+                header,
+                admission_sha256,
+                output: reference,
+            },
+            bytes,
+        )
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
 pub(super) enum Write {
     Arm(ArmRecord),
     Requested(RequestRecord),
     Admit(Admission),
+    LocalResult(ResultRecord),
+    DisclosureArm(Disclosure),
 }
 impl std::fmt::Debug for Write {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -99,6 +153,8 @@ impl std::fmt::Debug for Write {
             Self::Arm(_) => "Arm",
             Self::Requested(_) => "Requested",
             Self::Admit(_) => "Admit",
+            Self::LocalResult(_) => "LocalResult",
+            Self::DisclosureArm(_) => "DisclosureArm",
         };
         f.debug_tuple("InactiveProjectStep")
             .field(&variant)
@@ -116,6 +172,25 @@ fn digest(raw: &[u8], start: usize) -> Result<[u8; 32], StoreError> {
         return Err(StoreError::CorruptState);
     }
     Ok(result)
+}
+fn encode_body_ref(reference: BodyRef, out: &mut Vec<u8>) {
+    out.extend_from_slice(&reference.bytes.to_le_bytes());
+    out.extend_from_slice(&reference.sha256);
+}
+fn decode_body_ref(raw: &[u8], offset: usize, max: usize) -> Result<BodyRef, StoreError> {
+    let length = u32::from_le_bytes(
+        raw.get(offset..offset + 4)
+            .ok_or(StoreError::CorruptState)?
+            .try_into()
+            .map_err(|_| StoreError::CorruptState)?,
+    );
+    if length == 0 || usize::try_from(length).map_err(|_| StoreError::CorruptState)? > max {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(BodyRef {
+        bytes: length,
+        sha256: digest(raw, offset + 4)?,
+    })
 }
 fn revision(raw: &[u8], offset: usize) -> Result<u64, StoreError> {
     let value = u64_at(raw, offset)?;
@@ -204,6 +279,7 @@ impl Write {
     pub(super) fn body_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Requested(r) => Some(&r.bytes),
+            Self::LocalResult(r) => Some(&r.bytes),
             _ => None,
         }
     }
@@ -217,8 +293,7 @@ impl Write {
             Self::Requested(r) => {
                 encode_header(REQUESTED, r.requested.header, out);
                 out.extend_from_slice(&r.requested.call.wire_sha256);
-                out.extend_from_slice(&r.body.bytes.to_le_bytes());
-                out.extend_from_slice(&r.body.sha256);
+                encode_body_ref(r.body, out);
             }
             Self::Admit(a) => {
                 encode_header(ADMIT, a.header, out);
@@ -227,6 +302,19 @@ impl Write {
                 out.extend_from_slice(&a.grant.revision.to_le_bytes());
                 out.extend_from_slice(&a.grant.scope_sha256);
                 out.extend_from_slice(&a.review_sha256);
+            }
+            Self::LocalResult(r) => {
+                encode_header(LOCAL_RESULT, r.result.header, out);
+                out.extend_from_slice(&r.result.admission_sha256);
+                encode_body_ref(r.result.output, out);
+            }
+            Self::DisclosureArm(d) => {
+                encode_header(DISCLOSURE_ARM, d.header, out);
+                out.extend_from_slice(&d.admission_sha256);
+                encode_body_ref(d.output, out);
+                out.extend_from_slice(&d.continuation_context_sha256);
+                out.extend_from_slice(&d.continuation_request_sha256);
+                out.extend_from_slice(&d.review_sha256);
             }
         }
     }
@@ -253,23 +341,8 @@ impl Write {
             Some(REQUESTED) if raw.len() == REQUEST_BYTES => {
                 let header = decode_header(raw)?;
                 let wire = digest(raw, HEADER_BYTES)?;
-                let offset = HEADER_BYTES + 32;
-                let length = u32::from_le_bytes(
-                    raw[offset..offset + 4]
-                        .try_into()
-                        .map_err(|_| StoreError::CorruptState)?,
-                );
-                if length == 0
-                    || usize::try_from(length).map_err(|_| StoreError::CorruptState)?
-                        > MAX_CALL_BODY
-                {
-                    return Err(StoreError::CorruptState);
-                }
-                let body = BodyRef {
-                    bytes: length,
-                    sha256: digest(raw, offset + 4)?,
-                };
-                let bytes = transcript::read_body(conn, request, u64::from(length))?;
+                let body = decode_body_ref(raw, HEADER_BYTES + 32, MAX_CALL_BODY)?;
+                let bytes = transcript::read_body(conn, request, u64::from(body.bytes))?;
                 Self::Requested(RequestRecord::parse(header, bytes, wire, body)?)
             }
             Some(ADMIT) if raw.len() == ADMIT_BYTES => {
@@ -288,6 +361,41 @@ impl Write {
                     return Err(StoreError::CorruptState);
                 }
                 Self::Admit(a)
+            }
+            Some(LOCAL_RESULT) if raw.len() == LOCAL_RESULT_BYTES => {
+                let header = decode_header(raw)?;
+                let admission_sha256 = digest(raw, HEADER_BYTES)?;
+                let output =
+                    decode_body_ref(raw, HEADER_BYTES + 32, MAX_PROJECT_TOOL_OUTPUT_BYTES)?;
+                let bytes = transcript::read_body(conn, request, u64::from(output.bytes))?;
+                Self::LocalResult(ResultRecord::parse(
+                    LocalResult {
+                        header,
+                        admission_sha256,
+                        output,
+                    },
+                    bytes,
+                )?)
+            }
+            Some(DISCLOSURE_ARM) if raw.len() == DISCLOSURE_BYTES => {
+                let header = decode_header(raw)?;
+                let offset = HEADER_BYTES + 32;
+                let output = decode_body_ref(raw, offset, MAX_PROJECT_TOOL_OUTPUT_BYTES)?;
+                let offset = offset + BODY_REF_BYTES;
+                let d = Disclosure {
+                    header,
+                    admission_sha256: digest(raw, HEADER_BYTES)?,
+                    output,
+                    continuation_context_sha256: digest(raw, offset)?,
+                    continuation_request_sha256: digest(raw, offset + 32)?,
+                    review_sha256: digest(raw, offset + 64)?,
+                };
+                if d.review_sha256 != d.expected_review_sha256()
+                    || d.continuation_request_sha256 == d.header.turn.initial_request_sha256
+                {
+                    return Err(StoreError::CorruptState);
+                }
+                Self::DisclosureArm(d)
             }
             _ => return Err(StoreError::CorruptState),
         };
@@ -361,8 +469,10 @@ fn apply_arm(state: &mut Catalog, record: &ArmRecord) -> Result<(), StoreError> 
 
 fn apply_protocol(
     state: &mut Catalog,
+    request: RequestId,
     header: Header,
     record: &protocol::Record,
+    body: Option<&[u8]>,
 ) -> Result<(), StoreError> {
     let key = header.turn.key;
     if state.selected != Some(key.workspace) || state.revision != header.expected_revision {
@@ -412,25 +522,75 @@ fn apply_protocol(
         run: *run,
         grant: Some(retained.mode.grant),
     };
+    let local_result = matches!(record, protocol::Record::LocalResult(_));
+    if local_result && retained.local_result_request.is_some() {
+        return Err(StoreError::InvalidInput);
+    }
+    if let protocol::Record::DisclosureArm(d) = record {
+        // The exact prior local-result row was admitted with its body bytes.
+        // Context is rederived from earlier facts, not from caller review SHA.
+        let output = retained.ledger.output().ok_or(StoreError::InvalidInput)?;
+        let call = retained.ledger.call().ok_or(StoreError::InvalidInput)?;
+        let expected_context = continuation_context_digest(
+            binding.selection.context_sha256,
+            binding.request_sha256,
+            call.wire_sha256,
+            output.sha256,
+        );
+        if retained.local_result_request.is_none()
+            || d.continuation_context_sha256 != expected_context
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        // Request SHA is only a historical assertion until the exact initial
+        // immutable request and continuation bytes are independently rebuilt.
+        // No native disclosure or dispatch permit is returned here.
+    }
     let next = retained
         .ledger
-        .propose(ctx, record, None)
+        .propose(ctx, record, body)
         .map_err(|_| StoreError::InvalidInput)?;
-    desk.project_runs
+    let retained = desk
+        .project_runs
         .get_mut(&key.run)
-        .ok_or(StoreError::CorruptState)?
-        .ledger = next;
+        .ok_or(StoreError::CorruptState)?;
+    retained.ledger = next;
+    if local_result {
+        retained.local_result_request = Some(request);
+    }
     Ok(())
 }
 
-pub(super) fn apply(state: &mut Catalog, record: &Write) -> Result<(), StoreError> {
+pub(super) fn apply(
+    state: &mut Catalog,
+    request: RequestId,
+    record: &Write,
+) -> Result<(), StoreError> {
     match record {
         Write::Arm(a) => apply_arm(state, a),
         Write::Requested(r) => apply_protocol(
             state,
+            request,
             r.requested.header,
             &protocol::Record::Requested(r.requested.clone()),
+            None,
         ),
-        Write::Admit(a) => apply_protocol(state, a.header, &protocol::Record::Admit(*a)),
+        Write::Admit(a) => {
+            apply_protocol(state, request, a.header, &protocol::Record::Admit(*a), None)
+        }
+        Write::LocalResult(r) => apply_protocol(
+            state,
+            request,
+            r.result.header,
+            &protocol::Record::LocalResult(r.result),
+            Some(&r.bytes),
+        ),
+        Write::DisclosureArm(d) => apply_protocol(
+            state,
+            request,
+            d.header,
+            &protocol::Record::DisclosureArm(*d),
+            None,
+        ),
     }
 }

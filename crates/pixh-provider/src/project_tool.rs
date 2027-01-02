@@ -636,6 +636,23 @@ pub struct ContinuationPreparation {
     request_sha256: [u8; 32],
     context_sha256: [u8; 32],
 }
+/// Deterministic historical context binding only. A matching digest does
+/// not prove the exact continuation wire bytes, actual IO or native consent.
+pub fn continuation_context_digest(
+    initial_context_sha256: [u8; 32],
+    initial_request_sha256: [u8; 32],
+    call_sha256: [u8; 32],
+    output_sha256: [u8; 32],
+) -> [u8; 32] {
+    let mut context = Sha256::new();
+    context.update(b"PIXH/project-tool-continuation-context/v1\0");
+    context.update(initial_context_sha256);
+    context.update(initial_request_sha256);
+    context.update(call_sha256);
+    context.update(output_sha256);
+    context.finalize().into()
+}
+
 impl ContinuationPreparation {
     /// Pure wire construction from exact previous text/context and actual
     /// parsed call shape. The output digest must match exact bounded canonical
@@ -686,19 +703,19 @@ impl ContinuationPreparation {
         // still reject any tool response, even if the provider ignores this.
         object.insert("tool_choice".into(), Value::String("none".into()));
         let request_sha256 = wire_request_sha256(&request)?;
-        let mut context = Sha256::new();
-        context.update(b"PIXH/project-tool-continuation-context/v1\0");
-        context.update(initial.context_sha256);
-        context.update(initial.request_sha256);
-        context.update(call.request_sha256());
-        context.update(expected_output_sha256);
+        let context_sha256 = continuation_context_digest(
+            initial.context_sha256,
+            initial.request_sha256,
+            call.request_sha256(),
+            expected_output_sha256,
+        );
         Ok(Self {
             request,
             initial_request_sha256: initial.request_sha256,
             call_sha256: call.request_sha256(),
             output_sha256: expected_output_sha256,
             request_sha256,
-            context_sha256: context.finalize().into(),
+            context_sha256,
         })
     }
     pub fn request(&self) -> &Value {
@@ -723,6 +740,27 @@ impl ContinuationPreparation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn continuation_context_digest_retains_exact_domain_and_each_historical_input() {
+        let expected = [
+            0xbc, 0x53, 0x43, 0xab, 0x95, 0xfe, 0x78, 0x45, 0x93, 0x8a, 0x3e, 0xb3, 0x04, 0xa5,
+            0xe7, 0x68, 0xa2, 0x0b, 0x84, 0x01, 0x20, 0x82, 0x10, 0xfb, 0xcf, 0x97, 0x68, 0x90,
+            0x84, 0x29, 0x90, 0x95,
+        ];
+        assert_eq!(
+            super::continuation_context_digest([1; 32], [2; 32], [3; 32], [4; 32]),
+            expected
+        );
+        for changed in 0..4 {
+            let mut parts = [[1; 32], [2; 32], [3; 32], [4; 32]];
+            parts[changed][0] ^= 1;
+            assert_ne!(
+                super::continuation_context_digest(parts[0], parts[1], parts[2], parts[3]),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn pure_project_initial_and_exact_continuation_preserve_original_wire_fields() {
         use serde_json::json;

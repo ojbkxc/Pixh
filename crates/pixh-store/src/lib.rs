@@ -847,7 +847,7 @@ fn decode_record(
             Record::ProjectTeamQueue(project_queue::QueueRecord::decode(raw)?)
         }
         #[cfg(feature = "project-tool-product")]
-        24 | 25 | 31 if version == PRODUCT_TOOL_VERSION => {
+        24..=27 | 31 if version == PRODUCT_TOOL_VERSION => {
             Record::ProjectStep(project_steps::Write::decode(raw, conn, request)?)
         }
         _ => return Err(StoreError::CorruptState),
@@ -1013,7 +1013,7 @@ impl Catalog {
             #[cfg(feature = "project-tool-product")]
             Record::ProjectTeamQueue(write) => project_queue::apply(&mut next, write)?,
             #[cfg(feature = "project-tool-product")]
-            Record::ProjectStep(write) => project_steps::apply(&mut next, write)?,
+            Record::ProjectStep(write) => project_steps::apply(&mut next, request, write)?,
             #[cfg(feature = "team-execution-product")]
             Record::TeamMemberProfile(write) => team_member_profile::apply(&mut next, write)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -5819,7 +5819,7 @@ mod tests {
         for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
             assert!(decode_record(&raw, &store.state, &store.conn, rid(90), version).is_err());
         }
-        for tag in 26..=30 {
+        for tag in 28..=30 {
             let mut unimplemented = raw.clone();
             unimplemented[0] = tag;
             assert!(
@@ -5994,8 +5994,51 @@ mod tests {
     #[cfg(feature = "project-tool-product")]
     #[test]
     fn private_project_steps_replay_exact_arm_call_and_admission_without_intent() {
-        use pixh_provider::project_tool::{ParsedCall, Tool};
-        use pixh_tool_broker::project_protocol::{Admission, Header, Origin, Stage, TurnIdentity};
+        use pixh_provider::project_tool::Tool;
+        use pixh_tool_broker::project_protocol::OutputBody;
+        private_project_steps_fixture(
+            Tool::ReadText,
+            OutputBody::Text {
+                bytes: 5,
+                text: "hello".into(),
+            },
+        );
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_directory_result_and_disclosure_replay_without_intent() {
+        use pixh_provider::project_tool::Tool;
+        use pixh_tool_broker::project_protocol::{DirectoryEntry, EntryKind, OutputBody};
+        private_project_steps_fixture(
+            Tool::ListDirectory,
+            OutputBody::Directory {
+                entries: vec![
+                    DirectoryEntry {
+                        name: "a".into(),
+                        kind: EntryKind::Directory,
+                        bytes: None,
+                    },
+                    DirectoryEntry {
+                        name: "b.txt".into(),
+                        kind: EntryKind::File,
+                        bytes: Some(5),
+                    },
+                ],
+                excluded: 1,
+            },
+        );
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    fn private_project_steps_fixture(
+        tool: pixh_provider::project_tool::Tool,
+        output: pixh_tool_broker::project_protocol::OutputBody,
+    ) {
+        use pixh_provider::project_tool::{ParsedCall, Tool, continuation_context_digest};
+        use pixh_tool_broker::project_protocol::{
+            Admission, BodyRef, Disclosure, Header, Origin, OutputBody, Stage, TurnIdentity,
+        };
         use project_steps::Write;
         let scratch = Scratch::new();
         let (mut store, old_binding, queue) = private_project_queue_fixture(&scratch);
@@ -6071,12 +6114,9 @@ mod tests {
             assert!(decode_record(&raw_arm, &store.state, &store.conn, rid(91), version).is_err());
         }
         let raw_args = r#"{ "components" : ["docs","example.txt"] }"#;
-        let parsed = ParsedCall::from_complete_fields(
-            "fixture-call".into(),
-            Tool::ReadText.name(),
-            raw_args.into(),
-        )
-        .unwrap();
+        let parsed =
+            ParsedCall::from_complete_fields("fixture-call".into(), tool.name(), raw_args.into())
+                .unwrap();
         let pending_header = Header {
             expected_revision: 12,
             turn: TurnIdentity {
@@ -6413,6 +6453,382 @@ mod tests {
         assert_eq!(store.state, final_state);
         assert_eq!(store.head, final_head);
         for (id, expected, record) in [(91, 12, arm), (92, 13, requested), (93, 14, admission)] {
+            let replay = store
+                .execute(Some(rid(id)), expected, |_| Ok(record), true)
+                .unwrap();
+            assert_eq!(replay.disposition, Disposition::AlreadyCommitted);
+            assert!(replay.intent.is_none());
+        }
+        assert_eq!(store.head, final_head);
+
+        let header = Header {
+            expected_revision: 15,
+            ..header
+        };
+        let (canonical, output_ref) = output.encode(tool).unwrap();
+        let mut disclosure = Disclosure {
+            header,
+            admission_sha256: admit.admission_sha256(),
+            output: output_ref,
+            continuation_context_sha256: continuation_context_digest(
+                binding.selection.context_sha256,
+                binding.request_sha256,
+                parsed.request_sha256(),
+                output_ref.sha256,
+            ),
+            // Historical fixture assertion only; real exact continuation
+            // request bytes and native approval are not present in this slice.
+            continuation_request_sha256: [12; 32],
+            review_sha256: [0; 32],
+        };
+        disclosure.review_sha256 = disclosure.expected_review_sha256();
+        assert!(
+            store
+                .state
+                .propose(
+                    rid(95),
+                    &Record::ProjectStep(Write::DisclosureArm(disclosure))
+                )
+                .is_err()
+        );
+        let wrong_tool = match tool {
+            Tool::ReadText => Tool::ListDirectory,
+            Tool::ListDirectory => Tool::ReadText,
+        };
+        let wrong_output = match wrong_tool {
+            Tool::ReadText => OutputBody::Text {
+                bytes: 0,
+                text: String::new(),
+            },
+            Tool::ListDirectory => OutputBody::Directory {
+                entries: vec![],
+                excluded: 0,
+            },
+        };
+        let wrong = Record::ProjectStep(Write::LocalResult(
+            project_steps::ResultRecord::from_output(
+                header,
+                admit.admission_sha256(),
+                wrong_tool,
+                &wrong_output,
+            )
+            .unwrap(),
+        ));
+        assert!(store.state.propose(rid(94), &wrong).is_err());
+        let wrong = Record::ProjectStep(Write::LocalResult(
+            project_steps::ResultRecord::from_output(header, [99; 32], tool, &output).unwrap(),
+        ));
+        assert!(store.state.propose(rid(94), &wrong).is_err());
+        let result = Record::ProjectStep(Write::LocalResult(
+            project_steps::ResultRecord::from_output(
+                header,
+                admit.admission_sha256(),
+                tool,
+                &output,
+            )
+            .unwrap(),
+        ));
+        let raw_result = encode_record(&result);
+        assert_eq!(raw_result[0], 26);
+        assert_eq!(result.body_bytes(), Some(canonical.as_slice()));
+        assert!(
+            decode_record(
+                &raw_result,
+                &store.state,
+                &store.conn,
+                rid(94),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        let before = store.state.clone();
+        let head = store.head;
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let staged = plan_tx(
+                &tx,
+                &store.state,
+                store.head,
+                Some(rid(94)),
+                15,
+                |_| Ok(result.clone()),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(staged, Plan::New(_)));
+            assert_eq!(
+                decode_record(
+                    &raw_result,
+                    &store.state,
+                    &tx,
+                    rid(94),
+                    PRODUCT_TOOL_VERSION
+                )
+                .unwrap(),
+                result
+            );
+            tx.rollback().unwrap();
+        }
+        let (rolled, rolled_head) = reconstruct(&store.conn).unwrap();
+        assert_eq!(rolled, before);
+        assert_eq!(rolled_head, head);
+        assert!(transcript::read_body(&store.conn, rid(94), canonical.len() as u64).is_err());
+        let receipt = store
+            .execute(Some(rid(94)), 15, |_| Ok(result.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 16);
+        assert!(receipt.intent.is_none());
+        let prior = &store.state.desks[&wid(1)].project_runs[&binding.key.run];
+        assert_eq!(prior.ledger.stage(), Stage::LocalReady);
+        assert_eq!(prior.ledger.output(), Some(output_ref));
+        assert_eq!(prior.local_result_request, Some(rid(94)));
+        assert_eq!(
+            transcript::read_body(
+                &store.conn,
+                prior.local_result_request.unwrap(),
+                u64::from(output_ref.bytes)
+            )
+            .unwrap(),
+            canonical
+        );
+        assert_eq!(
+            decode_record(
+                &raw_result,
+                &store.state,
+                &store.conn,
+                rid(94),
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            result
+        );
+        for end in 0..raw_result.len() {
+            assert!(
+                decode_record(
+                    &raw_result[..end],
+                    &store.state,
+                    &store.conn,
+                    rid(94),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        let mut extra = raw_result.clone();
+        extra.push(0);
+        assert!(
+            decode_record(
+                &extra,
+                &store.state,
+                &store.conn,
+                rid(94),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(
+                decode_record(&raw_result, &store.state, &store.conn, rid(94), version).is_err()
+            );
+        }
+        // Real body lookup is by the exact journal request. Even a valid
+        // other body or an orphan/missing ID does not satisfy this reference.
+        assert!(
+            decode_record(
+                &raw_result,
+                &store.state,
+                &store.conn,
+                rid(92),
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        let bad_bodies=[
+            br#"{"bytes":5,"kind":"text","text":"hello","text":"other"}"#.to_vec(),
+            br#"{"bytes":7,"kind":"text","text":"hello"}"#.to_vec(),
+            br#"{"entries":[{"bytes":null,"kind":"directory","name":"../escape"}],"excluded":0,"kind":"directory"}"#.to_vec(),
+            {let mut changed=canonical.clone();changed.push(b' ');changed},
+        ];
+        for body in bad_bodies {
+            let mut rebound = raw_result.clone();
+            let offset = rebound.len() - 36;
+            rebound[offset..offset + 4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+            rebound[offset + 4..].copy_from_slice(&Sha256::digest(&body));
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE transcript_body SET body=?1 WHERE request_id='94'",
+                [&body],
+            )
+            .unwrap();
+            assert!(
+                decode_record(&rebound, &store.state, &tx, rid(94), PRODUCT_TOOL_VERSION).is_err()
+            );
+            tx.rollback().unwrap();
+        }
+        {
+            let mut altered = canonical.clone();
+            altered[0] = b'[';
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute(
+                "UPDATE transcript_body SET body=?1 WHERE request_id='94'",
+                [&altered],
+            )
+            .unwrap();
+            assert!(
+                decode_record(
+                    &raw_result,
+                    &store.state,
+                    &tx,
+                    rid(94),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+            tx.rollback().unwrap();
+        }
+        let duplicate = Record::ProjectStep(Write::LocalResult(
+            project_steps::ResultRecord::from_output(
+                Header {
+                    expected_revision: 16,
+                    ..header
+                },
+                admit.admission_sha256(),
+                tool,
+                &output,
+            )
+            .unwrap(),
+        ));
+        assert!(store.state.propose(rid(95), &duplicate).is_err());
+        disclosure.header.expected_revision = 16;
+        disclosure.review_sha256 = disclosure.expected_review_sha256();
+        let mut wrong_context = disclosure;
+        wrong_context.continuation_context_sha256 = [13; 32];
+        wrong_context.review_sha256 = wrong_context.expected_review_sha256();
+        let mut wrong_body = disclosure;
+        wrong_body.output = BodyRef::from_bytes(b"other").unwrap();
+        wrong_body.review_sha256 = wrong_body.expected_review_sha256();
+        let mut wrong_admission = disclosure;
+        wrong_admission.admission_sha256 = [14; 32];
+        wrong_admission.review_sha256 = wrong_admission.expected_review_sha256();
+        let mut wrong_initial = disclosure;
+        wrong_initial.continuation_request_sha256 = binding.request_sha256;
+        wrong_initial.review_sha256 = wrong_initial.expected_review_sha256();
+        let mut wrong_review = disclosure;
+        wrong_review.review_sha256 = [15; 32];
+        let mut wrong_scope = disclosure;
+        wrong_scope.header.turn.profile_revision += 1;
+        wrong_scope.review_sha256 = wrong_scope.expected_review_sha256();
+        for wrong in [
+            wrong_context,
+            wrong_body,
+            wrong_admission,
+            wrong_initial,
+            wrong_review,
+            wrong_scope,
+        ] {
+            assert!(
+                store
+                    .state
+                    .propose(rid(95), &Record::ProjectStep(Write::DisclosureArm(wrong)))
+                    .is_err()
+            );
+        }
+        let disclosure_record = Record::ProjectStep(Write::DisclosureArm(disclosure));
+        let raw_disclosure = encode_record(&disclosure_record);
+        assert_eq!(raw_disclosure[0], 27);
+        assert!(disclosure_record.body_bytes().is_none());
+        assert_eq!(
+            decode_record(
+                &raw_disclosure,
+                &store.state,
+                &store.conn,
+                rid(95),
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            disclosure_record
+        );
+        for end in 0..raw_disclosure.len() {
+            assert!(
+                decode_record(
+                    &raw_disclosure[..end],
+                    &store.state,
+                    &store.conn,
+                    rid(95),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(
+                decode_record(&raw_disclosure, &store.state, &store.conn, rid(95), version)
+                    .is_err()
+            );
+        }
+        for tag in 28..=30 {
+            let mut unimplemented = raw_disclosure.clone();
+            unimplemented[0] = tag;
+            assert!(
+                decode_record(
+                    &unimplemented,
+                    &store.state,
+                    &store.conn,
+                    rid(95),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        let receipt = store
+            .execute(Some(rid(95)), 16, |_| Ok(disclosure_record.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 17);
+        assert!(receipt.intent.is_none());
+        let desk = &store.state.desks[&wid(1)];
+        let prior = &desk.project_runs[&binding.key.run];
+        assert_eq!(prior.ledger.stage(), Stage::DisclosureArmed);
+        assert!(prior.ledger.disclosure() == Some(disclosure));
+        assert_eq!(prior.local_result_request, Some(rid(94)));
+        assert!(prior.ledger.terminal().is_none());
+        assert_eq!(desk.transcript.len(), 1);
+        let run = desk.workspace.get(binding.key).unwrap();
+        assert_eq!(run.phase, RunPhase::DispatchUncertain);
+        assert!(run.result_id.is_none());
+        let body_count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body_count, 3); // old transcript + raw call + local result, no disclosure body
+        assert!(store.state.propose(rid(96), &settlement).is_err());
+        let mut duplicate = disclosure;
+        duplicate.header.expected_revision = 17;
+        duplicate.review_sha256 = duplicate.expected_review_sha256();
+        assert!(
+            store
+                .state
+                .propose(
+                    rid(96),
+                    &Record::ProjectStep(Write::DisclosureArm(duplicate))
+                )
+                .is_err()
+        );
+        let final_state = store.state.clone();
+        let final_head = store.head;
+        drop(store);
+        let mut store = scratch.store();
+        assert_eq!(store.state, final_state);
+        assert_eq!(store.head, final_head);
+        for (id, expected, record) in [(94, 15, result), (95, 16, disclosure_record)] {
             let replay = store
                 .execute(Some(rid(id)), expected, |_| Ok(record), true)
                 .unwrap();
