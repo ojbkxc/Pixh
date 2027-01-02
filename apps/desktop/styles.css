@@ -983,9 +983,20 @@ details[open] summary svg { transform: rotate(180deg); }
 .markdown-body ul, .markdown-body ol { margin: .35em 0; padding-inline-start: 1.5em; }
 .markdown-body blockquote { border-inline-start: 2px solid var(--separator); margin: .35em 0; padding-inline-start: .8em; color: var(--muted); }
 .markdown-code { min-width: 0; max-width: 100%; border: 1px solid var(--separator); background: var(--surface); border-radius: 12px; overflow: hidden; margin: .5em 0; }
-.markdown-code-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); padding: 4px 10px; font-size: .8rem; }
+.message:not(.assistant-entry) .markdown-code { background: var(--bg); }
+.markdown-code-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); padding: 4px 10px; font-size: .8rem; border-bottom: 1px solid var(--separator); }
 .markdown-code pre { margin: 0; padding: 10px; max-width: 100%; overflow-x: auto; white-space: pre; }
 .markdown-code code { font-family: ui-monospace, monospace; }
+.message-editor { display: grid; gap: 8px; width: min(640px, 100%); min-width: 0; }
+.message-editor textarea { width: 100%; min-height: 76px; font-size: 0.9375rem; line-height: 1.55; background: var(--surface); }
+.message-editor-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.message-delete:hover:not(:disabled) { color: var(--danger); }
+.task-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.task-filter-btn { min-height: 32px; padding: 4px 12px; border-radius: 999px; font-size: 0.8125rem; border-color: var(--separator); background: var(--surface); color: var(--muted); font-variant-numeric: tabular-nums; }
+.task-filter-btn[aria-pressed="true"] { background: var(--accent); color: var(--on); border-color: transparent; font-weight: 500; }
+.scroll-bottom-btn { display: inline-flex; align-items: center; justify-content: center; align-self: center; width: 34px; height: 34px; min-height: 34px; padding: 0; margin: 4px 0 8px; border-radius: 50%; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow); color: var(--text); flex: none; }
+.scroll-bottom-btn[hidden] { display: none; }
+.scroll-bottom-btn svg { width: 18px; height: 18px; }
 
 /* Navigation palette is a native modal: background controls are inert. */
 #command-palette { width: min(520px, calc(100vw - 24px)); max-height: min(650px, calc(100dvh - 24px)); padding: 14px; border: 1px solid var(--separator); border-radius: 16px; background: var(--surface); color: var(--text); }

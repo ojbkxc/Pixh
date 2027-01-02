@@ -138,6 +138,7 @@
           <h2>今天想从哪里开始？</h2>
         </div>
         <div id="messages" class="messages" aria-live="polite"></div>
+        <button id="chat-scroll-bottom" class="scroll-bottom-btn" type="button" aria-label="回到底部" title="回到底部" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></button>
         <form id="composer">
           <label class="sr-only" for="prompt">消息</label>
           <textarea id="prompt" rows="1" placeholder="记录想法、设计方案或任务…" title="Enter 保存，Shift + Enter 换行" maxlength="20000" required aria-describedby="save-hint"></textarea>
@@ -227,6 +228,7 @@
           </div>
         </div>
         <div id="transcript-entries" class="messages" role="log" aria-label="原生对话记录"></div>
+        <button id="transcript-scroll-bottom" class="scroll-bottom-btn" type="button" aria-label="回到底部" title="回到底部" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#chevron"/></svg></button>
         <button id="transcript-more" type="button" hidden>加载后续记录</button>
         <button id="transcript-latest" type="button" hidden>返回最新记录</button>
         <div role="region" id="live-reply" hidden aria-label="尚未确认的模型输出">
@@ -319,6 +321,7 @@
           </div>
           <button class="primary" type="submit">创建任务</button>
         </form>
+        <div id="task-filters" class="task-filters" role="group" aria-label="按状态筛选本地任务" hidden></div>
         <div id="task-list" class="task-list"></div>
       </section>
       <section id="settings" data-panel hidden aria-label="设置">

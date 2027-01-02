@@ -14,6 +14,8 @@ import {
   filterConversations,
   toggleConversationPin,
   appendLocalNote,
+  updateLocalNote,
+  deleteLocalNote,
   addTask,
   setTaskStatus,
   deleteTask,
@@ -29,6 +31,7 @@ let view = "chat";
 let viewTouched = false;
 let readable = true;
 let searchQuery = "";
+let taskFilter = "all";
 const bridge = createBridge(window.pixhHost ?? window.__TAURI__?.core);
 let snapshot = null;
 let bridgeBusy = false;
@@ -37,6 +40,7 @@ let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
 let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette, projectView;
+let syncChatScrollBottom, syncTranscriptScrollBottom;
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -374,6 +378,8 @@ function show(next, focus = true) {
   transcriptView?.update();
   projectView?.update();
   syncMessageFind();
+  syncChatScrollBottom?.();
+  syncTranscriptScrollBottom?.();
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
@@ -436,6 +442,56 @@ function editHistoryTitle(row, conversation, opener) {
   row.replaceChildren(form);
   field.focus();
   field.select();
+}
+
+function editLocalMessage(article, conversationId, message, opener) {
+  const previous = [...article.childNodes];
+  const form = el("form", undefined, "message-editor");
+  const field = el("textarea");
+  field.maxLength = 20000;
+  field.rows = Math.min(10, Math.max(3, message.text.split("\n").length));
+  field.value = message.text;
+  field.setAttribute("aria-label", "编辑消息内容");
+  const save = el("button", "保存", "primary copy-btn");
+  save.type = "submit";
+  const cancel = el("button", "取消", "copy-btn");
+  cancel.type = "button";
+  const actions = el("div", undefined, "message-editor-actions");
+  actions.append(cancel, save);
+  const restore = () => {
+    article.replaceChildren(...previous);
+    if (opener.isConnected) opener.focus();
+  };
+  cancel.onclick = restore;
+  form.onkeydown = (event) => {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      restore();
+    } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  };
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    if (!field.value.trim()) {
+      notify("请输入消息。");
+      field.focus();
+      return;
+    }
+    if (!commit(updateLocalNote(state, conversationId, message.id, field.value))) {
+      field.focus();
+      return;
+    }
+    const updated = [...$("messages").children].find(node => node.dataset.messageId === message.id);
+    (updated?.querySelector(".message-edit") ?? $("prompt")).focus();
+  };
+  form.append(field, actions);
+  article.replaceChildren(form);
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
 }
 
 function focusHistoryRow(id, selector) {
@@ -516,10 +572,28 @@ function render() {
 
   if (!isEmpty) {
     for (const [index, m] of conversation.messages.entries()) {
-      const item = el("article", m.text, "message");
+      const item = el("article", undefined, "message");
+      item.dataset.messageId = m.id;
+      const markdown = renderMarkdown(document, m.text, copyMessageText);
+      if (markdown) item.append(markdown); else item.textContent = m.text;
       appendMessageMeta(item, "我的记录 · 未发送给模型", m.text, text => {
         if (view === "chat") insertQuote($("prompt"), text);
       });
+      const editBtn = el("button", "编辑", "copy-btn message-edit");
+      editBtn.type = "button";
+      editBtn.title = "编辑这条本地记录";
+      editBtn.setAttribute("aria-label", "编辑第 " + (index + 1) + " 条消息");
+      editBtn.onclick = () => editLocalMessage(item, conversation.id, m, editBtn);
+      const delBtn = el("button", "删除", "copy-btn message-delete");
+      delBtn.type = "button";
+      delBtn.title = "删除这条本地记录";
+      delBtn.setAttribute("aria-label", "删除第 " + (index + 1) + " 条消息");
+      delBtn.onclick = () => {
+        if (!commit(deleteLocalNote(state, conversation.id, m.id))) return;
+        const remaining = messages.querySelectorAll(".message-delete");
+        const next = remaining[Math.min(index, remaining.length - 1)];
+        (next ?? $("prompt")).focus();
+      };
       const fork = el("button", "分支", "copy-btn");
       fork.type = "button";
       fork.title = "复制到这条消息为止的记录，建立独立对话";
@@ -534,29 +608,56 @@ function render() {
         $("prompt").focus();
         messages.lastElementChild?.scrollIntoView({block: "nearest"});
       };
-      item.querySelector(".message-meta").append(fork);
+      item.querySelector(".message-meta").append(editBtn, fork, delBtn);
       messages.append(item);
     }
   }
 
   const list = $("task-list");
+  const filters = $("task-filters");
   list.replaceChildren();
-  const completed = state.tasks.filter(task => task.status === "done").length;
+  filters.replaceChildren();
+  const statusLabels = { all: "全部", todo: "待办", doing: "进行中", done: "已完成" };
+  const statusCounts = { all: state.tasks.length, todo: 0, doing: 0, done: 0 };
+  for (const task of state.tasks) statusCounts[task.status]++;
+  const completed = statusCounts.done;
   $("task-progress").textContent = state.tasks.length ? "已完成 " + completed + " / " + state.tasks.length : "";
+  filters.hidden = !state.tasks.length;
+  if (state.tasks.length) {
+    for (const status of ["all", ...TASK_STATES]) {
+      const btn = el("button", statusLabels[status] + " (" + statusCounts[status] + ")", "task-filter-btn");
+      btn.type = "button";
+      btn.dataset.filter = status;
+      btn.setAttribute("aria-pressed", String(taskFilter === status));
+      btn.onclick = () => {
+        taskFilter = status;
+        render();
+        [...filters.querySelectorAll(".task-filter-btn")].find(x => x.dataset.filter === status)?.focus();
+      };
+      filters.append(btn);
+    }
+  }
+  const visibleTasks = taskFilter === "all" ? state.tasks : state.tasks.filter(t => t.status === taskFilter);
   if (!state.tasks.length) {
     list.append(el("p", "暂无任务", "section-hint"));
+  } else if (!visibleTasks.length) {
+    list.append(el("p", "当前筛选下暂无任务", "section-hint"));
   }
   const taskLabels = state.tasks.map((t) => t.title + " · " + (t.owner || "未分配"));
   const taskCounts = new Map();
   for (const label of taskLabels) taskCounts.set(label, (taskCounts.get(label) ?? 0) + 1);
   const taskSeen = new Map();
+  const accessibleByTaskId = new Map();
   for (const [index, t] of state.tasks.entries()) {
     const baseLabel = taskLabels[index];
     const ordinal = (taskSeen.get(baseLabel) ?? 0) + 1;
     taskSeen.set(baseLabel, ordinal);
-    const accessibleLabel = taskCounts.get(baseLabel) > 1
+    accessibleByTaskId.set(t.id, taskCounts.get(baseLabel) > 1
       ? baseLabel + "（同名任务 " + ordinal + "/" + taskCounts.get(baseLabel) + "）"
-      : baseLabel;
+      : baseLabel);
+  }
+  for (const [index, t] of visibleTasks.entries()) {
+    const accessibleLabel = accessibleByTaskId.get(t.id);
     const card = el("article", undefined, "task");
     card.dataset.status = t.status;
     const desc = el("div");
@@ -565,7 +666,7 @@ function render() {
     select.dataset.taskId = t.id;
     select.setAttribute("aria-label", "任务状态：" + accessibleLabel);
     for (const status of TASK_STATES) {
-      const o = el("option", { todo: "待办", doing: "进行中", done: "已完成" }[status]);
+      const o = el("option", statusLabels[status]);
       o.value = status;
       select.append(o);
     }
@@ -573,7 +674,11 @@ function render() {
     select.onchange = () => {
       const old = t.status;
       if (!commit(setTaskStatus(state, t.id, select.value))) select.value = old;
-      else [...list.querySelectorAll("select")].find((x) => x.dataset.taskId === t.id)?.focus();
+      else {
+        const same = [...list.querySelectorAll("select")].find((x) => x.dataset.taskId === t.id);
+        const activeFilterBtn = [...filters.querySelectorAll(".task-filter-btn")].find(x => x.dataset.filter === taskFilter);
+        (same ?? list.querySelector("select") ?? activeFilterBtn ?? $("task-title")).focus();
+      }
     };
     const delBtn = el("button", "删除", "task-delete");
     delBtn.type = "button";
@@ -582,7 +687,8 @@ function render() {
       if (!commit(deleteTask(state, t.id))) return;
       const remaining = list.querySelectorAll(".task-delete");
       const next = remaining[Math.min(index, remaining.length - 1)];
-      (next ?? $("task-title")).focus();
+      const activeFilterBtn = !filters.hidden ? [...filters.querySelectorAll(".task-filter-btn")].find(x => x.dataset.filter === taskFilter) : null;
+      (next ?? activeFilterBtn ?? $("task-title")).focus();
     };
     const controls = el("div", undefined, "task-controls");
     controls.append(select, delBtn);
@@ -787,11 +893,18 @@ function createCommandPalette(){
     }
     for(const [i,t] of state.tasks.entries()){
       add("task:"+t.id,t.title,"本地任务 "+(i+1),()=>{
-        if(!state.tasks.some(row=>row.id===t.id))return;
+        const current=state.tasks.find(row=>row.id===t.id);
+        if(!current)return;
+        if(taskFilter!=="all"&&current.status!==taskFilter){
+          taskFilter="all";
+          render();
+        }
         show("team");
         [...$("task-list").querySelectorAll("select")].find(x=>x.dataset.taskId===t.id)?.focus();
       },"task");
     }
+    add("action:new-chat",native?"新建笔记":"新对话","快捷操作",()=>$("new-chat").click(),"new");
+    add("action:toggle-theme",resolvedTheme(state.theme)==="dark"?"切换到浅色外观":"切换到深色外观","快捷操作",()=>$("theme-toggle").click(),"theme appearance dark light");
     return rows;
   }
   const keyOf=s=>s.toLocaleLowerCase().trim();
@@ -2635,10 +2748,14 @@ $("task-form").onsubmit = (e) => {
     notify("请输入任务名称。");
     return;
   }
+  const previousFilter = taskFilter;
+  if (taskFilter !== "all" && taskFilter !== "todo") taskFilter = "all";
   if (commit(addTask(state, t.value, o.value))) {
     t.value = "";
     o.value = "";
     t.focus();
+  } else {
+    taskFilter = previousFilter;
   }
 };
 
@@ -2668,6 +2785,25 @@ if (!bridge) {
   $("native-welcome").textContent = "工作区对话";
   $("offline-help").hidden = false;
 }
+function setupScrollBottom(list, button) {
+  const sync = () => {
+    const distance = list.scrollHeight - list.scrollTop - list.clientHeight;
+    button.hidden = !list.childElementCount || list.clientHeight <= 0 || distance <= 120;
+  };
+  button.onclick = () => {
+    list.scrollTop = list.scrollHeight;
+    sync();
+  };
+  list.addEventListener("scroll", sync, { passive: true });
+  window.addEventListener("resize", sync);
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(sync).observe(list, { childList: true });
+  }
+  sync();
+  return sync;
+}
+syncChatScrollBottom = setupScrollBottom($("messages"), $("chat-scroll-bottom"));
+syncTranscriptScrollBottom = setupScrollBottom($("transcript-entries"), $("transcript-scroll-bottom"));
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();
