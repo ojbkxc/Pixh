@@ -116,6 +116,31 @@ class WindowsUiaPolicyTests(unittest.TestCase):
         self.assertIn("$refreshFacts=ReadRefreshMarkers $root $h\n throw $original",source)
         self.assertIn("WaitInvocation ([PixhFixedInvoke]::Start($refreshPattern))",source)
 
+    def test_refresh_scroll_is_single_owned_target_and_never_an_invoke(self):
+        import json
+        source=uia.DENIAL_SCRIPT.read_text(encoding="ascii")
+        refresh=source.split("function VerifiedRefreshPattern(",1)[1].split("# Read-only failure diagnostics",1)[0]
+        self.assertIn("if($_.Exception.Message -cne 'control-offscreen'){throw}",refresh)
+        self.assertEqual(refresh.count("ExactControl $root $h $name $type $true $true"),2)
+        self.assertEqual(source.count("ExactControl $root $h $name $type $true $true"),2)
+        self.assertIn("SameControl $first $second",refresh)
+        self.assertIn("if($second.offscreen)",refresh)
+        self.assertIn("ScrollItemPattern]::Pattern",refresh)
+        self.assertIn("scrollTask.Wait(10000)",refresh)
+        self.assertEqual(source.count("[PixhFixedInvoke]::StartScroll("),1)
+        self.assertEqual(source.count("pattern.ScrollIntoView()"),1)
+        self.assertNotIn("[PixhFixedInvoke]::Start(",refresh)
+        self.assertIn("$visible=WaitControl $root $h $name $type $true",refresh)
+        self.assertIn("SameControl $first $visible",refresh)
+        self.assertIn("$final=ExactControl $root $h $name $type $true",refresh)
+        self.assertIn("SameControl $visible $final",refresh)
+        self.assertIn("try{$refreshPattern=VerifiedRefreshPattern $root $h $refresh}",source)
+        for reason in ("control-scroll-pattern","control-scroll-action"):
+            blocked={"status":"blocked","phase":"team-refresh","reason":reason}
+            self.assertEqual(uia.parse_denial_observation(json.dumps(blocked).encode(),0),blocked)
+            self.assertEqual(uia.refresh_target_hint(("PIXH_UIA_REFRESH_TARGET="+reason).encode()),reason)
+        self.assertIsNone(uia.refresh_target_hint(b"PIXH_UIA_REFRESH_TARGET=control-scroll-arbitrary"))
+
     def test_denial_receipt_false_or_unknown_is_not_success(self):
         import json
         good={"status":"native-modal-denial-observed","reason":"none","phase":"complete",
