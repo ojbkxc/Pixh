@@ -271,12 +271,14 @@ impl VerifiedInitialToolRequest {
     /// digests. No native consent/approval token or transport method is
     /// returned. Caller-supplied result bytes are NOT proof of actual IO;
     /// the v7 local-result owner must separately authenticate them.
-    pub fn verify_rederived_continuation(
+    /// Pure continuation comparison from the retained actual initial
+    /// evidence and caller-supplied canonical local result bytes. The actor
+    /// must independently authenticate the local result; this is not an
+    /// approval, admission or dispatch authority.
+    pub fn derive_continuation_comparison(
         &self,
         body: &[u8],
         expected_output_sha256: [u8; 32],
-        expected_context_sha256: [u8; 32],
-        expected_request_sha256: [u8; 32],
     ) -> Result<ContinuationPreparation, Error> {
         let prepared = ContinuationPreparation::prepare(
             &self.historical,
@@ -287,7 +289,21 @@ impl VerifiedInitialToolRequest {
         if prepared.initial_request_sha256() != self.binding().request_sha256
             || prepared.call_sha256() != self.call().request_sha256()
             || prepared.output_sha256() != expected_output_sha256
-            || prepared.context_sha256() != expected_context_sha256
+        {
+            return Err(Error::BindingMismatch);
+        }
+        Ok(prepared)
+    }
+
+    pub fn verify_rederived_continuation(
+        &self,
+        body: &[u8],
+        expected_output_sha256: [u8; 32],
+        expected_context_sha256: [u8; 32],
+        expected_request_sha256: [u8; 32],
+    ) -> Result<ContinuationPreparation, Error> {
+        let prepared = self.derive_continuation_comparison(body, expected_output_sha256)?;
+        if prepared.context_sha256() != expected_context_sha256
             || prepared.request_sha256() != expected_request_sha256
         {
             return Err(Error::BindingMismatch);

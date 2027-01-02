@@ -416,6 +416,42 @@ impl OwnedProjectReadFixture {
     }
 }
 
+/// Explicitly separate synthetic C5 product-actor fixture. Its constructor
+/// always creates the same disposable, protected owned scratch hierarchy;
+/// no caller path, real profile or production root policy. Unlike the
+/// Stage A/B fixed one-read fixture, the *product actor's own* consumed
+/// permit now governs the local operation. No change to that old API.
+#[cfg(feature = "private-linux-project-product-fixture")]
+pub struct OwnedProductGrantFixture(OwnedProjectReadFixture);
+
+#[cfg(feature = "private-linux-project-product-fixture")]
+impl OwnedProductGrantFixture {
+    pub fn new(acquired: CurrentWorkspace) -> Result<Self, Error> {
+        OwnedProjectReadFixture::new(acquired).map(Self)
+    }
+
+    /// Actual protected synthetic root retained for lifetime of borrow.
+    /// Only trusted test code uses it with the real typed actor permit.
+    pub fn grant_and_access(
+        &self,
+        current: CurrentWorkspace,
+    ) -> Result<(&ProjectGrant, AccessRequest), Error> {
+        let grant = self.0.grant.as_ref().ok_or(Error::Unavailable)?;
+        let access = self.0.access(current);
+        grant.revalidate_native_candidate()?;
+        grant.observe_live_protected_scope(current, access)?;
+        Ok((grant, access))
+    }
+
+    pub fn observe(&self, current: CurrentWorkspace) -> Result<LiveGrantObservation<'_>, Error> {
+        self.0.observe(current)
+    }
+
+    pub fn finish(self) -> Result<(), Error> {
+        self.0.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

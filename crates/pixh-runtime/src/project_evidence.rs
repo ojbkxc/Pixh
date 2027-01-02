@@ -27,6 +27,9 @@ use pixh_store::{
 use serde_json::json;
 #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
 pub mod initial_fixture;
+#[cfg(all(target_os = "linux", feature = "native-project-initial-product"))]
+#[allow(dead_code)] // private until the actor-settlement and effect bridge is connected
+mod product_initial;
 
 /// Owned only by the original persisted native worker after its exact
 /// activation commit/readback with explicitly selected product transport.

@@ -14,6 +14,8 @@ pub use search::{
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::ProtectedRootPolicy;
+#[cfg(all(target_os = "linux", feature = "private-linux-project-product-fixture"))]
+pub use linux::owned_read_fixture::OwnedProductGrantFixture;
 #[cfg(all(target_os = "linux", feature = "private-linux-project-read-fixture"))]
 pub use linux::owned_read_fixture::{FIXTURE_PROJECT_TEXT, OwnedProjectReadFixture};
 #[cfg(all(target_os = "macos", feature = "native-macos-project-core"))]

@@ -901,6 +901,16 @@ struct Proposal {
     intent: Option<Intent>,
 }
 impl Catalog {
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_initial_setup_idle(&self) -> bool {
+        self.desks.values().all(|desk| {
+            desk.project_runs.is_empty()
+                && desk
+                    .workspace
+                    .list()
+                    .all(|run| run.phase == RunPhase::Closed)
+        })
+    }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn apply_team_queue(&mut self, write: &team_dispatch::QueueRecord) -> Result<(), StoreError> {
         let key = write.binding.key;
@@ -1411,6 +1421,8 @@ enum CatalogWriteMode {
     CompatibleV7Model,
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
     CompatibleV7Team,
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    CompatibleV7ProjectInitial,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     InitialFixture,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
@@ -1667,6 +1679,47 @@ fn plan_tx_with_policy(
     let record = build(state)?;
     let body = record.body_bytes();
     let version = schema_version(tx)?;
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    let project_initial_product =
+        matches!(policy.mode, CatalogWriteMode::CompatibleV7ProjectInitial);
+    #[cfg(all(
+        feature = "project-tool-product",
+        not(all(target_os = "linux", feature = "project-storage-project-initial"))
+    ))]
+    let project_initial_product = false;
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    if project_initial_product {
+        // Setup edits only before any project history/nonclosed run.
+        let permitted_setup = state.project_initial_setup_idle()
+            && matches!(&record, Record::Team(_) | Record::TeamMemberProfile(_));
+        let permitted_initial = matches!(
+            &record,
+            Record::ProjectTeamQueue(_)
+                | Record::ProjectStep(
+                    project_steps::Write::Arm(_)
+                        | project_steps::Write::Requested(_)
+                        | project_steps::Write::Admit(_)
+                        | project_steps::Write::LocalResult(_)
+                        | project_steps::Write::DisclosureArm(_)
+                )
+                | Record::ProjectStep(project_steps::Write::Close(
+                    pixh_tool_broker::project_protocol::Close {
+                        reason:
+                            pixh_tool_broker::project_protocol::CloseReason::DeniedBeforeAdmission
+                                | pixh_tool_broker::project_protocol::CloseReason::DisclosureDenied,
+                        ..
+                    }
+                ))
+        );
+        let permitted = permitted_setup || permitted_initial;
+        if version != PRODUCT_TOOL_VERSION
+            || requested.is_some()
+            || !policy.local_only
+            || !permitted
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+    }
     #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
     let ordinary_team = matches!(policy.mode, CatalogWriteMode::CompatibleV7Team);
     #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-team")))]
@@ -1739,7 +1792,8 @@ fn plan_tx_with_policy(
     if matches!(
         record,
         Record::ProjectTeamQueue(_) | Record::ProjectStep(_) | Record::ProjectPrior(_)
-    ) && (version != PRODUCT_TOOL_VERSION || !(cfg!(test) || policy.mode.initial_fixture()))
+    ) && (version != PRODUCT_TOOL_VERSION
+        || !(cfg!(test) || policy.mode.initial_fixture() || project_initial_product))
     {
         return Err(StoreError::MigrationRequired);
     }
@@ -1791,10 +1845,18 @@ fn plan_tx_with_policy(
     {
         return Err(StoreError::MigrationRequired);
     }
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    let project_initial_member_profile = project_initial_product && version == PRODUCT_TOOL_VERSION;
+    #[cfg(all(
+        feature = "team-execution-product",
+        not(all(target_os = "linux", feature = "project-storage-project-initial"))
+    ))]
+    let project_initial_member_profile = false;
     #[cfg(feature = "team-execution-product")]
     if matches!(record, Record::TeamMemberProfile(_))
         && version != TEAM_QUEUE_VERSION
         && !ordinary_v7_record
+        && !project_initial_member_profile
     {
         return Err(StoreError::MigrationRequired);
     }
@@ -2129,8 +2191,22 @@ pub use service::{
     ProjectStorageMigrationReceipt, ProjectStorageMigrationView,
 };
 
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use pixh_project::LiveGrantObservation;
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use project_storage_readonly::CompatibleV7OpenKind;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use service::ProjectInitialProductModeView;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use service::{
+    ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
+    ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectDisclosureDenied,
+    ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
+    ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
+    ProjectDisclosureReviewView, ProjectInitialProductTicket, ProjectLocalProductChallenge,
+    ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
+};
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 pub use service::{CompatibleV7OpenApproval, CompatibleV7OpenPreview, CompatibleV7OpenView};
 
@@ -2226,6 +2302,12 @@ impl CatalogStore {
             .as_ref()
             .is_some_and(|custody| custody.model_compatible())
     }
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn compatible_v7_project_initial(&self) -> bool {
+        self.project_storage_compatible
+            .as_ref()
+            .is_some_and(|custody| custody.project_initial())
+    }
     fn write_mode(&self) -> Result<CatalogWriteMode, StoreError> {
         #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
         if self.project_migration_sealed {
@@ -2250,6 +2332,10 @@ impl CatalogStore {
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if let Some(custody) = self.project_storage_compatible.as_ref() {
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            if custody.project_initial() {
+                return Ok(CatalogWriteMode::CompatibleV7ProjectInitial);
+            }
             #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
             if custody.team_compatible() {
                 return Ok(CatalogWriteMode::CompatibleV7Team);
@@ -2427,6 +2513,9 @@ impl CatalogStore {
             let permitted = target == OpenMode::Team;
             #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
             let permitted = permitted || (target == OpenMode::Body && self.compatible_v7_model());
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            let permitted =
+                permitted || (target == OpenMode::Body && self.compatible_v7_project_initial());
             if !permitted || schema_version(&self.conn)? != PRODUCT_TOOL_VERSION {
                 return Err(StoreError::CapabilitiesDisabled);
             }

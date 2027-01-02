@@ -25,8 +25,12 @@ impl LiveTeamTargets {
 }
 use serde::Serialize;
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+mod project_initial_product_mode;
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
 mod project_storage_compatible_actor;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_initial_product_mode::ProjectInitialProductModeView;
 #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
 mod project_storage_readonly_actor;
 #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
@@ -49,9 +53,20 @@ mod tool_fixture_actor;
 pub use tool_fixture_actor::{SyntheticFixtureDecision, ToolFixtureReadback};
 #[cfg(any(
     all(test, feature = "project-initial-arm-rehearsal"),
-    all(target_os = "linux", feature = "project-initial-e2e-rehearsal")
+    all(target_os = "linux", feature = "project-initial-e2e-rehearsal"),
+    all(target_os = "linux", feature = "project-storage-project-initial")
 ))]
 mod project_initial_actor;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+pub use project_initial_actor::{
+    ActualProjectLocalReadResult, ConsumedProjectDisclosureProductArm,
+    ConsumedProjectInitialProductArm, FreshProjectDisclosureProductArm,
+    FreshProjectInitialProductArm, FreshProjectLocalReadArm, ProjectDisclosureDenied,
+    ProjectDisclosurePreparationTicket, ProjectDisclosureProductDecision,
+    ProjectDisclosureProductReview, ProjectDisclosureProductStep, ProjectDisclosureProductTicket,
+    ProjectDisclosureReviewView, ProjectInitialProductTicket, ProjectLocalProductChallenge,
+    ProjectLocalProductDecision, ProjectLocalProductDecisionOutcome, ProjectLocalResultReady,
+};
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 mod project_initial_fixture;
 #[cfg(all(test, feature = "project-tool-product"))]
@@ -254,6 +269,8 @@ pub struct HostService {
     team_execution_enabled: bool,
     #[cfg(feature = "team-execution-product")]
     live_team_target: LiveTeamTargets,
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    live_project_initial_product: Option<project_initial_actor::LiveProductInitial>,
     #[cfg(feature = "team-execution-product")]
     prior_team_recovery: Option<BTreeMap<RunKey, TeamExecutionBinding>>,
     #[cfg(all(test, feature = "project-tool-product"))]
@@ -444,6 +461,8 @@ impl HostService {
                 team_execution_enabled: false,
                 #[cfg(feature = "team-execution-product")]
                 live_team_target: LiveTeamTargets::None,
+                #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+                live_project_initial_product: None,
                 #[cfg(feature = "team-execution-product")]
                 prior_team_recovery,
                 #[cfg(all(test, feature = "project-tool-product"))]
@@ -494,6 +513,11 @@ impl HostService {
             let permitted = false;
             #[cfg(feature = "project-storage-ordinary-model")]
             let permitted = self.store.compatible_v7_model() && self.capabilities.runtime;
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            let permitted = permitted
+                || (self.store.compatible_v7_project_initial()
+                    && self.capabilities.runtime
+                    && self.store.state.project_initial_setup_idle());
             if !permitted {
                 return Err(StoreError::CapabilitiesDisabled);
             }
@@ -528,9 +552,19 @@ impl HostService {
         self.verify_authority(auth)?;
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-model"))]
         let compatible_model = self.store.compatible_v7_model();
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        let compatible_model = compatible_model || self.store.compatible_v7_project_initial();
         #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-model")))]
         let compatible_model = false;
         let _ = compatible_model;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && (!self.team_enabled
+                || !self.team_execution_enabled
+                || !self.store.state.project_initial_setup_idle())
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if self.store.project_storage_compatible.is_some()
             && (!compatible_model || self.capabilities.runtime)
@@ -756,6 +790,12 @@ impl HostService {
         expected: u64,
     ) -> Result<TeamCatalogSetupState, StoreError> {
         self.verify_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial()
+            && !self.store.state.project_initial_setup_idle()
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         let compatible = self.store.project_storage_compatible.is_some();
         #[cfg(not(all(target_os = "linux", feature = "project-storage-ordinary-compat")))]
@@ -813,6 +853,13 @@ impl HostService {
     // compatibility lease or the existing disposable fixture admits v7.
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     fn ordinary_team_storage(&self, version: i64) -> bool {
+        // ProjectInitial may read retained ordinary team results and set up
+        // the same provider/member catalog. Its distinct record policy and
+        // direct admission gate still forbid ordinary team execution.
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_project_initial() {
+            return true;
+        }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
         if version == PRODUCT_TOOL_VERSION && self.store.compatible_v7_team() {
             return true;
@@ -860,6 +907,10 @@ impl HostService {
         if self.store.project_storage_compatible.is_some() {
             #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-team"))]
             let permitted = self.store.compatible_v7_team();
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+            let permitted = permitted
+                || (self.store.compatible_v7_project_initial()
+                    && self.store.state.project_initial_setup_idle());
             #[cfg(not(feature = "project-storage-ordinary-team"))]
             let permitted = false;
             if !permitted {
@@ -1040,6 +1091,10 @@ impl HostService {
     ) -> Result<(CommitReceipt, TeamExecutionReadback), StoreError> {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         if !self.team_execution_enabled
             || self.live_team_target.is_some()
             || !self.ordinary_team_storage(schema_version(&self.store.conn)?)
@@ -2093,6 +2148,10 @@ impl HostService {
         selection: ModelSelection,
     ) -> Result<CommitReceipt, StoreError> {
         self.model_runtime_authority(auth)?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+        if self.store.compatible_v7_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         self.store.execute(
             None,
             expected,
@@ -2160,6 +2219,10 @@ use std::thread::{self, JoinHandle};
 const MAILBOX: usize = 32;
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 enum Message {
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectInitialModeReadback(pixh_team::Scope,u64,SyncSender<Result<ProjectInitialProductModeView,StoreError>>),
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    ProjectInitialProduct(Box<project_initial_actor::ProductInitialMessage>),
     #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
     PreviewProjectStorageMigration(pixh_team::Scope,u64,SyncSender<Result<ProjectStorageMigrationPreview,StoreError>>),
     #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
@@ -2623,6 +2686,23 @@ impl CatalogActor {
                     }
                     while let Ok(msg) = receiver.recv() {
                         match msg {
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectInitialProduct(message) => {
+                                service.product_initial_message(&auth, *message)
+                            }
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "project-storage-project-initial"
+                            ))]
+                            Message::ProjectInitialModeReadback(scope, expected, reply) => {
+                                let _ =
+                                    reply.send(service.project_initial_product_mode_readback(
+                                        &auth, scope, expected,
+                                    ));
+                            }
                             #[cfg(all(target_os = "linux", feature = "project-storage-migration"))]
                             Message::PreviewProjectStorageMigration(scope, expected, reply) => {
                                 let _ = reply.send(

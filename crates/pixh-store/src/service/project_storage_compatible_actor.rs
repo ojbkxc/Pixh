@@ -54,6 +54,21 @@ impl CatalogActor {
     ) -> Result<CompatibleV7OpenPreview, StoreError> {
         Self::preview_compatible_v7_policy(profile, scope, expected, CompatibleV7OpenKind::Team)
     }
+    /// Separate C5 storage owner preview. No ordinary/model writer,
+    /// project grant, runtime, initial arm or tool authority.
+    #[cfg(feature = "project-storage-project-initial")]
+    pub fn preview_project_initial_v7_open(
+        profile: HostProfile,
+        scope: Scope,
+        expected: u64,
+    ) -> Result<CompatibleV7OpenPreview, StoreError> {
+        Self::preview_compatible_v7_policy(
+            profile,
+            scope,
+            expected,
+            CompatibleV7OpenKind::ProjectInitial,
+        )
+    }
     fn preview_compatible_v7_policy(
         profile: HostProfile,
         scope: Scope,
@@ -89,6 +104,23 @@ impl CatalogActor {
     /// Every mode begins runtime, team and execution disabled. The existing
     /// independent native consents are still required; no project permission.
     pub fn open_compatible_v7(approval: CompatibleV7OpenApproval) -> Result<Self, StoreError> {
+        #[cfg(feature = "project-storage-project-initial")]
+        if approval.0.view.kind.is_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Self::open_compatible_v7_typed(approval)
+    }
+    /// Consumes only the specifically approved C5 preview and same lease.
+    /// The initial owner is intentionally effect-disabled pending a complete
+    /// independent project provider/arm authority handoff.
+    #[cfg(feature = "project-storage-project-initial")]
+    pub fn open_project_initial_v7(approval: CompatibleV7OpenApproval) -> Result<Self, StoreError> {
+        if !approval.0.view.kind.is_project_initial() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        Self::open_compatible_v7_typed(approval)
+    }
+    fn open_compatible_v7_typed(approval: CompatibleV7OpenApproval) -> Result<Self, StoreError> {
         let preview = approval.0;
         Self::open_with_opener(
             true,

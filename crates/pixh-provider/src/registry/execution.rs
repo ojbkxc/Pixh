@@ -514,7 +514,6 @@ impl ProviderRegistry {
     // Sealed non-fixture candidate. No generic public continuation producer:
     // the original registry incarnation survives into the existing collector.
     #[cfg(feature = "project-product-wire-preparation")]
-    #[allow(dead_code)]
     pub(in crate::registry) async fn execute_project_product_continuation(
         &self,
         dispatch: super::project_evidence::product_wire::ProductContinuationDispatch,

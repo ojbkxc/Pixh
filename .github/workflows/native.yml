@@ -157,6 +157,26 @@ jobs:
           unset TAURI_CONFIG
           cargo clippy --locked -p pixh-desktop --features native-macos-project-chooser-rehearsal,tauri/custom-protocol --test native_consent_policy -- -D warnings
           cargo test --locked -p pixh-desktop --features native-macos-project-chooser-rehearsal,tauri/custom-protocol --test native_consent_policy
+      - name: Verify private Mac metadata project product source
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = macOS || exit 1
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051' || exit 1
+          export TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.macos-project-metadata-overlay.json)"
+          cargo clippy --locked -p pixh-desktop --features native-macos-project-metadata,tauri/custom-protocol --all-targets -- -D warnings
+          cargo test --locked -p pixh-desktop --features native-macos-project-metadata,tauri/custom-protocol --all-targets
+      - name: Verify private Windows native project chooser type boundary
+        if: runner.os == 'Windows' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Windows || exit 1
+          test "$GITHUB_REF" = 'refs/heads/release-candidate/core-parity-20270102-0051' || exit 1
+          unset TAURI_CONFIG
+          cargo clippy --locked -p pixh-desktop --features native-windows-project-chooser-rehearsal,tauri/custom-protocol --test native_consent_policy -- -D warnings
+          cargo test --locked -p pixh-desktop --features native-windows-project-chooser-rehearsal,tauri/custom-protocol --test native_consent_policy
       - name: Verify private Mac own-app Quit menu without publication
         if: runner.os == 'macOS' && github.ref == 'refs/heads/release-candidate/core-parity-20270102-0051' && github.event_name == 'push'
         shell: bash

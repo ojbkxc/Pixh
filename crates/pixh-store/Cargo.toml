@@ -25,6 +25,8 @@ project-storage-migration = ["project-storage-readonly-support"]
 project-storage-ordinary-compat = ["project-storage-migration"]
 project-storage-ordinary-model = ["project-storage-ordinary-compat"]
 project-storage-ordinary-team = ["project-storage-ordinary-model"]
+# Independent initial project product owner; never implies ordinary Team mode.
+project-storage-project-initial = ["project-storage-ordinary-team", "dep:pixh-project", "pixh-project/live-grant-observation", "pixh-provider/persisted-activation", "pixh-provider/project-product-wire-preparation"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

@@ -427,9 +427,15 @@ pub enum CompatibleV7OpenKind {
     Model,
     #[cfg(feature = "project-storage-ordinary-team")]
     Team,
+    #[cfg(feature = "project-storage-project-initial")]
+    ProjectInitial,
 }
 #[cfg(feature = "project-storage-ordinary-compat")]
 impl CompatibleV7OpenKind {
+    #[cfg(feature = "project-storage-project-initial")]
+    pub(super) fn is_project_initial(self) -> bool {
+        matches!(self, Self::ProjectInitial)
+    }
     pub(super) fn is_model(self) -> bool {
         #[cfg(feature = "project-storage-ordinary-model")]
         {
@@ -461,6 +467,10 @@ impl CompatibleV7Custody {
     pub(super) fn model_compatible(&self) -> bool {
         self.1.is_model()
     }
+    #[cfg(feature = "project-storage-project-initial")]
+    pub(super) fn project_initial(&self) -> bool {
+        self.1.is_project_initial()
+    }
     #[cfg(feature = "project-storage-ordinary-team")]
     pub(super) fn team_compatible(&self) -> bool {
         self.1.is_team()
@@ -470,7 +480,10 @@ impl CompatibleV7Custody {
         &mut self,
         profile: &HostProfile,
     ) -> Result<(), StoreError> {
-        if !self.model_compatible() {
+        let permitted = self.model_compatible();
+        #[cfg(feature = "project-storage-project-initial")]
+        let permitted = permitted || self.project_initial();
+        if !permitted {
             return Err(StoreError::CapabilitiesDisabled);
         }
         self.0.verify_nodes(profile)?;
@@ -520,6 +533,10 @@ impl VerifiedReadOnlyProjectStorage {
             .verify(&self.profile, &self.conn, &self.state, self.head)?;
         if self.custody.version() != PRODUCT_TOOL_VERSION || !self.custody.predecessor_verified() {
             return Err(StoreError::UnsupportedSchema);
+        }
+        #[cfg(feature = "project-storage-project-initial")]
+        if kind.is_project_initial() && !self.state.project_initial_setup_idle() {
+            return Err(StoreError::CapabilitiesDisabled);
         }
         if self.state.desks.values().any(|desk| {
             !desk.project_runs.is_empty()
