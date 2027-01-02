@@ -508,6 +508,39 @@ impl Ledger {
     pub fn turn(&self) -> Option<TurnIdentity> {
         self.turn
     }
+    /// Historical journal proposal revision only; not a live lease proof.
+    pub fn last_revision(&self) -> Option<u64> {
+        self.last_revision
+    }
+
+    /// Dedicated prior-session closure before a tool response was recorded.
+    /// The existing core arm is already ambiguous: no fabricated Requested
+    /// fact and never a no-effect claim. Only a future exact startup cohort
+    /// owner may authorize this proposal; no live evidence/permit here.
+    pub fn close_prior_before_requested(
+        &self,
+        ctx: Context,
+        header: Header,
+    ) -> Result<Self, Error> {
+        header.check(ctx, false)?;
+        if self.stage() != Stage::Empty
+            || self.turn.is_some()
+            || self.last_revision.is_some()
+            || self.call.is_some()
+            || self.admission.is_some()
+            || self.output.is_some()
+            || self.disclosure.is_some()
+            || self.terminal.is_some()
+        {
+            return Err(Error::Stage);
+        }
+        let mut next = self.clone();
+        next.turn = Some(header.turn);
+        next.terminal = Some(Terminal::Closed(CloseReason::PriorUnknown));
+        next.last_revision = Some(ctx.revision);
+        Ok(next)
+    }
+
     /// Same validator for actual future transaction and replay; source stays
     /// unchanged, proposal creates no authority. Actor must commit body,
     /// parent run and ledger together where required.
@@ -780,6 +813,54 @@ mod tests {
             }),
             None,
         )
+    }
+
+    #[test]
+    fn prior_before_request_closes_only_exact_armed_empty_without_fabricating_call() {
+        let initial = initial();
+        let ctx = context(&initial);
+        let empty = Ledger::default();
+        let done = empty
+            .close_prior_before_requested(ctx, header(ctx))
+            .unwrap();
+        assert_eq!(empty.stage(), Stage::Empty);
+        assert_eq!(done.stage(), Stage::Terminal);
+        assert_eq!(
+            done.terminal(),
+            Some(Terminal::Closed(CloseReason::PriorUnknown))
+        );
+        assert_eq!(done.turn(), Some(ctx.turn));
+        assert_eq!(done.last_revision(), Some(ctx.revision));
+        assert!(done.call().is_none() && done.admission().is_none() && done.output().is_none());
+        assert!(done.close_prior_before_requested(ctx, header(ctx)).is_err());
+        let already = empty.propose(ctx, &requested(ctx), None).unwrap();
+        assert!(
+            already
+                .close_prior_before_requested(ctx, header(ctx))
+                .is_err()
+        );
+        let mut queued = ctx;
+        queued.run.phase = RunPhase::Queued;
+        queued.run.fence = None;
+        assert!(
+            empty
+                .close_prior_before_requested(queued, header(ctx))
+                .is_err()
+        );
+        let mut stale = ctx;
+        stale.revision += 1;
+        assert!(
+            empty
+                .close_prior_before_requested(stale, header(ctx))
+                .is_err()
+        );
+        let mut wrong = ctx;
+        wrong.run.fence = DispatchFence::from_persisted(5);
+        assert!(
+            empty
+                .close_prior_before_requested(wrong, header(ctx))
+                .is_err()
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ const FINISH: u8 = 28;
 const CLOSE: u8 = 29;
 const REVIEW: u8 = 32;
 const ARM_BYTES: usize = 1 + 113 + MODE_BYTES;
-const HEADER_BYTES: usize = 146;
+pub(super) const HEADER_BYTES: usize = 146;
 const BODY_REF_BYTES: usize = 36;
 const REQUEST_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
 const ADMIT_BYTES: usize = HEADER_BYTES + 32 + 48 + 32;
@@ -296,7 +296,7 @@ fn nonzero(raw: &[u8], offset: usize) -> Result<u64, StoreError> {
     Ok(value)
 }
 
-fn encode_header(tag: u8, header: Header, out: &mut Vec<u8>) {
+pub(super) fn encode_header(tag: u8, header: Header, out: &mut Vec<u8>) {
     out.push(tag);
     let t = header.turn;
     for n in [
@@ -332,7 +332,7 @@ fn encode_header(tag: u8, header: Header, out: &mut Vec<u8>) {
     out.extend_from_slice(&t.initial_request_sha256);
 }
 
-fn decode_header(raw: &[u8]) -> Result<Header, StoreError> {
+pub(super) fn decode_header(raw: &[u8]) -> Result<Header, StoreError> {
     if raw.len() < HEADER_BYTES || raw[41] != 1 {
         return Err(StoreError::CorruptState);
     }
@@ -610,7 +610,7 @@ fn apply_arm(state: &mut Catalog, record: &ArmRecord) -> Result<(), StoreError> 
     Ok(())
 }
 
-fn historical_turn(
+pub(super) fn historical_turn(
     binding: &team_dispatch::Binding,
     fence: DispatchFence,
     mode: HistoricalProjectMode,

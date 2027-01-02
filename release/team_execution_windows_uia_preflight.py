@@ -15,7 +15,13 @@ DENIAL_INTENT="verify-installed-team-windows-uia-denial-v1"
 DENIAL_SCRIPT=Path(__file__).with_name("team_execution_windows_uia_denial.ps1")
 DENIAL_PHASES=frozenset(("bootstrap","common-load","compile-helper","startup","team-nav","team-refresh","team-enable","modal","deny","readback","complete"))
 DENIAL_REASONS=frozenset(("process","window","uia-root","tree","control","control-owner","control-pattern","changed",
-                         "dialog","dialog-body","dialog-control","dialog-focus","dialog-uncertain","action","denial-readback","uia-unavailable","probe-timeout","probe-invalid"))
+                         "dialog","dialog-body","dialog-control","dialog-focus","dialog-uncertain","action","denial-readback","uia-unavailable","probe-timeout","probe-invalid",
+                         "control-missing","control-duplicate","control-offscreen","control-disabled","control-root","control-name"))
+REFRESH_TARGET_REASONS=frozenset(("control-missing","control-duplicate","control-offscreen","control-disabled","control-root","control-name",
+                 "control-owner","control-pattern","changed","window","uia-root","process","uia-unavailable"))
+REFRESH_MARKERS=frozenset(("TEAM_HEADING","RUNS_HEADING","SETUP_HEADING","CONNECTION_NATIVE","CONNECTION_UNCONFIRMED","CONNECTION_LOCAL",
+                          "SETUP_NEEDS_READ","SETUP_BUSY","SETUP_INITIAL"))
+REFRESH_MARKER_VALUES=frozenset(("MISSING","DUPLICATE","UNOWNED","OFFSCREEN","VISIBLE","UNAVAILABLE"))
 SCRIPT=Path(__file__).with_name("team_execution_windows_uia_probe.ps1")
 REASONS=frozenset(("process","window","uia-root","tree","control","control-owner","control-pattern",
                    "changed","uia-unavailable","probe-timeout","probe-invalid","profile-not-ready"))
@@ -104,7 +110,10 @@ def parse_denial_observation(raw,returncode):
     if value=={"status":"native-modal-denial-observed","reason":"none","phase":"complete",
                "modalObserved":True,"noInvoked":True,"denialReadback":True} and all(
                value.get(k) is True for k in ("modalObserved","noInvoked","denialReadback")):return value
-    if type(value) is dict and set(value)=={"status","reason","phase"} and value["status"]=="blocked" and type(value["reason"]) is str and value["reason"] in DENIAL_REASONS and type(value["phase"]) is str and value["phase"] in DENIAL_PHASES:return value
+    if type(value) is dict and set(value) in ({"status","reason","phase"},{"status","reason","phase","markers"}) and value["status"]=="blocked" and type(value["reason"]) is str and value["reason"] in DENIAL_REASONS and type(value["phase"]) is str and value["phase"] in DENIAL_PHASES:
+        if "markers" not in value:return value
+        markers=value["markers"]
+        if value["phase"]=="team-refresh" and type(markers) is dict and set(markers)==REFRESH_MARKERS and all(type(v) is str and v in REFRESH_MARKER_VALUES for v in markers.values()):return value
     return blocked
 
 
@@ -115,6 +124,15 @@ def denial_stream_category(raw,limit):
     try:raw.decode("utf-8","strict")
     except UnicodeDecodeError:return "NON_UTF8"
     return "BOUNDED_UTF8"
+
+
+def refresh_target_hint(stderr):
+    if not isinstance(stderr,bytes) or len(stderr)>8192:return None
+    matches=[]
+    for line in stderr.splitlines():
+        for reason in REFRESH_TARGET_REASONS:
+            if line==("PIXH_UIA_REFRESH_TARGET="+reason).encode("ascii"):matches.append(reason)
+    return matches[0] if len(matches)==1 else None
 
 
 def denial_subprocess_observation(returncode,stdout,stderr):
@@ -135,7 +153,7 @@ def denial_subprocess_observation(returncode,stdout,stderr):
              (b"MissingEndCurlyBrace","PARSER"),(b"ParameterBinding","PARAMETER_BINDING"),
              (b"CompilationError","COMPILATION"),(b"Add-Type","ADD_TYPE")):
             if token in stderr:error=category;break
-        if error=="NONE" and any(not line.startswith(b"PIXH_UIA_DENIAL_PHASE=") for line in lines):
+        if error=="NONE" and any(not line.startswith((b"PIXH_UIA_DENIAL_PHASE=",b"PIXH_UIA_REFRESH_TARGET=")) for line in lines):
             error="OTHER"
     return "RC_"+("UNKNOWN" if returncode is None else "ZERO" if returncode==0 else "NONZERO")+":STDOUT_"+out+":STDERR_"+err+":PHASE_"+stage+":ERROR_"+error
 
@@ -151,10 +169,14 @@ def run_denial_probe(process,native,creation,version,env,body):
                             env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=150)
     except subprocess.TimeoutExpired as exc:
         print("PIXH_WINDOWS_UIA_DENIAL_PROBE_TIMEOUT="+denial_subprocess_observation(None,exc.stdout,exc.stderr),flush=True)
+        hint=refresh_target_hint(exc.stderr)
+        if hint:print("PIXH_WINDOWS_UIA_REFRESH_TARGET="+hint,flush=True)
         return {"status":"blocked","reason":"probe-timeout","phase":"startup"}
     result=parse_denial_observation(done.stdout,done.returncode)
     if result["status"]=="blocked":
         print("PIXH_WINDOWS_UIA_DENIAL_PROBE_DIAGNOSTIC="+denial_subprocess_observation(done.returncode,done.stdout,done.stderr),flush=True)
+        hint=refresh_target_hint(done.stderr)
+        if hint:print("PIXH_WINDOWS_UIA_REFRESH_TARGET="+hint,flush=True)
     return result
 
 

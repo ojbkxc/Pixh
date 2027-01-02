@@ -98,6 +98,24 @@ class WindowsUiaPolicyTests(unittest.TestCase):
         for forbidden in ("Invoke-Expression","Start-Process","PixhFixedInvoke]::Start",".Invoke(","SendInput","SetForegroundWindow","PostMessage"):
             self.assertNotIn(forbidden,source)
 
+    def test_refresh_marker_diagnostic_is_fixed_and_never_action_fallback(self):
+        import json
+        markers={key:"MISSING" for key in uia.REFRESH_MARKERS}
+        markers["TEAM_HEADING"]="VISIBLE"
+        value={"status":"blocked","phase":"team-refresh","reason":"control-offscreen","markers":markers}
+        self.assertEqual(uia.parse_denial_observation(json.dumps(value).encode(),0),value)
+        for wrong in ({**markers,"ARBITRARY":"VISIBLE"},{**markers,"TEAM_HEADING":"private-content"},
+                      {key:v for key,v in markers.items() if key!="TEAM_HEADING"}):
+            self.assertEqual(uia.parse_denial_observation(json.dumps({**value,"markers":wrong}).encode(),0)["reason"],"probe-invalid")
+        self.assertEqual(uia.parse_denial_observation(json.dumps({**value,"phase":"modal"}).encode(),0)["reason"],"probe-invalid")
+        self.assertEqual(uia.refresh_target_hint(b"PIXH_UIA_REFRESH_TARGET=control-offscreen"),"control-offscreen")
+        self.assertIsNone(uia.refresh_target_hint(b"PIXH_UIA_REFRESH_TARGET=private-content"))
+        self.assertIsNone(uia.refresh_target_hint(b"PIXH_UIA_REFRESH_TARGET=control-offscreen\nPIXH_UIA_REFRESH_TARGET=control-missing"))
+        source=uia.DENIAL_SCRIPT.read_text(encoding="ascii")
+        self.assertEqual(source.count("[PixhFixedInvoke]::Start("),4)
+        self.assertIn("$refreshFacts=ReadRefreshMarkers $root $h\n throw $original",source)
+        self.assertIn("WaitInvocation ([PixhFixedInvoke]::Start($refreshPattern))",source)
+
     def test_denial_receipt_false_or_unknown_is_not_success(self):
         import json
         good={"status":"native-modal-denial-observed","reason":"none","phase":"complete",

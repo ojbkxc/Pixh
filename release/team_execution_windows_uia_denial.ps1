@@ -10,14 +10,19 @@ Set-StrictMode -Version Latest
 function Require([bool]$ok,[string]$code){if(-not $ok){throw $code}}
 function OutputJson($value){ConvertTo-Json -InputObject $value -Depth 4 -Compress}
 $allowed=@('process','window','uia-root','tree','control','control-owner','control-pattern','changed',
-            'dialog','dialog-body','dialog-control','dialog-focus','dialog-uncertain','action','denial-readback')
+            'dialog','dialog-body','dialog-control','dialog-focus','dialog-uncertain','action','denial-readback',
+            'control-missing','control-duplicate','control-offscreen','control-disabled','control-root','control-name')
 $phase='bootstrap'
+$refreshFacts=$null
+$lastControlReason='control-missing'
 function Stage([string]$name){$script:phase=$name;[Console]::Error.WriteLine('PIXH_UIA_DENIAL_PHASE='+$name)}
 Stage 'bootstrap'
 trap {
  $reason=$_.Exception.Message
  if($reason -cnotin $allowed){$reason='uia-unavailable'}
- OutputJson @{status='blocked';reason=$reason;phase=$phase}
+ $output=@{status='blocked';reason=$reason;phase=$phase}
+ if($phase -ceq 'team-refresh' -and $null -ne $refreshFacts){$output['markers']=$refreshFacts}
+ OutputJson $output
  exit 0
 }
 Stage 'common-load'
@@ -55,11 +60,13 @@ function ExactControl($root,[IntPtr]$h,[string]$name,$type,[bool]$patternRequire
     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$name),
     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,$type))
  $matches=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
- if($matches.Count -eq 0){return $null}
- Require ($matches.Count -eq 1) 'control'
+ if($matches.Count -eq 0){$script:lastControlReason='control-missing';return $null}
+ Require ($matches.Count -eq 1) 'control-duplicate'
  $el=$matches[0]
- if($el.Current.IsOffscreen -or ($patternRequired -and -not $el.Current.IsEnabled)){return $null}
- Require ($el.Current.Name -ceq $name -and (UnderRoot $el $root)) 'control'
+ if($el.Current.IsOffscreen){$script:lastControlReason='control-offscreen';return $null}
+ if($patternRequired -and -not $el.Current.IsEnabled){$script:lastControlReason='control-disabled';return $null}
+ Require ($el.Current.Name -ceq $name) 'control-name'
+ Require ((UnderRoot $el $root)) 'control-root'
  $id=[int]$el.Current.ProcessId
  $identity=OwnedIdentity $id $rows
  $pattern=$null
@@ -73,7 +80,7 @@ function WaitControl($root,[IntPtr]$h,[string]$name,$type,[bool]$patternRequired
   if($null -ne $item){return $item}
   Start-Sleep -Milliseconds 250
  }while([DateTime]::UtcNow -lt $deadline)
- throw 'control'
+ throw $script:lastControlReason
 }
 function VerifiedPattern($root,[IntPtr]$h,[string]$name){
  $type=[System.Windows.Automation.ControlType]::Button
@@ -82,6 +89,42 @@ function VerifiedPattern($root,[IntPtr]$h,[string]$name){
  Require ($null -ne $second -and $first.id -eq $second.id -and $first.identity -ceq $second.identity -and
           [System.Windows.Automation.Automation]::Compare($first.el,$second.el)) 'changed'
  return $second.pattern
+}
+# Read-only failure diagnostics for fixed source-defined semantic Text nodes.
+# No generic tree dump or raw accessible names returned; never an action fallback.
+function ReadRefreshMarkers($root,[IntPtr]$h){
+ $names=@{
+  TEAM_HEADING=(-join @([char]0x56E2,[char]0x961F,[char]0x4EFB,[char]0x52A1))
+  RUNS_HEADING=(-join @([char]0x56E2,[char]0x961F,[char]0x8FD0,[char]0x884C))
+  SETUP_HEADING=(-join @([char]0x539F,[char]0x751F,[char]0x56E2,[char]0x961F,[char]0x8BBE,[char]0x7F6E))
+  CONNECTION_NATIVE=(-join @([char]0x539F,[char]0x751F,[char]0x72B6,[char]0x6001,[char]0x5DF2,[char]0x8BFB,[char]0x53D6))
+  CONNECTION_UNCONFIRMED=(-join @([char]0x539F,[char]0x751F,[char]0x72B6,[char]0x6001,[char]0x672A,[char]0x786E,[char]0x8BA4))
+  CONNECTION_LOCAL=(-join @([char]0x672C,[char]0x5730,[char]0x6A21,[char]0x5F0F))
+  SETUP_NEEDS_READ=(-join @([char]0x8BF7,[char]0x8BFB,[char]0x53D6,[char]0x5F53,[char]0x524D,[char]0x539F,[char]0x751F,[char]0x56E2,[char]0x961F,[char]0x8BBE,[char]0x7F6E,[char]0x3002))
+  SETUP_BUSY=(-join @([char]0x7B49,[char]0x5F85,[char]0x8BFB,[char]0x53D6,[char]0x539F,[char]0x751F,[char]0x56E2,[char]0x961F,[char]0x8BBE,[char]0x7F6E,[char]0x2026))
+  SETUP_INITIAL=(-join @([char]0x5C1A,[char]0x672A,[char]0x8BFB,[char]0x53D6,[char]0x539F,[char]0x751F,[char]0x56E2,[char]0x961F,[char]0x8BBE,[char]0x7F6E,[char]0x3002))
+ }
+ $facts=@{}
+ foreach($key in $names.Keys){$facts[$key]='UNAVAILABLE'}
+ try{
+  $rows=Rows;[void](Product $rows);MainSame $h $true;RootSame $root $h
+  foreach($key in $names.Keys){
+   try{
+    $condition=[System.Windows.Automation.AndCondition]::new(
+     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty,$names[$key]),
+     [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Text))
+    $matches=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$condition)
+    if($matches.Count -eq 0){$facts[$key]='MISSING';continue}
+    if($matches.Count -ne 1){$facts[$key]='DUPLICATE';continue}
+    $el=$matches[0]
+    if($el.Current.Name -cne $names[$key] -or -not (UnderRoot $el $root)){$facts[$key]='UNOWNED';continue}
+    [void](OwnedIdentity ([int]$el.Current.ProcessId) $rows)
+    $facts[$key]=if($el.Current.IsOffscreen){'OFFSCREEN'}else{'VISIBLE'}
+   }catch { $facts[$key]=if($_.Exception.Message -ceq 'control-owner'){'UNOWNED'}else{'UNAVAILABLE'} }
+  }
+  $rows2=Rows;[void](Product $rows2);MainSame $h $true;RootSame $root $h
+ }catch{foreach($key in $names.Keys){$facts[$key]='UNAVAILABLE'}}
+ return $facts
 }
 function WaitInvocation($task){
  Require ($task.Wait(15000) -and $task.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) 'action'
@@ -141,7 +184,19 @@ $refresh=-join @([char]0x8BFB,[char]0x53D6,[char]0x56E2,[char]0x961F,[char]0x8BB
 $enable=-join @([char]0x542F,[char]0x7528,[char]0x539F,[char]0x751F,[char]0x56E2,[char]0x961F,[char]0x76EE,[char]0x5F55)
 $denied=-join @([char]0x672A,[char]0x6279,[char]0x51C6,[char]0x542F,[char]0x7528,[char]0x56E2,[char]0x961F,[char]0x76EE,[char]0x5F55,[char]0x3002)
 Stage 'team-nav';WaitInvocation ([PixhFixedInvoke]::Start((VerifiedPattern $root $h $team)))
-Stage 'team-refresh';WaitInvocation ([PixhFixedInvoke]::Start((VerifiedPattern $root $h $refresh)))
+Stage 'team-refresh'
+try{$refreshPattern=VerifiedPattern $root $h $refresh}
+catch{
+ # No refresh action has been invoked. Preserve original refusal; diagnostics
+ # can only inspect fixed markers, never select a different target.
+ $original=$_.Exception.Message
+ $known=@('control-missing','control-duplicate','control-offscreen','control-disabled','control-root','control-name','control-owner','control-pattern','changed','window','uia-root','process')
+ $target=if($original -cin $known){$original}else{'uia-unavailable'}
+ [Console]::Error.WriteLine('PIXH_UIA_REFRESH_TARGET='+$target)
+ $refreshFacts=ReadRefreshMarkers $root $h
+ throw $original
+}
+WaitInvocation ([PixhFixedInvoke]::Start($refreshPattern))
 Stage 'team-enable';$enableTask=[PixhFixedInvoke]::Start((VerifiedPattern $root $h $enable))
 Stage 'modal'
 $deadline=[DateTime]::UtcNow.AddSeconds(15)

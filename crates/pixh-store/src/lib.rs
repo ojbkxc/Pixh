@@ -652,6 +652,8 @@ enum Record {
     ProjectTeamQueue(project_queue::QueueRecord),
     #[cfg(feature = "project-tool-product")]
     ProjectStep(project_steps::Write),
+    #[cfg(feature = "project-tool-product")]
+    ProjectPrior(project_prior::Write),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamArm(team_dispatch::ArmRecord),
     #[cfg(feature = "team-execution-product")]
@@ -743,6 +745,8 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::ProjectTeamQueue(write) => write.encode(&mut out),
         #[cfg(feature = "project-tool-product")]
         Record::ProjectStep(write) => write.encode(&mut out),
+        #[cfg(feature = "project-tool-product")]
+        Record::ProjectPrior(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamArm(write) => write.encode(&mut out),
         #[cfg(feature = "team-execution-product")]
@@ -849,6 +853,10 @@ fn decode_record(
         #[cfg(feature = "project-tool-product")]
         24..=29 | 31 | 32 if version == PRODUCT_TOOL_VERSION => {
             Record::ProjectStep(project_steps::Write::decode(raw, conn, request)?)
+        }
+        #[cfg(feature = "project-tool-product")]
+        30 | 33 if version == PRODUCT_TOOL_VERSION => {
+            Record::ProjectPrior(project_prior::Write::decode(raw)?)
         }
         _ => return Err(StoreError::CorruptState),
     };
@@ -1014,6 +1022,8 @@ impl Catalog {
             Record::ProjectTeamQueue(write) => project_queue::apply(&mut next, write)?,
             #[cfg(feature = "project-tool-product")]
             Record::ProjectStep(write) => project_steps::apply(&mut next, request, write)?,
+            #[cfg(feature = "project-tool-product")]
+            Record::ProjectPrior(write) => project_prior::apply(&mut next, request, write)?,
             #[cfg(feature = "team-execution-product")]
             Record::TeamMemberProfile(write) => team_member_profile::apply(&mut next, write)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -1406,8 +1416,10 @@ fn plan_tx(
     ))]
     let project_queue_cancel = false;
     #[cfg(feature = "project-tool-product")]
-    if matches!(record, Record::ProjectTeamQueue(_) | Record::ProjectStep(_))
-        && (version != PRODUCT_TOOL_VERSION || !cfg!(test))
+    if matches!(
+        record,
+        Record::ProjectTeamQueue(_) | Record::ProjectStep(_) | Record::ProjectPrior(_)
+    ) && (version != PRODUCT_TOOL_VERSION || !cfg!(test))
     {
         return Err(StoreError::MigrationRequired);
     }
@@ -5820,7 +5832,7 @@ mod tests {
             assert!(decode_record(&raw, &store.state, &store.conn, rid(90), version).is_err());
         }
         let mut unimplemented = raw.clone();
-        unimplemented[0] = 30;
+        unimplemented[0] = 34;
         assert!(
             decode_record(
                 &unimplemented,
@@ -6860,7 +6872,7 @@ mod tests {
             );
         }
         let mut unimplemented = raw_disclosure.clone();
-        unimplemented[0] = 30;
+        unimplemented[0] = 34;
         assert!(
             decode_record(
                 &unimplemented,
@@ -7802,6 +7814,527 @@ mod tests {
     }
 
     #[cfg(feature = "project-tool-product")]
+    fn private_project_prior_setup(
+        scratch: &Scratch,
+        stage: project_prior::PriorStage,
+    ) -> (CatalogStore, team_dispatch::Binding) {
+        use pixh_provider::project_tool::{ParsedCall, Tool, continuation_context_digest};
+        use pixh_tool_broker::project_protocol::{Admission, Disclosure, Header, OutputBody};
+        use project_prior::PriorStage;
+        use project_steps::Write;
+        let (mut store, _, queue) = private_project_queue_fixture(scratch);
+        let binding = queue.queue.binding.clone();
+        store
+            .enable_catalog_schema(11, OpenMode::ProjectToolProduct)
+            .unwrap();
+        let receipt = store
+            .execute(
+                None,
+                11,
+                |_| Ok(Record::ProjectTeamQueue(queue.clone())),
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 12);
+        assert!(receipt.intent.is_none());
+        if stage == PriorStage::Queued {
+            return (store, binding);
+        }
+        let desk = &store.state.desks[&binding.key.workspace];
+        let arm = project_steps::ArmRecord {
+            arm: team_dispatch::ArmRecord {
+                key: binding.key,
+                task: binding.task.task,
+                approval_revision: 12,
+                workspace_revision: desk.workspace.revision(),
+                selection_sha256: binding.selection.digest(),
+                request_sha256: binding.request_sha256,
+            },
+            mode: queue.mode,
+        };
+        let receipt = store
+            .execute(None, 12, |_| Ok(Record::ProjectStep(Write::Arm(arm))), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 13);
+        assert!(receipt.intent.is_none());
+        if stage == PriorStage::ArmedEmpty {
+            return (store, binding);
+        }
+        let run = store.state.desks[&binding.key.workspace]
+            .workspace
+            .get(binding.key)
+            .unwrap();
+        let turn = project_steps::historical_turn(&binding, run.fence.unwrap(), queue.mode);
+        let parsed = ParsedCall::from_complete_fields(
+            "prior-fixture-call".into(),
+            Tool::ReadText.name(),
+            r#"{ "components" : ["docs","example.txt"] }"#.into(),
+        )
+        .unwrap();
+        let requested = project_steps::RequestRecord::from_call(
+            Header {
+                expected_revision: 13,
+                turn,
+            },
+            &parsed,
+        )
+        .unwrap();
+        let receipt = store
+            .execute(
+                None,
+                13,
+                |_| Ok(Record::ProjectStep(Write::Requested(requested))),
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 14);
+        assert!(receipt.intent.is_none());
+        if stage == PriorStage::Requested {
+            return (store, binding);
+        }
+        let mut admit = Admission {
+            header: Header {
+                expected_revision: 14,
+                turn,
+            },
+            call_sha256: parsed.request_sha256(),
+            grant: queue.mode.grant,
+            review_sha256: [0; 32],
+        };
+        admit.review_sha256 = admit.expected_review_sha256();
+        let receipt = store
+            .execute(
+                None,
+                14,
+                |_| Ok(Record::ProjectStep(Write::Admit(admit))),
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 15);
+        assert!(receipt.intent.is_none());
+        if stage == PriorStage::Admitted {
+            return (store, binding);
+        }
+        let output = OutputBody::Text {
+            bytes: 5,
+            text: "hello".into(),
+        };
+        let (_, output_ref) = output.encode(Tool::ReadText).unwrap();
+        let local = project_steps::ResultRecord::from_output(
+            Header {
+                expected_revision: 15,
+                turn,
+            },
+            admit.admission_sha256(),
+            Tool::ReadText,
+            &output,
+        )
+        .unwrap();
+        let receipt = store
+            .execute(
+                None,
+                15,
+                |_| Ok(Record::ProjectStep(Write::LocalResult(local))),
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 16);
+        assert!(receipt.intent.is_none());
+        if stage == PriorStage::LocalReady {
+            return (store, binding);
+        }
+        assert_eq!(stage, PriorStage::DisclosureArmed);
+        let mut disclosure = Disclosure {
+            header: Header {
+                expected_revision: 16,
+                turn,
+            },
+            admission_sha256: admit.admission_sha256(),
+            output: output_ref,
+            continuation_context_sha256: continuation_context_digest(
+                binding.selection.context_sha256,
+                binding.request_sha256,
+                parsed.request_sha256(),
+                output_ref.sha256,
+            ),
+            continuation_request_sha256: [12; 32],
+            review_sha256: [0; 32],
+        };
+        disclosure.review_sha256 = disclosure.expected_review_sha256();
+        let receipt = store
+            .execute(
+                None,
+                16,
+                |_| Ok(Record::ProjectStep(Write::DisclosureArm(disclosure))),
+                true,
+            )
+            .unwrap();
+        assert_eq!(receipt.revision, 17);
+        assert!(receipt.intent.is_none());
+        (store, binding)
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_prior_exact_startup_cohort_closes_all_stages_without_replay() {
+        use pixh_tool_broker::project_protocol::{CloseReason, Terminal};
+        use project_prior::PriorStage;
+        for stage in [
+            PriorStage::Queued,
+            PriorStage::ArmedEmpty,
+            PriorStage::Requested,
+            PriorStage::Admitted,
+            PriorStage::LocalReady,
+            PriorStage::DisclosureArmed,
+        ] {
+            let scratch = Scratch::new();
+            let (mut store, binding) = private_project_prior_setup(&scratch, stage);
+            let expected = store.state.revision;
+            let before = store.state.clone();
+            let head = store.head;
+            let prior = project_prior::capture_current(&store.state, binding.key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(prior.candidate(expected).stage, stage);
+            let count: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+                .unwrap();
+            let record = Record::ProjectPrior(prior.record(&store.state).unwrap());
+            let raw = encode_record(&record);
+            assert_eq!(raw[0], if stage == PriorStage::Queued { 33 } else { 30 });
+            assert!(record.body_bytes().is_none());
+            assert_eq!(
+                decode_record(
+                    &raw,
+                    &store.state,
+                    &store.conn,
+                    rid(200),
+                    PRODUCT_TOOL_VERSION
+                )
+                .unwrap(),
+                record
+            );
+            for end in 0..raw.len() {
+                assert!(
+                    decode_record(
+                        &raw[..end],
+                        &store.state,
+                        &store.conn,
+                        rid(200),
+                        PRODUCT_TOOL_VERSION
+                    )
+                    .is_err()
+                );
+            }
+            for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+                assert!(decode_record(&raw, &store.state, &store.conn, rid(200), version).is_err());
+            }
+            let mut extra = raw.clone();
+            extra.push(0);
+            assert!(
+                decode_record(
+                    &extra,
+                    &store.state,
+                    &store.conn,
+                    rid(200),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+            let mut wrong = raw.clone();
+            *wrong.last_mut().unwrap() ^= 1;
+            let forged = decode_record(
+                &wrong,
+                &store.state,
+                &store.conn,
+                rid(200),
+                PRODUCT_TOOL_VERSION,
+            )
+            .unwrap();
+            assert!(store.state.propose(rid(200), &forged).is_err());
+            let mut wrong = raw.clone();
+            let identity = if stage == PriorStage::Queued {
+                binding.key.run.get() + 1
+            } else {
+                store.state.desks[&binding.key.workspace]
+                    .workspace
+                    .get(binding.key)
+                    .unwrap()
+                    .fence
+                    .unwrap()
+                    .get()
+                    + 1
+            };
+            wrong[33..41].copy_from_slice(&identity.to_le_bytes());
+            let forged = decode_record(
+                &wrong,
+                &store.state,
+                &store.conn,
+                rid(200),
+                PRODUCT_TOOL_VERSION,
+            )
+            .unwrap();
+            assert!(store.state.propose(rid(200), &forged).is_err());
+            if stage != PriorStage::Queued {
+                let mut wrong = raw.clone();
+                let offset = project_steps::HEADER_BYTES;
+                wrong[offset] = if wrong[offset] == 1 { 2 } else { 1 };
+                let forged = decode_record(
+                    &wrong,
+                    &store.state,
+                    &store.conn,
+                    rid(200),
+                    PRODUCT_TOOL_VERSION,
+                )
+                .unwrap();
+                assert!(store.state.propose(rid(200), &forged).is_err());
+            }
+            {
+                let tx = store
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                let staged = plan_tx(
+                    &tx,
+                    &store.state,
+                    store.head,
+                    Some(rid(200)),
+                    expected,
+                    |_| Ok(record),
+                    true,
+                )
+                .unwrap();
+                let Plan::New(p) = staged else {
+                    panic!("prior closure plan")
+                };
+                assert_eq!(p.head.revision, expected + 1);
+                assert!(p.receipt.intent.is_none());
+                prior.verify_closed(&p.next, expected).unwrap();
+                tx.rollback().unwrap();
+            }
+            let (rolled, rolled_head) = reconstruct(&store.conn).unwrap();
+            assert_eq!(rolled, before);
+            assert_eq!(rolled_head, head);
+            drop(store);
+
+            // The actual CatalogActor captures the cohort once on ordinary
+            // disabled startup, before any current-session operation.
+            if stage == PriorStage::Queued {
+                assert!(matches!(
+                    CatalogActor::open(
+                        scratch.profile(),
+                        HostCapabilities {
+                            runtime: true,
+                            teams: true
+                        }
+                    ),
+                    Err(StoreError::CapabilitiesDisabled)
+                ));
+                assert!(matches!(
+                    CatalogActor::open_with_body_storage(
+                        scratch.profile(),
+                        HostCapabilities::default()
+                    ),
+                    Err(StoreError::CapabilitiesDisabled)
+                ));
+            }
+            let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            let scope = binding.task.scope;
+            let candidates = actor
+                .prior_project_candidates_fixture(scope, expected)
+                .unwrap();
+            assert_eq!(candidates, vec![prior.candidate(expected)]);
+            assert!(matches!(
+                actor.prior_project_candidates_fixture(scope, expected - 1),
+                Err(StoreError::RevisionConflict)
+            ));
+            assert!(
+                actor
+                    .prior_project_candidates_fixture(
+                        pixh_team::Scope {
+                            workspace: scope.workspace,
+                            epoch: epoch(99)
+                        },
+                        expected
+                    )
+                    .is_err()
+            );
+            assert!(actor.prior_team_candidates(scope, expected).is_err());
+            assert!(
+                actor
+                    .reconcile_prior_team(scope, expected, binding.task.task, binding.key)
+                    .is_err()
+            );
+            assert!(matches!(
+                actor.enable_model_runtime(expected),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert!(matches!(
+                actor.enable_team_catalog(expected),
+                Err(StoreError::CapabilitiesDisabled)
+            ));
+            assert!(matches!(
+                actor.reconcile_prior_project_fixture(
+                    scope,
+                    expected,
+                    pixh_team::TaskId::new(99).unwrap(),
+                    binding.key
+                ),
+                Err(StoreError::InvalidInput)
+            ));
+            // A new current-session ordinary run in another workspace is
+            // not a project prior candidate; return using a fresh global CAS.
+            let other = actor
+                .create_workspace(expected, wid(2), epoch(9), "Other scope", 2)
+                .unwrap();
+            let selected = actor.select_workspace(other, Some(wid(2))).unwrap();
+            let other_scope = pixh_team::Scope {
+                workspace: wid(2),
+                epoch: epoch(9),
+            };
+            let queued = actor.queue_local(wid(2), epoch(9), selected).unwrap();
+            assert_eq!(queued.revision, selected + 1);
+            assert!(
+                actor
+                    .prior_project_candidates_fixture(other_scope, queued.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_project_fixture(
+                        scope,
+                        queued.revision,
+                        binding.task.task,
+                        binding.key
+                    )
+                    .is_err()
+            );
+            // Obtain the real ordinary run ID from its scoped snapshot.
+            let other_run = queued
+                .runs
+                .iter()
+                .find(|r| r.workspace_id == "2" && r.workspace_epoch == "9")
+                .unwrap();
+            let id = other_run.id.parse::<u64>().unwrap();
+            let cancelled = actor
+                .cancel_queued_local(key(2, 9, id), queued.revision)
+                .unwrap();
+            let fresh = actor
+                .select_workspace(cancelled.revision, Some(scope.workspace))
+                .unwrap();
+            assert_eq!(
+                actor
+                    .prior_project_candidates_fixture(scope, fresh)
+                    .unwrap(),
+                vec![prior.candidate(fresh)]
+            );
+            let receipt = actor
+                .reconcile_prior_project_fixture(scope, fresh, binding.task.task, binding.key)
+                .unwrap();
+            assert_eq!(receipt.revision, fresh + 1);
+            assert!(receipt.intent.is_none());
+            assert!(
+                actor
+                    .prior_project_candidates_fixture(scope, receipt.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                actor
+                    .reconcile_prior_project_fixture(
+                        scope,
+                        receipt.revision,
+                        binding.task.task,
+                        binding.key
+                    )
+                    .is_err()
+            );
+            actor.shutdown().unwrap();
+            let store = scratch.store();
+            prior.verify_closed(&store.state, fresh).unwrap();
+            assert_eq!(store.head.revision, receipt.revision);
+            assert_eq!(
+                store.head.entries,
+                head.entries + receipt.revision - head.revision
+            );
+            assert_eq!(
+                store
+                    .conn
+                    .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                count
+            );
+            let desk = &store.state.desks[&scope.workspace];
+            let retained = &desk.project_runs[&binding.key.run];
+            let read = desk
+                .team_runs
+                .read_execution(&desk.workspace, store.state.revision, binding.task.task)
+                .unwrap()
+                .unwrap();
+            assert!(read.result.is_none() && read.run.result_id.is_none());
+            if stage == PriorStage::Queued {
+                assert_eq!(
+                    read.run.closed_by,
+                    Some(pixh_core::ClosedBy::CancelledBeforeDispatch)
+                );
+                assert!(read.termination.is_none() && retained.ledger.terminal().is_none());
+            } else {
+                assert_eq!(read.run.closed_by, Some(pixh_core::ClosedBy::ConfirmedExit));
+                assert_eq!(read.termination, Some(ModelEndReason::RemoteOutcomeUnknown));
+                assert_eq!(
+                    retained.ledger.terminal(),
+                    Some(Terminal::Closed(CloseReason::PriorUnknown))
+                );
+            }
+            if stage == PriorStage::ArmedEmpty {
+                assert!(retained.ledger.call().is_none() && retained.ledger.admission().is_none());
+            }
+            drop(store);
+            let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+            assert!(
+                actor
+                    .prior_project_candidates_fixture(scope, receipt.revision)
+                    .unwrap()
+                    .is_empty()
+            );
+            actor.shutdown().unwrap();
+        }
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_prior_cohort_never_recaptures_current_session_project_queue() {
+        let scratch = Scratch::new();
+        let (mut store, _, queue) = private_project_queue_fixture(&scratch);
+        store
+            .enable_catalog_schema(11, OpenMode::ProjectToolProduct)
+            .unwrap();
+        let cohort = project_prior::capture_startup(&store.state).unwrap();
+        assert!(cohort.is_empty());
+        let key = queue.queue.binding.key;
+        store
+            .execute(None, 11, |_| Ok(Record::ProjectTeamQueue(queue)), true)
+            .unwrap();
+        assert!(
+            project_prior::capture_current(&store.state, key)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!cohort.contains_key(&key));
+        // Only an actual new lease startup may make this prior eligible.
+        drop(store);
+        let store = scratch.store();
+        assert!(
+            project_prior::capture_startup(&store.state)
+                .unwrap()
+                .contains_key(&key)
+        );
+    }
+
+    #[cfg(feature = "project-tool-product")]
     #[test]
     fn private_project_schema_refuses_legacy_jump_nonclosed_and_foreign_backup() {
         // Unsupported versions cannot silently chain migrations.
@@ -8664,6 +9197,8 @@ mod tests {
     }
 }
 
+#[cfg(feature = "project-tool-product")]
+mod project_prior;
 #[cfg(feature = "project-tool-product")]
 mod project_queue;
 #[cfg(feature = "project-tool-product")]
