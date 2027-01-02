@@ -5,6 +5,8 @@
 /apps/desktop/*.mjs text eol=lf
 /apps/desktop/*.css text eol=lf
 /apps/desktop/*.html text eol=lf
+# Node ACL tests slice Rust raw-string bridges at literal LF anchors.
+*.rs text eol=lf
 /LICENSE -text
 /Cargo.lock -text
 /third-party-notices/rust/** -text
