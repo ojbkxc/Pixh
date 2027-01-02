@@ -19,6 +19,7 @@ const api = createServer(async(req,res)=>{
     const chunk={id:"fixture",object:"chat.completion.chunk",created:1,model:"demo",
       choices:[{index:0,delta,finish_reason}]};
     res.write("data: "+JSON.stringify(chunk)+"\n\n");
+    if (!finish_reason) await new Promise(ok=>setTimeout(ok,1200));
   }
   res.end("data: [DONE]\n\n");
 });
@@ -56,14 +57,16 @@ try {
   assert.equal((await post("send",state.revision)).status,403);
   assert.equal(requests,0);
   assert.equal((await post("send",state.revision)).status,200);
-  let rows=[];
+  let rows=[], streamed=false;
   for(let i=0;i<100;i++){
     const current=await (await post("read")).json();
     rows=current.rows;
+    if (current.busy && current.partial === "Loopback reply") streamed=true;
     if(!current.busy && rows.length>=2)break;
     await new Promise(ok=>setTimeout(ok,100));
   }
   assert.equal(requests,1);
+  assert.ok(streamed,"missing in-flight pi text");
   assert.deepEqual(rows.map(row=>row.text),["Pixh test","Loopback reply"]);
   console.log("Verified pi CLI denial, approval and a single synthetic loopback completion");
 } finally {

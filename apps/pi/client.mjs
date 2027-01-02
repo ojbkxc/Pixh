@@ -20,14 +20,15 @@ function display(data){
   $("model").textContent = [data.provider,data.model].filter(Boolean).join(" / ") || "未选择模型";
   $("tools").textContent = "当前会话工具 · "+data.tools.length;
   $("names").textContent = data.tools.join("、") || "工具已关闭";
-  const key = JSON.stringify(data.rows);
+  const rows = data.partial ? [...data.rows,{label:"pi · 正在生成",text:data.partial}] : data.rows;
+  const key = JSON.stringify(rows);
   if (key === last) return;
   const main = messages.parentElement;
   const follow = !last || main.scrollHeight-main.clientHeight-main.scrollTop < 80;
   last = key;
   messages.replaceChildren();
-  if (!data.rows.length) messages.append(Object.assign(document.createElement("h2"),{textContent:"想和 pi 一起做什么？"}));
-  for (const row of data.rows){
+  if (!rows.length) messages.append(Object.assign(document.createElement("h2"),{textContent:"想和 pi 一起做什么？"}));
+  for (const row of rows){
     const item = document.createElement("article");
     if (row.label === "你") item.className = "mine";
     for(const [tag,textContent] of [["b",row.label],["p",row.text]])
@@ -85,7 +86,7 @@ document.querySelector("form").onsubmit = e => {e.preventDefault(); submit("send
 stop.onclick = () => submit("stop");
 async function poll(){
   await refresh();
-  setTimeout(poll,document.hidden ? 5000 : 1100);
+  setTimeout(poll,document.hidden ? 5000 : state?.busy ? 350 : 1100);
 }
 if (/^[a-f0-9]{64}$/.test(token)) poll();
 else $("status").textContent = "请通过 pi 的 /pixh 命令打开私密链接。";

@@ -44,6 +44,7 @@ function history(manager) {
 export async function openPixh(pi,ctx) {
   const secret = nonce(), session = ctx.sessionManager.getSessionId();
   let origin, closed = false, pending = false, revision = nonce(), previous;
+  let partial = "";
   const snapshot = () => {
     const model = ctx.model;
     const scope = {session:ctx.sessionManager.getSessionId(),leaf:ctx.sessionManager.getLeafId(),
@@ -84,7 +85,7 @@ export async function openPixh(pi,ctx) {
       if (closed || current.session !== session) return reply(409);
       if (action === "read") return reply(200,{revision:current.revision,model:safe(current.model),
         provider:safe(current.provider),busy:current.busy,pending,tools:current.tools.map(safe),
-        rows:history(ctx.sessionManager)});
+        rows:history(ctx.sessionManager),partial:ctx.isIdle() ? "" : partial});
       if (pending || current.revision !== expected) return reply(409);
       const stop = action === "stop";
       if (stop ? ctx.isIdle() : action !== "send" || current.busy || !current.model ||
@@ -111,7 +112,18 @@ export async function openPixh(pi,ctx) {
     server.listen(0,"127.0.0.1",resolve);
   });
   origin = "http://127.0.0.1:"+server.address().port;
-  return {url:origin+"/#"+secret,close(){
+  return {url:origin+"/#"+secret,
+    resetTurn(){
+      partial = "";
+      revision = nonce();
+    },
+    message(event){
+      const delta = event.assistantMessageEvent;
+      if (event.message?.role !== "assistant" || delta?.type !== "text_delta" ||
+          typeof delta.delta !== "string" || ctx.sessionManager.getSessionId() !== session) return;
+      partial = (partial + delta.delta).slice(-16000);
+    },
+    close(){
     closed = true;
     server.close();
     server.closeAllConnections();
@@ -121,6 +133,9 @@ export async function openPixh(pi,ctx) {
 export default function pixh(pi) {
   let current, generation = 0;
   const close = () => { generation++; current?.close(); current = undefined; };
+  for (const event of ["agent_start","agent_end","message_start","message_end","session_tree"])
+    pi.on(event,()=>current?.resetTurn());
+  pi.on("message_update",event=>current?.message(event));
   pi.on("session_shutdown",close);
   pi.on("session_start",close);
   pi.registerCommand("pixh",{
