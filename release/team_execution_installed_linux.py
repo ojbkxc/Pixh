@@ -282,16 +282,105 @@ def native_environment(context):
     return namespace,display_pid,driver,webkit,tools,Atspi
 
 
+def isolated_app_scope(work):
+    app_names={"PATH","LANG","LC_ALL","DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","USER","LOGNAME"}
+    app_env={k:v for k,v in os.environ.items() if k in app_names}
+    root=fresh_profile("linux-x64",work,"com.ojbkxc.pixh",app_env)
+    app_env["DBUS_SYSTEM_BUS_ADDRESS"]="unix:path="+str(work/"no-system-bus")
+    return root,app_env
+
+
+def start_window_manager(work,app_env):
+    return subprocess.Popen(["openbox"],cwd=work,env=app_env,
+                            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+def verify_window_manager(wm,namespace,app_env):
+    time.sleep(1);require(wm.poll() is None,"team-ui-window-manager")
+    process_isolated(wm.pid,namespace,app_env)
+    listeners({})
+
+
+def start_webdriver(driver,webkit,work,app_env):
+    return subprocess.Popen([str(driver),"--port",str(DRIVER_PORT),"--native-port",str(NATIVE_PORT),
+        "--native-host","127.0.0.1","--native-driver",str(webkit)],cwd=work,env=app_env,
+        start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+def owned_webdriver_ready(proc,webkit,native,work,namespace,app_env,extra_listeners):
+    with environment_check("native-driver-owner"):
+        native_pid,native_stamp=wait_for(lambda:owned_child(proc.pid,webkit,work,namespace,proc.pid),
+                                         "team-ui-webkit-child")
+    with environment_check("webdriver-ready"):
+        client=WebDriver(native)
+        def ready():
+            try:return client.ready()
+            except (OSError,ValueError):return False
+        wait_for(ready,"team-ui-driver-ready")
+        # Same actual process and listener checks used during install, before
+        # any session opens. The only preflight HTTP method is GET /status.
+        require(proc.poll() is None and
+                owned_child(proc.pid,webkit,work,namespace,proc.pid)==(native_pid,native_stamp),
+                "team-ui-driver-owner-changed")
+        for pid in (proc.pid,native_pid):process_isolated(pid,namespace,app_env)
+        listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,**extra_listeners})
+    return client,native_pid,native_stamp
+
+
+def idle_driver_preflight(namespace,driver,webkit):
+    # Actual no-product setup: identical shell scope, tools, owned WM and
+    # driver launch and /status. No IPC, WebDriver session or provider.
+    with environment_check("profile-prep"):
+        enable_linux_subreaper()
+        temp=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+    with environment_check("profile-cleanup"), tempfile.TemporaryDirectory(prefix="pixh-installed-team-",dir=temp) as tmp:
+        work=Path(tmp).resolve(strict=True)
+        with environment_check("profile-prep"):
+            root,app_env=isolated_app_scope(work)
+        with environment_check("window-manager"):
+            wm=start_window_manager(work,app_env)
+        proc=None
+        try:
+            with environment_check("window-manager"):
+                verify_window_manager(wm,namespace,app_env)
+            with environment_check("driver-start"):
+                proc=start_webdriver(driver,webkit,work,app_env)
+            client,native_pid,native_stamp=owned_webdriver_ready(
+                proc,webkit,Path("/usr/bin/pixh"),work,namespace,app_env,{})
+            with environment_check("webdriver-ready"):
+                require(client.session is None and wm.poll() is None and
+                        not root.exists() and not root.is_symlink(),"team-ui-idle-preflight-no-product")
+        finally:
+            with environment_check("process-cleanup"):
+                try:
+                    if proc is not None:
+                        # Only the new test-owned driver group, exactly the
+                        # existing failure-cleanup method; no running app or
+                        # session and no inference of a normal product exit.
+                        if proc.poll() is None:
+                            os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=10)
+                        quiescent,_=wait_linux_group_quiescent(proc.pid)
+                        require(quiescent,"team-ui-idle-preflight-driver-cleanup")
+                finally:
+                    if wm.poll() is None:wm.terminate();wm.wait(timeout=10)
+        with environment_check("profile-cleanup"):
+            listeners({})
+            require(not root.exists() and not root.is_symlink(),
+                    "team-ui-idle-preflight-no-product")
+
 def environment_preflight():
     with environment_check("rustc"):
         verify_isolated_rustc(os.environ)
     with environment_check("source-context"):
         context=source_context("linux-x64")
-    native_environment(context)
-    # Scope/tool/display checks only; no app/HTTP fixture or install.
-    return {"schema":"pixh-team-ui-environment-preflight-v1",**{k:context[k] for k in
+    namespace,display_pid,driver,webkit,tools,Atspi=native_environment(context)
+    idle_driver_preflight(namespace,driver,webkit)
+    # Environment and idle driver service only; no app/session/provider.
+    return {"schema":"pixh-team-ui-environment-preflight-v2",**{k:context[k] for k in
             ("sourceCommit","sourceTree","target","runId","runAttempt","entrypoint")},
-            "environmentVerified":True,"nativeLaunched":False,
+            "environmentVerified":True,"ownedWindowManagerVerified":True,
+            "ownedDriverStatusVerified":True,"driverCleanupVerified":True,
+            "nativeLaunched":False,"sessionCreated":False,
             "providerListenerOpened":False,"publicationAuthorized":False}
 
 
@@ -316,37 +405,23 @@ def run_installed(native,installer):
     namespace,display_pid,driver,webkit,tools,Atspi=native_environment(context)
     with environment_check("profile-prep"):
         enable_linux_subreaper()
-    app_names={"PATH","LANG","LC_ALL","DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","USER","LOGNAME"}
-    app_env={k:v for k,v in os.environ.items() if k in app_names}
     with environment_check("profile-cleanup"), tempfile.TemporaryDirectory(prefix="pixh-installed-team-",dir=temp) as tmp:
         with environment_check("profile-prep"):
             work=Path(tmp).resolve(strict=True)
-            root=fresh_profile("linux-x64",work,"com.ojbkxc.pixh",app_env)
-            app_env["DBUS_SYSTEM_BUS_ADDRESS"]="unix:path="+str(work/"no-system-bus")
+            root,app_env=isolated_app_scope(work)
         with environment_check("window-manager"):
-            wm=subprocess.Popen(["openbox"],cwd=work,env=app_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            wm=start_window_manager(work,app_env)
         proc=None
         try:
             with environment_check("window-manager"):
-                time.sleep(1);require(wm.poll() is None,"team-ui-window-manager")
-                process_isolated(wm.pid,namespace,app_env)
-                listeners({})
+                verify_window_manager(wm,namespace,app_env)
             with environment_check("fixture-start"), serve(lambda:verify_namespace(os.environ)) as fixture:
                 with environment_check("fixture-start"):
                     listeners({PORT:os.getpid()})
                 with environment_check("driver-start"):
-                    proc=subprocess.Popen([str(driver),"--port",str(DRIVER_PORT),"--native-port",str(NATIVE_PORT),
-                        "--native-host","127.0.0.1","--native-driver",str(webkit)],cwd=work,env=app_env,
-                        start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                with environment_check("native-driver-owner"):
-                    native_pid,native_stamp=wait_for(lambda:owned_child(proc.pid,webkit,work,namespace,proc.pid),"team-ui-webkit-child")
-                with environment_check("webdriver-ready"):
-                    client=WebDriver(native)
-                    def ready():
-                        try:return client.ready()
-                        except (OSError,ValueError):return False
-                    wait_for(ready,"team-ui-driver-ready")
-                    listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,PORT:os.getpid()})
+                    proc=start_webdriver(driver,webkit,work,app_env)
+                client,native_pid,native_stamp=owned_webdriver_ready(
+                    proc,webkit,native,work,namespace,app_env,{PORT:os.getpid()})
                 with environment_check("webdriver-session"):
                     client.start()
                 with environment_check("product-child"):

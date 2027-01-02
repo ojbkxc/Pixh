@@ -253,12 +253,13 @@ def preflight():
             and env.get("PIXH_RUN_INSTALLED_TEAM_LOOPBACK")=="1","team-ui-preflight-admission")
     result=verified_namespace_process(env,["--environment-preflight"],90)
     expected={k:context[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","entrypoint")}
-    expected.update(schema="pixh-team-ui-environment-preflight-v1",environmentVerified=True,
-                    nativeLaunched=False,providerListenerOpened=False,publicationAuthorized=False)
+    expected.update(schema="pixh-team-ui-environment-preflight-v2",environmentVerified=True,
+                    ownedWindowManagerVerified=True,ownedDriverStatusVerified=True,driverCleanupVerified=True,
+                    nativeLaunched=False,sessionCreated=False,providerListenerOpened=False,publicationAuthorized=False)
     require(type(result) is dict and set(result)==set(expected)
             and all(type(result[k]) is type(v) and result[k]==v for k,v in expected.items()),
             "team-ui-preflight-receipt")
-    print("PIXH_TEAM_UI_ENVIRONMENT_PREFLIGHT_V1 "+canonical(result).decode("ascii").rstrip("\n"))
+    print("PIXH_TEAM_UI_ENVIRONMENT_PREFLIGHT_V2 "+canonical(result).decode("ascii").rstrip("\n"))
     return result
 
 

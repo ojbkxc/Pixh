@@ -22,9 +22,11 @@ RUSTC=(Path("/toolchains/1.90.0-x86_64-unknown-linux-gnu/bin/rustc"),"a"*64)
 
 CTX={"intent":launcher.INTENT,"linuxLoopbackRequested":True,"sourceCommit":"a"*40,
      "sourceTree":"b"*40,"target":"linux-x64","runId":"123","runAttempt":"1","entrypoint":"candidate-push"}
-RECEIPT={"schema":"pixh-team-ui-environment-preflight-v1",**{k:CTX[k] for k in
+RECEIPT={"schema":"pixh-team-ui-environment-preflight-v2",**{k:CTX[k] for k in
          ("sourceCommit","sourceTree","target","runId","runAttempt","entrypoint")},
-         "environmentVerified":True,"nativeLaunched":False,"providerListenerOpened":False,
+         "environmentVerified":True,"ownedWindowManagerVerified":True,
+         "ownedDriverStatusVerified":True,"driverCleanupVerified":True,
+         "nativeLaunched":False,"sessionCreated":False,"providerListenerOpened":False,
          "publicationAuthorized":False}
 
 
@@ -116,7 +118,8 @@ class Tests(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             self.assertEqual(launcher.preflight(),RECEIPT)
             self.assertEqual(run.call_args.args[1:],(["--environment-preflight"],90))
-            for key,bad in (("nativeLaunched",True),("providerListenerOpened",True),
+            for key,bad in (("nativeLaunched",True),("sessionCreated",True),("providerListenerOpened",True),
+                            ("ownedDriverStatusVerified",False),("driverCleanupVerified",False),
                             ("sourceCommit","f"*40),("publicationAuthorized",True)):
                 changed=dict(RECEIPT);changed[key]=bad;run.return_value=changed
                 with self.subTest(key=key),self.assertRaises(ValueError):launcher.preflight()
@@ -230,12 +233,66 @@ class Tests(unittest.TestCase):
         client.click.assert_called_once()
         fixture.authorize_once.assert_not_called()
 
+    def test_idle_preflight_uses_only_status_and_exact_owned_listener_set(self):
+        proc=Mock(pid=102);proc.poll.return_value=None
+        app_env={"PATH":"/usr/bin"}
+        native=Path("/usr/bin/pixh");webkit=Path("/usr/bin/WebKitWebDriver")
+        with patch.object(driver,"owned_child",return_value=(103,(102,102,55))) as owner, \
+             patch.object(driver,"process_isolated") as isolated,patch.object(driver,"listeners") as listeners, \
+             patch.object(driver.WebDriver,"request",return_value={"ready":True}) as request:
+            client,pid,stamp=driver.owned_webdriver_ready(proc,webkit,native,Path("/owned"),"net:[2]",app_env,{})
+            self.assertIsNone(client.session);self.assertEqual((pid,stamp),(103,(102,102,55)))
+            request.assert_called_once_with("GET","/status")
+            self.assertEqual(owner.call_count,2);self.assertEqual(isolated.call_count,2)
+            listeners.assert_called_once_with({driver.DRIVER_PORT:102,driver.NATIVE_PORT:103})
+        with patch.object(driver,"owned_child",side_effect=[(103,(102,102,55)),(103,(102,102,56))]), \
+             patch.object(driver,"process_isolated") as isolated,patch.object(driver,"listeners") as listeners, \
+             patch.object(driver.WebDriver,"request",return_value={"ready":True}):
+            with self.assertRaisesRegex(ValueError,"team-ui-driver-owner-changed"):
+                driver.owned_webdriver_ready(proc,webkit,native,Path("/owned"),"net:[2]",app_env,{})
+            isolated.assert_not_called();listeners.assert_not_called()
+
+    def test_idle_preflight_cleanup_never_creates_session_or_provider(self):
+        wm=Mock(pid=101);wm.poll.return_value=None
+        proc=Mock(pid=102);proc.poll.return_value=None
+        driver_bin=Path("/verified/tauri-driver");webkit=Path("/usr/bin/WebKitWebDriver")
+        client=Mock();client.session=None
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{"RUNNER_TEMP":tmp},clear=True), \
+             patch.object(driver,"enable_linux_subreaper") as subreaper, \
+             patch.object(driver,"start_window_manager",return_value=wm), \
+             patch.object(driver,"verify_window_manager") as verify_wm, \
+             patch.object(driver,"start_webdriver",return_value=proc), \
+             patch.object(driver,"owned_webdriver_ready",return_value=(client,103,(102,102,55))) as ready, \
+             patch.object(driver,"serve") as serve,patch.object(driver,"launch_once") as launch, \
+             patch.object(driver.os,"killpg") as kill, \
+             patch.object(driver,"wait_linux_group_quiescent",return_value=(True,True)) as quiescent, \
+             patch.object(driver,"listeners") as listeners:
+            driver.idle_driver_preflight("net:[2]",driver_bin,webkit)
+            subreaper.assert_called_once();verify_wm.assert_called_once()
+            self.assertEqual(ready.call_args.args[-1],{})
+            kill.assert_called_once_with(102,driver.signal.SIGKILL)
+            quiescent.assert_called_once_with(102);wm.terminate.assert_called_once()
+            listeners.assert_called_once_with({})
+            serve.assert_not_called();launch.assert_not_called();client.start.assert_not_called()
+            quiescent.return_value=(False,True)
+            with self.assertRaisesRegex(ValueError,"team-ui-idle-preflight-driver-cleanup"):
+                driver.idle_driver_preflight("net:[2]",driver_bin,webkit)
+            # Even cleanup failure must still reap the WM, and may not report success.
+            self.assertEqual(wm.terminate.call_count,2)
+
     def test_driver_environment_preflight_never_launches_application(self):
+        scope=("net:[2]",91,Path("/verified/tauri-driver"),Path("/usr/bin/WebKitWebDriver"),{},None)
         with patch.object(driver,"verify_isolated_rustc") as compiler,patch.object(driver,"source_context",return_value=CTX), \
-             patch.object(driver,"native_environment") as checks, \
+             patch.object(driver,"native_environment",return_value=scope) as checks, \
+             patch.object(driver,"idle_driver_preflight") as idle, \
              patch.object(driver,"run_installed") as run,patch.object(driver,"serve") as serve:
             self.assertEqual(driver.environment_preflight(),RECEIPT)
-            compiler.assert_called_once_with(os.environ);checks.assert_called_once_with(CTX);run.assert_not_called();serve.assert_not_called()
+            compiler.assert_called_once_with(os.environ);checks.assert_called_once_with(CTX)
+            idle.assert_called_once_with(scope[0],scope[2],scope[3])
+            run.assert_not_called();serve.assert_not_called()
+            idle.side_effect=ValueError("team-ui-idle-preflight-driver-cleanup")
+            with self.assertRaisesRegex(ValueError,"team-ui-idle-preflight-driver-cleanup"):
+                driver.environment_preflight()
 
 
 if __name__=="__main__":unittest.main()
