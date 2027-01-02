@@ -58,6 +58,8 @@ struct Binding {
     grant_id: u64,
     workspace_id: u64,
     workspace_epoch: u64,
+    #[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+    acquired_revision: u64,
 }
 
 impl Binding {
@@ -73,6 +75,8 @@ impl Binding {
             grant_id,
             workspace_id: selected.workspace_id,
             workspace_epoch: selected.workspace_epoch,
+            #[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+            acquired_revision: selected.revision,
         })
     }
 
@@ -136,6 +140,60 @@ pub struct ProjectGrant {
     _unavailable: std::convert::Infallible,
 }
 
+/// A move-only, native-only observation of the already owned protected
+/// directory handle and exact current workspace. Not a path, tool permit,
+/// serialized credential, or proof that the chosen path still resolves to
+/// this handle. Future actual IO must still run the full protected root
+/// revalidation and its separate native consent/admission.
+#[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+pub struct LiveGrantObservation<'a> {
+    _grant: &'a ProjectGrant,
+    scope: CurrentWorkspace,
+    grant_id: u64,
+    acquired_revision: u64,
+    scope_sha256: [u8; 32],
+}
+
+#[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+impl LiveGrantObservation<'_> {
+    pub fn current_scope(&self) -> CurrentWorkspace {
+        self.scope
+    }
+
+    pub fn grant_id(&self) -> u64 {
+        self.grant_id
+    }
+
+    pub fn acquired_revision(&self) -> u64 {
+        self.acquired_revision
+    }
+
+    pub fn scope_sha256(&self) -> [u8; 32] {
+        self.scope_sha256
+    }
+}
+
+// Candidate canonical historical digest, not a durable tag23 mapping.
+// Fixed-width little-endian fields; no raw selected path or current actor
+// revision in this stable scope digest. Only the immutable acquisition
+// revision and the actual root handle identity enter it.
+#[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+fn live_scope_digest(binding: Binding, owned_identity: [u8; 28]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"PIXH-live-project-grant-scope-v1\0");
+    for field in [
+        binding.workspace_id,
+        binding.workspace_epoch,
+        binding.grant_id,
+        binding.acquired_revision,
+    ] {
+        hash.update(field.to_le_bytes());
+    }
+    hash.update(owned_identity);
+    hash.finalize().into()
+}
+
 impl ProjectGrant {
     /// Trusted host entry point, NOT a renderer command. Call only with the
     /// exact path chosen in a genuine native OS folder picker and separately
@@ -187,6 +245,32 @@ impl ProjectGrant {
     #[cfg(target_os = "linux")]
     pub fn revalidate_native_candidate(&self) -> Result<(), Error> {
         self.root.check_root()
+    }
+
+    /// Native-owner-only metadata observation. The protected candidate's
+    /// acquisition revision was retained at creation; the native host must
+    /// additionally prove this object became the actual active grant after
+    /// affirmative native approval at that same revision. A historical record
+    /// cannot construct this observation. No path re-open or content read.
+    #[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+    pub fn observe_live_protected_scope(
+        &self,
+        selected: CurrentWorkspace,
+        request: AccessRequest,
+    ) -> Result<LiveGrantObservation<'_>, Error> {
+        self.binding.check(selected, request)?;
+        if self.binding.acquired_revision == 0 || self.binding.acquired_revision > selected.revision
+        {
+            return Err(Error::InvalidScope);
+        }
+        let identity = self.root.live_protected_identity()?;
+        Ok(LiveGrantObservation {
+            _grant: self,
+            scope: selected,
+            grant_id: self.binding.grant_id,
+            acquired_revision: self.binding.acquired_revision,
+            scope_sha256: live_scope_digest(self.binding, identity),
+        })
     }
 
     pub fn list(
@@ -455,5 +539,48 @@ mod tests {
             ProjectGrant::from_native_selection(1, selected, Path::new("not accessed")),
             Err(Error::UnsupportedPlatform)
         ));
+    }
+    #[cfg(all(target_os = "linux", feature = "live-grant-observation"))]
+    #[test]
+    fn live_scope_digest_exact_fixed_width_domain() {
+        let binding = Binding::new(
+            2,
+            CurrentWorkspace {
+                workspace_id: 4,
+                workspace_epoch: 7,
+                revision: 8,
+            },
+        )
+        .unwrap();
+        let identity = std::array::from_fn(|i| (i + 1) as u8);
+        let exact = [
+            0xe5, 0x89, 0xb2, 0x60, 0x2b, 0x16, 0x78, 0x63, 0xee, 0x33, 0x09, 0xf4, 0x11, 0x52,
+            0x09, 0x83, 0x37, 0xb5, 0x8f, 0x1b, 0x4e, 0xd6, 0x40, 0xa5, 0x08, 0x00, 0x49, 0xfa,
+            0xf0, 0xae, 0x17, 0xeb,
+        ];
+        assert_eq!(live_scope_digest(binding, identity), exact);
+        for changed in [
+            Binding {
+                grant_id: 3,
+                ..binding
+            },
+            Binding {
+                workspace_id: 9,
+                ..binding
+            },
+            Binding {
+                workspace_epoch: 8,
+                ..binding
+            },
+            Binding {
+                acquired_revision: 9,
+                ..binding
+            },
+        ] {
+            assert_ne!(live_scope_digest(changed, identity), exact);
+        }
+        let mut changed = identity;
+        changed[0] = 0;
+        assert_ne!(live_scope_digest(binding, changed), exact);
     }
 }

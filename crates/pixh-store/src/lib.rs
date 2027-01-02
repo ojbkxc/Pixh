@@ -847,7 +847,7 @@ fn decode_record(
             Record::ProjectTeamQueue(project_queue::QueueRecord::decode(raw)?)
         }
         #[cfg(feature = "project-tool-product")]
-        24..=29 | 31 if version == PRODUCT_TOOL_VERSION => {
+        24..=29 | 31 | 32 if version == PRODUCT_TOOL_VERSION => {
             Record::ProjectStep(project_steps::Write::decode(raw, conn, request)?)
         }
         _ => return Err(StoreError::CorruptState),
@@ -6001,6 +6001,7 @@ mod tests {
                 text: "hello".into(),
             },
             None,
+            true,
         );
     }
 
@@ -6027,6 +6028,7 @@ mod tests {
                 excluded: 1,
             },
             Some(pixh_tool_broker::project_protocol::CloseReason::ContinuationNotAttempted),
+            false,
         );
     }
 
@@ -6049,8 +6051,25 @@ mod tests {
                     text: "hello".into(),
                 },
                 Some(reason),
+                false,
             );
         }
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_rejected_review_never_unblocks_dependent_task() {
+        use pixh_provider::project_tool::Tool;
+        use pixh_tool_broker::project_protocol::OutputBody;
+        private_project_steps_fixture(
+            Tool::ReadText,
+            OutputBody::Text {
+                bytes: 5,
+                text: "hello".into(),
+            },
+            None,
+            false,
+        );
     }
 
     #[cfg(feature = "project-tool-product")]
@@ -6058,6 +6077,7 @@ mod tests {
         tool: pixh_provider::project_tool::Tool,
         output: pixh_tool_broker::project_protocol::OutputBody,
         terminal_close: Option<pixh_tool_broker::project_protocol::CloseReason>,
+        review_accept: bool,
     ) {
         use pixh_provider::project_tool::{ParsedCall, Tool, continuation_context_digest};
         use pixh_tool_broker::project_protocol::{
@@ -6367,6 +6387,7 @@ mod tests {
                 header,
                 terminal_close,
                 None,
+                review_accept,
             );
             return;
         }
@@ -6508,6 +6529,7 @@ mod tests {
                 header,
                 terminal_close,
                 None,
+                review_accept,
             );
             return;
         }
@@ -6766,6 +6788,7 @@ mod tests {
                 header,
                 terminal_close,
                 None,
+                review_accept,
             );
             return;
         }
@@ -6902,6 +6925,7 @@ mod tests {
             header,
             terminal_close,
             Some(disclosure),
+            review_accept,
         );
     }
 
@@ -6913,6 +6937,7 @@ mod tests {
         header: pixh_tool_broker::project_protocol::Header,
         close: Option<pixh_tool_broker::project_protocol::CloseReason>,
         disclosure: Option<pixh_tool_broker::project_protocol::Disclosure>,
+        review_accept: bool,
     ) {
         use pixh_tool_broker::project_protocol::{
             BodyRef, Close, CloseReason, Header, Stage, Terminal,
@@ -6966,6 +6991,14 @@ mod tests {
             );
         }
         let final_body = BodyRef::from_bytes(text.as_bytes()).unwrap();
+        let premature = Record::ProjectStep(Write::Review(project_steps::ReviewRecord {
+            header,
+            result: pixh_core::ResultId::new(request.get()).unwrap(),
+            final_body,
+            disclosure_sha256: disclosure.map_or([1; 32], |d| d.disclosure_sha256()),
+            accept: review_accept,
+        }));
+        assert!(store.state.propose(rid(97), &premature).is_err());
         let terminal = match close {
             Some(reason) => {
                 assert!(
@@ -7322,6 +7355,450 @@ mod tests {
         }));
         assert!(store.state.propose(rid(97), &repeated).is_err());
         assert_eq!(store.head, terminal_head);
+        if close.is_none() {
+            private_project_review_fixture(store, scratch, binding, header, review_accept);
+        } else {
+            let review = Record::ProjectStep(Write::Review(project_steps::ReviewRecord {
+                header: Header {
+                    expected_revision: store.state.revision,
+                    ..header
+                },
+                result: pixh_core::ResultId::new(request.get()).unwrap(),
+                final_body,
+                disclosure_sha256: disclosure.map_or([1; 32], |d| d.disclosure_sha256()),
+                accept: review_accept,
+            }));
+            assert!(store.state.propose(rid(97), &review).is_err());
+        }
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    fn private_project_review_fixture(
+        mut store: CatalogStore,
+        scratch: &Scratch,
+        binding: &team_dispatch::Binding,
+        header: pixh_tool_broker::project_protocol::Header,
+        accept: bool,
+    ) {
+        use pixh_core::{ResultId, Review, ReviewId};
+        use pixh_team::{Command as T, TaskKind};
+        use pixh_tool_broker::project_protocol::{BodyRef, Header, Terminal};
+        use project_steps::{ReviewRecord, Write};
+        let scope = binding.task.scope;
+        let desk = &store.state.desks[&scope.workspace];
+        let prior = &desk.project_runs[&binding.key.run];
+        let result = desk
+            .team_runs
+            .read_execution(&desk.workspace, store.state.revision, binding.task.task)
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let final_body = BodyRef::from_bytes(result.body.as_bytes()).unwrap();
+        let disclosure_sha256 = prior.ledger.disclosure().unwrap().disclosure_sha256();
+        assert_eq!(
+            prior.ledger.terminal(),
+            Some(Terminal::Completed(final_body))
+        );
+        let historical = ReviewRecord {
+            header: Header {
+                expected_revision: store.state.revision,
+                ..header
+            },
+            result: result.id,
+            final_body,
+            disclosure_sha256,
+            accept,
+        };
+
+        // A real independent task can depend on this result. Only the
+        // existing authoritative Accepted review may make that queue
+        // proposal viable; no new execution is committed by this fixture.
+        let expected = store.state.revision;
+        let created = store
+            .execute(
+                None,
+                expected,
+                |state| {
+                    team::local_record(
+                        state,
+                        scope,
+                        TeamAction::CreateTask {
+                            kind: TaskKind::PlannedExecution,
+                            title: "Dependent review fixture".into(),
+                            description: "No actual execution".into(),
+                            dependencies: vec![binding.task.task],
+                        },
+                    )
+                },
+                true,
+            )
+            .unwrap();
+        let dependent = pixh_team::TaskId::new(created.revision).unwrap();
+        let snapshot = store.state.desks[&scope.workspace]
+            .team
+            .read(scope, created.revision, created.revision)
+            .unwrap();
+        let task = &snapshot
+            .tasks
+            .iter()
+            .find(|row| row.task.id == dependent)
+            .unwrap()
+            .task;
+        let assignment_revision = task.assignment_revision;
+        store
+            .execute(
+                None,
+                created.revision,
+                |state| {
+                    team::local_record(
+                        state,
+                        scope,
+                        TeamAction::Change(T::Assign {
+                            task: dependent,
+                            expected_assignment_revision: assignment_revision,
+                            member: Some(binding.task.member),
+                        }),
+                    )
+                },
+                true,
+            )
+            .unwrap();
+        let candidate = |state: &Catalog| {
+            let snapshot = state.desks[&scope.workspace]
+                .team
+                .read(scope, state.revision, state.revision)
+                .unwrap();
+            let task = &snapshot
+                .tasks
+                .iter()
+                .find(|row| row.task.id == dependent)
+                .unwrap()
+                .task;
+            state
+                .team_queue_record(
+                    state.revision,
+                    team_dispatch::TaskExpectation {
+                        scope,
+                        task: dependent,
+                        task_revision: task.modified_revision,
+                        assignment_revision: task.assignment_revision,
+                        dependency_revision: task.dependency_revision,
+                        member: binding.task.member,
+                        member_revision: binding.task.member_revision,
+                    },
+                    binding.selection.clone(),
+                    [22; 32],
+                )
+                .unwrap()
+        };
+        assert!(
+            store
+                .state
+                .propose(rid(100), &candidate(&store.state))
+                .is_err()
+        );
+        assert!(matches!(
+            store
+                .state
+                .propose(rid(100), &Record::ProjectStep(Write::Review(historical))),
+            Err(StoreError::RevisionConflict)
+        ));
+
+        // Same global actor CAS, not merely a matching historical run. A
+        // different selected workspace refuses even a fresh numeric revision.
+        let expected = store.state.revision;
+        store
+            .execute(
+                None,
+                expected,
+                |_| {
+                    Ok(Record::Create {
+                        workspace: wid(2),
+                        epoch: epoch(3),
+                        capacity: 1,
+                        title: "Other review scope".into(),
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        let expected = store.state.revision;
+        store
+            .execute(None, expected, |_| Ok(Record::Select(Some(wid(2)))), true)
+            .unwrap();
+        let foreign = ReviewRecord {
+            header: Header {
+                expected_revision: store.state.revision,
+                ..header
+            },
+            ..historical
+        };
+        assert!(matches!(
+            store
+                .state
+                .propose(rid(100), &Record::ProjectStep(Write::Review(foreign))),
+            Err(StoreError::RevisionConflict)
+        ));
+        let expected = store.state.revision;
+        store
+            .execute(
+                None,
+                expected,
+                |_| Ok(Record::Select(Some(scope.workspace))),
+                true,
+            )
+            .unwrap();
+        let expected = store.state.revision;
+        let review = ReviewRecord {
+            header: Header {
+                expected_revision: expected,
+                ..header
+            },
+            ..historical
+        };
+        let request = rid(120);
+        let unrelated = store.state.local_queue(wid(2), epoch(3)).unwrap();
+        let busy = store.state.propose(rid(119), &unrelated).unwrap().next;
+        let busy_review = ReviewRecord {
+            header: Header {
+                expected_revision: busy.revision,
+                ..header
+            },
+            ..review
+        };
+        assert!(matches!(
+            busy.propose(request, &Record::ProjectStep(Write::Review(busy_review))),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let target = team_dispatch::FencedTarget::from_binding(binding, header.turn.fence);
+        let generic = Record::TeamSettlement(team_dispatch::Settlement::Review {
+            target,
+            result: result.id,
+            accept,
+        });
+        assert!(matches!(
+            store.state.propose(request, &generic),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let wrong_result = ReviewRecord {
+            result: ResultId::new(result.id.get() + 1).unwrap(),
+            ..review
+        };
+        let wrong_body = ReviewRecord {
+            final_body: BodyRef::from_bytes(b"different final text").unwrap(),
+            ..review
+        };
+        let wrong_disclosure = ReviewRecord {
+            disclosure_sha256: [8; 32],
+            ..review
+        };
+        let mut wrong_fence = review;
+        wrong_fence.header.turn.fence =
+            pixh_core::DispatchFence::from_persisted(header.turn.fence.get() + 1).unwrap();
+        let mut wrong_profile = review;
+        wrong_profile.header.turn.profile_revision += 1;
+        for wrong in [
+            wrong_result,
+            wrong_body,
+            wrong_disclosure,
+            wrong_fence,
+            wrong_profile,
+        ] {
+            assert!(
+                store
+                    .state
+                    .propose(request, &Record::ProjectStep(Write::Review(wrong)))
+                    .is_err()
+            );
+        }
+        let record = Record::ProjectStep(Write::Review(review));
+        let raw = encode_record(&record);
+        assert_eq!(raw[0], 32);
+        assert!(record.body_bytes().is_none());
+        assert_eq!(
+            decode_record(
+                &raw,
+                &store.state,
+                &store.conn,
+                request,
+                PRODUCT_TOOL_VERSION
+            )
+            .unwrap(),
+            record
+        );
+        for end in 0..raw.len() {
+            assert!(
+                decode_record(
+                    &raw[..end],
+                    &store.state,
+                    &store.conn,
+                    request,
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(
+            decode_record(
+                &extra,
+                &store.state,
+                &store.conn,
+                request,
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        let mut invalid = raw.clone();
+        *invalid.last_mut().unwrap() = 2;
+        assert!(
+            decode_record(
+                &invalid,
+                &store.state,
+                &store.conn,
+                request,
+                PRODUCT_TOOL_VERSION
+            )
+            .is_err()
+        );
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(decode_record(&raw, &store.state, &store.conn, request, version).is_err());
+        }
+
+        // Pure fixture model of later profile change. No live provider or
+        // grant is needed to review the exact retained historical result.
+        let mut changed = store.state.clone();
+        let member = changed
+            .desks
+            .get_mut(&scope.workspace)
+            .unwrap()
+            .member_profiles
+            .get_mut(&binding.task.member)
+            .unwrap();
+        member.profile.revision += 1;
+        member.model = "new-fixture-model".into();
+        member.binding_revision = expected;
+        member.provider_catalog_revision += 1;
+        let proposed = changed.propose(request, &record).unwrap();
+        assert!(proposed.intent.is_none());
+
+        let prior_state = store.state.clone();
+        let prior_head = store.head;
+        let count: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
+            .unwrap();
+        let expected_review = if accept {
+            Review::Accepted(ReviewId::new(request.get()).unwrap())
+        } else {
+            Review::Rejected(ReviewId::new(request.get()).unwrap())
+        };
+        let check = |state: &Catalog| {
+            let desk = &state.desks[&scope.workspace];
+            let read = desk
+                .team_runs
+                .read_execution(&desk.workspace, state.revision, binding.task.task)
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.run.review, expected_review);
+            assert_eq!(read.run.result_id, Some(result.id));
+            assert_eq!(read.run.closed_by, Some(pixh_core::ClosedBy::ConfirmedExit));
+            assert!(read.termination.is_none());
+            assert_eq!(read.result.as_ref(), Some(&result));
+            assert_eq!(
+                desk.project_runs[&binding.key.run],
+                prior_state.desks[&scope.workspace].project_runs[&binding.key.run]
+            );
+            assert_eq!(desk.transcript.len(), 1);
+            // Pure subsequent queue proposal only. Accepted exact result
+            // unlocks prerequisites, rejected result remains blocked.
+            let next = state.propose(rid(121), &candidate(state));
+            assert_eq!(next.is_ok(), accept);
+            if let Ok(next) = next {
+                assert!(next.intent.is_none());
+            }
+        };
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let staged = plan_tx(
+                &tx,
+                &store.state,
+                store.head,
+                Some(request),
+                expected,
+                |_| Ok(record.clone()),
+                true,
+            )
+            .unwrap();
+            let Plan::New(p) = staged else {
+                panic!("new review")
+            };
+            assert!(p.receipt.intent.is_none());
+            assert_eq!(p.head.revision, expected + 1);
+            check(&p.next);
+            tx.rollback().unwrap();
+        }
+        let (rolled, rolled_head) = reconstruct(&store.conn).unwrap();
+        assert_eq!(rolled, prior_state);
+        assert_eq!(rolled_head, prior_head);
+        let receipt = store
+            .execute(Some(request), expected, |_| Ok(record.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, expected + 1);
+        assert!(receipt.intent.is_none());
+        assert_eq!(store.head.entries, prior_head.entries + 1);
+        check(&store.state);
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM transcript_body", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            count
+        );
+        assert_eq!(
+            transcript::read_body(
+                &store.conn,
+                rid(result.id.get()),
+                u64::from(final_body.bytes)
+            )
+            .unwrap(),
+            result.body.as_bytes()
+        );
+        let after = store.state.clone();
+        let head = store.head;
+        drop(store);
+        let mut store = scratch.store();
+        assert_eq!(store.state, after);
+        assert_eq!(store.head, head);
+        check(&store.state);
+        let duplicate = store
+            .execute(Some(request), expected, |_| Ok(record), true)
+            .unwrap();
+        assert_eq!(duplicate.disposition, Disposition::AlreadyCommitted);
+        assert!(duplicate.intent.is_none());
+        let changed = Record::ProjectStep(Write::Review(ReviewRecord {
+            accept: !accept,
+            ..review
+        }));
+        assert!(matches!(
+            store.execute(Some(request), expected, |_| Ok(changed), true),
+            Err(StoreError::RequestConflict)
+        ));
+        let repeated = Record::ProjectStep(Write::Review(ReviewRecord {
+            header: Header {
+                expected_revision: expected + 1,
+                ..header
+            },
+            ..review
+        }));
+        assert!(store.state.propose(rid(121), &repeated).is_err());
+        assert_eq!(store.head, head);
     }
 
     #[cfg(feature = "project-tool-product")]

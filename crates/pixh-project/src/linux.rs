@@ -486,6 +486,32 @@ impl Root {
         Ok(())
     }
 
+    /// Metadata-only verification of the held protected O_PATH directory
+    /// descriptor. This intentionally does not reopen the selected path or
+    /// read any directory/file content. Rename remains possible; full
+    /// check_root is still mandatory for any real native IO.
+    #[cfg(feature = "live-grant-observation")]
+    pub(super) fn live_protected_identity(&self) -> Result<[u8; 28], Error> {
+        let policy = self.policy.as_ref().ok_or(Error::UnsafePath)?;
+        let observed = metadata(&self.owned)?;
+        let actual = Stamp::from(&observed);
+        if !observed.is_dir()
+            || actual.nlink == 0
+            || actual.uid != policy.uid
+            || actual.mode & 0o022 != 0
+            || !self.identity.same_identity(actual)
+        {
+            return Err(Error::Changed);
+        }
+        let mut identity = [0; 28];
+        identity[..8].copy_from_slice(&actual.dev.to_le_bytes());
+        identity[8..16].copy_from_slice(&actual.ino.to_le_bytes());
+        identity[16..20].copy_from_slice(&actual.mode.to_le_bytes());
+        identity[20..24].copy_from_slice(&actual.uid.to_le_bytes());
+        identity[24..].copy_from_slice(&actual.gid.to_le_bytes());
+        Ok(identity)
+    }
+
     fn path_handle(&self, relative: &CString) -> Result<File, Error> {
         open_relative(&self.owned, relative, PATH_FLAGS, CHILD_RESOLVE)
     }
@@ -833,5 +859,124 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[cfg(feature = "live-grant-observation")]
+    #[test]
+    fn held_protected_root_observation_is_not_path_or_operation_permission() {
+        use crate::{AccessRequest, CurrentWorkspace, ProjectGrant};
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "pixh-project-live-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let home = scratch.0.join("home/user");
+        let app = home.join(".local/share/com.ojbkxc.pixh");
+        let project = home.join("projects/work");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let policy = std::sync::Arc::new(
+            ProtectedRootPolicy::from_paths(
+                File::open(&scratch.0).unwrap(),
+                scratch.0.clone(),
+                home.clone(),
+                app,
+                unsafe { libc::geteuid() },
+            )
+            .unwrap(),
+        );
+        let acquired = CurrentWorkspace {
+            workspace_id: 4,
+            workspace_epoch: 7,
+            revision: 12,
+        };
+        let request = AccessRequest {
+            grant_id: 9,
+            workspace_id: 4,
+            workspace_epoch: 7,
+            expected_revision: 12,
+        };
+        let grant =
+            ProjectGrant::from_protected_native_candidate(9, acquired, &project, policy).unwrap();
+        let observation = grant
+            .observe_live_protected_scope(acquired, request)
+            .unwrap();
+        assert_eq!(observation.current_scope(), acquired);
+        assert_eq!(observation.acquired_revision(), 12);
+        assert_eq!(observation.grant_id(), 9);
+        let digest = observation.scope_sha256();
+        assert_ne!(digest, [0; 32]);
+        let current = CurrentWorkspace {
+            revision: 13,
+            ..acquired
+        };
+        let current_request = AccessRequest {
+            expected_revision: 13,
+            ..request
+        };
+        assert_eq!(
+            grant
+                .observe_live_protected_scope(current, current_request)
+                .unwrap()
+                .scope_sha256(),
+            digest
+        );
+        assert!(matches!(
+            grant.observe_live_protected_scope(current, request),
+            Err(Error::ScopeMismatch)
+        ));
+        assert!(matches!(
+            grant.observe_live_protected_scope(
+                current,
+                AccessRequest {
+                    grant_id: 10,
+                    ..current_request
+                }
+            ),
+            Err(Error::ScopeMismatch)
+        ));
+        assert!(matches!(
+            grant.observe_live_protected_scope(
+                CurrentWorkspace {
+                    workspace_epoch: 8,
+                    ..current
+                },
+                current_request
+            ),
+            Err(Error::ScopeMismatch)
+        ));
+        let unprotected = ProjectGrant::from_native_selection(9, acquired, &project).unwrap();
+        assert!(matches!(
+            unprotected.observe_live_protected_scope(acquired, request),
+            Err(Error::UnsafePath)
+        ));
+        let original_mode = fs::metadata(&project).unwrap().permissions().mode();
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            grant.observe_live_protected_scope(current, current_request),
+            Err(Error::Changed)
+        ));
+        fs::set_permissions(&project, fs::Permissions::from_mode(original_mode)).unwrap();
+
+        // A rename does not change the held FD identity. This observation
+        // is not the separate path revalidation required for actual IO.
+        let moved = home.join("projects/moved");
+        fs::rename(&project, &moved).unwrap();
+        fs::create_dir(&project).unwrap();
+        assert_eq!(
+            grant
+                .observe_live_protected_scope(current, current_request)
+                .unwrap()
+                .scope_sha256(),
+            digest
+        );
+        assert_eq!(grant.revalidate_native_candidate(), Err(Error::Changed));
+        fs::remove_dir(&moved).unwrap();
+        assert!(matches!(
+            grant.observe_live_protected_scope(current, current_request),
+            Err(Error::Changed)
+        ));
     }
 }

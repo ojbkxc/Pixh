@@ -24,6 +24,7 @@ required-features = ["native-team-webview-smoke"]
 
 [features]
 native-project-product = ["native-team-execution-product", "dep:pixh-project"]
+native-project-live-grant-observation = ["native-project-product", "pixh-project/live-grant-observation"]
 native-project-grant-rehearsal = ["dep:pixh-project"]
 native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
 native-smoke = []

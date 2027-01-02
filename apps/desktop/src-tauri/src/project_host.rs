@@ -328,6 +328,10 @@ struct ActiveGrant {
     workspace_epoch: u64,
     display_name: String,
     handle: ProjectGrant,
+    // The actual affirmative native approval/activation revision, never
+    // inferred from today's catalog state or a historical tool record.
+    #[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+    acquired_revision: Option<u64>,
 }
 
 impl ActiveGrant {
@@ -376,6 +380,83 @@ struct Session {
 pub(crate) struct ProjectHost {
     session: Mutex<Session>,
     closing: AtomicBool,
+}
+
+/// Inactive native-only observation. Holding this guard prevents a revoke
+/// or replacement of the single actual session grant while comparison is
+/// in progress. It is deliberately move-only, !Send (MutexGuard), carries
+/// no path/handle, and cannot perform an operation or mint a tool permit.
+#[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+#[allow(dead_code)] // Future native tool admission; no command/worker wiring.
+pub(crate) struct VerifiedLiveProjectGrant<'a> {
+    host: &'a ProjectHost,
+    session: MutexGuard<'a, Session>,
+    scope: CurrentWorkspace,
+    grant_id: u64,
+    acquired_revision: u64,
+    scope_sha256: [u8; 32],
+}
+
+#[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+#[allow(dead_code)] // Inactive evidence boundary, never an IPC DTO.
+impl VerifiedLiveProjectGrant<'_> {
+    pub(crate) fn current_scope(&self) -> CurrentWorkspace {
+        self.scope
+    }
+
+    pub(crate) fn grant_id(&self) -> u64 {
+        self.grant_id
+    }
+
+    pub(crate) fn acquired_revision(&self) -> u64 {
+        self.acquired_revision
+    }
+
+    pub(crate) fn scope_sha256(&self) -> [u8; 32] {
+        self.scope_sha256
+    }
+
+    /// Historical tag23 values may only be compared AFTER observing the
+    /// independently acquired live grant. The candidate digest contract
+    /// still needs explicit durable mapping. Even a match is merely a
+    /// comparison, not a durable admission or permission to read/send.
+    /// Consume this short-lived observation and recheck the real actor
+    /// revision and protected held descriptor before releasing the guard.
+    pub(crate) fn compare_historical(
+        self,
+        historical_grant_id: u64,
+        historical_acquisition_revision: u64,
+        historical_scope_sha256: [u8; 32],
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<(), HostError> {
+        let key = ScopeKey {
+            workspace_id: self.scope.workspace_id,
+            workspace_epoch: self.scope.workspace_epoch,
+            expected_revision: self.scope.revision,
+        };
+        let selected = self.host.current_scope(key, &mut snapshot)?;
+        let active = ProjectHost::active(&self.session, self.grant_id, selected)?;
+        let observed = active
+            .handle
+            .observe_live_protected_scope(selected, active.access(selected))?;
+        if active.acquired_revision != Some(self.acquired_revision)
+            || observed.acquired_revision() != self.acquired_revision
+            || observed.grant_id() != self.grant_id
+            || observed.current_scope() != self.scope
+            || observed.scope_sha256() != self.scope_sha256
+        {
+            return Err(HostError::ScopeChanged);
+        }
+        self.host.current_scope(key, &mut snapshot)?;
+        self.host.ensure_open()?;
+        if historical_grant_id != self.grant_id
+            || historical_acquisition_revision != self.acquired_revision
+            || historical_scope_sha256 != self.scope_sha256
+        {
+            return Err(HostError::ScopeChanged);
+        }
+        Ok(())
+    }
 }
 
 impl ProjectHost {
@@ -463,6 +544,11 @@ impl ProjectHost {
                     workspace_epoch: current.workspace_epoch,
                     display_name,
                     handle,
+                    #[cfg(all(
+                        feature = "native-project-live-grant-observation",
+                        target_os = "linux"
+                    ))]
+                    acquired_revision: None,
                 };
                 let grant = active.descriptor(current);
                 self.ensure_open()?;
@@ -516,6 +602,8 @@ impl ProjectHost {
             workspace_epoch: current.workspace_epoch,
             display_name,
             handle,
+            #[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+            acquired_revision: Some(current.revision),
         };
         let grant = active.descriptor(current);
         self.ensure_open()?;
@@ -526,6 +614,59 @@ impl ProjectHost {
     #[cfg(all(feature = "native-project-product", target_os = "linux"))]
     pub(crate) fn is_open(&self) -> bool {
         self.ensure_open().is_ok()
+    }
+
+    /// Observe the *actual* currently selected active grant from the same
+    /// native owner. No historical grant id/digest or renderer snapshot is
+    /// accepted here. No path access, list/read, tool approval, provider
+    /// request, actor mutation or future v7 activation.
+    #[cfg(all(feature = "native-project-live-grant-observation", target_os = "linux"))]
+    #[allow(dead_code)] // Future native admission will consume the observation.
+    pub(crate) fn verify_current_live_grant(
+        &self,
+        expected: CurrentWorkspace,
+        mut snapshot: impl FnMut() -> Result<HostSnapshot, HostError>,
+    ) -> Result<VerifiedLiveProjectGrant<'_>, HostError> {
+        if expected.workspace_id == 0
+            || expected.workspace_epoch == 0
+            || !(1..=MAX_REVISION).contains(&expected.revision)
+        {
+            return Err(HostError::Refused);
+        }
+        let key = ScopeKey {
+            workspace_id: expected.workspace_id,
+            workspace_epoch: expected.workspace_epoch,
+            expected_revision: expected.revision,
+        };
+        let session = self.lock()?;
+        let selected = self.current_scope(key, &mut snapshot)?;
+        let active = session
+            .active
+            .as_ref()
+            .filter(|active| active.matches_scope(selected))
+            .ok_or(HostError::Refused)?;
+        let acquired_revision = active.acquired_revision.ok_or(HostError::Refused)?;
+        let observed = active
+            .handle
+            .observe_live_protected_scope(selected, active.access(selected))?;
+        if observed.current_scope() != selected
+            || observed.grant_id() != active.id
+            || observed.acquired_revision() != acquired_revision
+        {
+            return Err(HostError::ScopeChanged);
+        }
+        let grant_id = observed.grant_id();
+        let scope_sha256 = observed.scope_sha256();
+        self.current_scope(key, &mut snapshot)?;
+        self.ensure_open()?;
+        Ok(VerifiedLiveProjectGrant {
+            host: self,
+            session,
+            scope: selected,
+            grant_id,
+            acquired_revision,
+            scope_sha256,
+        })
     }
 
     pub(crate) fn current(
@@ -647,5 +788,137 @@ impl ProjectHost {
         drop(session.active.take());
         session.next_id = None;
         Ok(())
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "native-project-live-grant-observation"
+))]
+mod live_grant_tests {
+    use super::*;
+    use pixh_core::{WorkspaceEpoch, WorkspaceId};
+    use pixh_host::HostProfile;
+    use pixh_store::{CatalogActor, HostCapabilities};
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "pixh-live-grant-host-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn actor(&self) -> CatalogActor {
+            let actor = CatalogActor::open(
+                HostProfile::open(&self.0.join("app")).unwrap(),
+                HostCapabilities {
+                    runtime: false,
+                    teams: true,
+                },
+            )
+            .unwrap();
+            let workspace = WorkspaceId::new(1).unwrap();
+            actor
+                .create_workspace(0, workspace, WorkspaceEpoch::new(7).unwrap(), "fixture", 6)
+                .unwrap();
+            actor.select_workspace(1, Some(workspace)).unwrap();
+            actor
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn snapshot(actor: &CatalogActor) -> Result<HostSnapshot, HostError> {
+        actor.snapshot().map_err(|_| HostError::Unavailable)
+    }
+
+    #[test]
+    fn live_grant_never_mints_from_legacy_metadata_or_unprotected_handle() {
+        let scratch = Scratch::new();
+        let actor = scratch.actor();
+        let selected = CurrentWorkspace {
+            workspace_id: 1,
+            workspace_epoch: 7,
+            revision: 2,
+        };
+        let host = ProjectHost::new(9).unwrap();
+        assert!(matches!(
+            host.verify_current_live_grant(selected, || snapshot(&actor)),
+            Err(HostError::Refused)
+        ));
+        let project = scratch.0.join("project");
+        fs::create_dir(&project).unwrap();
+        let handle = ProjectGrant::from_native_selection(9, selected, &project).unwrap();
+        // Test-only negative fixture. No protected policy, native approval,
+        // or live proof is forged; this can never become a valid observation.
+        host.session.lock().unwrap().active = Some(ActiveGrant {
+            id: 9,
+            workspace_id: 1,
+            workspace_epoch: 7,
+            display_name: "fixture".into(),
+            handle,
+            acquired_revision: None,
+        });
+        assert!(matches!(
+            host.verify_current_live_grant(selected, || snapshot(&actor)),
+            Err(HostError::Refused)
+        ));
+        // Even incorrectly populated historical metadata cannot make an
+        // unprotected descriptor a protected live root.
+        host.session
+            .lock()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .acquired_revision = Some(2);
+        assert!(matches!(
+            host.verify_current_live_grant(selected, || snapshot(&actor)),
+            Err(HostError::UnsafePath)
+        ));
+
+        // Only actual actor state supplies the current scope. After a real
+        // committed workspace transition, stale requests and a stale
+        // internal observation are both refused before protected IO.
+        let before = actor.snapshot().unwrap();
+        actor.select_workspace(before.revision, None).unwrap();
+        assert!(matches!(
+            host.verify_current_live_grant(selected, || snapshot(&actor)),
+            Err(HostError::ScopeChanged)
+        ));
+        let invalid_old_observation = VerifiedLiveProjectGrant {
+            host: &host,
+            session: host.session.lock().unwrap(),
+            scope: selected,
+            grant_id: 9,
+            acquired_revision: 2,
+            scope_sha256: [42; 32],
+        };
+        assert_eq!(
+            invalid_old_observation.compare_historical(9, 2, [42; 32], || snapshot(&actor)),
+            Err(HostError::ScopeChanged)
+        );
+        host.shutdown().unwrap();
+        assert!(matches!(
+            host.verify_current_live_grant(selected, || panic!("closed host must not read actor")),
+            Err(HostError::Unavailable)
+        ));
+        actor.shutdown().unwrap();
     }
 }

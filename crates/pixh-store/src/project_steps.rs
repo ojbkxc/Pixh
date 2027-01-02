@@ -1,8 +1,8 @@
-//! Inactive v7 project arm, requested, admission, output, disclosure and terminal codecs.
+//! Inactive v7 project arm, requested, admission, output, disclosure, terminal and review codecs.
 //! The only writers are disposable unit tests. Historical facts never
 //! recreate a live provider/ProjectGrant, native approval or read permit.
 use super::*;
-use pixh_core::DispatchFence;
+use pixh_core::{DispatchFence, ResultId, Review, ReviewId};
 use pixh_provider::project_tool::{
     MAX_PROJECT_TOOL_OUTPUT_BYTES, ParsedCall, Tool, continuation_context_digest,
 };
@@ -22,6 +22,7 @@ const LOCAL_RESULT: u8 = 26;
 const DISCLOSURE_ARM: u8 = 27;
 const FINISH: u8 = 28;
 const CLOSE: u8 = 29;
+const REVIEW: u8 = 32;
 const ARM_BYTES: usize = 1 + 113 + MODE_BYTES;
 const HEADER_BYTES: usize = 146;
 const BODY_REF_BYTES: usize = 36;
@@ -31,6 +32,7 @@ const LOCAL_RESULT_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
 const DISCLOSURE_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES + 32 * 3;
 const FINISH_BYTES: usize = HEADER_BYTES + 32 + BODY_REF_BYTES;
 const CLOSE_BYTES: usize = HEADER_BYTES + 1;
+const REVIEW_BYTES: usize = HEADER_BYTES + 8 + BODY_REF_BYTES + 32 + 1;
 const MAX_CALL_BODY: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,6 +211,17 @@ fn decode_close(code: u8) -> Result<CloseReason, StoreError> {
     }
 }
 
+/// Historical result review only. The actor's future trusted native decision
+/// must bind all these facts; the fixture record is not evidence of consent.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct ReviewRecord {
+    pub(super) header: Header,
+    pub(super) result: ResultId,
+    pub(super) final_body: BodyRef,
+    pub(super) disclosure_sha256: [u8; 32],
+    pub(super) accept: bool,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub(super) enum Write {
     Arm(ArmRecord),
@@ -218,6 +231,7 @@ pub(super) enum Write {
     DisclosureArm(Disclosure),
     Finish(FinishRecord),
     Close(Close),
+    Review(ReviewRecord),
 }
 impl std::fmt::Debug for Write {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -229,6 +243,7 @@ impl std::fmt::Debug for Write {
             Self::DisclosureArm(_) => "DisclosureArm",
             Self::Finish(_) => "Finish",
             Self::Close(_) => "Close",
+            Self::Review(_) => "Review",
         };
         f.debug_tuple("InactiveProjectStep")
             .field(&variant)
@@ -400,6 +415,13 @@ impl Write {
                 encode_header(CLOSE, c.header, out);
                 out.push(close_code(c.reason).unwrap_or(0));
             }
+            Self::Review(r) => {
+                encode_header(REVIEW, r.header, out);
+                out.extend_from_slice(&r.result.get().to_le_bytes());
+                encode_body_ref(r.final_body, out);
+                out.extend_from_slice(&r.disclosure_sha256);
+                out.push(u8::from(r.accept));
+            }
         }
     }
     pub(super) fn decode(
@@ -499,6 +521,25 @@ impl Write {
                 header: decode_header(raw)?,
                 reason: decode_close(raw[HEADER_BYTES])?,
             }),
+            Some(REVIEW) if raw.len() == REVIEW_BYTES => {
+                let header = decode_header(raw)?;
+                let result =
+                    ResultId::new(nonzero(raw, HEADER_BYTES)?).ok_or(StoreError::CorruptState)?;
+                let final_body = decode_body_ref(raw, HEADER_BYTES + 8, MAX_REPLY_BODY_BYTES)?;
+                let disclosure_sha256 = digest(raw, HEADER_BYTES + 8 + BODY_REF_BYTES)?;
+                let accept = match raw[REVIEW_BYTES - 1] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(StoreError::CorruptState),
+                };
+                Self::Review(ReviewRecord {
+                    header,
+                    result,
+                    final_body,
+                    disclosure_sha256,
+                    accept,
+                })
+            }
             _ => return Err(StoreError::CorruptState),
         };
         let mut canonical = Vec::new();
@@ -569,6 +610,128 @@ fn apply_arm(state: &mut Catalog, record: &ArmRecord) -> Result<(), StoreError> 
     Ok(())
 }
 
+fn historical_turn(
+    binding: &team_dispatch::Binding,
+    fence: DispatchFence,
+    mode: HistoricalProjectMode,
+) -> TurnIdentity {
+    TurnIdentity {
+        key: binding.key,
+        fence,
+        origin: Origin::Team {
+            task: binding.task.task.get(),
+            member: binding.task.member.get(),
+            binding_revision: mode.member_binding_revision,
+        },
+        profile_id: binding.selection.profile_id,
+        profile_revision: binding.selection.profile_revision,
+        selection_sha256: binding.selection.digest(),
+        initial_request_sha256: binding.request_sha256,
+    }
+}
+
+fn apply_review(
+    state: &mut Catalog,
+    request: RequestId,
+    review: &ReviewRecord,
+) -> Result<(), StoreError> {
+    let header = review.header;
+    let key = header.turn.key;
+    if state.selected != Some(key.workspace) || state.revision != header.expected_revision {
+        return Err(StoreError::RevisionConflict);
+    }
+    let Origin::Team { task, .. } = header.turn.origin else {
+        return Err(StoreError::InvalidInput);
+    };
+    if state
+        .desks
+        .values()
+        .any(|d| d.workspace.list().any(|r| r.phase != RunPhase::Closed))
+    {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
+    let task = pixh_team::TaskId::new(task).ok_or(StoreError::InvalidInput)?;
+    let desk = state
+        .desks
+        .get_mut(&key.workspace)
+        .ok_or(StoreError::WorkspaceNotFound)?;
+    let retained = desk
+        .project_runs
+        .get(&key.run)
+        .ok_or(StoreError::CapabilitiesDisabled)?;
+    let binding = desk.team_runs.get(task).ok_or(StoreError::InvalidInput)?;
+    let before = desk
+        .team_runs
+        .read_execution(&desk.workspace, state.revision, task)?
+        .ok_or(StoreError::CorruptState)?;
+    let fence = before.run.fence.ok_or(StoreError::InvalidInput)?;
+    let turn = historical_turn(binding, fence, retained.mode);
+    // Historical review does not acquire a current provider, credential or
+    // grant. The exact earlier project turn and retained final body must
+    // agree with the immutable parent result; a later profile may change.
+    if binding.key != key
+        || header.turn != turn
+        || retained.ledger.turn() != Some(turn)
+        || retained.ledger.terminal() != Some(Terminal::Completed(review.final_body))
+        || retained
+            .ledger
+            .disclosure()
+            .is_none_or(|d| d.disclosure_sha256() != review.disclosure_sha256)
+        || retained.local_result_request.is_none()
+        || retained
+            .armed_revision
+            .is_none_or(|r| r > state.revision || r <= binding.authorized_revision)
+        || before.run.phase != RunPhase::Closed
+        || before.run.closed_by != Some(pixh_core::ClosedBy::ConfirmedExit)
+        || before.run.cancel_requested
+        || before.run.review != Review::Unreviewed
+        || before.run.result_id != Some(review.result)
+        || before.termination.is_some()
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    let result = before.result.as_ref().ok_or(StoreError::CorruptState)?;
+    if result.id != review.result
+        || BodyRef::from_bytes(result.body.as_bytes()).map_err(|_| StoreError::CorruptState)?
+            != review.final_body
+    {
+        return Err(StoreError::InvalidInput);
+    }
+    let target = team_dispatch::FencedTarget::from_binding(binding, fence);
+    let expected_reviewer = ReviewId::new(request.get()).ok_or(StoreError::CorruptState)?;
+    let decision = if review.accept {
+        Review::Accepted(expected_reviewer)
+    } else {
+        Review::Rejected(expected_reviewer)
+    };
+    // Existing fenced parent review, same one Catalog clone and request.
+    // The terminal ledger/body remain unchanged, no new body/intent.
+    desk.team_runs.settle(
+        &mut desk.workspace,
+        request,
+        &team_dispatch::Settlement::Review {
+            target,
+            result: review.result,
+            accept: review.accept,
+        },
+    )?;
+    let after = desk
+        .team_runs
+        .read_execution(&desk.workspace, state.revision, task)?
+        .ok_or(StoreError::CorruptState)?;
+    let mut expected_run = before.run;
+    expected_run.review = decision;
+    if before.workspace_revision.checked_add(1) != Some(after.workspace_revision)
+        || after.run != expected_run
+        || after.binding != before.binding
+        || after.result != before.result
+        || after.termination != before.termination
+    {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
+
 fn apply_protocol(
     state: &mut Catalog,
     request: RequestId,
@@ -603,19 +766,7 @@ fn apply_protocol(
     project_queue::verify_prior_member(desk, binding, retained.mode)?;
     let run = desk.workspace.get(key)?;
     let fence = run.fence.ok_or(StoreError::InvalidInput)?;
-    let turn = TurnIdentity {
-        key: binding.key,
-        fence,
-        origin: Origin::Team {
-            task: binding.task.task.get(),
-            member: binding.task.member.get(),
-            binding_revision: retained.mode.member_binding_revision,
-        },
-        profile_id: binding.selection.profile_id,
-        profile_revision: binding.selection.profile_revision,
-        selection_sha256: binding.selection.digest(),
-        initial_request_sha256: binding.request_sha256,
-    };
+    let turn = historical_turn(binding, fence, retained.mode);
     // Grant originates only from earlier tag23, not from tag25's caller bytes.
     // This replay comparison cannot authorize any live operation.
     let ctx = Context {
@@ -782,5 +933,6 @@ pub(super) fn apply(
         Write::Close(c) => {
             apply_protocol(state, request, c.header, &protocol::Record::Close(*c), None)
         }
+        Write::Review(r) => apply_review(state, request, r),
     }
 }

@@ -23,6 +23,8 @@ CONDITION = f"if: runner.os == 'Linux' && github.ref == '{CANDIDATE}'"
 FIXTURE = "Verify private Linux project grant fixture"
 PRODUCT = "Compile and test Linux project candidate without activation or publishing"
 PRODUCT_FEATURES = "native-project-product,tauri/custom-protocol"
+OBSERVATION = "Verify private Linux live project grant observation without activation"
+OBSERVATION_FEATURES = "native-project-live-grant-observation,tauri/custom-protocol"
 BASH = shutil.which("bash") if os.name != "nt" else None
 
 
@@ -43,7 +45,7 @@ def step(name):
 
 class PrivateProjectCandidateGateTests(unittest.TestCase):
     def test_exact_candidate_scope_and_feature_overlay(self):
-        for name in (FIXTURE, PRODUCT):
+        for name in (FIXTURE, PRODUCT, OBSERVATION):
             header, script = step(name)
             self.assertEqual(header, f"        {CONDITION}\n        shell: bash\n")
             self.assertTrue(
@@ -67,6 +69,13 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
             cargo["features"]["native-project-grant-rehearsal"], ["dep:pixh-project"]
         )
         self.assertNotIn("native-project-product", cargo["features"].get("default", []))
+        self.assertEqual(
+            cargo["features"]["native-project-live-grant-observation"],
+            ["native-project-product", "pixh-project/live-grant-observation"],
+        )
+        self.assertNotIn(
+            "native-project-live-grant-observation", cargo["features"].get("default", [])
+        )
         self.assertEqual(
             [target for target in cargo["test"] if target["name"] == "native_project_grant"],
             [{
@@ -111,6 +120,16 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
                 ["test", "--locked", "-p", "pixh-desktop", "--features",
                  "native-project-grant-rehearsal", "--test", "native_project_grant"],
             ],
+            OBSERVATION: [
+                ["clippy", "--locked", "-p", "pixh-project", "--features",
+                 "live-grant-observation", "--all-targets", "--", "-D", "warnings"],
+                ["test", "--locked", "-p", "pixh-project", "--features",
+                 "live-grant-observation", "--all-targets"],
+                ["clippy", "--locked", "-p", "pixh-desktop", "--features",
+                 OBSERVATION_FEATURES, "--all-targets", "--", "-D", "warnings"],
+                ["test", "--locked", "-p", "pixh-desktop", "--features",
+                 OBSERVATION_FEATURES, "--all-targets"],
+            ],
             PRODUCT: [
                 ["clippy", "--locked", "-p", "pixh-desktop", "--features",
                  PRODUCT_FEATURES, "--all-targets", "--", "-D", "warnings"],
@@ -132,7 +151,7 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
                 encoding="utf-8",
             )
             recorder.chmod(0o700)
-            for name in (FIXTURE, PRODUCT):
+            for name in (FIXTURE, PRODUCT, OBSERVATION):
                 _, script = step(name)
                 for runner, ref, allowed in (
                     ("Linux", CANDIDATE, True),
@@ -180,7 +199,7 @@ class PrivateProjectCandidateGateTests(unittest.TestCase):
                         overlay = (
                             (DESKTOP / "tauri.project-product-overlay.json")
                             .read_text(encoding="utf-8").rstrip("\n")
-                            if name == PRODUCT else None
+                            if name in (PRODUCT, OBSERVATION) else None
                         )
                         self.assertEqual(rows, [
                             {"args": args, "overlay": overlay} for args in expected[name]
