@@ -15,6 +15,21 @@ VERSION = exporter.load_identity()["version"]
 TAG = "v" + VERSION
 
 
+def workspace_fixture(root):
+    from product_build_policy import resolve_product_policy, NEW_V103_INTENT, workspace_overlays
+    for target in ("linux-x64", "windows-x64", "macos-x64"):
+        policy = resolve_product_policy("1.0.3", NEW_V103_INTENT, target)
+        path = root / policy.overlay
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((json.dumps(policy.expected_overlay(), indent=2) + "\n").encode())
+    blobs = []
+    def tracked(name):
+        blobs.append((root / name).read_bytes())
+        return blobs[-1]
+    _, digest = workspace_overlays(root, tracked)
+    return blobs, digest
+
+
 def hosted_product_env(source, tree, **overrides):
     return {"CI":"true", "GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted",
             "GITHUB_REPOSITORY":"ojbkxc/Pixh", "GITHUB_REPOSITORY_ID":"1519224815",
@@ -64,6 +79,7 @@ PRODUCT_CONTEXT = {
 def product_receipts(target, payload):
     context = {k: PRODUCT_CONTEXT[k] for k in ("sourceCommit","sourceTree","runId","runAttempt")}
     context["target"] = target
+    context["workspaceVersion"] = VERSION
     product = exporter.build_record(context, PRODUCT_CONTEXT["overlaySha256"],
                                     "d"*64, (123,"e"*64))
     flags = {k:True for k in exporter.PRODUCT_FLAGS}
@@ -91,16 +107,16 @@ def product_receipts(target, payload):
 class ProductReleaseProofTests(unittest.TestCase):
     def test_trusted_context_is_independent_of_receipt_and_requires_exact_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);overlay=root/exporter.OVERLAY;overlay.parent.mkdir(parents=True)
-            overlay.write_text(json.dumps(exporter.EXPECTED_OVERLAY),encoding="utf-8")
+            root=Path(tmp).resolve()
+            blobs, digest = workspace_fixture(root)
             env=hosted_product_env(COMMIT, PRODUCT_CONTEXT["sourceTree"])
             (root/"release").mkdir()
             (root/"release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.3"}),encoding="utf-8")
-            responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b"",overlay.read_bytes()]
+            responses=[(PRODUCT_CONTEXT["sourceTree"]+"\n").encode(),(COMMIT+"\n").encode(),b"",*blobs]
             with patch.object(exporter.os,"environ",env),patch.object(exporter,"command",side_effect=responses):
                 actual=exporter.trusted_product_context(root)
                 self.assertEqual(actual,{**PRODUCT_CONTEXT,
-                    "overlaySha256":hashlib.sha256(overlay.read_bytes()).hexdigest()})
+                    "overlaySha256":digest})
             for changed in ({"RUNNER_ENVIRONMENT":"self-hosted"},{"GITHUB_SHA":"b"*40},
                             {"GITHUB_RUN_ATTEMPT":"0"},{"GITHUB_REPOSITORY":"other/project"}):
                 with patch.object(exporter.os,"environ",{**env,**changed}), \

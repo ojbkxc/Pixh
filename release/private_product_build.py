@@ -15,7 +15,7 @@ import subprocess
 from private_candidate import ROOT, assert_arch, command, file_digest, require
 from repo_identity import same_repository
 from target_policy import POLICY
-from product_build_policy import resolve_product_policy, verified_overlay
+from product_build_policy import NEW_V103_INTENT, resolve_product_policy, verified_overlay, workspace_overlays
 import team_execution_acceptance as execution
 from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
     WORKFLOW_PATH as RESET_WORKFLOW_PATH, candidate_context, pinned_baseline,
@@ -57,6 +57,10 @@ def reset_context(context):
 
 
 def policy_for_context(context):
+    if type(context) is dict and "workspaceVersion" in context:
+        require(set(context) == _BASE_CONTEXT | {"workspaceVersion"}
+                and context["workspaceVersion"] == "1.0.3", "product-workspace-context")
+        return resolve_product_policy(context["workspaceVersion"], NEW_V103_INTENT, context["target"])
     if execution_context(context):
         execution._check_context(context)
         return resolve_product_policy(context["version"], execution.INTENT)
@@ -158,11 +162,19 @@ def source_context(platform):
                 "product-build-reset-admission")
         context.update({k:admission[k] for k in _RESET_CONTEXT})
         policy_for_context(context)
+    elif os.environ.get("GITHUB_WORKFLOW") in ("Pixh protected new release", "PIXH native build"):
+        require(json.loads((ROOT / "release/identity.json").read_bytes())["version"] == "1.0.3",
+                "product-workspace-version")
+        context["workspaceVersion"] = "1.0.3"
+        policy_for_context(context)
     return context
 
 
 def read_overlay(context=None):
     policy=policy_for_context(context)
+    if policy and policy.intent == NEW_V103_INTENT:
+        texts, binding = workspace_overlays(ROOT, lambda path: command("git", "show", f"HEAD:{path}", cwd=ROOT))
+        return texts[context["target"]], binding
     overlay_path=policy.overlay if policy else OVERLAY
     path = ROOT / overlay_path
     size, digest = file_digest(path)
@@ -216,7 +228,7 @@ def verify_product_build(platform, native, source, tree, digest):
     require(size <= 4096, "product-build-receipt-size")
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == receipt_sha, "product-build-receipt-changed")
-    actual = json.loads(raw,object_pairs_hook=reset_unique) if (reset_context(context) or execution_context(context)) else json.loads(raw)
+    actual = json.loads(raw,object_pairs_hook=reset_unique) if policy_for_context(context) else json.loads(raw)
     require(type(actual) is dict, "product-build-receipt-shape")
     expected = build_record(context, overlay_sha, actual.get("baselineNativeSha256"), digest)
     require((execution_context(context) or type(actual.get("schemaVersion")) is int)

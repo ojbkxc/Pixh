@@ -46,8 +46,8 @@ class Tests(unittest.TestCase):
         self.assertFalse(ctx["publicationAuthorized"])
         self.assertEqual(resolve_product_policy("1.0.1",RESET_V101_INTENT).features,
                          "native-team-product,tauri/custom-protocol")
-        self.assertEqual(resolve_product_policy("1.0.3",NEW_V103_INTENT).features,
-                         "native-model-runtime,tauri/custom-protocol")
+        self.assertEqual(resolve_product_policy("1.0.3",NEW_V103_INTENT,"linux-x64").features,
+                         "native-workspace-linux,tauri/custom-protocol")
         for key,bad in (("GITHUB_WORKFLOW","Pixh fresh reset candidate verification"),
                         ("GITHUB_RUN_ATTEMPT","2"),("GITHUB_ACTOR","other"),
                         ("RUNNER_ARCH","ARM64"),("TAURI_SIGNING_PRIVATE_KEY","synthetic"),

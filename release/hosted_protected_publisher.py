@@ -1,6 +1,7 @@
 """Protected same-run publisher preparation; never writes to GitHub."""
 from __future__ import annotations
 import argparse
+from product_build_policy import workspace_overlays
 import hashlib
 import os
 from pathlib import Path
@@ -98,8 +99,11 @@ def context(env,mode):
                     timeout=20).stdout.decode("ascii")
     require(git("rev-parse","HEAD","HEAD^{tree}").split()==[source,tree]
             and not git("status","--porcelain","--untracked-files=no"),"publisher-checkout")
-    overlay=workspace/"apps/desktop/src-tauri/tauri.model-runtime-overlay.json"
-    _,sha=actions.file_digest(overlay)
+    if version == "1.0.3":
+        _, sha = workspace_overlays(workspace, lambda path: git("show", f"HEAD:{path}").encode("ascii"))
+    else:
+        overlay=workspace/"apps/desktop/src-tauri/tauri.model-runtime-overlay.json"
+        _,sha=actions.file_digest(overlay)
     return {"sourceCommit":source,"sourceTree":tree,"runId":rid,"runAttempt":attempt,"overlaySha256":sha},temp
 
 

@@ -14,8 +14,7 @@ def encoded(policy):
 
 class ProductBuildPolicyTests(unittest.TestCase):
     def test_existing_modes_preserve_exact_model_contract(self):
-        for version, intent in (("1.0.1", OLD_REPLACEMENT_INTENT),
-                                ("1.0.3", NEW_V103_INTENT)):
+        for version, intent in (("1.0.1", OLD_REPLACEMENT_INTENT),):
             with self.subTest(version=version):
                 policy = resolve_product_policy(version, intent)
                 self.assertEqual(policy.features, "native-model-runtime,tauri/custom-protocol")
@@ -26,6 +25,26 @@ class ProductBuildPolicyTests(unittest.TestCase):
                 raw = encoded(policy)
                 self.assertEqual(verified_overlay(policy, raw, raw),
                                  (raw.decode(), hashlib.sha256(raw).hexdigest()))
+
+    def test_new_release_binds_exact_target_features_and_tracked_overlays(self):
+        from pathlib import Path
+        from product_build_policy import workspace_overlays
+        root = Path(__file__).resolve().parents[1]
+        tracked = lambda path: (root / path).read_bytes()
+        texts, digest = workspace_overlays(root, tracked)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(sorted(texts), ["linux-x64", "macos-arm64", "macos-x64", "windows-x64"])
+        for target in texts:
+            policy = resolve_product_policy("1.0.3", NEW_V103_INTENT, target)
+            self.assertEqual(policy.features, "native-workspace-" + target.split("-")[0] + ",tauri/custom-protocol")
+            self.assertEqual(json.loads(texts[target]), policy.expected_overlay())
+            self.assertEqual("pixh-plugin-management" in policy.capabilities, target == "linux-x64")
+            self.assertEqual("pixh-macos-project-metadata" in policy.capabilities, target.startswith("macos-"))
+            with self.assertRaisesRegex(ValueError, "git-blob"):
+                workspace_overlays(root, lambda path: tracked(path) + (b" " if path == policy.overlay else b""))
+        for target in (None, "linux", "windows-arm64", "macos-x64 ", []):
+            with self.assertRaises(ValueError):
+                resolve_product_policy("1.0.3", NEW_V103_INTENT, target)
 
     def test_reset_is_distinct_despite_same_version(self):
         old = resolve_product_policy("1.0.1", OLD_REPLACEMENT_INTENT)

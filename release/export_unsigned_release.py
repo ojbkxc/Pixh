@@ -24,6 +24,7 @@ if str(RELEASE_DIR) not in sys.path:
 from private_candidate import ROOT, LIMIT, command, file_digest, require  # noqa: E402
 from target_policy import POLICY, RUNNERS, ARTIFACT_EXTENSIONS
 from repo_identity import same_repository
+from product_build_policy import workspace_overlays
 from private_product_build import (FEATURES, OVERLAY, EXPECTED_OVERLAY, build_record,
     reset_requested, reset_context, reset_product_admission, policy_for_context)
 from reset_candidate_policy import (INTENT as RESET_INTENT, WORKFLOW as RESET_WORKFLOW,
@@ -272,6 +273,10 @@ def trusted_product_context(root=ROOT):
         admission=reset_product_admission(root,source,tree,command_fn=command)
         return {k:admission[k] for k in ("sourceCommit","sourceTree","runId","runAttempt",
                   "target","overlaySha256","intent","version","baselineSha256","recipientSha256")}
+    if load_identity(root)["version"] == "1.0.3":
+        _, sha = workspace_overlays(Path(root), lambda path: command("git", "show", f"HEAD:{path}", cwd=root))
+        return {"sourceCommit": source, "sourceTree": tree, "runId": run_id,
+                "runAttempt": attempt, "overlaySha256": sha}
     overlay = Path(root) / OVERLAY
     size, sha = file_digest(overlay)
     require(size <= 4096, "release-product-overlay-size")
@@ -324,6 +329,8 @@ def validate_product_installed(identity, receipt, system, platform, context):
     job_context["target"] = platform
     if reset:
         job_context.update({k:context[k] for k in ("intent","version","baselineSha256","recipientSha256")})
+    if identity["version"] == "1.0.3":
+        job_context["workspaceVersion"] = identity["version"]
     policy=policy_for_context(job_context)
     expected_build = build_record(job_context, context["overlaySha256"],
                                   native.get("baselineNativeSha256"),

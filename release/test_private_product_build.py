@@ -14,7 +14,7 @@ import private_product_build as product
 import private_normal_launch as normal
 import export_unsigned_release as exporter
 from private_candidate import file_digest
-from test_export_unsigned_release import hosted_product_env
+from test_export_unsigned_release import hosted_product_env, workspace_fixture
 
 
 CONTEXT = {
@@ -27,38 +27,35 @@ OVERLAY_SHA = "c" * 64
 class ProductBuildTests(unittest.TestCase):
     def test_overlay_checkout_must_match_git_blob_on_build_and_export(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            overlay = root / product.OVERLAY
-            overlay.parent.mkdir(parents=True)
-            # The committed source blob is LF. Simulate an autocrlf checkout
-            # by writing CRLF after commit: JSON meaning remains identical,
-            # yet the exact evidence digest MUST differ and both gates refuse.
-            raw = (json.dumps(product.EXPECTED_OVERLAY, indent=2) + "\n").encode("utf-8")
+            root = Path(tmp).resolve()
+            context = {**CONTEXT, "workspaceVersion": "1.0.3"}
+            _, digest = workspace_fixture(root)
+            overlay = root / product.policy_for_context(context).overlay
+            raw = overlay.read_bytes()
             crlf = raw.replace(b"\n", b"\r\n")
             self.assertNotEqual(raw, crlf)
             self.assertEqual(json.loads(raw), json.loads(crlf))
-            overlay.write_bytes(raw)
             (root / ".gitattributes").write_text(
-                f"/{product.OVERLAY} -text\n", encoding="utf-8", newline="\n")
+                "/apps/desktop/src-tauri/tauri.workspace-*-overlay.json -text\n", encoding="utf-8", newline="\n")
             def git(*args):
                 return subprocess.run(["git", "-c", "core.autocrlf=true", *args],
                     cwd=root, check=True, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE).stdout
             git("init")
-            git("add", "--", ".gitattributes", product.OVERLAY)
+            git("add", "--", ".gitattributes", "apps")
             git("-c", "user.name=Pixh Test", "-c", "user.email=test@example.test",
                 "-c", "commit.gpgsign=false", "commit", "-m", "synthetic overlay")
-            self.assertEqual(git("show", f"HEAD:{product.OVERLAY}"), raw)
+            self.assertEqual(git("show", f"HEAD:{product.policy_for_context(context).overlay}"), raw)
             source = git("rev-parse", "HEAD").decode().strip()
             env = hosted_product_env(source, git("rev-parse", "HEAD^{tree}").decode().strip())
             (root / "release").mkdir()
             (root / "release/identity.json").write_text(json.dumps({**exporter.load_identity(),"version":"1.0.3"}), encoding="utf-8")
             with patch.object(product, "ROOT", root), patch.dict(os.environ, env, clear=False):
-                self.assertEqual(product.read_overlay(), (raw.decode("utf-8"), file_digest(overlay)[1]))
-                self.assertEqual(exporter.trusted_product_context(root)["overlaySha256"], file_digest(overlay)[1])
+                self.assertEqual(product.read_overlay(context), (raw.decode("utf-8"), digest))
+                self.assertEqual(exporter.trusted_product_context(root)["overlaySha256"], digest)
                 overlay.write_bytes(crlf)
-                with self.assertRaisesRegex(ValueError, "product-build-overlay-git-blob"):
-                    product.read_overlay()
+                with self.assertRaisesRegex(ValueError, "product-overlay-git-blob"):
+                    product.read_overlay(context)
                 # Export checks clean tracked status before reading overlay;
                 # simulate the observed autocrlf clean-tree case explicitly,
                 # while preserving the *real* git show HEAD raw comparison.
@@ -68,9 +65,9 @@ class ProductBuildTests(unittest.TestCase):
                         return b""
                     return real_command(*args, **kwargs)
                 with patch.object(exporter, "command", side_effect=clean_status):
-                    with self.assertRaisesRegex(ValueError, "release-product-overlay-git-blob"):
+                    with self.assertRaisesRegex(ValueError, "product-overlay-git-blob"):
                         exporter.trusted_product_context(root)
-            self.assertEqual(git("show", f"HEAD:{product.OVERLAY}"), raw)
+            self.assertEqual(git("show", f"HEAD:{product.policy_for_context(context).overlay}"), raw)
 
     def test_fixed_product_commands_and_exact_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

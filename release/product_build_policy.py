@@ -60,7 +60,6 @@ _POLICIES = {
     ("1.0.1", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.1"),
     ("1.0.3", TEAM_EXECUTION_ACCEPTANCE_INTENT): _execution("1.0.3"),
     ("1.0.1", OLD_REPLACEMENT_INTENT): _model("1.0.1", OLD_REPLACEMENT_INTENT),
-    ("1.0.3", NEW_V103_INTENT): _model("1.0.3", NEW_V103_INTENT),
     ("1.0.1", RESET_V101_INTENT): ProductPolicy(
         "1.0.1", RESET_V101_INTENT, "native-team-product,tauri/custom-protocol",
         "apps/desktop/src-tauri/tauri.team-product-overlay.json",
@@ -69,8 +68,45 @@ _POLICIES = {
 }
 
 
-def resolve_product_policy(version, intent):
+def _workspace(os_name):
+    plugins = ("pixh-plugin-management",) if os_name == "linux" else ()
+    project = "pixh-macos-project-metadata" if os_name == "macos" else "pixh-project-product"
+    return ProductPolicy(
+        "1.0.3", NEW_V103_INTENT, f"native-workspace-{os_name},tauri/custom-protocol",
+        f"apps/desktop/src-tauri/tauri.workspace-{os_name}-overlay.json",
+        "pixh-native-workspace-build-v1.json",
+        (*_MODEL_CAPABILITIES, "pixh-model-discovery", *plugins, "pixh-team-product",
+         "pixh-team-execution-product", "pixh-team-wave-product", project), _TEAM_ASSETS,
+    )
+
+
+_WORKSPACES = {
+    "linux-x64": _workspace("linux"),
+    "windows-x64": _workspace("windows"),
+    "macos-x64": _workspace("macos"),
+    "macos-arm64": _workspace("macos"),
+}
+
+
+def workspace_overlays(root, tracked):
+    """Bind all target selections to one common digest for the four-party handoff."""
+    texts, rows = {}, []
+    for target, policy in sorted(_WORKSPACES.items()):
+        path = root / policy.overlay
+        if path.resolve(strict=True) != path or path.stat().st_size > 4096:
+            raise ValueError("workspace-overlay-path")
+        texts[target], digest = verified_overlay(policy, path.read_bytes(), tracked(policy.overlay))
+        rows.append([target, policy.features, policy.overlay, digest])
+    binding = json.dumps(rows, separators=(",", ":")).encode("ascii")
+    return texts, hashlib.sha256(binding).hexdigest()
+
+
+def resolve_product_policy(version, intent, target=None):
     if type(version) is not str or type(intent) is not str:
+        raise ValueError("product-policy-scope")
+    if version == "1.0.3" and intent == NEW_V103_INTENT and type(target) is str and target in _WORKSPACES:
+        return _WORKSPACES[target]
+    if target is not None:
         raise ValueError("product-policy-scope")
     try:
         return _POLICIES[(version, intent)]
@@ -94,9 +130,8 @@ def verified_overlay(policy, raw, tracked):
     must independently verify exact authorized source/checkout and ordinary
     file custody. Return text plus SHA256, not a feature authorization.
     """
-    if type(policy) is not ProductPolicy or policy != resolve_product_policy(
-        policy.version, policy.intent
-    ):
+    if type(policy) is not ProductPolicy or (policy not in _WORKSPACES.values() and
+            policy != resolve_product_policy(policy.version, policy.intent)):
         raise ValueError("product-policy-scope")
     if type(raw) is not bytes or type(tracked) is not bytes or not 0 < len(raw) <= 4096:
         raise ValueError("product-overlay-size")

@@ -5,6 +5,7 @@ dedicated actions:read token authenticates fixed GitHub API GETs. Public
 artifact ciphertext is not private access; no plaintext artifact is accepted.
 """
 import argparse
+from product_build_policy import workspace_overlays
 from contextlib import contextmanager
 import hashlib
 import json
@@ -125,9 +126,12 @@ def hosted_context(env, expected_source, expected_tree, workspace, event, git, i
             [expected_source, expected_tree]
             and not git("status", "--porcelain", "--untracked-files=no"),
             "checkout-source-tree")
-    overlay = workspace / "apps/desktop/src-tauri/tauri.model-runtime-overlay.json"
-    require(overlay.resolve(strict=True) == overlay, "overlay-path")
-    _, overlay_sha = file_digest(overlay)
+    if version == "1.0.3":
+        _, overlay_sha = workspace_overlays(workspace, lambda path: git("show", f"HEAD:{path}").encode("ascii"))
+    else:
+        overlay = workspace / "apps/desktop/src-tauri/tauri.model-runtime-overlay.json"
+        require(overlay.resolve(strict=True) == overlay, "overlay-path")
+        _, overlay_sha = file_digest(overlay)
     return {"sourceCommit": expected_source, "sourceTree": expected_tree,
             "runId": rid, "runAttempt": attempt, "overlaySha256": overlay_sha}
 
