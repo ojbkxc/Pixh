@@ -259,7 +259,8 @@ def main():
             and (not args.team_execution_loopback or
                  (args.team_execution_acceptance and args.system_install and args.platform=="linux-x64")),
             "candidate-team-loopback-mode")
-    from team_execution_acceptance import MAC_AX_ENTRYPOINT, WIN_PREFLIGHT_ENTRYPOINT
+    from team_execution_acceptance import MAC_AX_ENTRYPOINT, WIN_PREFLIGHT_ENTRYPOINT, WIN_UIA_ENTRYPOINT
+    from team_execution_windows_uia_preflight import INTENT as WIN_UIA_INTENT
     from team_execution_windows_preflight import INTENT as WIN_PREFLIGHT_INTENT
     from team_execution_macos_ax_preflight import INTENT_PREFLIGHT
     mac_ax_requested=os.environ.get("PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT")==INTENT_PREFLIGHT
@@ -270,6 +271,10 @@ def main():
     require(("PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT" not in os.environ or win_preflight_requested) and
             (not win_preflight_requested or (args.team_execution_acceptance and args.system_install and
              args.platform=="windows-x64")),"candidate-windows-modal-preflight-mode")
+    win_uia_requested=os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")==WIN_UIA_INTENT
+    require(("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT" not in os.environ or win_uia_requested) and
+            (not win_uia_requested or (args.team_execution_acceptance and args.system_install and
+             args.platform=="windows-x64" and not win_preflight_requested)),"candidate-windows-uia-mode")
     from private_product_build import reset_requested, reset_context, execution_requested, execution_context
     require(args.reset_team_product is reset_requested(os.environ),"candidate-reset-product-mode")
     require(args.team_execution_acceptance is execution_requested(os.environ),
@@ -317,6 +322,8 @@ def main():
                     "candidate-macos-ax-preflight-dispatch")
             require(win_preflight_requested is (product.get("entrypoint")==WIN_PREFLIGHT_ENTRYPOINT),
                     "candidate-windows-modal-preflight-dispatch")
+            require(win_uia_requested is (product.get("entrypoint")==WIN_UIA_ENTRYPOINT),
+                    "candidate-windows-uia-dispatch")
     bundle_dir = target / "release" / "bundle" / bundle
     require(not bundle_dir.exists() or not any(bundle_dir.iterdir()), "stale-bundle-directory")
     # Bundle only the normal release executable, not the dedicated smoke feature binary.
@@ -393,6 +400,7 @@ def main():
             options={"team_execution_loopback":True} if args.team_execution_loopback else {}
             if mac_ax_requested: options["team_macos_ax_preflight"]=True
             if win_preflight_requested: options["team_windows_preflight"]=True
+            if win_uia_requested: options["team_windows_uia_preflight"]=True
             installed = verify_system_install(candidate, record, ident, platform, work, before,
                                               notice_plan, payload, normal, product_runtime=product is not None,**options)
             if product is not None:
@@ -439,6 +447,17 @@ def main():
                 else:
                     require("windowsTeamModalPreflight" not in installed["normalLaunch"],
                             "candidate-unexpected-windows-modal-preflight")
+                if win_uia_requested:
+                    from team_execution_windows_uia_preflight import validate_final_preflight
+                    observed=validate_final_preflight(installed["normalLaunch"]["windowsTeamUiaPreflight"],
+                            source_context(platform),product,(record["bytes"],record["sha256"]))
+                    ready=observed["status"]=="read-only-uia-exposure-observed"
+                    print(("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_READY " if ready else "PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_BLOCKED ")
+                          +json.dumps(observed,separators=(",",":")),flush=True)
+                    require(ready,"candidate-windows-uia-preflight-blocked")
+                else:
+                    require("windowsTeamUiaPreflight" not in installed["normalLaunch"],
+                            "candidate-unexpected-windows-uia-preflight")
                 return
             from private_job_context import CONTEXT_ENV, pair_after_system_install
             pair = pair_after_system_install(ident, candidate_receipt, installed, candidate,

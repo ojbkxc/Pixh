@@ -200,7 +200,7 @@ class Tests(unittest.TestCase):
         src=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
         self.assertIn("workflow_dispatch:",src)
         self.assertIn("contents: read",src)
-        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"', '"+gate.WIN_PREFLIGHT_BRANCH+"']",src)
+        self.assertIn("branches: ['"+gate.CANDIDATE_BRANCH+"', '"+gate.MAC_AX_CANDIDATE_BRANCH+"', '"+gate.WIN_PREFLIGHT_BRANCH+"', '"+gate.WIN_UIA_BRANCH+"']",src)
         self.assertIn("if: github.event_name == 'push'",src)
         for forbidden in ("contents: write","upload-artifact","secrets.","--reset-team-product",
                           "--model-runtime-product","gh release","git push","branches: [main]"):
@@ -209,8 +209,9 @@ class Tests(unittest.TestCase):
         import re
         matrix=re.search(
             r"matrix: \$\{\{ fromJSON\(github.event_name == 'push' && \(github.ref == '"+
-            re.escape(gate.MAC_AX_CANDIDATE_REF)+r"' && '([^']+)' \|\| github.ref == '"+
-            re.escape(gate.WIN_PREFLIGHT_REF)+r"' && '([^']+)' \|\| '([^']+)'\) \|\| '([^']+)'\)",src)
+            re.escape(gate.MAC_AX_CANDIDATE_REF)+r"' && '([^']+)' \|\| \(github.ref == '"+
+            re.escape(gate.WIN_PREFLIGHT_REF)+r"' \|\| github.ref == '"+
+            re.escape(gate.WIN_UIA_REF)+r"'\) && '([^']+)' \|\| '([^']+)'\) \|\| '([^']+)'\)",src)
         self.assertIsNotNone(matrix)
         self.assertEqual(json.loads(matrix.group(1))["include"],[
             {"platform":"macos-x64","runner":"macos-26-intel"},
@@ -220,6 +221,30 @@ class Tests(unittest.TestCase):
         self.assertEqual({r["platform"] for r in json.loads(matrix.group(4))["include"]},set(gate.POLICY))
         self.assertIn('if [[ "$GITHUB_REF" == '+gate.MAC_AX_CANDIDATE_REF+' ]]; then',src)
         self.assertEqual(src.count("export PIXH_MAC_TEAM_AX_PREFLIGHT_INTENT=verify-installed-team-ax-readonly-v1"),1)
+
+    def test_windows_uia_candidate_exact_scope_no_driver(self):
+        env,_,checkout,identity,raw,tracked=self.context()
+        source=env["GITHUB_SHA"]
+        env.update(GITHUB_EVENT_NAME="push",GITHUB_REF=gate.WIN_UIA_REF,
+                   GITHUB_WORKFLOW_REF=gate.REPO+"/"+gate.WORKFLOW_PATH+"@"+gate.WIN_UIA_REF,
+                   PIXH_TARGET_PLATFORM="windows-x64",RUNNER_OS="Windows")
+        event={"ref":gate.WIN_UIA_REF,"after":source,"deleted":False,"forced":False,"created":True,
+               "repository":{"id":gate.REPO_ID,"full_name":gate.REPO},
+               "sender":{"id":gate.OWNER_ID,"login":gate.OWNER},"head_commit":{"id":source}}
+        ctx=gate.admit(env,event,checkout,identity,raw,tracked)
+        self.assertEqual(ctx["entrypoint"],gate.WIN_UIA_ENTRYPOINT)
+        self.assertFalse(ctx["linuxLoopbackRequested"])
+        gate._check_context(ctx)
+        for key,value in (("target","linux-x64"),("linuxLoopbackRequested",True)):
+            with self.subTest(key=key),self.assertRaises(ValueError):gate._check_context({**ctx,key:value})
+        for key,value in (("GITHUB_REF",gate.WIN_UIA_REF+"-other"),("GITHUB_ACTOR","other"),
+                          ("PIXH_TARGET_PLATFORM","macos-x64"),("GITHUB_RUN_ATTEMPT","2")):
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                gate.admit({**env,key:value},event,checkout,identity,raw,tracked)
+        workflow=(Path(__file__).resolve().parents[1]/gate.WORKFLOW_PATH).read_text()
+        provision=workflow.split("- name: Provision exact Microsoft",1)[1].split("- name:",1)[0]
+        self.assertIn(gate.WIN_PREFLIGHT_REF,provision)
+        self.assertNotIn(gate.WIN_UIA_REF,provision)
 
     def test_windows_candidate_exact_scope(self):
         env,_,checkout,identity,raw,tracked=self.context()

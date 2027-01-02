@@ -142,7 +142,7 @@ def require_product_proof(proof, product_runtime):
 
 
 def installed_proof(native, resource_root, platform, work, identity, expected, plan, *, product_runtime=False,
-                    installed_macos_preflight=None):
+                    installed_macos_preflight=None,installed_windows_uia_preflight=None):
     require(type(product_runtime) is bool,"system-install-product-proof")
     ordinary(native,stat.S_ISREG)
     observed_native=file_digest(native)
@@ -150,6 +150,7 @@ def installed_proof(native, resource_root, platform, work, identity, expected, p
     assert_arch(native,platform)
     notices=verify_notice_readback(resource_root,plan,POLICY[platform][0].lower())
     options={"installed_macos_preflight":installed_macos_preflight} if installed_macos_preflight is not None else {}
+    if installed_windows_uia_preflight is not None:options["installed_windows_uia_preflight"]=installed_windows_uia_preflight
     proof=verify_normal_launch(native,platform,work,identity,expected,installed=True,
                                product_runtime=product_runtime,**options)
     require(proof.get("normalExitVerified") is True and proof.get("profileRemoved") is True,
@@ -252,7 +253,7 @@ def windows_installed_view(destination,key,views,version):
     return present
 
 def install_windows(candidate, platform, work, identity, expected, plan, *, product_runtime=False,
-                    team_windows_preflight=False):
+                    team_windows_preflight=False,windows_uia_record=None):
     import winreg
     destination,key,manufacturer,views=windows_prep()
     # Pinned Tauri NSIS default currentUser; do not override location, use
@@ -267,8 +268,14 @@ def install_windows(candidate, platform, work, identity, expected, plan, *, prod
     windows_installed_view(destination,key,views,identity["version"])
     # Only uninstall the exact fresh installation we have positively identified.
     try:
+        options={}
+        if windows_uia_record is not None:
+            from team_execution_windows_uia_preflight import probe_existing_installed_process
+            def preflight(process,profile,started):
+                return probe_existing_installed_process(process,native,candidate,windows_uia_record,expected,profile,platform,started)
+            options["installed_windows_uia_preflight"]=preflight
         result=installed_proof(native,destination,platform,work,identity,expected,plan,
-                               product_runtime=product_runtime)
+                               product_runtime=product_runtime,**options)
         if team_windows_preflight:
             from team_execution_windows_preflight import run_installed_preflight, INTENT
             result[1]["windowsTeamModalPreflight"]=run_installed_preflight(native,candidate,intent=INTENT)
@@ -337,7 +344,12 @@ def install_mac(extracted_native,platform,work,identity,expected,plan, *, produc
 
 def verify_system_install(candidate,record,identity,platform,work,expected,plan,extracted_native,private_normal_proof,
                           *, product_runtime=False,team_execution_loopback=False,team_macos_ax_preflight=False,
-                            team_windows_preflight=False):
+                            team_windows_preflight=False,team_windows_uia_preflight=False):
+    require(type(team_windows_uia_preflight) is bool and (not team_windows_uia_preflight or
+            (platform=="windows-x64" and product_runtime is True and not team_windows_preflight and
+             os.environ.get("PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT")=="verify-installed-team-windows-uia-readonly-v1" and
+             os.environ.get("GITHUB_REF")=="refs/heads/private-team-execution/windows-uia-preflight-v1")),
+             "team-windows-uia-preflight-install-mode")
     require(type(team_windows_preflight) is bool and (not team_windows_preflight or
             (platform=="windows-x64" and product_runtime is True and
              os.environ.get("PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT")=="verify-windows-installed-team-modal-denial-preflight-v1" and
@@ -356,13 +368,14 @@ def verify_system_install(candidate,record,identity,platform,work,expected,plan,
     options={"team_execution_loopback":True} if team_execution_loopback else {}
     if team_macos_ax_preflight: options["team_macos_ax_preflight"]=True
     if team_windows_preflight: options["team_windows_preflight"]=True
+    if team_windows_uia_preflight: options["team_windows_uia_preflight"]=True
     return _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                          extracted_native,private_normal_proof,product_runtime=product_runtime,**options)
 
 
 def _install_after_verified_guard(candidate,record,identity,platform,work,expected,plan,
                                   extracted_native,private_normal_proof, *, product_runtime=False,team_execution_loopback=False,
-                                  team_macos_ax_preflight=False,team_windows_preflight=False):
+                                  team_macos_ax_preflight=False,team_windows_preflight=False,team_windows_uia_preflight=False):
     """Shared implementation; callers must first satisfy their distinct source/runner guard."""
     require(private_normal_proof.get("scope")=="private-extracted-normal-executable" and
             all(private_normal_proof.get(key) is True for key in
@@ -378,6 +391,7 @@ def _install_after_verified_guard(candidate,record,identity,platform,work,expect
         result=install_deb(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     elif platform=="windows-x64":
         options={"team_windows_preflight":True} if team_windows_preflight else {}
+        if team_windows_uia_preflight:options["windows_uia_record"]=record
         result=install_windows(candidate,platform,launch_work,identity,expected,plan,product_runtime=product_runtime,**options)
     else:
         # mac copy source must be the exact inspected private DMG app.

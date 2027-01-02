@@ -5,7 +5,7 @@ name: Pixh private native team execution acceptance
 # is read-only AX feasibility, never consent/execution or release/signer input.
 on:
   push:
-    branches: ['private-team-execution/linux-installed-acceptance-v1', 'private-team-execution/macos-ax-preflight-v1', 'private-team-execution/windows-modal-preflight-v1']
+    branches: ['private-team-execution/linux-installed-acceptance-v1', 'private-team-execution/macos-ax-preflight-v1', 'private-team-execution/windows-modal-preflight-v1', 'private-team-execution/windows-uia-preflight-v1']
   workflow_dispatch:
     inputs:
       intent:
@@ -50,7 +50,7 @@ jobs:
       fail-fast: false
       # Each temporary candidate exercises only its exact target hosts. The
       # manual main route keeps four native startup hosts and loopback choice.
-      matrix: ${{ fromJSON(github.event_name == 'push' && (github.ref == 'refs/heads/private-team-execution/macos-ax-preflight-v1' && '{"include":[{"platform":"macos-x64","runner":"macos-26-intel"},{"platform":"macos-arm64","runner":"macos-26"}]}' || github.ref == 'refs/heads/private-team-execution/windows-modal-preflight-v1' && '{"include":[{"platform":"windows-x64","runner":"windows-2025"}]}' || '{"include":[{"platform":"linux-x64","runner":"ubuntu-24.04"}]}') || '{"include":[{"platform":"linux-x64","runner":"ubuntu-24.04"},{"platform":"windows-x64","runner":"windows-2025"},{"platform":"macos-x64","runner":"macos-26-intel"},{"platform":"macos-arm64","runner":"macos-26"}]}') }}
+      matrix: ${{ fromJSON(github.event_name == 'push' && (github.ref == 'refs/heads/private-team-execution/macos-ax-preflight-v1' && '{"include":[{"platform":"macos-x64","runner":"macos-26-intel"},{"platform":"macos-arm64","runner":"macos-26"}]}' || (github.ref == 'refs/heads/private-team-execution/windows-modal-preflight-v1' || github.ref == 'refs/heads/private-team-execution/windows-uia-preflight-v1') && '{"include":[{"platform":"windows-x64","runner":"windows-2025"}]}' || '{"include":[{"platform":"linux-x64","runner":"ubuntu-24.04"}]}') || '{"include":[{"platform":"linux-x64","runner":"ubuntu-24.04"},{"platform":"windows-x64","runner":"windows-2025"},{"platform":"macos-x64","runner":"macos-26-intel"},{"platform":"macos-arm64","runner":"macos-26"}]}') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
@@ -72,7 +72,7 @@ jobs:
             case "$GITHUB_REF:$PIXH_TARGET_PLATFORM" in
               refs/heads/private-team-execution/linux-installed-acceptance-v1:linux-x64) ;;
               refs/heads/private-team-execution/macos-ax-preflight-v1:macos-x64|refs/heads/private-team-execution/macos-ax-preflight-v1:macos-arm64) ;;
-              refs/heads/private-team-execution/windows-modal-preflight-v1:windows-x64) ;;
+              refs/heads/private-team-execution/windows-modal-preflight-v1:windows-x64|refs/heads/private-team-execution/windows-uia-preflight-v1:windows-x64) ;;
               *) exit 1 ;;
             esac
           else
@@ -167,6 +167,10 @@ jobs:
             if [[ "$GITHUB_REF" == refs/heads/private-team-execution/windows-modal-preflight-v1 ]]; then
               test "$RUNNER_OS:$PIXH_TARGET_PLATFORM" = Windows:windows-x64
               export PIXH_RUN_INSTALLED_TEAM_WINDOWS_PREFLIGHT=verify-windows-installed-team-modal-denial-preflight-v1
+            fi
+            if [[ "$GITHUB_REF" == refs/heads/private-team-execution/windows-uia-preflight-v1 ]]; then
+              test "$RUNNER_OS:$PIXH_TARGET_PLATFORM" = Windows:windows-x64
+              export PIXH_WINDOWS_TEAM_UIA_PREFLIGHT_INTENT=verify-installed-team-windows-uia-readonly-v1
             fi
             python release/private_candidate.py --platform "$PIXH_TARGET_PLATFORM" --normal-launch --system-install --team-execution-acceptance
           fi
