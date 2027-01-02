@@ -1,5 +1,6 @@
 """Linux private installed-product UI ownership primitives, no generic IPC or JS."""
 import http.client
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -189,6 +190,42 @@ def permitted_command(method,path,body,native,session,action):
                             and suffix=="element/"+token(item)+"/value" and body=={"text":value})
     return False
 
+def control_code(kind,selector):
+    if kind=="click":return click_control_code(selector)
+    if kind=="enter":
+        require(selector in INPUTS,"webdriver-input-scope")
+        return "catalog-field-role-label" if selector=="#catalog-field-roleLabel" else selector[1:]
+    if kind=="select":
+        require(selector in ("#provider-transport","#catalog-field-kind","#catalog-field-memberId",
+                             "#team-member-choice","#team-profile-choice"),"webdriver-option-scope")
+        return "catalog-field-member-id" if selector=="#catalog-field-memberId" else selector[1:]
+    raise ValueError("webdriver-control-kind")
+
+
+@contextmanager
+def control_phase(kind,control,stage):
+    require(kind in ("click","enter","select") and stage in
+            ("wait","label","option","before-act","action","after-clear","keys","after-keys","after-select"),
+            "webdriver-control-stage")
+    try:
+        yield
+    except WebDriverTransportError as exc:
+        # No raw selectors, tokens, response bodies or transport text.
+        # 'action' and 'keys' mean the request may have been attempted; they
+        # are diagnostics only, never permission to retry.
+        marker="webdriver-"+kind+"-"+control+"-"+stage+"-"+exc.operation+"-"+exc.phase+"-"+exc.category
+        require(re.fullmatch(r"[a-z0-9-]{1,96}",marker) is not None,"webdriver-control-diagnostic-bound")
+        raise ValueError(marker) from None
+    except ValueError as exc:
+        # Status and body-limit errors also carry a fixed operation. Accept
+        # only this explicitly reviewed grammar, not arbitrary error text.
+        raw=exc.args[0] if len(exc.args)==1 else None
+        match=re.fullmatch(r"webdriver-http-(status|session|elements|url|title|handles|displayed|enabled|text|value|selected|click|clear|keys)-(status-(?:[1-5][0-9]{2}|invalid)|body-limit)",raw) if type(raw) is str else None
+        if match is None:raise
+        marker="webdriver-"+kind+"-"+control+"-"+stage+"-"+match[1]+"-"+match[2]
+        require(re.fullmatch(r"[a-z0-9-]{1,96}",marker) is not None,"webdriver-control-diagnostic-bound")
+        raise ValueError(marker) from None
+
 def wire_operation(method,path,session,action):
     # Called only after permitted_command. Never echo session/element tokens.
     if path=="/status":return "status"
@@ -323,35 +360,52 @@ class WebDriver:
             return item
         try:
             # Same deadline and exact allowed observation commands as before.
-            item=wait_for(ready,"webdriver-click-visible")
+            with control_phase("click",control,"wait"):
+                item=wait_for(ready,"webdriver-click-visible")
         except ValueError as exc:
             if exc.args!=("webdriver-click-visible",):raise
             raise ValueError("webdriver-click-visible-"+control+"-"+last) from None
-        require(self.property(item,"text") in expected,"webdriver-click-label-"+control)
+        with control_phase("click",control,"label"):
+            require(self.property(item,"text") in expected,"webdriver-click-label-"+control)
         recheck()
-        require(self.visible(selector,True)==item and self.property(item,"text") in expected,
-                "webdriver-control-changed-"+control)
-        self.act("click",item)
+        with control_phase("click",control,"before-act"):
+            require(self.visible(selector,True)==item and self.property(item,"text") in expected,
+                    "webdriver-control-changed-"+control)
+        with control_phase("click",control,"action"):
+            self.act("click",item)
     def enter(self,selector,value,recheck):
         require(selector in INPUTS and value in INPUTS[selector],"webdriver-input-scope")
-        item=wait_for(lambda:self.visible(selector,True),"webdriver-input-visible")
+        control=control_code("enter",selector)
+        with control_phase("enter",control,"wait"):
+            item=wait_for(lambda:self.visible(selector,True),"webdriver-input-visible")
         recheck()
-        require(self.visible(selector,True)==item,"webdriver-input-changed")
-        self.act("clear",item)
-        require(self.property(item,"property/value")=="","webdriver-input-not-cleared")
-        self.act("keys",item,value)
-        require(self.property(item,"property/value")==value,"webdriver-input-readback")
+        with control_phase("enter",control,"before-act"):
+            require(self.visible(selector,True)==item,"webdriver-input-changed")
+        with control_phase("enter",control,"action"):
+            self.act("clear",item)
+        with control_phase("enter",control,"after-clear"):
+            require(self.property(item,"property/value")=="","webdriver-input-not-cleared")
+        with control_phase("enter",control,"keys"):
+            self.act("keys",item,value)
+        with control_phase("enter",control,"after-keys"):
+            require(self.property(item,"property/value")==value,"webdriver-input-readback")
     def select(self,selector,option,value,expected_label,recheck):
-        control=wait_for(lambda:self.visible(selector,True),"webdriver-option-visible")
-        item=self.element(option)
-        require(item and self.property(item,"text")==expected_label and self.property(item,"enabled") is True,
-                "webdriver-option")
+        code=control_code("select",selector)
+        with control_phase("select",code,"wait"):
+            control=wait_for(lambda:self.visible(selector,True),"webdriver-option-visible")
+        with control_phase("select",code,"option"):
+            item=self.element(option)
+            require(item and self.property(item,"text")==expected_label and self.property(item,"enabled") is True,
+                    "webdriver-option")
         recheck()
-        require(self.visible(selector,True)==control and self.element(option)==item
-                and self.property(item,"text")==expected_label,"webdriver-option-changed")
-        self.act("click",item)
-        require(self.property(item,"selected") is True and self.property(control,"property/value")==value,
-                "webdriver-option-readback")
+        with control_phase("select",code,"before-act"):
+            require(self.visible(selector,True)==control and self.element(option)==item
+                    and self.property(item,"text")==expected_label,"webdriver-option-changed")
+        with control_phase("select",code,"action"):
+            self.act("click",item)
+        with control_phase("select",code,"after-select"):
+            require(self.property(item,"selected") is True and self.property(control,"property/value")==value,
+                    "webdriver-option-readback")
 
 
 def process_stamp(pid):

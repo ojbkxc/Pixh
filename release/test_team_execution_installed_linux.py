@@ -207,6 +207,50 @@ class Tests(unittest.TestCase):
                 driver.wait_ui_readback(client,"#team-setup-status",("expected",),"team-enabled",recheck,"window",modal)
             window.assert_not_called()
 
+    def test_enabled_read_failure_identifies_exact_control_before_any_action(self):
+        err=ui.WebDriverTransportError("enabled","headers","remote-disconnect")
+        for kind,selector,args,observations,expected in (
+            ("click","#team-setup-refresh",(),[True,err],"webdriver-click-team-setup-refresh-wait-enabled-headers-remote-disconnect"),
+            ("click","#team-action-send-123456789",(),[True,err],"webdriver-click-team-action-send-wait-enabled-headers-remote-disconnect"),
+            ("enter","#catalog-field-roleLabel",(ui.ROLE,),[True,err],"webdriver-enter-catalog-field-role-label-wait-enabled-headers-remote-disconnect"),
+            ("select","#catalog-field-memberId",('#catalog-field-memberId option[value="5"]',"5","member"),[True,True,"member",err],"webdriver-select-catalog-field-member-id-option-enabled-headers-remote-disconnect"),
+        ):
+            client=ui.WebDriver(Path("/usr/bin/pixh"));recheck=Mock()
+            with self.subTest(expected=expected),patch.object(client,"element",return_value="item"), \
+                 patch.object(client,"property",side_effect=observations),patch.object(client,"act") as action:
+                with self.assertRaisesRegex(ValueError,"^"+expected+"$"):
+                    getattr(client,kind)(selector,*args,recheck)
+                action.assert_not_called();recheck.assert_not_called()
+        client=ui.WebDriver(Path("/usr/bin/pixh"));recheck=Mock()
+        label=ui.labels("#team-setup-refresh")[0]
+        with patch.object(client,"element",return_value="item"), \
+             patch.object(client,"property",side_effect=[True,True,label,True,err]),patch.object(client,"act") as action:
+            with self.assertRaisesRegex(ValueError,"^webdriver-click-team-setup-refresh-before-act-enabled-headers-remote-disconnect$"):
+                client.click("#team-setup-refresh",recheck)
+            recheck.assert_called_once();action.assert_not_called()
+
+    def test_transport_failure_during_or_after_action_is_not_replayed(self):
+        client=ui.WebDriver(Path("/usr/bin/pixh"));label=ui.labels("#team-setup-refresh")[0]
+        err=ui.WebDriverTransportError("click","headers","remote-disconnect")
+        with patch.object(client,"element",return_value="item"), \
+             patch.object(client,"property",side_effect=[True,True,label,True,True,label]), \
+             patch.object(client,"act",side_effect=err) as action:
+            with self.assertRaisesRegex(ValueError,"^webdriver-click-team-setup-refresh-action-click-headers-remote-disconnect$"):
+                client.click("#team-setup-refresh",Mock())
+            action.assert_called_once_with("click","item")
+        err=ui.WebDriverTransportError("value","headers","remote-disconnect")
+        with patch.object(client,"element",return_value="item"), \
+             patch.object(client,"property",side_effect=[True,True,True,True,err]),patch.object(client,"act") as action:
+            with self.assertRaisesRegex(ValueError,"^webdriver-enter-provider-model-after-clear-value-headers-remote-disconnect$"):
+                client.enter("#provider-model",ui.MODEL,Mock())
+            action.assert_called_once_with("clear","item")
+        with patch.object(client,"element",return_value="item"), \
+             patch.object(client,"property",side_effect=[True,ValueError("webdriver-http-enabled-status-500")]), \
+             patch.object(client,"act") as action:
+            with self.assertRaisesRegex(ValueError,"^webdriver-click-team-setup-refresh-wait-enabled-status-500$"):
+                client.click("#team-setup-refresh",Mock())
+            action.assert_not_called()
+
     def test_explicit_loopback_dispatch_and_linux_only_install_hook(self):
         fixture=acceptance_tests.Tests();args=fixture.context();args[1]["inputs"]["linux_loopback"]="true"
         from team_execution_acceptance import admit
