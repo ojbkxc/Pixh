@@ -1510,4 +1510,119 @@ try{
     await context.close();
     console.log("PIXH local Markdown, note edit/delete, task filters, scroll-to-bottom & palette action PASS", width);
   }
+  // Provider quick-setup presets & built-in Purge governance templates (synthetic IPC).
+  for (const [width, localEnabled] of [[1280, false], [320, true]]) {
+    const context = await browser.newContext({viewport: {width, height: 760}});
+    await context.addInitScript((localEnabled) => {
+      const snap = {
+        schema: 1, revision: 2,
+        workspaces: [{id: "1", workspaceEpoch: "7", title: "Preset workspace"}],
+        selectedWorkspaceId: "1", runs: [],
+        capabilities: {
+          runtime: true, teams: false, transcript: true,
+          modelSetup: true, modelDisconnect: true, modelLocalTransport: localEnabled,
+        },
+      };
+      const data = {
+        runtimeEnabled: true, transcriptBody: true, sessionUncertain: false,
+        catalogRevision: 1, activeProfileId: null, activeProfileRevision: null,
+        profiles: [],
+      };
+      const calls = [];
+      window.__presetFixture = {calls};
+      window.pixhHost = {
+        invoke: async (c, p) => {
+          calls.push({c, p: structuredClone(p)});
+          if (c === "get_snapshot") return structuredClone(snap);
+          if (c === "get_provider_profiles") return structuredClone(data);
+          if (c === "get_purge_settings") return {settings: {enabled: false, presetPosition: "head", presetText: "", rewriteRules: []}};
+          if (c === "read_transcript") return {workspaceId: "1", workspaceEpoch: "7", revision: 2, entries: [], nextAfterRevision: null};
+          if (c === "create_provider_profile") {
+            data.catalogRevision += 3;
+            const row = {
+              id: "10", revision: 3, model: p.model, mode: p.mode, state: "enabled",
+              credentialStatus: p.mode === "anonymous" ? "anonymous" : "ready",
+              ...(localEnabled ? {transport: p.transport} : {}),
+            };
+            data.profiles = [row];
+            data.activeProfileId = "10";
+            data.activeProfileRevision = 3;
+            return {status: "activated", catalogRevision: data.catalogRevision, profileId: "10", profileRevision: 3};
+          }
+          if (c === "preview_purge_settings") {
+            return {text: p.settings.presetText + "\n\n" + p.text, rewrites: 0, presetInjected: Boolean(p.settings.presetText)};
+          }
+          throw Error("unexpected preset fixture command " + c);
+        },
+      };
+    }, localEnabled);
+    const page = await context.newPage();
+    const errs = [], foreign = [];
+    page.on("pageerror", () => errs.push("page-error"));
+    await page.route("**/*", route => {
+      if (new URL(route.request().url()).origin !== origin) {
+        foreign.push("unexpected-origin");
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await page.goto(origin);
+    await page.getByText("原生状态已读取", {exact: true}).waitFor();
+    if (width <= 720) await page.locator("#open-nav").click();
+    await page.getByRole("button", {name: "设置", exact: true}).click();
+    await page.locator("#provider-controls").waitFor({state: "visible"});
+    assert.equal(await page.locator('[data-provider-preset="ollama"]').isHidden(), !localEnabled);
+    assert.equal(await page.locator('[data-provider-preset="lmstudio"]').isHidden(), !localEnabled);
+    // DeepSeek fills HTTPS endpoint/model, clears typed key, focuses #provider-key, no IPC.
+    await page.locator("#provider-key").fill("should-be-cleared");
+    const callsBefore = await page.evaluate(() => window.__presetFixture.calls.length);
+    await page.locator('[data-provider-preset="deepseek"]').click();
+    assert.equal(await page.locator("#provider-endpoint").inputValue(), "https://api.deepseek.com/v1/chat/completions");
+    assert.equal(await page.locator("#provider-model").inputValue(), "deepseek-chat");
+    assert.equal(await page.locator("#provider-mode").inputValue(), "bearer-required");
+    assert.equal(await page.locator("#provider-key").inputValue(), "");
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "provider-key");
+    assert.equal(await page.evaluate(() => window.__presetFixture.calls.length), callsBefore);
+    if (localEnabled) {
+      await page.locator('[data-provider-preset="ollama"]').click();
+      assert.equal(await page.locator("#provider-transport").inputValue(), "local-loopback-anonymous");
+      assert.equal(await page.locator("#provider-key").isHidden(), true);
+      assert.equal(await page.locator("#provider-endpoint").inputValue(), "http://127.0.0.1:11434/v1/chat/completions");
+      assert.equal(await page.locator("#provider-model").inputValue(), "qwen2.5:7b");
+      await page.locator("#provider-create-submit").click();
+      await page.getByText("模型配置已启用，发送前仍需原生确认。", {exact: true}).waitFor();
+      const created = await page.evaluate(() => window.__presetFixture.calls.find(x => x.c === "create_provider_profile"));
+      assert.deepEqual(created.p, {
+        expectedCatalogRevision: 1,
+        endpoint: "http://127.0.0.1:11434/v1/chat/completions",
+        model: "qwen2.5:7b",
+        mode: "anonymous",
+        credential: null,
+        transport: "local-loopback-anonymous",
+      });
+    }
+    // Purge templates populate draft, trigger preview IPC cleanly, never auto-save.
+    await page.locator("#purge-advanced > summary").click();
+    await page.locator('[data-purge-template="review"]').click();
+    const reviewPreset = await page.locator("#purge-preset").inputValue();
+    assert.ok(reviewPreset.includes("代码审查"));
+    await page.locator("#purge-preview-section > summary").click();
+    await page.locator("#purge-sample").fill("Test diff");
+    await page.locator("#purge-preview").click();
+    await page.locator("#purge-preview-output").waitFor({state: "visible"});
+    assert.equal(await page.locator("#purge-result").inputValue(), reviewPreset + "\n\nTest diff");
+    await page.locator('[data-purge-template="clear"]').click();
+    assert.equal(await page.locator("#purge-preset").inputValue(), "");
+    assert.equal(await page.locator("#purge-preview-output").isHidden(), true);
+    const allCalls = await page.evaluate(() => window.__presetFixture.calls);
+    assert.equal(allCalls.some(x => x.c === "set_purge_settings"), false);
+    const previewCall = allCalls.find(x => x.c === "preview_purge_settings");
+    assert.equal(previewCall.p.settings.presetText, reviewPreset);
+    assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes("deepseek") || JSON.stringify(localStorage).includes("11434") || JSON.stringify(localStorage).includes("代码审查")), false);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    assert.deepEqual(errs, []);
+    assert.deepEqual(foreign, []);
+    await context.close();
+    console.log("PIXH provider presets & Purge templates PASS", width, localEnabled);
+  }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

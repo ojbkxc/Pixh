@@ -40,7 +40,7 @@ let nativeFocus = null;
 let workspaceTitleDraft = "";
 let workspaceChoice = null;
 let transcriptView, teamCatalogView, providerView, purgeView, nativeHistoryView, commandPalette, projectView;
-let syncChatScrollBottom, syncTranscriptScrollBottom;
+let syncChatScrollBottom, syncTranscriptScrollBottom, syncProviderPresets, syncPurgeTemplates;
 let providers; // undefined: not read; null: unavailable; otherwise validated native metadata
 async function readProviders(s=snapshot){
   if(!s?.capabilities?.modelSetup){providers=null;return providers}
@@ -383,8 +383,12 @@ function show(next, focus = true) {
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
-  if(next==="settings"&&bridge&&providers===undefined&&!bridgeBusy)providerView?.refresh();
-  if(next==="settings"&&bridge&&!bridgeBusy)purgeView?.refresh();
+  syncProviderPresets?.();
+  syncPurgeTemplates?.();
+  if(next==="settings"&&bridge&&!bridgeBusy){
+    purgeView?.refresh();
+    if(providers===undefined)providerView?.refresh();
+  }
   if (focus) $("main").focus();
 }
 
@@ -722,6 +726,8 @@ function renderNative(){
   teamCatalogView?.update();
   providerView?.update();
   purgeView?.update();
+  syncProviderPresets?.();
+  syncPurgeTemplates?.();
   commandPalette?.update();
   const panel=$("native-teams"),hadFocus=panel.contains(document.activeElement);
   if(hadFocus&&document.activeElement.dataset.nativeAction)nativeFocus=document.activeElement.dataset.nativeAction;
@@ -2804,6 +2810,86 @@ function setupScrollBottom(list, button) {
 }
 syncChatScrollBottom = setupScrollBottom($("messages"), $("chat-scroll-bottom"));
 syncTranscriptScrollBottom = setupScrollBottom($("transcript-entries"), $("transcript-scroll-bottom"));
+function setupProviderPresets() {
+  const presets = {
+    openai: { transport: "public-https", endpoint: "https://api.openai.com/v1/chat/completions", model: "gpt-4.1", mode: "bearer-required" },
+    deepseek: { transport: "public-https", endpoint: "https://api.deepseek.com/v1/chat/completions", model: "deepseek-chat", mode: "bearer-required" },
+    openrouter: { transport: "public-https", endpoint: "https://openrouter.ai/api/v1/chat/completions", model: "openai/gpt-4.1-mini", mode: "bearer-required" },
+    ollama: { transport: "local-loopback-anonymous", endpoint: "http://127.0.0.1:11434/v1/chat/completions", model: "qwen2.5:7b", mode: "anonymous" },
+    lmstudio: { transport: "local-loopback-anonymous", endpoint: "http://127.0.0.1:1234/v1/chat/completions", model: "local-model", mode: "anonymous" },
+  };
+  const buttons = [...document.querySelectorAll("[data-provider-preset]")];
+  const sync = () => {
+    const localVisible = !$("provider-transport-field").hidden;
+    const disabled = $("provider-endpoint").disabled;
+    for (const btn of buttons) {
+      btn.hidden = btn.hasAttribute("data-local-preset") && !localVisible;
+      btn.disabled = disabled || btn.hidden;
+    }
+  };
+  for (const btn of buttons) {
+    btn.onclick = () => {
+      sync();
+      if (btn.disabled || btn.hidden) return;
+      const preset = presets[btn.dataset.providerPreset];
+      if (!preset) return;
+      const transportField = $("provider-transport-field");
+      if (preset.transport === "local-loopback-anonymous" && transportField.hidden) return;
+      // Never carry a typed secret from one provider preset to another.
+      $("provider-key").value = "";
+      const transport = $("provider-transport");
+      if (!transportField.hidden && transport.value !== preset.transport) {
+        transport.value = preset.transport;
+        transport.dispatchEvent(new Event("change"));
+      }
+      $("provider-endpoint").value = preset.endpoint;
+      $("provider-model").value = preset.model;
+      if (preset.transport !== "local-loopback-anonymous") {
+        const mode = $("provider-mode");
+        mode.value = preset.mode;
+        mode.dispatchEvent(new Event("change"));
+      }
+      const keyField = $("provider-key");
+      (!keyField.hidden && !keyField.disabled ? keyField : $("provider-model")).focus();
+      notify("已填入服务商模板，请核对地址与模型后再确认创建。");
+    };
+  }
+  sync();
+  return sync;
+}
+function setupPurgeTemplates() {
+  const templates = {
+    direct: "请直接给出结论、可执行步骤或代码，避免空泛铺垫；信息不足时明确列出缺失前提，不要臆造。",
+    review: "请以严格代码审查视角回复：优先指出正确性缺陷、安全边界、并发/状态竞争与遗漏测试，并说明触发条件与最小修复方案。",
+    debug: "请按根因排障流程回复：1) 列出最可能的根因假设；2) 给出最小复现与观测命令；3) 确认根因后再提供最小改动与验证步骤。",
+    clear: "",
+  };
+  const buttons = [...document.querySelectorAll("[data-purge-template]")];
+  const sync = () => {
+    const disabled = $("purge-preset").disabled;
+    for (const btn of buttons) btn.disabled = disabled;
+  };
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(sync).observe($("purge-preset"), { attributes: true, attributeFilter: ["disabled"] });
+  }
+  for (const btn of buttons) {
+    btn.onclick = () => {
+      sync();
+      if (btn.disabled) return;
+      const kind = btn.dataset.purgeTemplate;
+      if (!Object.hasOwn(templates, kind)) return;
+      const preset = $("purge-preset");
+      preset.value = templates[kind];
+      preset.dispatchEvent(new Event("input"));
+      preset.focus();
+      notify(kind === "clear" ? "已清空预设草稿，尚未保存。" : "已填入治理模板草稿，可先预览效果再保存。");
+    };
+  }
+  sync();
+  return sync;
+}
+syncProviderPresets = setupProviderPresets();
+syncPurgeTemplates = setupPurgeTemplates();
 transcriptView=createTranscriptView();
 teamCatalogView=createTeamCatalogView();
 providerView=createProviderView();

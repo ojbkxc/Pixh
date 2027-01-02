@@ -19,6 +19,8 @@ Serve the directory through a local HTTP origin or embed it in a host that suppo
 
 切换本地对话会保留各自的草稿和光标位置。草稿只保存在本次窗口的内存中，刷新或关闭前请先保存。置顶、重命名、编辑、删除、筛选和分支只影响本地记录。原生工作区的消息不会随本地记录一起导出。
 
+在原生桌面端的「设置」中，模型连接提供 OpenAI / DeepSeek / OpenRouter（及本机传输能力可用时的 Ollama / LM Studio）快速填入模板，破甲控制台提供「直接结论 / 代码审查 / 根因排障」内置治理预设草稿。模板仅填入表单，绝不自动提交、跳过原生确认或携带/保存 API Key。
+
 ## Native integration
 
 Implemented read-only native snapshot/cancellation adapter (window.pixhHost.invoke('get_snapshot', {}), window.pixhHost.invoke('request_cancel', {workspaceId,workspaceEpoch,runId,expectedRevision})). IDs use canonical unsigned 64-bit decimal strings; workspace epoch and revision must match the durable scope. Validate snapshot before use; cancel only allowed for queued/running entries when teams capability is true, no automatic retries. Host capabilities are displayed separately from local manual tasks. Native host integration boundary: the host must supply an authenticated, scoped service adapter for conversation listing/loading, message submission, streamed assistant response, task CRUD, cancellation, and settings. Do not expose raw API keys to the UI. Never mark message/agent action successful before a real host acknowledgement. Pending and uncertain actions must remain distinguishable, and retry must not repeat a potentially admitted write. Treat text and task metadata as untrusted display text; no innerHTML injection. Host must validate identities/authority independently. This local prototype is not a released native application.

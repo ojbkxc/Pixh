@@ -693,6 +693,11 @@ details[open] summary svg { transform: rotate(180deg); }
 .provider-profile-row { overflow-wrap: anywhere; }
 .provider-profile-actions { display: flex; gap: 6px; flex-wrap: wrap; padding-block: 5px; }
 #settings button { margin-bottom: 6px; }
+.preset-bar, #provider-controls .preset-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+#purge-advanced .preset-bar { margin-top: 10px; }
+.preset-chip { min-height: 32px; padding: 4px 12px; border-radius: 999px; font-size: 0.8125rem; border-color: var(--separator); background: var(--surface); color: var(--text); }
+#settings .preset-chip { margin-bottom: 0; }
+.preset-chip:hover:not(:disabled) { background: var(--hover); }
 
 /* Native team catalog is separate from the browser-local manual task board. */
 #team-catalog:not([hidden]) {
