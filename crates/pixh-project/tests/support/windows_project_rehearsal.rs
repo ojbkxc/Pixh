@@ -371,15 +371,49 @@ fn private_owned_grant_scope_and_real_protected_acl() {
     let nested = project.join("nested");
     let inside = nested.join("inside.txt");
     let foreign = project.join("foreign.txt");
+    let outside_file = outside.join("inside.txt");
+    let link = project.join("link");
     fs::write(&foreign, "fixture only").unwrap();
-    for p in [&scratch.0, &project, &nested, &inside] {
+    // Build the entire synthetic tree before changing any ACL. SetSecurityInfo
+    // propagates inheritance changes into unprotected descendants; protecting
+    // a parent first can strip all inherited access from an existing child.
+    // The outside file is still inside this disposable Scratch and shares
+    // its ACL with the hard link. The symlink itself, not its target, is
+    // protected by private_fixture_acl's OPEN_REPARSE_POINT handle.
+    fs::hard_link(&outside_file, project.join("hard.txt")).unwrap();
+    symlink_dir(&outside, &link).unwrap();
+    private_fixture_acl(&foreign, true);
+    for p in [
+        &inside,
+        &outside_file,
+        &link,
+        &nested,
+        &outside,
+        &project,
+        &scratch.0,
+    ] {
         private_fixture_acl(p, false);
     }
-    private_fixture_acl(&foreign, true);
-    // Same-volume hard link and reparse object must never gain authorization,
-    // including when the destination happens to have our fixture's ACL.
-    fs::hard_link(outside.join("inside.txt"), project.join("hard.txt")).unwrap();
-    symlink_dir(&outside, project.join("link")).unwrap();
+    // Confirm that the intentionally excluded objects are actually reachable
+    // as metadata under the synthetic owner, rather than excluded by an
+    // accidental inherited-access failure or a missing object.
+    assert_eq!(fs::read(&outside_file).unwrap(), b"outside");
+    {
+        let root = fixture_anchor(&project);
+        let other = fixture_anchor(&outside);
+        let hard = child(&root, "hard.txt", false).expect("fixture hard-link metadata");
+        let original = child(&other, "inside.txt", false).expect("fixture outside-file metadata");
+        assert_eq!(identity(&hard), identity(&original));
+        assert_eq!(raw_standard(&hard).links, 2);
+        let reparse = child(&root, "link", false).expect("fixture symlink metadata");
+        assert_eq!(raw_tag(&reparse).tag, IO_REPARSE_TAG_SYMLINK);
+        assert_ne!(
+            raw_tag(&reparse).attributes & FILE_ATTRIBUTE_REPARSE_POINT,
+            0
+        );
+        let foreign = child(&root, "foreign.txt", false).expect("fixture foreign-ACE metadata");
+        assert_eq!(raw_standard(&foreign).links, 1);
+    }
     let scope = CurrentWorkspace {
         workspace_id: 1,
         workspace_epoch: 7,

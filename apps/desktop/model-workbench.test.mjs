@@ -489,6 +489,19 @@ function providerWorkbench(initialSnapshot,initialMetadata,scenario){
   return {nodes,scope,calls,cleared,render,create};
 }
 
+test("editing the create destination discards only the previous destination credential draft without IPC",()=>{
+  const w=providerWorkbench(snapshot,ready,"denied"),endpoint=w.nodes.get("provider-endpoint"),
+    key=w.nodes.get("provider-key"),activateKey=w.nodes.get("provider-activate-key");
+  endpoint.value="https://first.invalid/v1/chat/completions";key.value="synthetic-old-key";
+  activateKey.value="synthetic-saved-profile-draft";
+  endpoint.value="https://second.invalid/v1/chat/completions";endpoint.oninput();
+  assert.equal(key.value,"");
+  assert.equal(activateKey.value,"synthetic-saved-profile-draft");
+  assert.match(w.nodes.get("provider-status").textContent,/服务地址已变更/);
+  assert.deepEqual(w.calls,[]);
+  assert.equal(endpoint.value,"https://second.invalid/v1/chat/completions");
+});
+
 test("settings never permits profile changes from cached active metadata with unavailable or stopped snapshot",async()=>{
   const w=providerWorkbench(snapshot,ready,"denied");
   for(const s of [null,stopped(2),{...snapshot,capabilities:{...snapshot.capabilities,modelSetup:false}}]){

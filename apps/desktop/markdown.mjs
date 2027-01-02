@@ -5,6 +5,7 @@ const MAX_TEXT = 256 * 1024;
 const MAX_LINES = 8192;
 const MAX_BLOCKS = 1024;
 const MAX_TABLE_COLS = 32;
+const MAX_INLINE_NODES = 2048;
 
 function splitTableRow(line) {
   let s = line.trim();
@@ -85,6 +86,9 @@ function appendInline(doc, parent, text) {
   let matched = false;
   let i = 0;
   while (i < text.length) {
+    // Bound detached DOM work per block. Over-budget rich content stays exact
+    // literal text instead of throwing or silently truncating a saved message.
+    if(nodes.length>=MAX_INLINE_NODES){parent.textContent=text;return;}
     const ch = text[i];
     // Never interpret image syntax as an image or link.
     if (ch === "!" && text[i + 1] === "[") {
@@ -177,7 +181,8 @@ function appendInline(doc, parent, text) {
     return;
   }
   flushPlain();
-  parent.append(...nodes);
+  if(nodes.length>MAX_INLINE_NODES){parent.textContent=text;return;}
+  for(const node of nodes)parent.append(node);
 }
 
 export function markdownBlocks(text) {
