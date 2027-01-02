@@ -8,7 +8,7 @@ use crate::{
     profile::{AnthropicProfile, CredentialError, CredentialStatus, ProfileError},
     transport::{Cancellation, Delivery, Failure, FailureKind, Transport},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Fresh native-only credential input for Anthropic; no copy, Debug, raw
 /// getter or conversion from a stored OpenAI Bearer. The serialized HTTP
@@ -426,15 +426,28 @@ impl AnthropicBoundOwner {
         let plan =
             self.binding
                 .confirm_dispatch_by_host(challenge, current, current_context_sha256)?;
-        let mut text = String::new();
+        // No provisional publication. Scrub consumed deltas and aggregate
+        // on every failed path; the network/decoder necessarily owns its
+        // receive buffers, which are not claimed to be erased here.
+        let mut text = Zeroizing::new(String::new());
         let usage = self
             .profile
             .stream_messages(transport, plan.bytes, cancellation, |event| {
-                if let Event::Text(delta) = event {
+                if let Event::Text(mut delta) = event {
                     text.push_str(&delta);
+                    delta.zeroize();
                 }
             })
             .await?;
+        // An approved provider may reflect the exact API key anywhere in
+        // the response, including across SSE delta boundaries. Compare
+        // against the existing private credential borrow only. Never issue
+        // completion evidence for such text; delivery may have occurred.
+        if self.profile.reply_contains_api_key(text.as_str()) != Ok(false) {
+            return Err(AnthropicExecutionError::Reply(Failure::after(
+                FailureKind::AnthropicDecode(anthropic::Error::Refused),
+            )));
+        }
         // Parser already bounds text and refuses non-success finish; defend
         // this receipt boundary independently without guessing any content.
         if text.trim().is_empty()
@@ -458,7 +471,7 @@ impl AnthropicBoundOwner {
             request_sha256: plan.request_sha256,
             consent_sha256: plan.consent_sha256,
             usage,
-            text,
+            text: std::mem::take(&mut *text),
             incarnation: plan.incarnation,
             preparation: plan.preparation,
             credential_policy: plan.credential_policy,

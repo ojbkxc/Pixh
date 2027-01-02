@@ -39,7 +39,7 @@ impl NativeRuntimeWorker {
         let checked = actor
             .read_claimed_team_profile_set(&witness, scope, expected)
             .map_err(WorkerError::Store)?;
-        if checked.profiles != registry.list() {
+        if checked.profiles != registry.list() || !witness.matches_registry(&registry) {
             // No release on failed validation/startup; the actor stays
             // locked until a trusted restart, dropping volatile credentials.
             return Err(WorkerError::Runtime(RuntimeError::BindingMismatch));
@@ -77,7 +77,11 @@ fn read_exact(
     let read = actor
         .read_claimed_team_profile_set(witness, scope, expected)
         .map_err(WorkerError::Store)?;
-    if read.scope != scope || read.revision != expected || read.profiles != registry.list() {
+    if read.scope != scope
+        || read.revision != expected
+        || read.profiles != registry.list()
+        || !witness.matches_registry(registry)
+    {
         return Err(WorkerError::Runtime(RuntimeError::BindingMismatch));
     }
     Ok(read)

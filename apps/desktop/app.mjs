@@ -868,9 +868,9 @@ function nativeActionFocus(panel){
     (document.activeElement===origin||document.activeElement===document.body);
   return {
     current,
-    finish(fallback){
+    finish(fallback,allow=true){
       document.removeEventListener("focusin",onFocus);
-      if(!current())return;
+      if(!allow||!current())return;
       // The same ID can be recreated after a readback. Never choose a
       // different destructive action merely because the old row vanished.
       const replacement=$(origin.id);
@@ -3791,6 +3791,7 @@ function createProjectTaskView(){
     message="",cancelMessage="",sending=false,sendIssued=false,auxiliary=false,ownedBusy=false,
     pending=null,renderedTasks=null,renderedRuns=null,selectionPin=null;
   const cancelAttempts=new Set();
+  let staleCancelProof=null;
   const key=s=>{const scope=projectTaskScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch]):null};
   const exactKey=s=>{const scope=projectTaskScope(s);return scope?JSON.stringify([scope.workspaceId,scope.workspaceEpoch,scope.expectedRevision]):null};
   const visible=()=>view==="team"&&snapshot?.capabilities?.projectTaskExecution===true&&c5Mode();
@@ -3817,7 +3818,7 @@ function createProjectTaskView(){
   function clearObservation(){actualStatus=null;finalText=null;}
   function clearScope(){
     setup=null;setupKey=null;link=null;chosen="";knownReceipt=null;clearObservation();
-    message="";cancelMessage="";selectionPin=null;renderedTasks=null;renderedRuns=null;
+    message="";cancelMessage="";selectionPin=null;renderedTasks=null;renderedRuns=null;staleCancelProof=null;
   }
   function setOptions(select,items,placeholder,value,label){
     select.replaceChildren();
@@ -3828,6 +3829,7 @@ function createProjectTaskView(){
   function update(){
     const nextKey=key(snapshot);
     if(snapshot&&scopeKey!==nextKey){
+      staleCancelProof=null;
       // Never relabel an in-flight receipt as a different workspace.
       if(pending||reviewPending){projectTaskOutcomeUncertain=true;if(reviewPending)reviewPending.text=null;message="项目任务范围已变更；原操作结果未确认，不自动重发。";}
       else clearScope();
@@ -3909,6 +3911,23 @@ function createProjectTaskView(){
     if(key(snapshot)!==pin||snapshot.revision!==next.revision)throw Error();
     actualStatus=found;finalText=view==="team"?body:null;
   }
+  // Only a confirmed stale-no-request receipt can retire its local attempt.
+  // Keep that proof across a failed observation, then require a fresh explicit
+  // task-link readback. A null link is sufficient only for the exact still
+  // pending pre-arm operation, never a previously bound run.
+  function reconcileStaleCancel(next,actual,pin,id){
+    const proof=staleCancelProof;
+    if(!proof||proof.pin!==pin||proof.id!==id||next.revision<proof.minRevision||
+      !next.capabilities.projectTaskMutationBlocked||key(snapshot)!==pin||snapshot.revision!==next.revision)return false;
+    const pendingSame=sending&&sendIssued&&proof.pending!==null&&pending===proof.pending&&pending.key===pin&&pending.taskId===id;
+    const sameBound=proof.runId!==null&&actual.run?.runId===proof.runId;
+    if((proof.runId!==null&&!sameBound)||actual.run?.cancelObserved||["completed","closed-unknown"].includes(actual.run?.stage)){staleCancelProof=null;return false;}
+    const active=actual.run&&!["completed","closed-unknown"].includes(actual.run.stage)&&!actual.run.cancelObserved;
+    if(!(proof.runId!==null?sameBound&&active:pendingSame&&(actual.run===null||active)))return false;
+    staleCancelProof=null;cancelAttempts.delete(cancelKey(pin,id));
+    cancelMessage="本次未发出本地取消请求；已核验同一活动任务，可重新明确请求取消。不会自动重试。";
+    return true;
+  }
   async function observeLink(next,id,pin){
     const actual=await bridge.readProjectTaskLink(next,id);
     if(actual.run){
@@ -3916,6 +3935,7 @@ function createProjectTaskView(){
       if(JSON.stringify(actualStatus)!==JSON.stringify(actual.run))throw Error();
     }else{clearObservation();}
     link=actual;
+    reconcileStaleCancel(next,actual,pin,id);
     // Exact authoritative binding, not a generic run ID guess. A null
     // after an uncertain send is not proof that no external request occurred.
     if(!sending&&pending?.taskId===id&&pending.key===pin&&actual.run&&
@@ -3940,6 +3960,7 @@ function createProjectTaskView(){
       // This exact native denial + unchanged snapshot + null binding is
       // the sole proof that the next explicit submission is a new attempt.
       cancelAttempts.delete(cancelKey(pin,pending.taskId));
+      staleCancelProof=null;
       message=receipt.status==="cancelled-before-admission"?"已核验在准入前取消；未记录本次项目任务运行，不会自动重发。":"未批准初次请求；未记录本次项目任务运行。";
       pending=null;knownReceipt=null;selectionPin=null;
       return;
@@ -3989,7 +4010,7 @@ function createProjectTaskView(){
   cancel.onclick=async()=>{
     if(cancel.disabled||!cancellable()||auxiliary)return;
     const id=taskId(),pin=scopeKey,expected=pending,originalLink=freshLink()?link:null,focus=nativeActionFocus(panel);
-    cancelAttempts.add(cancelKey(pin,id));auxiliary=true;
+    cancelAttempts.add(cancelKey(pin,id));staleCancelProof=null;auxiliary=true;
     if(!begin()){auxiliary=false;focus.finish(read);return;}
     cancelMessage="等待原生本地取消回执…";update();
     try{
@@ -4006,20 +4027,13 @@ function createProjectTaskView(){
         // never ran. A later explicit user click is allowed only if this
         // exact same still-active task/owner is independently observed.
         cancelMessage="状态已变化，本次未发出本地取消请求。正在核对同一原生活动任务。";
+        staleCancelProof={pin,id,minRevision:receipt.revision,runId:originalLink?.run?.runId??null,pending:expected};
         const observed=requireFresh(await bridge.snapshot(),pin);
         if(observed.revision<receipt.revision||!observed.capabilities.projectTaskMutationBlocked)throw Error();
         const actual=await bridge.readProjectTaskLink(observed,id);
-        const pendingSame=sending&&sendIssued&&expected!==null&&pending===expected&&expected.key===pin&&expected.taskId===id;
-        const sameBound=!!originalLink?.run&&actual.run?.runId===originalLink.run.runId;
-        // Before arm, null linkage is not authority on its own. Only our
-        // same still-pending in-session native send plus exact stale-no-request
-        // receipt and observed blocked native owner may permit a fresh click.
-        const activeLink=actual.run&&!["completed","closed-unknown"].includes(actual.run.stage)&&!actual.run.cancelObserved;
-        if(!(pendingSame&&(actual.run===null||activeLink&&(!originalLink?.run||sameBound))||sameBound&&activeLink))throw Error();
         if(actual.run){await readRun(observed,actual.run.runId,pin);if(JSON.stringify(actualStatus)!==JSON.stringify(actual.run))throw Error();}
-        if(pendingSame&&(!sending||!sendIssued||pending!==expected)||key(snapshot)!==pin||snapshot.revision!==observed.revision)throw Error();
-        link=actual;cancelAttempts.delete(cancelKey(pin,id));
-        cancelMessage="本次未发出本地取消请求；已核验同一活动任务，可重新明确请求取消。不会自动重试。";
+        if(!reconcileStaleCancel(observed,actual,pin,id))throw Error();
+        link=actual;
       }else cancelMessage="原生已接收本地取消请求；不代表已持久记录或远端已停止。";
     }catch{cancelMessage=cancelMessage.startsWith("状态已变化，本次未发出")?"已确认本次未发出本地取消请求，但当前活动任务未核验；不会自动重复，请读取实际状态。":"本地取消未确认；不会自动重试。请核对实际运行状态。";}
     finally{auxiliary=false;finish();focus.finish(read);}
@@ -4243,6 +4257,8 @@ function createModelDiscoveryView(){
     e.preventDefault();
     update();if(submit.disabled||form.hidden||!bound)return;
     const s=snapshot,p=providers,pin=bound,destination=input.value;
+    const scopeOf=value=>JSON.stringify([value?.selectedWorkspaceId??null,value?.workspaces.find(w=>w.id===value.selectedWorkspaceId)?.workspaceEpoch??null]);
+    const scopePin=scopeOf(s),focus=nativeActionFocus($("provider-card"));
     input.value="";result=null;message="";requesting=true;update();
     return nativeOperation(async()=>{
       let receipt=null;
@@ -4255,7 +4271,11 @@ function createModelDiscoveryView(){
       else if(receipt.status==="denied")message="未批准读取；未发送模型列表请求。";
       else message="服务商不支持或未返回可用模型列表（HTTP "+receipt.httpStatus+"）。";
       return actual;
-    },{label:"读取模型列表",afterSuccess:()=>{requesting=false;update()}}).finally(()=>{requesting=false;update()});
+    },{label:"读取模型列表",afterSuccess:()=>{requesting=false;update()}}).finally(()=>{
+      requesting=false;update();
+      focus.finish(current()===pin&&!input.disabled?input:$("provider-refresh"),
+        snapshot?.capabilities?.modelDiscovery===true&&scopeOf(snapshot)===scopePin);
+    });
   };
   return {update};
 }

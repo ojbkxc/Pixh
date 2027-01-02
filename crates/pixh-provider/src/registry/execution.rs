@@ -95,6 +95,10 @@ impl PreparedExecution {
     pub fn belongs_to(&self, registry: &ProviderRegistry) -> bool {
         Arc::ptr_eq(&self.incarnation, &registry.incarnation)
     }
+    #[cfg(feature = "persisted-team-profile-set")]
+    pub fn matches_team_profile_set(&self, witness: &super::TeamProfileSetRegistryWitness) -> bool {
+        witness.matches_prepared_identity(&self.incarnation, self.scope)
+    }
     pub fn profile_version(&self) -> ProfileVersion {
         self.scope
     }

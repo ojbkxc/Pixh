@@ -226,6 +226,17 @@ impl AnthropicProfile {
         self.credentials.clear();
     }
 
+    /// Private exact plaintext-echo check for the trusted protocol owner.
+    /// The current key is only borrowed; never cloned, returned or logged.
+    /// A missing required credential is not evidence the reply is safe.
+    pub(crate) fn reply_contains_api_key(&self, text: &str) -> Result<bool, CredentialError> {
+        let key = self
+            .credentials
+            .for_request()?
+            .ok_or(CredentialError::MissingBearer)?;
+        Ok(text.contains(key))
+    }
+
     pub async fn stream_messages(
         &self,
         transport: &Transport,
@@ -253,6 +264,37 @@ impl AnthropicProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_exact_reply_key_check_is_private_and_refuses_missing_key() {
+        let mut profile =
+            AnthropicProfile::new(Endpoint::https("https://example.invalid/v1/messages").unwrap())
+                .unwrap();
+        assert_eq!(
+            profile.reply_contains_api_key("ordinary response"),
+            Err(CredentialError::MissingBearer)
+        );
+        profile
+            .set_api_key("public-synthetic-fixture-key".into())
+            .unwrap();
+        assert_eq!(
+            profile.reply_contains_api_key("ordinary response"),
+            Ok(false)
+        );
+        assert_eq!(
+            profile.reply_contains_api_key("prefix public-synthetic-fixture-key suffix"),
+            Ok(true)
+        );
+        assert_eq!(
+            profile.reply_contains_api_key("public-synthetic-fixture"),
+            Ok(false)
+        );
+        profile.clear_api_key();
+        assert_eq!(
+            profile.reply_contains_api_key("ordinary response"),
+            Err(CredentialError::MissingBearer)
+        );
+    }
     use crate::transport::Timeouts;
     use std::{io, net::TcpListener};
 

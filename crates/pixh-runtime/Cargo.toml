@@ -11,6 +11,7 @@ license.workspace = true
 native-model-discovery = ["native-worker", "native-profile-activation"]
 # Explicit candidate-only C5 actor/worker handoff; no desktop capability or dispatch.
 native-project-initial-product = ["dep:pixh-project", "native-project-tool-evidence", "pixh-store/project-storage-project-initial", "pixh-provider/project-product-wire-preparation"]
+native-project-recovery = ["native-project-initial-product", "pixh-store/project-storage-project-recovery"]
 native-project-tool-evidence = ["native-team-execution-product", "pixh-provider/project-tool-response"]
 # Explicit same owned synthetic Linux fixture; not a native product feature.
 native-project-initial-e2e-rehearsal = ["native-project-tool-evidence", "pixh-store/project-initial-e2e-rehearsal", "pixh-provider/project-initial-e2e-rehearsal"]

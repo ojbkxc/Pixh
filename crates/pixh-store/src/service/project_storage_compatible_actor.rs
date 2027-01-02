@@ -108,6 +108,10 @@ impl CatalogActor {
     /// Every mode begins runtime, team and execution disabled. The existing
     /// independent native consents are still required; no project permission.
     pub fn open_compatible_v7(approval: CompatibleV7OpenApproval) -> Result<Self, StoreError> {
+        #[cfg(feature = "project-storage-project-recovery")]
+        if approval.0.view.kind.is_project_recovery() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         #[cfg(feature = "project-storage-project-initial")]
         if approval.0.view.kind.is_project_initial() {
             return Err(StoreError::CapabilitiesDisabled);

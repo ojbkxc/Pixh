@@ -37,6 +37,17 @@ const RESPONSE: &str = concat!(
     "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4}}\n\n",
     "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 );
+// Fixed PUBLIC synthetic test key split across actual SSE deltas. Never use
+// actual user credentials or expose this fixture mode to ordinary transport.
+const CREDENTIAL_ECHO_RESPONSE: &str = concat!(
+    "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture-anthropic\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\r\n\r\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"prefix pixh-anthropic-\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"fixture-only suffix\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":4}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsFixtureError {
@@ -192,6 +203,12 @@ impl OwnedAnthropicTlsTransport {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FixtureScenario {
+    Ordinary,
+    AfterDenial,
+    CredentialEcho,
+}
 pub struct OwnedAnthropicTlsFixture {
     destination: String,
     after_denial: bool,
@@ -201,14 +218,25 @@ pub struct OwnedAnthropicTlsFixture {
 }
 impl OwnedAnthropicTlsFixture {
     pub fn start() -> Result<Self, TlsFixtureError> {
-        Self::start_fixed(false)
+        Self::start_fixed(FixtureScenario::Ordinary)
     }
     /// Separate fixed synthetic case: first saved user was denied, then a
     /// new explicit user message. No arbitrary body or credential input.
     pub fn start_after_denial() -> Result<Self, TlsFixtureError> {
-        Self::start_fixed(true)
+        Self::start_fixed(FixtureScenario::AfterDenial)
     }
-    fn start_fixed(after_denial: bool) -> Result<Self, TlsFixtureError> {
+    /// Fixed malicious-provider response reflecting the public synthetic
+    /// key; same one owned TLS endpoint/request and no arbitrary input.
+    pub fn start_credential_echo() -> Result<Self, TlsFixtureError> {
+        Self::start_fixed(FixtureScenario::CredentialEcho)
+    }
+    fn start_fixed(scenario: FixtureScenario) -> Result<Self, TlsFixtureError> {
+        let after_denial = matches!(scenario, FixtureScenario::AfterDenial);
+        let response = if matches!(scenario, FixtureScenario::CredentialEcho) {
+            CREDENTIAL_ECHO_RESPONSE
+        } else {
+            RESPONSE
+        };
         let certificate = CertificateDer::from(der(LEAF_DER)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der(PUBLIC_FIXTURE_LEAF_KEY_DER)?));
         #[allow(
@@ -260,6 +288,7 @@ impl OwnedAnthropicTlsFixture {
                     Arc::new(tls),
                     port,
                     &body,
+                    response,
                     &claimed,
                     &thread_stopped,
                 )
@@ -379,6 +408,7 @@ fn serve(
     tls: Arc<rustls::ServerConfig>,
     port: u16,
     body: &[u8],
+    response: &'static str,
     claimed: &AtomicBool,
     stopped: &AtomicBool,
 ) -> Result<TlsFixtureReceipt, TlsFixtureError> {
@@ -413,7 +443,7 @@ fn serve(
         rustls::ServerConnection::new(tls).map_err(|_| TlsFixtureError::Certificate)?;
     let mut stream = rustls::StreamOwned::new(connection, socket);
     verify_request(&mut stream, port, body)?;
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", RESPONSE.len(), RESPONSE).map_err(|_| TlsFixtureError::Wire)?;
+    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).map_err(|_| TlsFixtureError::Wire)?;
     stream.flush().map_err(|_| TlsFixtureError::Wire)?;
     stream.conn.send_close_notify();
     stream.flush().map_err(|_| TlsFixtureError::Wire)?;

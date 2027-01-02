@@ -13,6 +13,7 @@ pub enum ProjectProductStage {
     DisclosureArmed,
     Completed,
     ClosedUnknown,
+    ClosedBeforeDispatch,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,12 +145,20 @@ impl HostService {
             .get(&key.run)
             .ok_or(StoreError::InvalidInput)?;
         let run = desk.workspace.get(key)?;
-        let stage = stage(
-            run,
-            retained.armed_revision.is_some(),
-            retained.ledger.stage(),
-            retained.ledger.terminal(),
-        )?;
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+        let recovered_queued = project_recovery::closed_before_dispatch(run, retained);
+        #[cfg(not(all(target_os = "linux", feature = "project-storage-project-recovery")))]
+        let recovered_queued = false;
+        let stage = if recovered_queued {
+            ProjectProductStage::ClosedBeforeDispatch
+        } else {
+            stage(
+                run,
+                retained.armed_revision.is_some(),
+                retained.ledger.stage(),
+                retained.ledger.terminal(),
+            )?
+        };
         Ok(ProjectProductStatus {
             key,
             revision: expected,

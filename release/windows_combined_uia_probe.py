@@ -35,6 +35,21 @@ def blocked(reason="probe-invalid", phase="startup"):
     return {"status": "blocked", "reason": reason, "phase": phase}
 
 
+def checked_extra_windows(value):
+    if type(value) is not dict:
+        return False
+    if set(value)=={"status"}:
+        return value["status"] in ("unavailable","over-bound")
+    if set(value)!={"status","items"} or value["status"]!="observed" or type(value["items"]) is not list or not 1<=len(value["items"])<=4:
+        return False
+    bool_fields=("enabled","foreground","toolWindow","noActivate","appWindow","popup","sameProcess")
+    return all(type(item) is dict and set(item)=={"class","owner",*bool_fields}
+               and item["class"] in ("native-dialog","chromium-widget","chromium-render-host","webview2-class","unknown")
+               and item["owner"] in ("main","none","other")
+               and all(type(item[k]) is bool for k in bool_fields)
+               and item["sameProcess"] is True for item in value["items"])
+
+
 def parse_observation(raw, returncode):
     if returncode != 0 or type(raw) is not bytes or not 0 < len(raw) <= 1024:
         return blocked()
@@ -45,10 +60,11 @@ def parse_observation(raw, returncode):
     if value == EXPECTED and all(value.get(key) is True for key in (
             "settingsInvoked", "securityFilterInvoked", "unexpectedNavigationAbsent")):
         return value
-    if (type(value) is dict and set(value) == {"status", "reason", "phase"}
+    if (type(value) is dict and set(value) in ({"status", "reason", "phase"},{"status","reason","phase","extraWindows"})
             and value["status"] == "blocked" and type(value["reason"]) is str
             and value["reason"] in REASONS and type(value["phase"]) is str
-            and value["phase"] in PHASES):
+            and value["phase"] in PHASES
+            and ("extraWindows" not in value or (value["reason"]=="additional-owned-window" and checked_extra_windows(value["extraWindows"])))):
         return value
     return blocked()
 

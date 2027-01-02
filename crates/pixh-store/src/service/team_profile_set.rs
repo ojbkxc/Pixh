@@ -640,6 +640,258 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    fn mixed_task_and_member(
+        actor: &CatalogActor,
+        expected: u64,
+        index: usize,
+        profile: ProviderVersion,
+        catalog_revision: u64,
+    ) -> (u64, pixh_team::TaskId, TeamMemberProfileBinding) {
+        use pixh_team::{Command as T, MemberKind, TaskKind};
+        let created = actor
+            .mutate_team(
+                scope(),
+                expected,
+                TeamAction::CreateMember {
+                    kind: MemberKind::AgentSeat,
+                    name: format!("Fixture member {index}"),
+                    role_label: "Reviewer".into(),
+                },
+            )
+            .unwrap();
+        let member = created
+            .snapshot
+            .members
+            .iter()
+            .find(|member| member.name == format!("Fixture member {index}"))
+            .unwrap();
+        let task = actor
+            .mutate_team(
+                scope(),
+                created.receipt.revision,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: format!("Fixture task {index}"),
+                    description: "Synthetic no provider poll".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let row = task
+            .snapshot
+            .tasks
+            .iter()
+            .find(|row| row.task.title == format!("Fixture task {index}"))
+            .unwrap();
+        let assigned = actor
+            .mutate_team(
+                scope(),
+                task.receipt.revision,
+                TeamAction::Change(T::Assign {
+                    task: row.task.id,
+                    expected_assignment_revision: row.task.assignment_revision,
+                    member: Some(member.id),
+                }),
+            )
+            .unwrap();
+        let binding = actor
+            .preview_team_member_profile(TeamMemberProfileRequest {
+                scope: scope(),
+                expected_revision: assigned.receipt.revision,
+                member: member.id,
+                member_revision: member.config_revision,
+                expected_binding_revision: None,
+                provider_catalog_revision: catalog_revision,
+                profile,
+            })
+            .unwrap();
+        let (receipt, binding) = actor.bind_team_member_profile(binding).unwrap();
+        (receipt.revision, row.task.id, binding)
+    }
+
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    fn mixed_prepared(
+        actor: &CatalogActor,
+        registry: &pixh_provider::registry::ProviderRegistry,
+        revision: u64,
+        task: pixh_team::TaskId,
+        configured: &TeamMemberProfileBinding,
+    ) -> TeamWaveEntry {
+        use pixh_provider::registry::{ModelId, ProfileId, ProfileVersion};
+        let snapshot = actor.read_team(scope(), revision).unwrap();
+        let context = crate::team_request_context(&snapshot, scope(), task, revision, |id| {
+            actor.read_team_execution(scope(), revision, id)
+        })
+        .unwrap();
+        let wire = serde_json::json!({"model":configured.model,"stream":true,"n":1,"messages":[{"role":"user","content":context.text}]});
+        let version = ProfileVersion::new(
+            ProfileId::from_raw(configured.profile.id).unwrap(),
+            configured.profile.revision,
+        )
+        .unwrap();
+        let prepared = registry
+            .confirm_dispatch_by_host(
+                registry
+                    .dispatch_consent_challenge(
+                        version,
+                        context.digest,
+                        ModelId::new(&configured.model).unwrap(),
+                        wire,
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        TeamWaveEntry {
+            task,
+            configured: configured.clone(),
+            prepared,
+        }
+    }
+
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    fn foreign_equal_registry(
+        versions: &[ProviderVersion],
+    ) -> pixh_provider::registry::ProviderRegistry {
+        use pixh_provider::registry::{ProfileId, ProfileVersion, ProviderRegistry};
+        let entries = versions
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, version)| {
+                let (approved, credential) = draft(index)
+                    .into_parts_after_native_approval()
+                    .into_activation_parts();
+                let version =
+                    ProfileVersion::new(ProfileId::from_raw(version.id).unwrap(), version.revision)
+                        .unwrap();
+                ProviderRegistry::from_persisted_activation(version, approved, credential).unwrap()
+            })
+            .collect();
+        ProviderRegistry::compose_persisted_team_profiles(entries).unwrap()
+    }
+
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    #[test]
+    fn actual_mixed_wave_fences_distinct_profiles_and_rejects_foreign_preparations() {
+        let scratch = Scratch::new();
+        let (actor, versions, revision) = enabled(&scratch, 2);
+        let receipt = actor
+            .activate_team_profile_set(scope(), 2, revision, entries(&versions))
+            .unwrap();
+        let catalog = receipt.catalog_revision();
+        let versions = receipt
+            .profiles()
+            .iter()
+            .map(|summary| ProviderVersion {
+                id: summary.version.id().get(),
+                revision: summary.version.revision(),
+            })
+            .collect::<Vec<_>>();
+        let (claim, registry) = actor
+            .claim_team_profile_set_worker(receipt)
+            .unwrap()
+            .into_worker_parts();
+        let witness = claim.witness();
+        let (r1, task1, b1) = mixed_task_and_member(&actor, 2, 1, versions[0], catalog);
+        let (r2, task2, b2) = mixed_task_and_member(&actor, r1, 2, versions[1], catalog);
+        let make = |registry: &pixh_provider::registry::ProviderRegistry| {
+            vec![
+                mixed_prepared(&actor, registry, r2, task1, &b1),
+                mixed_prepared(&actor, registry, r2, task2, &b2),
+            ]
+        };
+        let before = actor.snapshot().unwrap();
+        // Ordinary single route is refused without poisoning this live set.
+        assert!(matches!(
+            actor.admit_team_wave(scope(), r2, make(&registry)),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let foreign = foreign_equal_registry(&versions);
+        assert_eq!(foreign.list(), registry.list());
+        assert!(matches!(
+            actor.admit_mixed_team_wave(&witness, scope(), r2, make(&foreign)),
+            Err(StoreError::Unauthorized)
+        ));
+        let duplicate = vec![
+            mixed_prepared(&actor, &registry, r2, task1, &b1),
+            mixed_prepared(&actor, &registry, r2, task1, &b1),
+        ];
+        assert!(matches!(
+            actor.admit_mixed_team_wave(&witness, scope(), r2, duplicate),
+            Err(StoreError::RequestConflict)
+        ));
+        assert!(
+            actor
+                .admit_mixed_team_wave(&witness, scope(), r2 - 1, make(&registry))
+                .is_err()
+        );
+        assert_eq!(actor.snapshot().unwrap(), before);
+        let admitted = actor
+            .admit_mixed_team_wave(&witness, scope(), r2, make(&registry))
+            .unwrap();
+        assert_eq!(admitted.revision(), r2 + 4);
+        assert_eq!(admitted.catalog_revision(), catalog);
+        assert_eq!(admitted.profiles(), versions.as_slice());
+        let mut current = admitted.revision();
+        let arms = admitted.into_arms();
+        assert_eq!(arms.len(), 2);
+        let mut targets = Vec::new();
+        for (index, arm) in arms.into_iter().enumerate() {
+            let task = [task1, task2][index];
+            let target = arm.target();
+            let row = actor
+                .read_team_execution(scope(), current, task)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.binding.key, target.key);
+            assert_eq!(row.binding.selection.profile_id, versions[index].id);
+            assert_eq!(
+                row.binding.selection.profile_revision,
+                versions[index].revision
+            );
+            assert_eq!(row.run.fence, Some(target.fence));
+            assert_eq!(row.run.phase, RunPhase::DispatchUncertain);
+            if index == 0 {
+                current = actor.cancel_team_wave_arm(current, &arm).unwrap().revision;
+            }
+            let closed = actor.close_team_wave_arm_unknown(current, arm).unwrap();
+            assert!(closed.intent.is_none());
+            current = closed.revision;
+            let row = actor
+                .read_team_execution(scope(), current, task)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.termination, Some(ModelEndReason::RemoteOutcomeUnknown));
+            assert_eq!(row.run.phase, RunPhase::Closed);
+            assert_eq!(row.run.cancel_requested, index == 0);
+            assert!(row.result.is_none());
+            targets.push(target);
+        }
+        assert_ne!(targets[0].key, targets[1].key);
+        assert_eq!(current, r2 + 7);
+        // No actual provider poll in this actor-only test. Abandoning the
+        // synthetic claim is not a worker join or a new dispatch permit.
+        drop(claim);
+        drop(registry);
+        drop(foreign);
+        actor.shutdown().unwrap();
+        let reopened = scratch.open();
+        let rows = [task1, task2].map(|task| {
+            reopened
+                .read_team_execution(scope(), current, task)
+                .unwrap()
+                .unwrap()
+        });
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row.binding.key, targets[index].key);
+            assert_eq!(row.run.fence, Some(targets[index].fence));
+            assert_eq!(row.termination, Some(ModelEndReason::RemoteOutcomeUnknown));
+            assert!(row.result.is_none());
+        }
+        reopened.shutdown().unwrap();
+    }
+
     #[test]
     fn actual_set_claim_drop_and_missing_release_ack_retain_lock() {
         for drop_claim in [true, false] {

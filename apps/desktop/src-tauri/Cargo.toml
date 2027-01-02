@@ -57,6 +57,8 @@ native-project-storage-migration = ["native-team-execution-product", "pixh-store
 native-compatible-v7-startup = ["native-team-execution-product", "pixh-runtime/native-project-storage-ordinary-team"]
 # Distinct C5 startup mode; no ordinary dispatch or tool permission from this approval.
 native-compatible-v7-project-startup = ["native-compatible-v7-startup", "native-project-worker-product"]
+# Explicit same-executable maintenance invocation; no ordinary window or IPC.
+native-project-recovery = ["native-compatible-v7-project-startup", "pixh-runtime/native-project-recovery"]
 native-team-execution-product = ["native-team-product", "pixh-store/team-execution-product", "pixh-runtime/native-team-execution-product"]
 # Explicit native wave acceptance overlay; never enabled by default.
 native-team-wave-product = ["native-team-execution-product", "pixh-runtime/native-team-wave-rehearsal"]

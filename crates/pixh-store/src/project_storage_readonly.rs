@@ -456,12 +456,18 @@ pub enum CompatibleV7OpenKind {
     Team,
     #[cfg(feature = "project-storage-project-initial")]
     ProjectInitial,
+    #[cfg(feature = "project-storage-project-recovery")]
+    ProjectRecovery,
 }
 #[cfg(feature = "project-storage-ordinary-compat")]
 impl CompatibleV7OpenKind {
     #[cfg(feature = "project-storage-project-initial")]
     pub(super) fn is_project_initial(self) -> bool {
         matches!(self, Self::ProjectInitial)
+    }
+    #[cfg(feature = "project-storage-project-recovery")]
+    pub(super) fn is_project_recovery(self) -> bool {
+        matches!(self, Self::ProjectRecovery)
     }
     pub(super) fn is_model(self) -> bool {
         #[cfg(feature = "project-storage-ordinary-model")]
@@ -497,6 +503,10 @@ impl CompatibleV7Custody {
     #[cfg(feature = "project-storage-project-initial")]
     pub(super) fn project_initial(&self) -> bool {
         self.1.is_project_initial()
+    }
+    #[cfg(feature = "project-storage-project-recovery")]
+    pub(super) fn project_recovery(&self) -> bool {
+        self.1.is_project_recovery()
     }
     #[cfg(feature = "project-storage-ordinary-team")]
     pub(super) fn team_compatible(&self) -> bool {
@@ -560,6 +570,11 @@ impl VerifiedReadOnlyProjectStorage {
             .verify(&self.profile, &self.conn, &self.state, self.head)?;
         if self.custody.version() != PRODUCT_TOOL_VERSION || !self.custody.predecessor_verified() {
             return Err(StoreError::UnsupportedSchema);
+        }
+        #[cfg(feature = "project-storage-project-recovery")]
+        if kind.is_project_recovery() {
+            crate::project_recovery::capture_recovery(&self.state)?;
+            return Ok(());
         }
         #[cfg(feature = "project-storage-project-initial")]
         let closed_project_history = kind.is_project_initial();

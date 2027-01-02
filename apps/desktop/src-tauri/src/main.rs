@@ -36,6 +36,12 @@ mod native_project;
 #[cfg(all(feature = "native-macos-project-metadata", target_os = "macos"))]
 #[path = "native_macos_project_ipc.rs"]
 mod native_project;
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-recovery",
+    not(feature = "native-smoke")
+))]
+mod native_recovery_startup;
 #[cfg(any(
     all(feature = "native-project-product", target_os = "linux"),
     all(feature = "native-windows-project-product", target_os = "windows")
@@ -532,6 +538,69 @@ fn main() {
 }
 
 #[cfg(not(feature = "native-smoke"))]
+fn project_recovery_argument(args: &[std::ffi::OsString]) -> Result<bool, ()> {
+    // Reserve the entire maintenance argument family, including suffixes,
+    // assignments, truncated variants and non-Unicode suffix bytes. Only
+    // the exact sole argument is accepted; no lookalike starts normal UI.
+    if args.len() == 1 && args[0] == "--recover-project-history" {
+        return Ok(true);
+    }
+    if args
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"--recover-project"))
+    {
+        return Err(());
+    }
+    Ok(false)
+}
+
+#[cfg(all(test, not(feature = "native-smoke")))]
+#[test]
+fn project_recovery_startup_argument_is_exact_and_exclusive() {
+    use std::ffi::OsString;
+    assert_eq!(project_recovery_argument(&[]), Ok(false));
+    assert_eq!(
+        project_recovery_argument(&[OsString::from("--recover-project-history")]),
+        Ok(true)
+    );
+    for malformed in [
+        "--recover-project-history-extra",
+        "--recover-project-history=anything",
+        "--recover-project",
+        "--recover-project-histor",
+    ] {
+        assert_eq!(
+            project_recovery_argument(&[OsString::from(malformed)]),
+            Err(())
+        );
+    }
+    assert_eq!(
+        project_recovery_argument(&[
+            OsString::from("--recover-project-history"),
+            OsString::from("--recover-project-history")
+        ]),
+        Err(())
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut malformed = b"--recover-project-history".to_vec();
+        malformed.push(0xff);
+        assert_eq!(
+            project_recovery_argument(&[OsString::from_vec(malformed)]),
+            Err(())
+        );
+    }
+    assert_eq!(
+        project_recovery_argument(&[
+            OsString::from("--recover-project-history"),
+            OsString::from("path")
+        ]),
+        Err(())
+    );
+}
+
+#[cfg(not(feature = "native-smoke"))]
 fn main() {
     // The private team WebView feature belongs only to its distinct binary.
     // Never open even an isolated app-local normal profile from this binary.
@@ -549,6 +618,19 @@ fn main() {
             || arg == "--pixh-native-macos-quit-rehearsal"
     }) {
         std::process::exit(2);
+    }
+    // Reserve the exact maintenance argument even in ordinary builds:
+    // never turn a refused recovery invocation into an ordinary startup.
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match project_recovery_argument(&args) {
+        Ok(true) => {
+            #[cfg(all(target_os = "linux", feature = "native-project-recovery"))]
+            native_recovery_startup::run_entry(tauri::generate_context!());
+            #[cfg(not(all(target_os = "linux", feature = "native-project-recovery")))]
+            std::process::exit(2);
+        }
+        Err(()) => std::process::exit(2),
+        Ok(false) => {}
     }
     let builder = tauri::Builder::default();
     #[cfg(all(target_os = "macos", feature = "native-model-runtime"))]

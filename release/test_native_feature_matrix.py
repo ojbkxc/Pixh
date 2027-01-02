@@ -37,7 +37,8 @@ class NativeFeatureMatrixPolicy(unittest.TestCase):
                      ("windows-x64", "native-windows-project-product", "tauri.project-product-overlay.json", "windows-area"),
                      ("linux-x64", "native-team-wave-product,native-compatible-v7-startup", "tauri.team-wave-product-overlay.json", "v7-wave"),
                      ("linux-x64", "native-compatible-v7-project-startup", "tauri.project-worker-product-overlay.json", "c5"),
-                     ("linux-x64", "native-lsp-reviewed-host", "tauri.lsp-reviewed-host-overlay.json", "lsp")}
+                     ("linux-x64", "native-lsp-reviewed-host", "tauri.lsp-reviewed-host-overlay.json", "lsp"),
+                     ("linux-x64", "native-project-recovery", "tauri.project-worker-product-overlay.json", "project-recovery")}
         self.assertEqual(len(rows), len(expected))
         self.assertEqual({(p, f, o, proof) for p, _, _, _, f, o, proof in rows}, expected)
 

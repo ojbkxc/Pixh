@@ -1638,6 +1638,15 @@ mod tests {
                 .text,
             "synthetic codec body"
         );
+        #[cfg(all(feature = "project-tool-product", feature = "team-execution-product"))]
+        {
+            drop(store);
+            crate::unified_read_candidate::assert_fixture(
+                scratch.profile(),
+                PROTOCOL_MODEL_VERSION,
+                &[1, 5, 37, 38],
+            );
+        }
     }
 
     #[test]
@@ -2182,5 +2191,11 @@ mod tests {
         let snapshot = actor.protocol_provider_snapshot(closed.revision).unwrap();
         assert_eq!(snapshot.profiles[0].version, active.version);
         actor.shutdown().unwrap();
+        #[cfg(all(feature = "project-tool-product", feature = "team-execution-product"))]
+        crate::unified_read_candidate::assert_fixture(
+            scratch.profile(),
+            PROTOCOL_MODEL_VERSION,
+            &[1, 2, 5, 6, 7, 8, 37, 39, 40],
+        );
     }
 }

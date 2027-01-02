@@ -674,6 +674,22 @@ struct Catalog {
     desks: BTreeMap<WorkspaceId, Desk>,
     selected: Option<WorkspaceId>,
 }
+// The only extra storage admission while an actual Team set is claimed.
+// This is private to the store actor. No generic renderer command or
+// externally supplied boolean can instantiate this typed journal path.
+#[derive(Clone, Copy)]
+enum CatalogExecutionAuthority {
+    Ordinary,
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    VerifiedTeamSet,
+}
+#[cfg(feature = "team-profile-set-mixed-wave")]
+enum TeamSetJournalRecord {
+    Queue(team_dispatch::QueueRecord),
+    Arm(TeamArmRecord),
+    Settlement(TeamSettlement),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Record {
     Create {
@@ -946,40 +962,54 @@ impl Catalog {
     /// fenced terminal core state. Nothing here recovers a live permit.
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     fn project_initial_run_idle(&self) -> bool {
-        use pixh_tool_broker::project_protocol::Terminal;
         self.desks.values().all(|desk| {
             desk.workspace
                 .list()
                 .all(|run| run.phase == RunPhase::Closed)
-                && desk.project_runs.iter().all(|(id, retained)| {
-                    let key = desk.workspace.key(*id);
-                    let Ok(run) = desk.workspace.get(key) else {
-                        return false;
-                    };
-                    let Some(turn) = retained.ledger.turn() else {
-                        return false;
-                    };
-                    if retained.armed_revision.is_none()
-                        || run.phase != RunPhase::Closed
-                        || run.closed_by != Some(pixh_core::ClosedBy::ConfirmedExit)
-                        || run.fence != Some(turn.fence)
-                        || turn.key != key
-                    {
-                        return false;
-                    }
-                    match retained.ledger.terminal() {
-                        Some(Terminal::Completed(_)) => {
-                            run.result_id.is_some()
-                                && !run.cancel_requested
-                                && retained.local_result_request.is_some()
-                                && retained.ledger.output().is_some()
-                                && retained.ledger.disclosure().is_some()
-                        }
-                        Some(Terminal::Closed(_)) => run.result_id.is_none(),
-                        None => false,
-                    }
-                })
+                && desk
+                    .project_runs
+                    .iter()
+                    .all(|(id, retained)| Self::project_initial_closed_run(desk, *id, retained))
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
+    fn project_initial_closed_run(
+        desk: &Desk,
+        id: RunId,
+        retained: &project_queue::ProjectState,
+    ) -> bool {
+        use pixh_tool_broker::project_protocol::Terminal;
+        let key = desk.workspace.key(id);
+        let Ok(run) = desk.workspace.get(key) else {
+            return false;
+        };
+        #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+        if project_recovery::closed_before_dispatch(run, retained) {
+            return true;
+        }
+        let Some(turn) = retained.ledger.turn() else {
+            return false;
+        };
+        if retained.armed_revision.is_none()
+            || run.phase != RunPhase::Closed
+            || run.closed_by != Some(pixh_core::ClosedBy::ConfirmedExit)
+            || run.fence != Some(turn.fence)
+            || turn.key != key
+        {
+            return false;
+        }
+        match retained.ledger.terminal() {
+            Some(Terminal::Completed(_)) => {
+                run.result_id.is_some()
+                    && !run.cancel_requested
+                    && retained.local_result_request.is_some()
+                    && retained.ledger.output().is_some()
+                    && retained.ledger.disclosure().is_some()
+            }
+            Some(Terminal::Closed(_)) => run.result_id.is_none(),
+            None => false,
+        }
     }
 
     /// A closed-history member may only refresh the exact same existing
@@ -1526,6 +1556,8 @@ enum CatalogWriteMode {
     CompatibleV7Team,
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     CompatibleV7ProjectInitial,
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+    CompatibleV7ProjectRecovery,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     InitialFixture,
     #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
@@ -1782,6 +1814,27 @@ fn plan_tx_with_policy(
     let record = build(state)?;
     let body = record.body_bytes();
     let version = schema_version(tx)?;
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+    let project_recovery = matches!(policy.mode, CatalogWriteMode::CompatibleV7ProjectRecovery);
+    #[cfg(all(
+        feature = "project-tool-product",
+        not(all(target_os = "linux", feature = "project-storage-project-recovery"))
+    ))]
+    let project_recovery = false;
+    #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+    if project_recovery
+        && (version != PRODUCT_TOOL_VERSION
+            || requested.is_some()
+            || !policy.local_only
+            || !matches!(
+                &record,
+                Record::ProjectPrior(
+                    project_prior::Write::Queue(_) | project_prior::Write::Armed(_)
+                )
+            ))
+    {
+        return Err(StoreError::CapabilitiesDisabled);
+    }
     #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
     let project_initial_product =
         matches!(policy.mode, CatalogWriteMode::CompatibleV7ProjectInitial);
@@ -1910,7 +1963,10 @@ fn plan_tx_with_policy(
         record,
         Record::ProjectTeamQueue(_) | Record::ProjectStep(_) | Record::ProjectPrior(_)
     ) && (version != PRODUCT_TOOL_VERSION
-        || !(cfg!(test) || policy.mode.initial_fixture() || project_initial_product))
+        || !(cfg!(test)
+            || policy.mode.initial_fixture()
+            || project_initial_product
+            || project_recovery))
     {
         return Err(StoreError::MigrationRequired);
     }
@@ -2494,6 +2550,10 @@ impl CatalogStore {
         }
         #[cfg(all(target_os = "linux", feature = "project-storage-ordinary-compat"))]
         if let Some(custody) = self.project_storage_compatible.as_ref() {
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+            if custody.project_recovery() {
+                return Ok(CatalogWriteMode::CompatibleV7ProjectRecovery);
+            }
             #[cfg(all(target_os = "linux", feature = "project-storage-project-initial"))]
             if custody.project_initial() {
                 return Ok(CatalogWriteMode::CompatibleV7ProjectInitial);
@@ -2536,6 +2596,53 @@ impl CatalogStore {
         build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
         local_only: bool,
     ) -> Result<CommitReceipt, StoreError> {
+        self.execute_with_authority(
+            requested,
+            expected,
+            build,
+            local_only,
+            CatalogExecutionAuthority::Ordinary,
+        )
+    }
+
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    fn execute_verified_team_set_record(
+        &mut self,
+        expected: u64,
+        record: TeamSetJournalRecord,
+    ) -> Result<CommitReceipt, StoreError> {
+        if !self.team_profile_set_lock {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let (record, local_only) = match record {
+            TeamSetJournalRecord::Queue(queue) => (Record::TeamQueue(queue), true),
+            TeamSetJournalRecord::Arm(arm) => (Record::TeamArm(arm), false),
+            TeamSetJournalRecord::Settlement(settlement) => {
+                if matches!(&settlement, TeamSettlement::Review { .. }) {
+                    return Err(StoreError::CapabilitiesDisabled);
+                }
+                (Record::TeamSettlement(settlement), true)
+            }
+        };
+        self.execute_with_authority(
+            None,
+            expected,
+            |_| Ok(record),
+            local_only,
+            CatalogExecutionAuthority::VerifiedTeamSet,
+        )
+    }
+
+    fn execute_with_authority(
+        &mut self,
+        requested: Option<RequestId>,
+        expected: u64,
+        build: impl FnOnce(&Catalog) -> Result<Record, StoreError>,
+        local_only: bool,
+        authority: CatalogExecutionAuthority,
+    ) -> Result<CommitReceipt, StoreError> {
+        #[cfg(not(feature = "team-profile-set-activation"))]
+        let _ = authority;
         self.available()?;
         #[cfg(all(target_os = "linux", feature = "project-storage-readonly-support"))]
         if self.project_storage_readonly.is_some() {
@@ -2562,14 +2669,32 @@ impl CatalogStore {
             let record = build(state)?;
             // This read-only set claim has no generic dispatch authority.
             // Allow only local Team edits/bindings and historical review.
-            if set_locked
-                && !matches!(
-                    &record,
-                    Record::Team(_)
-                        | Record::TeamMemberProfile(_)
-                        | Record::TeamSettlement(team_dispatch::Settlement::Review { .. })
-                )
-            {
+            let permitted = match authority {
+                CatalogExecutionAuthority::Ordinary => {
+                    !set_locked
+                        || matches!(
+                            &record,
+                            Record::Team(_)
+                                | Record::TeamMemberProfile(_)
+                                | Record::TeamSettlement(team_dispatch::Settlement::Review { .. })
+                        )
+                }
+                #[cfg(feature = "team-profile-set-mixed-wave")]
+                CatalogExecutionAuthority::VerifiedTeamSet => {
+                    set_locked
+                        && matches!(
+                            &record,
+                            Record::TeamQueue(_)
+                                | Record::TeamArm(_)
+                                | Record::TeamSettlement(
+                                    TeamSettlement::Cancel { .. }
+                                        | TeamSettlement::End { .. }
+                                        | TeamSettlement::Complete { .. }
+                                )
+                        )
+                }
+            };
+            if !permitted {
                 return Err(StoreError::CapabilitiesDisabled);
             }
             Ok(record)
@@ -2961,6 +3086,13 @@ pub use service::{
 pub use service::{SyntheticFixtureDecision, ToolFixtureReadback};
 pub type HostError = StoreError;
 
+#[cfg(all(
+    test,
+    feature = "provider-protocol-journal",
+    feature = "project-tool-product",
+    feature = "team-execution-product"
+))]
+mod unified_read_candidate;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6757,6 +6889,24 @@ mod tests {
         (store, old_binding, write)
     }
 
+    #[cfg(all(
+        feature = "provider-protocol-journal",
+        feature = "project-tool-product",
+        feature = "team-execution-product"
+    ))]
+    #[test]
+    fn unified_candidate_replays_existing_v5_team_source_without_mutation() {
+        let scratch = Scratch::new();
+        let (store, _, _) = private_project_queue_fixture(&scratch);
+        assert_eq!(schema_version(&store.conn).unwrap(), TEAM_QUEUE_VERSION);
+        drop(store);
+        unified_read_candidate::assert_fixture(
+            scratch.profile(),
+            TEAM_QUEUE_VERSION,
+            &[1, 2, 5, 9, 10, 11, 17],
+        );
+    }
+
     #[cfg(feature = "project-tool-product")]
     #[test]
     fn private_project_queue_v7_migration_codec_and_replay_are_one_record() {
@@ -8328,6 +8478,18 @@ mod tests {
                 accept: review_accept,
             }));
             assert!(store.state.propose(rid(97), &review).is_err());
+            #[cfg(all(
+                feature = "provider-protocol-journal",
+                feature = "team-execution-product"
+            ))]
+            {
+                drop(store);
+                unified_read_candidate::assert_fixture(
+                    scratch.profile(),
+                    PRODUCT_TOOL_VERSION,
+                    &[23, 29, 31],
+                );
+            }
         }
     }
 
@@ -8758,6 +8920,18 @@ mod tests {
         }));
         assert!(store.state.propose(rid(121), &repeated).is_err());
         assert_eq!(store.head, head);
+        #[cfg(all(
+            feature = "provider-protocol-journal",
+            feature = "team-execution-product"
+        ))]
+        {
+            drop(store);
+            unified_read_candidate::assert_fixture(
+                scratch.profile(),
+                PRODUCT_TOOL_VERSION,
+                &[5, 9, 10, 11, 17, 23, 24, 25, 26, 27, 28, 31, 32],
+            );
+        }
     }
 
     #[cfg(feature = "project-tool-product")]
@@ -8948,6 +9122,64 @@ mod tests {
                 .query_row("SELECT count(*) FROM transcript_body", [], |r| r.get(0))
                 .unwrap();
             let record = Record::ProjectPrior(prior.record(&store.state).unwrap());
+            #[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+            {
+                let cohort = project_recovery::capture_recovery(&store.state).unwrap();
+                assert_eq!(cohort.len(), 1);
+                assert_eq!(cohort.get(&binding.key), Some(&prior));
+                let mut wrong_scope = store.state.clone();
+                wrong_scope.selected = None;
+                assert!(project_recovery::capture_recovery(&wrong_scope).is_err());
+                let tx = store
+                    .conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                let policy = CatalogWritePolicy {
+                    mode: CatalogWriteMode::CompatibleV7ProjectRecovery,
+                    local_only: true,
+                };
+                assert!(matches!(
+                    plan_tx_with_policy(
+                        &tx,
+                        &store.state,
+                        store.head,
+                        None,
+                        expected,
+                        |_| Ok(Record::Select(Some(binding.key.workspace))),
+                        policy
+                    ),
+                    Err(StoreError::CapabilitiesDisabled)
+                ));
+                assert!(matches!(
+                    plan_tx_with_policy(
+                        &tx,
+                        &store.state,
+                        store.head,
+                        Some(rid(200)),
+                        expected,
+                        |_| Ok(record.clone()),
+                        policy
+                    ),
+                    Err(StoreError::CapabilitiesDisabled)
+                ));
+                let planned = plan_tx_with_policy(
+                    &tx,
+                    &store.state,
+                    store.head,
+                    None,
+                    expected,
+                    |_| Ok(record.clone()),
+                    policy,
+                )
+                .unwrap();
+                let Plan::New(p) = planned else {
+                    panic!("exact recovery plan")
+                };
+                assert!(p.receipt.intent.is_none());
+                assert!(p.next.project_initial_run_idle());
+                prior.verify_closed(&p.next, expected).unwrap();
+                tx.rollback().unwrap();
+            }
             let raw = encode_record(&record);
             assert_eq!(raw[0], if stage == PriorStage::Queued { 33 } else { 30 });
             assert!(record.body_bytes().is_none());
@@ -10046,6 +10278,11 @@ mod tests {
         let store = scratch.store();
         assert_eq!(schema_version(&store.conn).unwrap(), TOOL_FIXTURE_VERSION);
         drop(store);
+        #[cfg(all(
+            feature = "provider-protocol-journal",
+            feature = "team-execution-product"
+        ))]
+        unified_read_candidate::assert_fixture(scratch.profile(), TOOL_FIXTURE_VERSION, &[]);
 
         let scratch = Scratch::new();
         let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
@@ -10847,6 +11084,14 @@ pub use service::{
 pub use service::{
     ProjectLocalFixtureChallenge, ProjectLocalFixtureDecision, ProjectLocalReadOutcome,
 };
+#[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+mod project_recovery;
+#[cfg(all(target_os = "linux", feature = "project-storage-project-recovery"))]
+pub use project_recovery::{
+    ProjectRecoveryCandidate, ProjectRecoveryCloseApproval, ProjectRecoveryClosePreview,
+    ProjectRecoveryPreview, ProjectRecoveryReceipt, ProjectRecoverySession, ProjectRecoveryStage,
+};
+
 #[cfg(feature = "project-tool-product")]
 mod project_prior;
 #[cfg(feature = "project-tool-product")]
@@ -10870,6 +11115,8 @@ mod team_member_profile;
 #[cfg(feature = "team-execution-product")]
 pub use team_member_profile::TeamMemberProfileBinding;
 
+#[cfg(feature = "team-profile-set-mixed-wave")]
+pub use service::TeamMixedWaveAdmission;
 #[cfg(feature = "team-execution-product")]
 pub use service::{TeamExecutionSetupState, TeamMemberProfilePreview, TeamMemberProfileRequest};
 #[cfg(feature = "team-execution-wave-rehearsal")]

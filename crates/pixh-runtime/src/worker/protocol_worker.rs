@@ -1043,6 +1043,92 @@ mod tests {
     }
 
     #[cfg(feature = "native-protocol-worker-tls-fixture")]
+    #[test]
+    fn real_owned_tls_worker_split_credential_echo_never_persists_or_retries() {
+        use pixh_provider::transport::OwnedAnthropicTlsFixture;
+        use pixh_store::{ModelEndReason, TranscriptRead};
+        let scratch = Scratch::new();
+        let mut fixture = OwnedAnthropicTlsFixture::start_credential_echo().unwrap();
+        let (actor, request) = setup_for(
+            &scratch,
+            fixture.destination(),
+            fixture.model(),
+            fixture.question(),
+            fixture.max_tokens(),
+        );
+        let worker = NativeRuntimeWorker::start_protocol_tls_fixture(
+            actor.clone(),
+            request.expected_revision,
+            request.provider_catalog_revision,
+            request.provider,
+            fixture.take_transport().unwrap(),
+            timeouts(),
+            Arc::new(RwLock::new(PurgeSettings::default())),
+        )
+        .unwrap();
+        let handle = worker.handle();
+        let prompt = handle.preview_protocol_consent(request).unwrap();
+        let body_hash = prompt.display().request_sha256;
+        // Explicit fixture-only consent, exact admitted real POST, not a
+        // claimed OS dialog or live provider call.
+        let ticket = handle.approve_protocol_consent_by_host(prompt).unwrap();
+        let key = ticket.admission.key;
+        let result = ticket.wait(Duration::from_secs(8)).unwrap();
+        assert_eq!(result.model.binding.key, key);
+        assert_eq!(result.model.run.phase, RunPhase::Closed);
+        assert_eq!(
+            result.model.termination,
+            Some(ModelEndReason::RemoteOutcomeUnknown)
+        );
+        assert!(result.model.run.result_id.is_none());
+        assert_eq!(result.protocol.request_sha256, body_hash);
+        let read = TranscriptRead {
+            scope: request.scope,
+            expected_revision: result.model.revision,
+            after_revision: 0,
+            limit: 10,
+        };
+        let page = actor.read_transcript(read).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].text, fixture.question());
+        assert!(
+            handle
+                .preview_protocol_consent(ProtocolConsentRequest {
+                    expected_revision: result.model.revision,
+                    ..request
+                })
+                .is_err()
+        );
+        let proof = fixture.finish().unwrap();
+        assert_eq!(proof.actual_posts, 1);
+        assert_eq!(proof.request_sha256, body_hash);
+        assert!(proof.tls_request_verified && proof.no_second_connection);
+        worker.shutdown().unwrap();
+        Arc::try_unwrap(actor).ok().unwrap().shutdown().unwrap();
+        // The literal is the fixed PUBLIC synthetic test key. Inspect only
+        // the test's exact disposable databases; report no bytes on failure.
+        let root = scratch.0.join("app").join("profile-v1");
+        let synthetic = b"pixh-anthropic-fixture-only";
+        for name in ["catalog-v2.sqlite3", "provider-profiles-v1.sqlite3"] {
+            let bytes = fs::read(root.join(name)).unwrap();
+            assert!(
+                !bytes
+                    .windows(synthetic.len())
+                    .any(|w| w == synthetic.as_slice())
+            );
+        }
+        let actor = CatalogActor::open_protocol_model_journal(scratch.profile()).unwrap();
+        assert_eq!(
+            actor
+                .read_protocol_model(key, result.model.revision)
+                .unwrap(),
+            result
+        );
+        assert_eq!(actor.read_transcript(read).unwrap(), page);
+        actor.shutdown().unwrap();
+    }
+
+    #[cfg(feature = "native-protocol-worker-tls-fixture")]
     fn verify_owned_tls_worker_after_denial(followup: bool) {
         use pixh_provider::transport::OwnedAnthropicTlsFixture;
         use pixh_store::TranscriptRead;

@@ -211,6 +211,7 @@ fn status_wire(status: ProjectProductStatus) -> Value {
         ProjectProductStage::DisclosureArmed => "disclosure-armed",
         ProjectProductStage::Completed => "completed",
         ProjectProductStage::ClosedUnknown => "closed-unknown",
+        ProjectProductStage::ClosedBeforeDispatch => "closed-before-dispatch",
     };
     let (review, review_id) = review_wire(status.review);
     json!({"workspaceId":key.workspace.get().to_string(),"workspaceEpoch":key.epoch.get().to_string(),

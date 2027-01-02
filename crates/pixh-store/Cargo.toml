@@ -12,6 +12,8 @@ team-execution-product = ["team-execution-rehearsal", "provider-profile-metadata
 team-execution-wave-rehearsal = ["team-execution-product", "pixh-provider/persisted-activation"]
 # Explicit metadata-only Team activation set; no worker or IPC.
 team-profile-set-activation = ["team-execution-product", "pixh-provider/persisted-team-profile-set"]
+# Explicit mixed actor wave admission; no native worker or transport registration.
+team-profile-set-mixed-wave = ["team-profile-set-activation", "team-execution-wave-rehearsal"]
 team-execution-rehearsal = []
 tool-execution-rehearsal = ["team-execution-rehearsal", "dep:pixh-tool-broker"]
 project-tool-product = ["team-execution-product", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol"]
@@ -29,6 +31,8 @@ project-storage-ordinary-model = ["project-storage-ordinary-compat"]
 project-storage-ordinary-team = ["project-storage-ordinary-model"]
 # Independent initial project product owner; never implies ordinary Team mode.
 project-storage-project-initial = ["project-storage-ordinary-team", "dep:pixh-project", "pixh-project/live-grant-observation", "pixh-provider/persisted-activation", "pixh-provider/project-product-wire-preparation"]
+# Explicit startup custody for reviewed prior-run closure only.
+project-storage-project-recovery = ["project-storage-project-initial"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 # Explicit metadata-only typed Anthropic generation activation; no model journal/dispatch.
 provider-protocol-activation = ["provider-profile-metadata", "pixh-provider/persisted-activation"]

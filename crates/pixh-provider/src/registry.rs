@@ -670,6 +670,8 @@ pub mod models_probe;
 pub mod project_evidence;
 #[cfg(feature = "persisted-team-profile-set")]
 mod team_profile_set;
+#[cfg(feature = "persisted-team-profile-set")]
+pub use team_profile_set::TeamProfileSetRegistryWitness;
 
 #[cfg(feature = "persisted-activation")]
 mod setup;

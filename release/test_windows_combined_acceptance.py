@@ -43,6 +43,25 @@ class Tests(unittest.TestCase):
    self.assertEqual(u.parse_observation(json.dumps(dict(receipt,detail="raw")).encode(),0),u.blocked())
   receipt={"status":"blocked","reason":"some-other-window-title","phase":"startup"}
   self.assertEqual(u.parse_observation(json.dumps(receipt).encode(),0),u.blocked())
+ def test_extra_owned_window_diagnostics_redacted_only(self):
+  item={"class":"native-dialog","owner":"main","enabled":True,"foreground":False,"toolWindow":False,
+        "noActivate":False,"appWindow":False,"popup":True,"sameProcess":True}
+  observed={"status":"blocked","reason":"additional-owned-window","phase":"startup",
+            "extraWindows":{"status":"observed","items":[item]}}
+  enc=lambda v:json.dumps(v).encode()
+  self.assertEqual(u.parse_observation(enc(observed),0),observed)
+  for status in ("unavailable","over-bound"):
+   value=dict(observed,extraWindows={"status":status})
+   self.assertEqual(u.parse_observation(enc(value),0),value)
+  for changed in (dict(item,title="raw"),dict(item,owner="123"),dict(item,**{"class":"raw"}),
+                  dict(item,sameProcess=False),dict(item,toolWindow=1)):
+   value=dict(observed,extraWindows={"status":"observed","items":[changed]})
+   self.assertEqual(u.parse_observation(enc(value),0),u.blocked())
+  for extra in ({"status":"observed","items":[]},{"status":"observed","items":[item]*5},
+                {"status":"unavailable","title":"raw"},{"status":"other"}):
+   self.assertEqual(u.parse_observation(enc(dict(observed,extraWindows=extra)),0),u.blocked())
+  self.assertEqual(u.parse_observation(enc(dict(observed,reason="main-window-disabled")),0),u.blocked())
+  self.assertEqual(u.parse_observation(enc(dict(u.EXPECTED,extraWindows=observed["extraWindows"])),0),u.blocked())
  def test_final(self):
   ctx=c.admit(*self.fixture());build=b.build_record(ctx,ctx["overlaySha256"],"d"*64,(20,"e"*64))
   asset={"schemaVersion":1,"version":ctx["version"],"tag":"v"+ctx["version"],"sourceCommit":ctx["sourceCommit"],"target":ctx["target"],"asset":f"Pixh-{ctx['version']}-windows-x64.exe","bytes":123,"sha256":"f"*64};flags={k:True for k in ("normalBinaryExecution","normalWindowObserved","normalExitVerified","profileReopenVerified","profileRemoved","productStartupNoMigration","productStartupNoProviderMetadata")}
@@ -75,7 +94,15 @@ class Tests(unittest.TestCase):
   self.assertEqual(script.count("NavigateOnce $root $h $names."),2)
   # The startup loop remains observation-only and cannot accept a second
   # visible same-process window, a disabled main window, or a changed HWND.
-  self.assertIn("if($owned.Count -ne 1){return @{status='additional-owned-window'}}",script)
+  self.assertIn("if($owned.Count -ne 1){",script)
+  self.assertIn("return @{status='additional-owned-window'}",script)
+  self.assertIn("$script:extraEvidence=ExtraWindowEvidence $owned $main[0]",script)
+  self.assertIn("if($extra.Count -gt 4){return @{status='over-bound'}}",script)
+  self.assertIn("if($afterPid -ne $pidValue",script)
+  self.assertIn("sameProcess=$true",script)
+  self.assertNotIn("SetWindowLong",script)
+  self.assertNotIn("ShowWindow",script)
+  self.assertNotIn("title=$",script)
   self.assertIn("if(-not [PixhReadOnly]::IsWindowEnabled($main[0]))",script)
   self.assertIn("$deadline=[DateTime]::UtcNow.AddSeconds(12)",script)
   self.assertIn("$scan.handle -eq $first",script)

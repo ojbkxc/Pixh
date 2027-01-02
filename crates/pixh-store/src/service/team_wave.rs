@@ -8,6 +8,34 @@ use pixh_provider::registry::execution::{
 
 const MAX_WAVE: usize = 6;
 
+enum WaveProfileAuthority {
+    Single,
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    Set(TeamProfileSetReadWitness),
+}
+
+#[cfg(feature = "team-profile-set-mixed-wave")]
+pub struct TeamMixedWaveAdmission {
+    inner: TeamWaveAdmission,
+    catalog_revision: u64,
+    profiles: Vec<ProviderVersion>,
+}
+#[cfg(feature = "team-profile-set-mixed-wave")]
+impl TeamMixedWaveAdmission {
+    pub fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog_revision
+    }
+    pub fn profiles(&self) -> &[ProviderVersion] {
+        &self.profiles
+    }
+    pub fn into_arms(self) -> Vec<TeamWaveArm> {
+        self.inner.into_arms()
+    }
+}
+
 pub struct TeamWaveEntry {
     pub task: pixh_team::TaskId,
     pub configured: TeamMemberProfileBinding,
@@ -87,6 +115,8 @@ struct Planned {
     prepared: PreparedExecution,
     expected: u64,
     binding: TeamExecutionBinding,
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    queue: team_dispatch::QueueRecord,
     arm: TeamArmRecord,
     target: TeamFencedTarget,
 }
@@ -144,7 +174,62 @@ impl HostService {
         #[cfg(test)] fail_after: Option<usize>,
         #[cfg(not(test))] _fail_after: Option<usize>,
     ) -> Result<TeamWaveAdmission, StoreError> {
+        #[cfg(not(test))]
+        let fail_after = None;
+        self.admit_team_wave_core(
+            auth,
+            scope,
+            expected,
+            entries,
+            fail_after,
+            WaveProfileAuthority::Single,
+        )
+    }
+
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    pub(super) fn admit_mixed_team_wave(
+        &mut self,
+        auth: &HostAuthority,
+        witness: TeamProfileSetReadWitness,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+    ) -> Result<TeamMixedWaveAdmission, StoreError> {
+        let checked = self.read_team_profile_set(auth, &witness, scope, expected)?;
+        let profiles = entries
+            .iter()
+            .map(|entry| entry.configured.profile)
+            .collect();
+        let inner = self.admit_team_wave_core(
+            auth,
+            scope,
+            expected,
+            entries,
+            None,
+            WaveProfileAuthority::Set(witness),
+        )?;
+        Ok(TeamMixedWaveAdmission {
+            inner,
+            catalog_revision: checked.catalog_revision,
+            profiles,
+        })
+    }
+
+    fn admit_team_wave_core(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+        #[cfg(test)] fail_after: Option<usize>,
+        #[cfg(not(test))] _fail_after: Option<usize>,
+        authority: WaveProfileAuthority,
+    ) -> Result<TeamWaveAdmission, StoreError> {
         self.team_authority(auth)?;
+        #[cfg(feature = "team-profile-set-activation")]
+        if self.store.team_profile_set_lock && matches!(&authority, WaveProfileAuthority::Single) {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         self.model_runtime_authority(auth)?;
         if !self.team_execution_enabled
             || self.live_team_target.is_some()
@@ -161,10 +246,21 @@ impl HostService {
         }
         let snapshot = self.team_read(auth, scope, expected)?;
         let profiles = self.team_member_profiles(auth, scope, expected)?;
-        let profile = entries[0].configured.profile;
+        let single_profile = entries[0].configured.profile;
         let profile_catalog_revision = entries[0].configured.provider_catalog_revision;
-        let metadata =
-            self.actor_enabled_provider_metadata(auth, profile_catalog_revision, profile)?;
+        let single_metadata =
+            self.actor_enabled_provider_metadata(auth, profile_catalog_revision, single_profile)?;
+        #[cfg(feature = "team-profile-set-mixed-wave")]
+        let set_witness = match &authority {
+            WaveProfileAuthority::Single => None,
+            WaveProfileAuthority::Set(witness) => {
+                let checked = self.read_team_profile_set(auth, witness, scope, expected)?;
+                if checked.catalog_revision != profile_catalog_revision {
+                    return Err(StoreError::RequestConflict);
+                }
+                Some(witness.clone())
+            }
+        };
         let mut ids = std::collections::BTreeSet::new();
         let mut plans = Vec::with_capacity(entries.len());
         // Preflight every exact existing record on a cloned authoritative
@@ -173,6 +269,25 @@ impl HostService {
         let preflight_id = RequestId::new(1).ok_or(StoreError::CorruptState)?;
         let mut simulation = self.store.state.clone();
         for entry in entries {
+            #[cfg(feature = "team-profile-set-mixed-wave")]
+            let mixed_metadata;
+            let (profile, metadata) = match &authority {
+                WaveProfileAuthority::Single => (single_profile, &single_metadata),
+                #[cfg(feature = "team-profile-set-mixed-wave")]
+                WaveProfileAuthority::Set(witness) => {
+                    let profile = entry.configured.profile;
+                    if !witness.matches_prepared(&entry.prepared) {
+                        return Err(StoreError::Unauthorized);
+                    }
+                    self.verify_team_set_wave_target(auth, witness, scope, expected, profile)?;
+                    mixed_metadata = self.actor_enabled_provider_metadata(
+                        auth,
+                        profile_catalog_revision,
+                        profile,
+                    )?;
+                    (profile, &mixed_metadata)
+                }
+            };
             if !ids.insert(entry.task)
                 || entry.configured.scope != scope
                 || entry.configured.profile != profile
@@ -222,6 +337,8 @@ impl HostService {
                 return Err(StoreError::CorruptState);
             };
             let binding = write.binding.clone();
+            #[cfg(feature = "team-profile-set-mixed-wave")]
+            let queue = write.clone();
             let queued = simulation.propose(preflight_id, &record)?;
             if !queued.changed || queued.intent.is_some() {
                 return Err(StoreError::CorruptState);
@@ -255,6 +372,8 @@ impl HostService {
                 prepared: entry.prepared,
                 expected: stage_revision,
                 binding,
+                #[cfg(feature = "team-profile-set-mixed-wave")]
+                queue,
                 arm,
                 target,
             });
@@ -267,6 +386,34 @@ impl HostService {
             let mut targets = BTreeMap::new();
             let mut arms = Vec::with_capacity(plans.len());
             for plan in plans {
+                #[cfg(feature = "team-profile-set-mixed-wave")]
+                let (queued, binding) = if set_witness.is_some() {
+                    let queued = self.store.execute_verified_team_set_record(
+                        plan.expected,
+                        TeamSetJournalRecord::Queue(plan.queue),
+                    )?;
+                    let binding = self
+                        .team_queue_read_owned(
+                            auth,
+                            scope,
+                            queued.revision,
+                            plan.binding.task.task,
+                        )?
+                        .ok_or(StoreError::CorruptState)?;
+                    if queued.disposition != Disposition::Committed || queued.intent.is_some() {
+                        return Err(StoreError::CorruptState);
+                    }
+                    (queued, binding)
+                } else {
+                    self.team_queue_owned(
+                        auth,
+                        plan.expected,
+                        plan.task,
+                        plan.selection,
+                        plan.request_sha256,
+                    )?
+                };
+                #[cfg(not(feature = "team-profile-set-mixed-wave"))]
                 let (queued, binding) = self.team_queue_owned(
                     auth,
                     plan.expected,
@@ -277,6 +424,22 @@ impl HostService {
                 if binding != plan.binding || queued.revision != plan.arm.approval_revision {
                     return Err(StoreError::CorruptState);
                 }
+                #[cfg(feature = "team-profile-set-mixed-wave")]
+                let receipt = if set_witness.is_some() {
+                    let receipt = self.store.execute_verified_team_set_record(
+                        queued.revision,
+                        TeamSetJournalRecord::Arm(plan.arm),
+                    )?;
+                    if receipt.disposition != Disposition::Committed
+                        || queued.revision.checked_add(1) != Some(receipt.revision)
+                    {
+                        return Err(StoreError::CorruptState);
+                    }
+                    receipt
+                } else {
+                    self.team_arm_owned(queued.revision, plan.arm)?
+                };
+                #[cfg(not(feature = "team-profile-set-mixed-wave"))]
                 let receipt = self.team_arm_owned(queued.revision, plan.arm)?;
                 if receipt.intent
                     != Some(Intent::Launch {
@@ -334,6 +497,8 @@ impl HostService {
             self.live_team_target = LiveTeamTargets::Wave {
                 identity: wave,
                 targets,
+                #[cfg(feature = "team-profile-set-mixed-wave")]
+                set_witness,
             };
             Ok(TeamWaveAdmission {
                 revision: durable.revision,
@@ -355,7 +520,13 @@ impl HostService {
     ) -> Result<CommitReceipt, StoreError> {
         self.team_authority(auth)?;
         self.model_runtime_authority(auth)?;
-        let LiveTeamTargets::Wave { identity, targets } = &self.live_team_target else {
+        let LiveTeamTargets::Wave {
+            identity,
+            targets,
+            #[cfg(feature = "team-profile-set-mixed-wave")]
+            set_witness,
+        } = &self.live_team_target
+        else {
             return Err(StoreError::CapabilitiesDisabled);
         };
         if !Arc::ptr_eq(&token.actor, &self.identity)
@@ -378,6 +549,21 @@ impl HostService {
             || current.binding.request_sha256 != token.target.request_sha256
         {
             return Err(StoreError::RequestConflict);
+        }
+        #[cfg(feature = "team-profile-set-mixed-wave")]
+        let mixed = set_witness.is_some();
+        #[cfg(feature = "team-profile-set-mixed-wave")]
+        if let Some(witness) = set_witness {
+            self.verify_team_set_wave_target(
+                auth,
+                witness,
+                scope,
+                expected,
+                ProviderVersion {
+                    id: current.binding.selection.profile_id,
+                    revision: current.binding.selection.profile_revision,
+                },
+            )?;
         }
         let live = targets
             .get(&token.target.key)
@@ -418,6 +604,21 @@ impl HostService {
                 }
             }
         };
+        #[cfg(feature = "team-profile-set-mixed-wave")]
+        let receipt = if mixed {
+            self.store.execute_verified_team_set_record(
+                expected,
+                TeamSetJournalRecord::Settlement(settlement),
+            )?
+        } else {
+            self.store.execute(
+                None,
+                expected,
+                |_| Ok(Record::TeamSettlement(settlement)),
+                true,
+            )?
+        };
+        #[cfg(not(feature = "team-profile-set-mixed-wave"))]
         let receipt = self.store.execute(
             None,
             expected,
@@ -532,6 +733,25 @@ impl CatalogActor {
         self.send(Message::AdmitTeamWave(scope, expected, entries, tx))?;
         receive(rx)
     }
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    pub fn admit_mixed_team_wave(
+        &self,
+        witness: &TeamProfileSetReadWitness,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+    ) -> Result<TeamMixedWaveAdmission, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::AdmitMixedTeamWave(
+            witness.clone(),
+            scope,
+            expected,
+            entries,
+            tx,
+        ))?;
+        receive(rx)
+    }
+
     #[cfg(test)]
     pub(crate) fn admit_team_wave_partial_fixture(
         &self,

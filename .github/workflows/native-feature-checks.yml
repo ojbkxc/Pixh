@@ -144,6 +144,13 @@ jobs:
             feature: native-anthropic-model-runtime
             overlay: tauri.model-protocol-overlay.json
             proof: anthropic
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            arch: X64
+            host: x86_64-unknown-linux-gnu
+            feature: native-project-recovery
+            overlay: tauri.project-worker-product-overlay.json
+            proof: project-recovery
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -171,7 +178,7 @@ jobs:
           git rev-parse HEAD^{tree}
           test -z "${TAURI_CONFIG+x}"
           case "$PIXH_FEATURE:$PIXH_OVERLAY:$RUNNER_OS" in
-            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows|native-team-wave-product,native-compatible-v7-startup:tauri.team-wave-product-overlay.json:Linux|native-compatible-v7-project-startup:tauri.project-worker-product-overlay.json:Linux|native-lsp-reviewed-host:tauri.lsp-reviewed-host-overlay.json:Linux|native-anthropic-model-runtime:tauri.model-protocol-overlay.json:Linux|native-anthropic-model-runtime:tauri.model-protocol-overlay.json:Windows|native-anthropic-model-runtime:tauri.model-protocol-overlay.json:macOS) ;;
+            native-model-discovery:tauri.model-discovery-overlay.json:Linux|native-model-discovery:tauri.model-discovery-overlay.json:Windows|native-model-discovery:tauri.model-discovery-overlay.json:macOS|native-team-wave-product:tauri.team-wave-product-overlay.json:Linux|native-team-wave-product:tauri.team-wave-product-overlay.json:Windows|native-team-wave-product:tauri.team-wave-product-overlay.json:macOS|native-plugin-management:tauri.plugin-management-overlay.json:Linux|native-windows-project-product:tauri.project-product-overlay.json:Windows|native-team-wave-product,native-compatible-v7-startup:tauri.team-wave-product-overlay.json:Linux|native-compatible-v7-project-startup:tauri.project-worker-product-overlay.json:Linux|native-lsp-reviewed-host:tauri.lsp-reviewed-host-overlay.json:Linux|native-anthropic-model-runtime:tauri.model-protocol-overlay.json:Linux|native-anthropic-model-runtime:tauri.model-protocol-overlay.json:Windows|native-anthropic-model-runtime:tauri.model-protocol-overlay.json:macOS|native-project-recovery:tauri.project-worker-product-overlay.json:Linux) ;;
             *) exit 1 ;;
           esac
           export TAURI_CONFIG="$(cat "apps/desktop/src-tauri/$PIXH_OVERLAY")"
@@ -209,10 +216,37 @@ jobs:
               tr -d '\r' < "$log" | grep -F 'explicit_protocol_host_reopens_history_without_legacy_model_or_provider_access ... ok'
               tr -d '\r' < "$log" | grep -F 'protocol_native_consent_text_refuses_wrong_mode_and_names_actual_protocol ... ok'
               ;;
+            native-project-recovery)
+              tr -d '\r' < "$log" | grep -Fx 'test project_recovery_startup_argument_is_exact_and_exclusive ... ok'
+              tr -d '\r' < "$log" | grep -F 'exact_recovery_warning_distinguishes_never_armed_and_remote_unknown ... ok'
+              tr -d '\r' < "$log" | grep -F 'project_ipc_requires_exact_scope_and_never_decodes_approval_or_grant_authority ... ok'
+              ;;
             native-plugin-management) ;;
             *) exit 1 ;;
           esac
           cargo build --locked -p pixh-desktop --features "$PIXH_FEATURE,tauri/custom-protocol" --bin pixh
+          # Real built binary must refuse before GTK, profile creation or
+          # ordinary startup. Only fixed invalid/missing-feature requests.
+          if [ "$PIXH_FEATURE" = native-compatible-v7-project-startup ] || [ "$PIXH_FEATURE" = native-project-recovery ]; then
+            test "$RUNNER_OS" = Linux
+            test -z "${CARGO_TARGET_DIR+x}"
+            binary="$PWD/target/debug/pixh"
+            test -f "$binary" && test ! -L "$binary"
+            scratch="$(mktemp -d "$RUNNER_TEMP/pixh-recovery-refusal.XXXXXX")"
+            test -d "$scratch" && test ! -L "$scratch"
+            verify_refused() {
+              local status=0
+              env -i PATH="$PATH" HOME="$scratch/home" XDG_DATA_HOME="$scratch/data" XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache" timeout 10s "$binary" "$@" >/dev/null 2>&1 || status=$?
+              test "$status" = 2
+              test -z "$(find "$scratch" -mindepth 1 -maxdepth 1 -print -quit)"
+            }
+            verify_refused --recover-project-history=invalid
+            verify_refused --recover-project-history extra
+            if [ "$PIXH_FEATURE" = native-compatible-v7-project-startup ]; then
+              verify_refused --recover-project-history
+            fi
+            rmdir "$scratch"
+          fi
       - name: Verify actual isolated feature contract without publication
         shell: bash
         env:
@@ -259,8 +293,19 @@ jobs:
               printf '%s\n' "$result" | grep -Fx 'test actual_blocked_query_cancels_and_reaps_without_replay ... ok'
               printf '%s\n' "$result" | grep -E '^test result: ok\. 4 passed; 0 failed; 0 ignored;'
               ;;
+            project-recovery)
+              test "$RUNNER_OS" = Linux
+              result="$(cargo test --locked -p pixh-host --color never -- --exact tests::existing_profile_never_creates_missing_root_or_lock_and_retains_lease)"
+              printf '%s\n' "$result"
+              printf '%s\n' "$result" | grep -Fx 'test tests::existing_profile_never_creates_missing_root_or_lock_and_retains_lease ... ok'
+              printf '%s\n' "$result" | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+              result="$(cargo test --locked -p pixh-runtime --features native-project-recovery --lib --color never -- --exact project_evidence::product_initial::actual_product_owner::actual_worker_native_phases_serialize_and_never_replay)"
+              printf '%s\n' "$result"
+              printf '%s\n' "$result" | grep -Fx 'test project_evidence::product_initial::actual_product_owner::actual_worker_native_phases_serialize_and_never_replay ... ok'
+              printf '%s\n' "$result" | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+              ;;
             anthropic)
-              for name in real_owned_tls_worker_approved_admission_one_post_durable_reply_and_reopen real_owned_tls_worker_new_user_after_denial_sends_both_original_rows_once; do
+              for name in real_owned_tls_worker_approved_admission_one_post_durable_reply_and_reopen real_owned_tls_worker_new_user_after_denial_sends_both_original_rows_once real_owned_tls_worker_split_credential_echo_never_persists_or_retries; do
                 exact="worker::protocol_worker::tests::$name"
                 result="$(cargo test --locked -p pixh-runtime --features native-protocol-worker-tls-fixture --lib --color never -- --exact "$exact")"
                 printf '%s\n' "$result"

@@ -6,7 +6,47 @@ use super::*;
 
 const MAX_TEAM_PROFILE_SET: usize = 6;
 
+/// Private process-local identity of the actual immutable composed set.
+/// No raw incarnation, credential, model dispatch permission or renderer
+/// serialization. A native actor must retain this exact witness after its
+/// own verified activation receipt, never reconstruct it from scalar IDs.
+pub struct TeamProfileSetRegistryWitness {
+    incarnation: Arc<()>,
+    versions: Vec<ProfileVersion>,
+}
+impl TeamProfileSetRegistryWitness {
+    pub(super) fn matches_prepared_identity(
+        &self,
+        incarnation: &Arc<()>,
+        version: ProfileVersion,
+    ) -> bool {
+        Arc::ptr_eq(&self.incarnation, incarnation) && self.versions.contains(&version)
+    }
+    pub fn matches_registry(&self, registry: &ProviderRegistry) -> bool {
+        registry.configuration_locked
+            && Arc::ptr_eq(&self.incarnation, &registry.incarnation)
+            && self
+                .versions
+                .iter()
+                .copied()
+                .eq(registry.entries.values().map(|entry| entry.version))
+    }
+}
+
 impl ProviderRegistry {
+    /// Pure comparison witness only for the actual composed immutable set.
+    pub fn team_profile_set_registry_witness(
+        &self,
+    ) -> Result<TeamProfileSetRegistryWitness, RegistryError> {
+        if !self.configuration_locked || !(2..=MAX_TEAM_PROFILE_SET).contains(&self.entries.len()) {
+            return Err(RegistryError::ConfigurationLocked);
+        }
+        Ok(TeamProfileSetRegistryWitness {
+            incarnation: self.incarnation.clone(),
+            versions: self.entries.values().map(|entry| entry.version).collect(),
+        })
+    }
+
     /// Consume two through six independently prepared immutable single
     /// profile generations. No key export, entry cloning, mutation of
     /// either source, or reuse of its consent/dispatch incarnation.
@@ -147,6 +187,39 @@ mod tests {
             Err(RegistryError::ConfigurationLocked)
         );
         // No actual transport attempted in this pure custody test.
+    }
+
+    #[test]
+    fn exact_set_witness_rejects_equal_value_foreign_and_old_single_preparations() {
+        let single = local(3);
+        assert!(single.team_profile_set_registry_witness().is_err());
+        let single_summary = single.list().pop().unwrap();
+        let old_prepared = single
+            .confirm_dispatch_by_host(challenge(&single, &single_summary))
+            .unwrap();
+        let first =
+            ProviderRegistry::compose_persisted_team_profiles(vec![single, local(7)]).unwrap();
+        let foreign =
+            ProviderRegistry::compose_persisted_team_profiles(vec![local(3), local(7)]).unwrap();
+        assert_eq!(first.list(), foreign.list());
+        let witness = first.team_profile_set_registry_witness().unwrap();
+        assert!(witness.matches_registry(&first));
+        assert!(!witness.matches_registry(&foreign));
+        assert!(!old_prepared.matches_team_profile_set(&witness));
+        for summary in first.list() {
+            let a = first
+                .confirm_dispatch_by_host(challenge(&first, &summary))
+                .unwrap();
+            let b = foreign
+                .confirm_dispatch_by_host(challenge(&foreign, &summary))
+                .unwrap();
+            assert_eq!(a.profile_version(), b.profile_version());
+            assert_eq!(a.model(), b.model());
+            assert_eq!(a.context_sha256(), b.context_sha256());
+            assert_eq!(a.request_sha256(), b.request_sha256());
+            assert!(a.matches_team_profile_set(&witness));
+            assert!(!b.matches_team_profile_set(&witness));
+        }
     }
 
     #[test]

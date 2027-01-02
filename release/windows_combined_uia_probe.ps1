@@ -11,13 +11,40 @@ function Require([bool]$ok,[string]$code){if(-not $ok){throw $code}}
 function OutputJson($value){ConvertTo-Json -InputObject $value -Depth 4 -Compress}
 $allowed=@('process','window','uia-root','tree','control','control-owner','control-pattern','changed','action','readback','main-window-missing','main-window-disabled','main-window-ambiguous','additional-owned-window','main-window-unstable','main-window-changed')
 $stage='startup'
+$script:extraEvidence=$null
 trap {
  $reason=$_.Exception.Message
  if($reason -cnotin $allowed){$reason='uia-unavailable'}
- OutputJson @{status='blocked';reason=$reason;phase=$stage}
+ $result=@{status='blocked';reason=$reason;phase=$stage}
+ if($reason -ceq 'additional-owned-window' -and $null -ne $script:extraEvidence){
+  $result['extraWindows']=$script:extraEvidence
+ }
+ OutputJson $result
  exit 0
 }
 . (Join-Path $PSScriptRoot 'team_execution_windows_uia_common.ps1')
+# Only inspect style bits of already-enumerated owned windows. Never change
+# style, focus, z-order, visibility, modality, or permissions.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PixhWindowDiagnostic {
+ [DllImport("kernel32.dll")] static extern void SetLastError(uint error);
+ [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW",SetLastError=true)]
+ static extern IntPtr GetWindowLongPtr(IntPtr h,int index);
+ static long Read(IntPtr h,int index) {
+  SetLastError(0);
+  IntPtr value=GetWindowLongPtr(h,index);
+  if(value==IntPtr.Zero && Marshal.GetLastWin32Error()!=0)throw new Exception("window");
+  return value.ToInt64();
+ }
+ public static int StyleBits(IntPtr h) {
+  long style=Read(h,-16), ex=Read(h,-20);
+  return ((ex&0x80L)!=0?1:0)|((ex&0x08000000L)!=0?2:0)|
+         ((ex&0x40000L)!=0?4:0)|((style&0x80000000L)!=0?8:0);
+ }
+}
+'@
 $names=@{
  settings=(-join @([char]0x8BBE,[char]0x7F6E))
  security=(-join @([char]0x51ED,[char]0x636E,[char]0x4E0E,[char]0x6743,[char]0x9650))
@@ -35,13 +62,57 @@ $names=@{
 # The common helper checks executable, exact kernel FILETIME, CIM ancestry,
 # visible top-level HWND and the registered WebView2 runtime image/version.
 # Diagnostics contain only fixed categories, never foreign titles/classes/paths.
+function ExtraWindowEvidence($owned,[IntPtr]$main){
+ try {
+  $extra=@($owned|Where-Object {$_ -ne $main})
+  if($extra.Count -lt 1){return @{status='unavailable'}}
+  if($extra.Count -gt 4){return @{status='over-bound'}}
+  $facts=@()
+  foreach($h in $extra){
+   [uint32]$pidValue=0
+   [void][PixhReadOnly]::GetWindowThreadProcessId($h,[ref]$pidValue)
+   if($pidValue -ne [uint32]$ProductPid -or -not [PixhReadOnly]::IsWindowVisible($h)){return @{status='unavailable'}}
+   $className=[Text.StringBuilder]::new(128)
+   if([PixhReadOnly]::GetClassName($h,$className,$className.Capacity) -le 0){return @{status='unavailable'}}
+   $bucket=switch -CaseSensitive ($className.ToString()){
+    '#32770' {'native-dialog'}
+    'Chrome_WidgetWin_0' {'chromium-widget'}
+    'Chrome_WidgetWin_1' {'chromium-widget'}
+    'Chrome_WidgetWin_2' {'chromium-widget'}
+    'Chrome_RenderWidgetHostHWND' {'chromium-render-host'}
+    'WebView2' {'webview2-class'}
+    default {'unknown'}
+   }
+   $owner=[PixhReadOnly]::GetWindow($h,4)
+   $relation=if($owner -eq $main){'main'}elseif($owner -eq [IntPtr]::Zero){'none'}else{'other'}
+   $bits=[PixhWindowDiagnostic]::StyleBits($h)
+   $enabled=[PixhReadOnly]::IsWindowEnabled($h)
+   $foreground=[PixhReadOnly]::GetForegroundWindow() -eq $h
+   [uint32]$afterPid=0
+   [void][PixhReadOnly]::GetWindowThreadProcessId($h,[ref]$afterPid)
+   if($afterPid -ne $pidValue -or -not [PixhReadOnly]::IsWindowVisible($h) -or [PixhReadOnly]::GetWindow($h,4) -ne $owner){return @{status='unavailable'}}
+   $facts+=@{class=$bucket;owner=$relation;enabled=$enabled;foreground=$foreground;
+            toolWindow=[bool]($bits -band 1);noActivate=[bool]($bits -band 2);
+            appWindow=[bool]($bits -band 4);popup=[bool]($bits -band 8);sameProcess=$true}
+  }
+  # Refuse to describe a replaced/vanished set as the observed extra windows.
+  $after=@([PixhReadOnly]::Owned([uint32]$ProductPid))
+  if($after.Count -ne $owned.Count){return @{status='unavailable'}}
+  foreach($item in $owned){if($item -notin $after){return @{status='unavailable'}}}
+  return @{status='observed';items=$facts}
+ }catch{return @{status='unavailable'}}
+}
 function ScanMainWindow {
+ $script:extraEvidence=$null
  $owned=@([PixhReadOnly]::Owned([uint32]$ProductPid))
  $main=@($owned|Where-Object {(Title $_) -ceq 'Pixh' -and [PixhReadOnly]::GetWindow($_,4) -eq [IntPtr]::Zero})
  if($main.Count -eq 0){return @{status='main-window-missing'}}
  if($main.Count -gt 1){return @{status='main-window-ambiguous'}}
  if(-not [PixhReadOnly]::IsWindowEnabled($main[0])){return @{status='main-window-disabled'}}
- if($owned.Count -ne 1){return @{status='additional-owned-window'}}
+ if($owned.Count -ne 1){
+  $script:extraEvidence=ExtraWindowEvidence $owned $main[0]
+  return @{status='additional-owned-window'}
+ }
  return @{status='ready';handle=$main[0]}
 }
 function CheckedRows($root,[IntPtr]$h){

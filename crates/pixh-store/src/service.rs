@@ -5,6 +5,8 @@ use super::*;
 use pixh_core::Review;
 #[cfg(feature = "team-execution-wave-rehearsal")]
 mod team_wave;
+#[cfg(feature = "team-profile-set-mixed-wave")]
+pub use team_wave::TeamMixedWaveAdmission;
 #[cfg(feature = "team-execution-wave-rehearsal")]
 pub use team_wave::{TeamWaveAdmission, TeamWaveArm, TeamWaveDispatchTicket, TeamWaveEntry};
 #[cfg(feature = "team-profile-set-activation")]
@@ -22,6 +24,8 @@ enum LiveTeamTargets {
     Wave {
         identity: Arc<()>,
         targets: BTreeMap<RunKey, team_wave::WaveLiveTarget>,
+        #[cfg(feature = "team-profile-set-mixed-wave")]
+        set_witness: Option<TeamProfileSetReadWitness>,
     },
 }
 #[cfg(feature = "team-execution-product")]
@@ -2731,6 +2735,8 @@ enum Message {
     NativeV7StartupMode(u64, SyncSender<Result<Option<CompatibleV7OpenKind>, StoreError>>),
     #[cfg(feature = "team-execution-wave-rehearsal")]
     AdmitTeamWave(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
+    #[cfg(feature = "team-profile-set-mixed-wave")]
+    AdmitMixedTeamWave(TeamProfileSetReadWitness,pixh_team::Scope,u64,Vec<TeamWaveEntry>,SyncSender<Result<TeamMixedWaveAdmission,StoreError>>),
     #[cfg(all(test,feature = "team-execution-wave-rehearsal"))]
     AdmitTeamWaveTestFailure(pixh_team::Scope, u64, Vec<TeamWaveEntry>, SyncSender<Result<TeamWaveAdmission, StoreError>>),
     #[cfg(feature = "team-execution-wave-rehearsal")]
@@ -3189,6 +3195,22 @@ impl CatalogActor {
                             ))]
                             Message::NativeV7StartupMode(expected, reply) => {
                                 let _ = reply.send(service.native_v7_startup_mode(&auth, expected));
+                            }
+                            #[cfg(feature = "team-profile-set-mixed-wave")]
+                            Message::AdmitMixedTeamWave(
+                                witness,
+                                scope,
+                                expected,
+                                entries,
+                                reply,
+                            ) => {
+                                let result = service.admit_mixed_team_wave(
+                                    &auth, witness, scope, expected, entries,
+                                );
+                                let committed = result.is_ok();
+                                if reply.send(result).is_err() && committed {
+                                    service.store.poisoned = true;
+                                }
                             }
                             #[cfg(feature = "team-execution-wave-rehearsal")]
                             Message::AdmitTeamWave(scope, expected, entries, reply) => {

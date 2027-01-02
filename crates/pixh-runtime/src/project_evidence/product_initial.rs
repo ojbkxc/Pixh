@@ -1675,6 +1675,83 @@ mod actual_product_owner {
                     )
                     .is_err()
                 );
+                #[cfg(feature = "native-project-recovery")]
+                {
+                    use pixh_store::{ProjectRecoveryPreview, ProjectRecoveryStage};
+                    let preview = ProjectRecoveryPreview::open(scratch.profile()).unwrap();
+                    assert_eq!(preview.scope(), scope);
+                    assert_eq!(preview.revision(), final_revision);
+                    let [prior] = preview.candidates()[..] else {
+                        panic!("exact startup prior project")
+                    };
+                    assert_eq!(prior.task, task);
+                    assert_eq!(prior.stage, ProjectRecoveryStage::InitialArmedUnsettled);
+                    assert!(prior.fence.is_some() && prior.remote_outcome_unknown());
+                    let mut recovery = preview.open_after_native_review().unwrap();
+                    assert!(
+                        recovery
+                            .preview_close(prior.key, task, final_revision - 1)
+                            .is_err()
+                    );
+                    assert!(
+                        recovery
+                            .preview_close(
+                                prior.key,
+                                TaskId::new(task.get() + 1).unwrap(),
+                                final_revision
+                            )
+                            .is_err()
+                    );
+                    let denied = recovery
+                        .preview_close(prior.key, task, final_revision)
+                        .unwrap()
+                        .deny();
+                    assert_eq!(denied, prior);
+                    assert_eq!(recovery.candidates().unwrap(), vec![prior]);
+                    let stale_duplicate = recovery
+                        .preview_close(prior.key, task, final_revision)
+                        .unwrap()
+                        .approve_by_native();
+                    let approved = recovery
+                        .preview_close(prior.key, task, final_revision)
+                        .unwrap()
+                        .approve_by_native();
+                    let receipt = recovery.commit_close(approved).unwrap();
+                    assert_eq!(receipt.key, prior.key);
+                    assert_eq!(receipt.fence, prior.fence);
+                    assert_eq!(receipt.revision, final_revision + 1);
+                    assert!(receipt.remote_outcome_unknown);
+                    assert!(recovery.commit_close(stale_duplicate).is_err());
+                    assert!(recovery.candidates().unwrap().is_empty());
+                    no_request(&listener);
+                    let revision = recovery.finish().unwrap();
+                    let preview = CatalogActor::preview_project_initial_v7_open(
+                        scratch.profile(),
+                        scope,
+                        revision,
+                    )
+                    .unwrap();
+                    let reopened =
+                        CatalogActor::open_project_initial_v7(preview.approve_by_host()).unwrap();
+                    let status = reopened
+                        .project_product_status(prior.key, revision)
+                        .unwrap();
+                    assert_eq!(status.stage, ProjectProductStage::ClosedUnknown);
+                    assert!(status.result_id.is_none());
+                    assert!(
+                        reopened
+                            .project_product_final_text(prior.key, revision)
+                            .is_err()
+                    );
+                    assert!(
+                        !reopened
+                            .model_runtime_setup_state()
+                            .unwrap()
+                            .runtime_enabled
+                    );
+                    reopened.shutdown().unwrap();
+                    no_request(&listener);
+                }
             }
             if let Some((key, result_id, revision)) = reopen {
                 assert_eq!(revision, final_revision);
