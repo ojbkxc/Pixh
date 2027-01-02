@@ -1,9 +1,10 @@
-//! Original, non-dispatching protocol selection and native-consent planning.
-//! This candidate is deliberately separate from the existing OpenAI registry
-//! activation and execution types: no conversion, credential custody, network
-//! client, provider fallback or durable mutation exists here. A later host
-//! must bind an actual independently verified catalog generation and real
-//! native consent before introducing any transport authority.
+//! Original protocol selection and native-consent planning, plus a sealed
+//! Anthropic provider owner after explicit native setup/dispatch approval.
+//! Deliberately separate from OpenAI activation and execution types; no
+//! implicit protocol conversion, credential reuse, provider fallback, worker
+//! registration, durable mutation or renderer authority. The actual host
+//! must verify an independently enabled durable protocol generation and run
+//! admission before invoking this native-only owner.
 
 use super::{ModelId, ProfileVersion};
 use crate::{
@@ -487,7 +488,8 @@ impl DispatchReview<'_> {
 
 /// No Clone, Debug, Serialize, credential, public body getter, public
 /// constructor or conversion to the existing OpenAI PreparedExecution.
-/// Receipt intentionally cannot dispatch to any protocol.
+/// This receipt alone cannot dispatch; the separately bound owner consumes
+/// the still-private, freshly reviewed challenge at its dispatch boundary.
 pub struct PreparedProtocolRequest {
     incarnation: Arc<()>,
     scope: ProfileVersion,
@@ -526,6 +528,16 @@ impl PreparedProtocolRequest {
         self.consent_sha256
     }
 }
+
+// Native owner is explicitly feature-gated just like persisted provider
+// activation. The pure protocol planning API remains independently usable.
+#[cfg(any(test, feature = "persisted-activation"))]
+mod owner;
+#[cfg(any(test, feature = "persisted-activation"))]
+pub use owner::{
+    AnthropicBoundOwner, AnthropicCompletionEvidence, AnthropicExecutionError,
+    FreshAnthropicCredential,
+};
 
 #[cfg(test)]
 mod tests {

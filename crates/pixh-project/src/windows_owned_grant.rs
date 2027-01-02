@@ -6,14 +6,21 @@ use crate::{
     AccessRequest, Binding, CurrentWorkspace, DirectoryListing, Error, TextFile, valid_component,
     validate_relative,
     windows_ntfs::{
-        GetVolumeInformationByHandleW, Handle,
-        read_list::{CustodyPolicy, ReadOnlyRoot, Refusal, Result as NativeResult, file_identity},
+        FileIdInfo, GetVolumeInformationByHandleW, Handle,
+        read_list::{
+            CustodyPolicy, ReadOnlyRoot, Refusal, Result as NativeResult, file_identity,
+            path_component, verify_owned_anchor,
+        },
     },
 };
 use std::{
     ffi::c_void,
     mem::size_of,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Path, PathBuf},
     ptr::null_mut,
 };
 
@@ -338,6 +345,135 @@ fn map(error: Refusal) -> Error {
     }
 }
 
+// These paths are native display/selection values only. No normalization
+// of DOS aliases or selected root shortcuts, and no path-based acquisition.
+fn displayed_anchor(path: &[u16]) -> Result<PathBuf, Error> {
+    let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+    if !path.starts_with(&prefix) || path.len() <= 7 {
+        return Err(Error::UnsafePath);
+    }
+    let text = String::from_utf16(&path[4..]).map_err(|_| Error::InvalidPath)?;
+    if text.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){return Err(Error::InvalidPath);}
+    Ok(PathBuf::from(text))
+}
+fn selected_child(anchor: &[u16], chosen: &Path) -> Result<String, Error> {
+    let display = displayed_anchor(anchor)?;
+    let parent: Vec<u16> = display.as_os_str().encode_wide().collect();
+    let wide: Vec<u16> = chosen.as_os_str().encode_wide().collect();
+    let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+    let raw = wide.strip_prefix(prefix.as_slice()).unwrap_or(&wide);
+    if raw.len() > MAX_ANCHOR_PATH
+        || !raw.starts_with(&parent)
+        || raw.get(parent.len()) != Some(&92)
+    {
+        return Err(Error::UnsafePath);
+    }
+    let name = String::from_utf16(&raw[parent.len() + 1..]).map_err(|_| Error::InvalidPath)?;
+    if !valid_component(&name) {
+        return Err(Error::InvalidPath);
+    }
+    path_component(&name).map_err(map)?;
+    Ok(name)
+}
+
+/// One native-only, pre-authorized anchor handle. Not constructed from a
+/// picker path. The picker is merely a native selection of one direct child
+/// in this already trusted, current-user-only private NTFS folder.
+pub struct WindowsOwnedAnchor {
+    handle: OwnedHandle,
+    policy: OwnerPolicy,
+    identity: FileIdInfo,
+}
+impl WindowsOwnedAnchor {
+    pub fn from_trusted_handle(handle: OwnedHandle) -> Result<Self, Error> {
+        let policy = OwnerPolicy {
+            user: process_user().map_err(map)?,
+            anchor_path: final_local_path(&handle).map_err(map)?,
+            volume: ntfs_volume(&handle).map_err(map)?,
+        };
+        let identity = verify_owned_anchor(&handle, policy.volume, Some(&policy)).map_err(map)?;
+        Ok(Self {
+            handle,
+            policy,
+            identity,
+        })
+    }
+    fn revalidate(&self) -> Result<(), Error> {
+        if verify_owned_anchor(&self.handle, self.policy.volume, Some(&self.policy)).map_err(map)?
+            != self.identity
+        {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+    /// For trusted native picker initialization, not serialization or IPC.
+    pub fn picker_start_path(&self) -> Result<PathBuf, Error> {
+        self.revalidate()?;
+        displayed_anchor(&self.policy.anchor_path)
+    }
+    /// The returned candidate can only be revalidated/displayed. It cannot
+    /// list/read until native owner separately receives actual approval.
+    pub fn capture_native_selection(
+        self,
+        grant_id: u64,
+        selected: CurrentWorkspace,
+        path: &Path,
+    ) -> Result<WindowsPendingGrant, Error> {
+        self.revalidate()?;
+        let name = selected_child(&self.policy.anchor_path, path)?;
+        let display = self.picker_start_path()?.join(&name);
+        let binding = Binding::new(grant_id, selected)?;
+        let root = ReadOnlyRoot::from_held_anchor(
+            self.handle,
+            &name,
+            self.policy.volume,
+            Some(Box::new(self.policy)),
+        )
+        .map_err(map)?;
+        Ok(WindowsPendingGrant {
+            grant: WindowsOwnedGrant { root, binding },
+            scope: selected,
+            grant_id,
+            display,
+        })
+    }
+}
+/// Move-only native pending candidate. This object contains no mutable or
+/// read API; the native owner must separately prove the exact OS affirmative
+/// response. Calling finish is NOT proof of user consent by itself.
+pub struct WindowsPendingGrant {
+    grant: WindowsOwnedGrant,
+    scope: CurrentWorkspace,
+    grant_id: u64,
+    display: PathBuf,
+}
+impl WindowsPendingGrant {
+    pub fn display_path(&self) -> &Path {
+        &self.display
+    }
+    pub fn revalidate_for_native_consent(&self, current: CurrentWorkspace) -> Result<(), Error> {
+        if current != self.scope {
+            return Err(Error::ScopeMismatch);
+        }
+        self.grant.revalidate_native_candidate(
+            current,
+            AccessRequest {
+                grant_id: self.grant_id,
+                workspace_id: current.workspace_id,
+                workspace_epoch: current.workspace_epoch,
+                expected_revision: current.revision,
+            },
+        )
+    }
+    pub fn finish_after_native_approval(
+        self,
+        current: CurrentWorkspace,
+    ) -> Result<WindowsOwnedGrant, Error> {
+        self.revalidate_for_native_consent(current)?;
+        Ok(self.grant)
+    }
+}
+
 /// Private held-anchor candidate; ordinary Windows ProjectGrant stays
 /// unavailable. This constructor is NOT native picker/consent authority.
 /// Caller must already own a trusted native anchor and approve the exact
@@ -412,6 +548,28 @@ impl WindowsOwnedGrant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_selection_only_exact_direct_child() {
+        let root: Vec<_> = r"\\?\C:\Private\anchor".encode_utf16().collect();
+        for name in [r"C:\Private\anchor\child", r"\\?\C:\Private\anchor\child"] {
+            assert_eq!(selected_child(&root, Path::new(name)), Ok("child".into()));
+        }
+        for name in [
+            r"C:\Private\anchor",
+            r"C:\Private\anchorElse\child",
+            r"C:\Private\anchor\child\nested",
+            r"C:\Private\anchor\.",
+            r"C:\Private\anchor\..",
+            r"C:\Private\anchor\alias~1",
+            r"C:\Private\anchor\file:ads",
+            r"c:\Private\anchor\child",
+            r"\\server\share\child",
+            r"C:/Private/anchor/child",
+        ] {
+            assert!(selected_child(&root, Path::new(name)).is_err());
+        }
+    }
 
     #[test]
     fn sid_bounds_and_foreign_identity_are_exact() {

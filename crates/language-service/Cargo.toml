@@ -11,6 +11,9 @@ publish.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"
+
 [features]
 synthetic-stdio = []
 

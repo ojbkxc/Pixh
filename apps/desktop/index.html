@@ -218,9 +218,10 @@
             刷新记录
           </button>
         </div>
+        <p id="project-unavailable" class="section-hint" hidden></p>
         <details id="project-files" class="project-files" hidden>
           <summary id="project-files-summary">项目文件（只读）</summary>
-          <p class="section-hint">仅在当前原生工作区，通过系统选择器授权一个本机文件夹。不会自动读取、上传或加入对话，重启后需重新授权。</p>
+          <p class="section-hint" id="project-access-hint">仅在当前原生工作区，通过系统选择器授权一个本机文件夹。不会自动读取、上传或加入对话，重启后需重新授权。</p>
           <p id="project-status" role="status" aria-live="polite"></p>
           <div class="project-controls">
             <button id="project-refresh" type="button">读取项目状态</button>
@@ -228,8 +229,9 @@
             <button id="project-revoke" type="button" hidden>撤销授权</button>
             <button id="project-browse" type="button" hidden>读取文件列表</button>
             <button id="project-up" type="button" hidden>返回上级</button>
+            <button id="project-root" type="button" hidden>返回授权文件夹</button>
           </div>
-          <p id="project-location" class="section-hint"></p>
+          <p id="project-location" class="section-hint" tabindex="-1"></p>
           <ul id="project-list" aria-label="当前项目目录"></ul>
           <div id="project-preview" hidden role="region" aria-labelledby="project-preview-title">
             <div class="project-controls"><h3 id="project-preview-title"></h3><button id="project-close-preview" type="button">关闭预览</button></div>
@@ -268,6 +270,8 @@
         </form>
         <div class="model-actions">
           <p id="model-status" role="status" aria-live="polite"></p>
+          <p id="model-saved-hint" class="section-hint" role="status" hidden></p>
+          <button id="model-send-saved" type="button" hidden>发送已保存消息</button>
           <div id="model-recovery" role="region" aria-label="历史模型任务恢复" hidden></div>
           <button id="model-open-workspaces" type="button" hidden>选择工作区</button>
           <button id="model-cancel" type="button" hidden>请求停止模型</button>
@@ -377,6 +381,7 @@
                 <button type="button" class="preset-chip" data-provider-preset="ollama" data-local-preset hidden>Ollama（本机）</button>
                 <button type="button" class="preset-chip" data-provider-preset="lmstudio" data-local-preset hidden>LM Studio（本机）</button>
               </div>
+              <p class="section-hint">模板仅填入示例地址与模型 ID，不验证服务或模型是否可用，不会自动连接。请按实际服务修改。</p>
               <div id="provider-transport-field" hidden>
                 <label for="provider-transport">模型服务类型</label>
                 <select id="provider-transport"><option value="public-https">远程 HTTPS 服务</option><option value="local-loopback-anonymous">本机 HTTP 服务（无需密钥）</option></select>
@@ -388,7 +393,7 @@
               <input id="provider-model" maxlength="128" autocomplete="off" required>
               <label id="provider-mode-label" for="provider-mode">认证方式</label>
               <select id="provider-mode"><option value="bearer-required">Bearer API Key</option><option value="anonymous">无需密钥</option></select>
-              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显）</label>
+              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显；更改服务地址后需重新输入）</label>
               <input id="provider-key" type="password" maxlength="8192" autocomplete="off" required>
               <button id="provider-create-submit" type="submit">确认并创建模型配置</button>
             </form>

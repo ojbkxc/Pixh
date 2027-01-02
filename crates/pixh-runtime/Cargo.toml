@@ -7,6 +7,8 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+# Explicit native-only model-list consent; no default provider request.
+native-model-discovery = ["native-worker", "native-profile-activation"]
 native-project-tool-evidence = ["native-team-execution-product", "pixh-provider/project-tool-response"]
 # Explicit same owned synthetic Linux fixture; not a native product feature.
 native-project-initial-e2e-rehearsal = ["native-project-tool-evidence", "pixh-store/project-initial-e2e-rehearsal", "pixh-provider/project-initial-e2e-rehearsal"]

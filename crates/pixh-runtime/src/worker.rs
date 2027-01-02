@@ -47,6 +47,11 @@ use pixh_provider::registry::project_evidence::owned_loopback_fixture::OwnedInit
 #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
 use pixh_store::PrivateProjectFixtureSetup;
 
+#[cfg(feature = "native-model-discovery")]
+mod models_probe;
+#[cfg(feature = "native-model-discovery")]
+pub use models_probe::{ModelsProbeDisplay, ModelsProbePrompt, ModelsProbeRequest};
+
 const MAILBOX: usize = 16;
 const ACK_WAIT: Duration = Duration::from_secs(30);
 // Private synthetic fixture only; an enqueued reply is not an admission ACK.
@@ -367,6 +372,8 @@ enum Message {
     Dismiss(ConsentIdentity, Reply<()>),
     Cancel(RunKey, u64, Reply<CommitReceipt>),
     Profiles(Reply<Vec<ProfileSummary>>),
+    #[cfg(feature = "native-model-discovery")]
+    Probe(models_probe::ProbeMessage),
     #[cfg(feature = "native-team-execution-product")]
     TeamPreview(TeamConsentRequest, Reply<NativeTeamConsentPrompt>),
     #[cfg(feature = "native-team-execution-product")]
@@ -396,37 +403,42 @@ fn reject_initial_fixture(
 }
 impl Message {
     fn closed(self) {
+        self.reject(WorkerError::Closed);
+    }
+    fn reject(self, error: WorkerError) {
         match self {
             Self::Start(_, reply) | Self::Approve(_, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             Self::Preview(_, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             Self::Dismiss(_, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             Self::Cancel(_, _, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
+            #[cfg(feature = "native-model-discovery")]
+            Self::Probe(message) => message.reject(error),
             Self::Profiles(reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamPreview(_, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamApprove(_, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             #[cfg(feature = "native-team-execution-product")]
             Self::TeamDismiss(_, reply) => {
-                let _ = reply.send(Err(WorkerError::Closed));
+                let _ = reply.send(Err(error));
             }
             #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
             Self::ProjectInitialFixture(fixture, _, _, reply) => {
-                reject_initial_fixture(*fixture, reply, WorkerError::Closed)
+                reject_initial_fixture(*fixture, reply, error)
             }
         }
     }
@@ -857,6 +869,8 @@ async fn run_worker(
         purge,
     } = policy;
     let mut pending: Option<PendingConsent> = None;
+    #[cfg(feature = "native-model-discovery")]
+    let mut probe_pending: Option<models_probe::PendingProbe> = None;
     #[cfg(feature = "native-team-execution-product")]
     let mut team_pending: Option<PendingTeamConsent> = None;
     loop {
@@ -864,6 +878,8 @@ async fn run_worker(
             break;
         }
         let expires = pending.as_ref().map(|p| p.deadline);
+        #[cfg(feature = "native-model-discovery")]
+        let expires = expires.or_else(|| probe_pending.as_ref().map(|p| p.deadline));
         #[cfg(feature = "native-team-execution-product")]
         let expires = expires.or_else(|| team_pending.as_ref().map(|p| p.deadline));
         let message = tokio::select! {
@@ -871,6 +887,8 @@ async fn run_worker(
             _=stop.changed()=>break,
             _=async { if let Some(expires)=expires {tokio::time::sleep_until(expires).await} }, if expires.is_some()=>{
                 pending=None;
+                #[cfg(feature = "native-model-discovery")]
+                {probe_pending=None;}
                 #[cfg(feature = "native-team-execution-product")]
                 {team_pending=None;}
                 continue;
@@ -885,10 +903,34 @@ async fn run_worker(
         let team_busy = team_pending.is_some();
         #[cfg(not(feature = "native-team-execution-product"))]
         let team_busy = false;
+        #[cfg(feature = "native-model-discovery")]
+        let probe_busy = probe_pending.is_some();
+        #[cfg(not(feature = "native-model-discovery"))]
+        let probe_busy = false;
         let (run, user, reply) = match message {
+            #[cfg(feature = "native-model-discovery")]
+            Message::Probe(message) => {
+                let mut context = models_probe::ProbeContext {
+                    actor: &actor,
+                    registry: &registry,
+                    generation: &generation,
+                    transport: &transport,
+                    identity: &identity,
+                    consent_ttl,
+                    receiver: &mut receiver,
+                    stop: &mut stop,
+                };
+                if context
+                    .handle(message, &mut probe_pending, pending.is_some() || team_busy)
+                    .await
+                {
+                    break;
+                }
+                continue;
+            }
             #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
             Message::ProjectInitialFixture(fixture, setup, revision, reply) => {
-                if pending.is_some() || team_busy {
+                if pending.is_some() || team_busy || probe_busy {
                     reject_initial_fixture(*fixture, reply, WorkerError::Busy);
                     continue;
                 }
@@ -934,7 +976,7 @@ async fn run_worker(
             }
             #[cfg(feature = "native-team-execution-product")]
             Message::TeamPreview(request, reply) => {
-                if pending.is_some() || team_busy {
+                if pending.is_some() || team_busy || probe_busy {
                     let _ = reply.send(Err(WorkerError::Busy));
                     continue;
                 }
@@ -1039,7 +1081,7 @@ async fn run_worker(
                 continue;
             }
             Message::Preview(draft, reply) => {
-                if pending.is_some() || team_busy {
+                if pending.is_some() || team_busy || probe_busy {
                     let _ = reply.send(Err(WorkerError::Busy));
                     continue;
                 }
@@ -1158,7 +1200,7 @@ async fn run_worker(
                 }
                 // Legacy trusted fixture API does not bypass a live native
                 // consent prompt. No renderer start command is registered.
-                if pending.is_some() || team_busy {
+                if pending.is_some() || team_busy || probe_busy {
                     let _ = reply.send(Err(WorkerError::Busy));
                     continue;
                 }
@@ -1238,6 +1280,8 @@ async fn run_worker(
                     match message{
                         Some(Message::Start(_,reply) | Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                         Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        #[cfg(feature = "native-model-discovery")]
+                        Some(Message::Probe(message))=>message.reject(WorkerError::Busy),
                         Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                         #[cfg(feature = "native-team-execution-product")]
                         Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
@@ -1347,6 +1391,8 @@ async fn execute_team_owned(
                 match message{
                     Some(Message::Start(_,reply)|Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        #[cfg(feature = "native-model-discovery")]
+                        Some(Message::Probe(message))=>message.reject(WorkerError::Busy),
                     Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
@@ -1514,6 +1560,8 @@ async fn execute_project_initial_fixture_owned(
                 match message{
                     Some(Message::Start(_,reply)|Message::Approve(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::Preview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
+                        #[cfg(feature = "native-model-discovery")]
+                        Some(Message::Probe(message))=>message.reject(WorkerError::Busy),
                     Some(Message::Dismiss(_,reply))=>{let _=reply.send(Err(WorkerError::ConsentInactive));}
                     Some(Message::TeamPreview(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}
                     Some(Message::TeamApprove(_,reply))=>{let _=reply.send(Err(WorkerError::Busy));}

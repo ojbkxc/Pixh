@@ -174,7 +174,7 @@ function modelWorkbench(scenario,windowed=false){
   vm.runInContext(section("async function nativeOperation(","function mutateNative(")+
     section("function createTranscriptView(){","/** Separate durable catalog UI.")+
     "\nconst fixtureView=createTranscriptView();function renderNative(){fixtureView.update()}renderNative();",scope);
-  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},mismatchReadback(value){wrongReadback=value},
+  return {nodes,calls,scope,counts:()=>[appendCount,sendCount,cancelCount],loseReadback(){unavailable=true},mismatchReadback(value){wrongReadback=value},existingBinding(){run={...status,revision,phase:"closed",termination:"remote-outcome-unknown",resultMessageId:null,userMessageId:rows.at(-1).id}},
     async submit(text,toModel){nodes.get("transcript-input").value=text;nodes.get("transcript-input").oninput();return toModel?nodes.get("model-send").onclick():nodes.get("transcript-form").onsubmit({preventDefault(){}})},
     async draftAndSend(){await nodes.get("transcript-refresh").onclick();await this.submit("Synthetic user",true)},
     finish(){revision++;rows.push({id:String(revision),revision,role:"assistant",replyTo:run.userMessageId,text:longBody});run={...run,revision,phase:"closed",resultMessageId:String(revision)}},
@@ -488,6 +488,19 @@ function providerWorkbench(initialSnapshot,initialMetadata,scenario){
   };
   return {nodes,scope,calls,cleared,render,create};
 }
+
+test("editing the create destination discards only the previous destination credential draft without IPC",()=>{
+  const w=providerWorkbench(snapshot,ready,"denied"),endpoint=w.nodes.get("provider-endpoint"),
+    key=w.nodes.get("provider-key"),activateKey=w.nodes.get("provider-activate-key");
+  endpoint.value="https://first.invalid/v1/chat/completions";key.value="synthetic-old-key";
+  activateKey.value="synthetic-saved-profile-draft";
+  endpoint.value="https://second.invalid/v1/chat/completions";endpoint.oninput();
+  assert.equal(key.value,"");
+  assert.equal(activateKey.value,"synthetic-saved-profile-draft");
+  assert.match(w.nodes.get("provider-status").textContent,/服务地址已变更/);
+  assert.deepEqual(w.calls,[]);
+  assert.equal(endpoint.value,"https://second.invalid/v1/chat/completions");
+});
 
 test("settings never permits profile changes from cached active metadata with unavailable or stopped snapshot",async()=>{
   const w=providerWorkbench(snapshot,ready,"denied");
@@ -978,6 +991,48 @@ test("verified save-only record retires prior terminal model status without alte
     await w.nodes.get("transcript-refresh").onclick();
     assert.match(w.nodes.get("model-status").textContent,/当前模型：fixture-model/);
     assert.deepEqual(w.counts(),[2,1,outcome==="cancel"?1:0]);
+  }
+});
+
+test("explicit send of a verified saved tail dispatches its existing ID exactly once without another append",async()=>{
+  for(const windowed of [false,true]){
+    const w=modelWorkbench("success",windowed),saved=w.nodes.get("model-send-saved");
+    await w.nodes.get("transcript-refresh").onclick();await w.submit("Saved, now send explicitly",false);
+    assert.deepEqual(w.counts(),[1,0,0]);assert.equal(saved.hidden,false);
+    assert.match(saved.textContent,/#3/);
+    await saved.onclick();
+    assert.deepEqual(w.counts(),[1,1,0]);assert.equal(saved.hidden,true);
+    const sendAt=w.calls.findIndex(([c])=>c==="send_model_message");
+    assert.ok(w.calls.slice(0,sendAt).some(([c,p])=>c==="read_model_run_status"&&p.userMessageId==="3"));
+    assert.equal(w.calls[sendAt][1].userMessageId,"3");
+    await saved.onclick();assert.deepEqual(w.counts(),[1,1,0]);
+    w.finish();await w.nodes.get("model-check").onclick();
+    assert.equal(w.nodes.get("transcript-entries").children.length,2);
+    assert.equal(saved.hidden,true);
+  }
+});
+
+test("saved-tail preflight refuses changed text, unavailable status, existing binding and unknown prior admission",async()=>{
+  for(const windowed of [false,true]){
+    for(const reason of ["changed","unavailable","bound"]){
+      const w=modelWorkbench("success",windowed),saved=w.nodes.get("model-send-saved");
+      await w.nodes.get("transcript-refresh").onclick();await w.submit("Saved only",false);
+      if(reason==="changed")w.mismatchReadback(true);
+      else if(reason==="unavailable")w.loseReadback();
+      else w.existingBinding();
+      await saved.onclick();assert.deepEqual(w.counts(),[1,0,0]);
+      assert.equal(saved.hidden,true);await saved.onclick();assert.deepEqual(w.counts(),[1,0,0]);
+      assert.match(w.nodes.get("model-saved-hint").textContent,reason==="bound"?/已有原生运行记录/:/本次未发送/);
+    }
+    const uncertain=modelWorkbench("unknown",windowed);
+    await uncertain.draftAndSend();
+    const saved=uncertain.nodes.get("model-send-saved");assert.equal(saved.hidden,true);
+    await saved.onclick();assert.deepEqual(uncertain.counts(),[1,1,0]);
+    const denied=modelWorkbench("denied",windowed);await denied.draftAndSend();
+    const deniedSaved=denied.nodes.get("model-send-saved");
+    assert.equal(deniedSaved.hidden,false);await deniedSaved.onclick();
+    assert.deepEqual(denied.counts(),[1,2,0]); // explicit second native consent, not duplicate append or auto retry
+    assert.match(denied.nodes.get("model-status").textContent,/未批准发送/);
   }
 });
 

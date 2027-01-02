@@ -91,9 +91,16 @@ enum ConsentKind {
     #[cfg(any(
         all(feature = "native-project-product", target_os = "linux"),
         all(
-            test,
             target_os = "macos",
-            feature = "native-macos-project-chooser-rehearsal"
+            any(
+                feature = "native-macos-project-metadata",
+                all(test, feature = "native-macos-project-chooser-rehearsal")
+            )
+        ),
+        all(
+            test,
+            target_os = "windows",
+            feature = "native-windows-project-chooser-rehearsal"
         )
     ))]
     ProjectReadOnly,
@@ -103,16 +110,26 @@ enum ConsentKind {
     ProjectToolDisclosure,
 }
 
-// Candidate-only adapter: no main window command, permission or ordinary
-// project capability is registered. The test build type-checks real AppKit
-// bindings without presenting a dialog or touching user data.
+// Explicit nondefault metadata product or private compile/test rehearsal.
+// The latter never registers a command or opens a real native picker.
 #[cfg(all(
-    test,
     target_os = "macos",
-    feature = "native-macos-project-chooser-rehearsal"
+    any(
+        feature = "native-macos-project-metadata",
+        all(test, feature = "native-macos-project-chooser-rehearsal")
+    )
 ))]
 #[path = "native_macos_project.rs"]
-mod macos_project;
+pub(crate) mod macos_project;
+
+// Candidate-only Windows owner. No registered command/capability.
+#[cfg(all(
+    test,
+    target_os = "windows",
+    feature = "native-windows-project-chooser-rehearsal"
+))]
+#[path = "native_windows_project.rs"]
+mod windows_project;
 
 pub(crate) struct ConsentText(String, ConsentKind);
 impl ConsentKind {
@@ -149,9 +166,16 @@ impl ConsentKind {
             #[cfg(any(
                 all(feature = "native-project-product", target_os = "linux"),
                 all(
-                    test,
                     target_os = "macos",
-                    feature = "native-macos-project-chooser-rehearsal"
+                    any(
+                        feature = "native-macos-project-metadata",
+                        all(test, feature = "native-macos-project-chooser-rehearsal")
+                    )
+                ),
+                all(
+                    test,
+                    target_os = "windows",
+                    feature = "native-windows-project-chooser-rehearsal"
                 )
             ))]
             Self::ProjectReadOnly => "Pixh - Allow local project reading",
@@ -195,9 +219,11 @@ impl ConsentKind {
             #[cfg(any(
                 all(feature = "native-project-product", target_os = "linux"),
                 all(
-                    test,
                     target_os = "macos",
-                    feature = "native-macos-project-chooser-rehearsal"
+                    any(
+                        feature = "native-macos-project-metadata",
+                        all(test, feature = "native-macos-project-chooser-rehearsal")
+                    )
                 )
             ))]
             Self::ProjectReadOnly => "Allow read-only access",

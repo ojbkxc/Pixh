@@ -326,8 +326,13 @@ impl Collector {
                 self.finished = true;
             }
             Event::Usage(usage) => {
-                // The underlying decoder already validates arithmetic consistency
-                // and refuses duplicate usage records.
+                // Arithmetic is decoder-validated. Product receipts may
+                // claim final upstream usage only AFTER the real choice
+                // finish (including the same finish+usage chunk). Early
+                // partial usage must not become a fabricated final count.
+                if !self.finished || self.usage.is_some() {
+                    return Err(ReplyError::InvalidTerminal);
+                }
                 self.usage = Some(usage);
             }
             Event::Done => {
@@ -936,6 +941,40 @@ mod tests {
             Collector::default().complete(),
             Err(ReplyError::InvalidTerminal)
         );
+    }
+
+    #[tokio::test]
+    async fn actual_early_usage_is_not_a_final_completion_receipt() {
+        let body = concat!(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":0,\"total_tokens\":1}}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"later text\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (endpoint, task) = serve(move |mut socket| {
+            let _ = read_request(&mut socket);
+            headers(&mut socket, "text/event-stream", body.len());
+            let _ = socket.write_all(body.as_bytes());
+        });
+        let (registry, profile) = registry(endpoint);
+        let prepared = registry
+            .prepare_execution(
+                approved(&registry, &profile),
+                [1; 32],
+                profile.model.clone(),
+                request(),
+            )
+            .unwrap();
+        let result = registry
+            .execute(prepared, &normal_transport(), &Cancellation::new())
+            .await;
+        assert_eq!(
+            result.err(),
+            Some(ExecutionFailure {
+                kind: ExecutionErrorKind::Reply(ReplyError::InvalidTerminal),
+                delivery: Delivery::MayHaveReachedProvider
+            })
+        );
+        task.join().unwrap();
     }
 
     #[tokio::test]

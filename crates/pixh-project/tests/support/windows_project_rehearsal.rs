@@ -371,15 +371,49 @@ fn private_owned_grant_scope_and_real_protected_acl() {
     let nested = project.join("nested");
     let inside = nested.join("inside.txt");
     let foreign = project.join("foreign.txt");
+    let outside_file = outside.join("inside.txt");
+    let link = project.join("link");
     fs::write(&foreign, "fixture only").unwrap();
-    for p in [&scratch.0, &project, &nested, &inside] {
+    // Build the entire synthetic tree before changing any ACL. SetSecurityInfo
+    // propagates inheritance changes into unprotected descendants; protecting
+    // a parent first can strip all inherited access from an existing child.
+    // The outside file is still inside this disposable Scratch and shares
+    // its ACL with the hard link. The symlink itself, not its target, is
+    // protected by private_fixture_acl's OPEN_REPARSE_POINT handle.
+    fs::hard_link(&outside_file, project.join("hard.txt")).unwrap();
+    symlink_dir(&outside, &link).unwrap();
+    private_fixture_acl(&foreign, true);
+    for p in [
+        &inside,
+        &outside_file,
+        &link,
+        &nested,
+        &outside,
+        &project,
+        &scratch.0,
+    ] {
         private_fixture_acl(p, false);
     }
-    private_fixture_acl(&foreign, true);
-    // Same-volume hard link and reparse object must never gain authorization,
-    // including when the destination happens to have our fixture's ACL.
-    fs::hard_link(outside.join("inside.txt"), project.join("hard.txt")).unwrap();
-    symlink_dir(&outside, project.join("link")).unwrap();
+    // Confirm that the intentionally excluded objects are actually reachable
+    // as metadata under the synthetic owner, rather than excluded by an
+    // accidental inherited-access failure or a missing object.
+    assert_eq!(fs::read(&outside_file).unwrap(), b"outside");
+    {
+        let root = fixture_anchor(&project);
+        let other = fixture_anchor(&outside);
+        let hard = child(&root, "hard.txt", false).expect("fixture hard-link metadata");
+        let original = child(&other, "inside.txt", false).expect("fixture outside-file metadata");
+        assert_eq!(identity(&hard), identity(&original));
+        assert_eq!(raw_standard(&hard).links, 2);
+        let reparse = child(&root, "link", false).expect("fixture symlink metadata");
+        assert_eq!(raw_tag(&reparse).tag, IO_REPARSE_TAG_SYMLINK);
+        assert_ne!(
+            raw_tag(&reparse).attributes & FILE_ATTRIBUTE_REPARSE_POINT,
+            0
+        );
+        let foreign = child(&root, "foreign.txt", false).expect("fixture foreign-ACE metadata");
+        assert_eq!(raw_standard(&foreign).links, 1);
+    }
     let scope = CurrentWorkspace {
         workspace_id: 1,
         workspace_epoch: 7,
@@ -493,5 +527,79 @@ fn private_owned_grant_scope_and_real_protected_acl() {
             assert!(grant.revalidate_native_candidate(scope, request).is_ok());
         }
     }
+    drop(grant);
+}
+
+#[test]
+#[ignore = "explicit disposable native Windows NTFS feasibility job only"]
+fn private_native_selection_stays_pending_and_bound_to_owned_anchor() {
+    use pixh_project::{AccessRequest, CurrentWorkspace, Error, TextFile, WindowsOwnedAnchor};
+    guard();
+    let (scratch, project, outside) = fixture();
+    let nested = project.join("nested");
+    let inside = nested.join("inside.txt");
+    // Protect complete fixture leaf-first. The synthetic outside sibling
+    // is deliberately ineligible by its actual foreign ACE, not a lost
+    // inherited permission. It remains reachable by the fixture owner.
+    private_fixture_acl(&outside.join("inside.txt"), false);
+    private_fixture_acl(&outside, true);
+    for p in [&inside, &nested, &project, &scratch.0] {
+        private_fixture_acl(p, false);
+    }
+    assert_eq!(fs::read(outside.join("inside.txt")).unwrap(), b"outside");
+    let scope = CurrentWorkspace {
+        workspace_id: 2,
+        workspace_epoch: 11,
+        revision: 19,
+    };
+    let anchor = WindowsOwnedAnchor::from_trusted_handle(fixture_anchor(&scratch.0)).unwrap();
+    let native_path = anchor.picker_start_path().unwrap();
+    // The synthetic temp path returned by the retained OS handle, not a
+    // renderer path or a path normalization. Its own root is not a child.
+    assert!(native_path.is_absolute());
+    assert!(
+        anchor
+            .capture_native_selection(5, scope, &native_path)
+            .is_err()
+    );
+    let anchor = WindowsOwnedAnchor::from_trusted_handle(fixture_anchor(&scratch.0)).unwrap();
+    assert!(
+        anchor
+            .capture_native_selection(6, scope, &native_path.join(outside.file_name().unwrap()))
+            .is_err()
+    );
+    let anchor = WindowsOwnedAnchor::from_trusted_handle(fixture_anchor(&scratch.0)).unwrap();
+    let pending = anchor
+        .capture_native_selection(7, scope, &native_path.join("project"))
+        .unwrap();
+    assert_eq!(pending.display_path(), native_path.join("project"));
+    assert!(pending.revalidate_for_native_consent(scope).is_ok());
+    assert!(matches!(
+        pending.finish_after_native_approval(CurrentWorkspace {
+            revision: 20,
+            ..scope
+        }),
+        Err(Error::ScopeMismatch)
+    ));
+    // Synthetic owner transition only, NOT a native dialog proof. The actual
+    // Windows chooser adapter later calls this solely after affirmative UI.
+    let anchor = WindowsOwnedAnchor::from_trusted_handle(fixture_anchor(&scratch.0)).unwrap();
+    let pending = anchor
+        .capture_native_selection(8, scope, &native_path.join("project"))
+        .unwrap();
+    let grant = pending.finish_after_native_approval(scope).unwrap();
+    let request = AccessRequest {
+        grant_id: 8,
+        workspace_id: scope.workspace_id,
+        workspace_epoch: scope.workspace_epoch,
+        expected_revision: scope.revision,
+    };
+    assert_eq!(
+        grant.read_text(scope, request, &["nested".into(), "inside.txt".into()]),
+        Ok(TextFile {
+            bytes: 6,
+            text: "inside".into()
+        })
+    );
     drop(grant);
 }

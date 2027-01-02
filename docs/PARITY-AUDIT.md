@@ -1,6 +1,6 @@
 # Pixh 功能对等审计（Wave 1 / v1.0.2 开发态）
 
-- **审计基准提交**：`ojbkxc/PIXH` `main` @ `21ead2a`（含 Track 6 新增 `crates/language-service/src/stdio_host.rs`、`crates/language-service/tests/stdio_host.rs`、`crates/plugin-manager/tests/lifecycle_e2e.rs`）
+- **审计基准提交**：`ojbkxc/Pixh` `main` @ `48a3bcf`（在 `21ead2a` 之后增加 Track 6 的 LSP stdio 宿主与插件生命周期测试；源码存在不代表当前提交的四平台 CI 和安装交互验收已经完成）
 - **本地已核对参考仓库**：
   - `pi-agent-desktop`：`/home/antigravity/ojbkxc/pi-agent-desktop`（Next.js/React + Tauri + Rust 私有 crates）
   - `hint`：`/home/antigravity/ojbkxc/hint-src`（Tauri + `hint-core`/`hint-store`/`hint-audio`/`hint-stt`）
@@ -24,11 +24,11 @@
 | 4 | 模型提供商 (Model Providers) | 部分实现 | 默认启动仍关闭运行时；Anthropic 尚未接入桌面主流程与完整模型发现 |
 | 5 | Agent 工具 (Agent Tools) | 部分实现 | 仍以只读/fixture broker 为主，缺真实可写工具与多步自主调用 UI |
 | 6 | 6 路团队协作 (6-Way Teams) | 部分实现 | 编排/DAG/并发上限 6 已就绪；桌面默认关闭执行，缺 autopilot/回退链 |
-| 7 | 插件 / WASM (Plugins/WASM) | 部分实现 | 签名验证、审核安装、禁用/重开/升级/回滚/卸载已完成；**刻意未接 WASM 运行时执行** |
-| 8 | 语言服务 (LSP) | 部分实现 | 协议层 + `stdio_host` 沙盒真实子进程宿主已落地；缺内置语言服务器管理与编辑器 UI 联动 |
+| 7 | 插件 / WASM (Plugins/WASM) | 部分实现 | 签名验证、审核安装、禁用/重开/升级/回滚/卸载已完成；**刻意未接 WASM 运行时执行**（仅管理库和 Linux 合成 PTY 测试，不代表正常安装包 UI 已验收） |
+| 8 | 语言服务 (LSP) | 部分实现 | 协议层 + `stdio_host` 真实子进程管道原语已落地（Linux 非阻塞有界管道与自有进程组清理候选；不是 OS 沙盒，逃离进程组的后代不在保证内；Windows/macOS 暂拒绝）；缺内置语言服务器管理与编辑器 UI 联动 |
 | 9 | 设置 (Settings) | 部分实现 | 具备 Purge Governance、Provider 配置与主题；缺完整通用设置中心、快捷键与代理/日志设置 |
 | 10 | 更新 / 签名 (Updater/Signing) | 部分实现 | 签名/校验/回执离线工具完备；`release/identity.json` 仍禁用签名、公证与自动更新端点 |
-| 11 | 4 平台交付 (4-Platform Delivery) | 部分实现 | 四目标 CI 构建/校验存在；v1.0.1 仅无签名公开包，v1.0.2 签名与公证待完成 |
+| 11 | 4 平台交付 (4-Platform Delivery) | 部分实现 | 四目标 CI 构建/校验存在；v1.0.1 为无签名公开包；v1.0.2 已公开四平台安装包及四个 Tauri 分离签名、SHA256SUMS（不等于 OS 代码签名或 macOS 公证）；新交付仍须验收 |
 
 ---
 
@@ -50,7 +50,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 交互式 PTY 终端面板 | 待实现 | `apps/desktop/` 无 xterm/PTY 前端或命令执行 IPC | `components/AppShell.terminal.test.mjs`、`lib/custom-ui-terminal.ts`、`components/AnsiText.tsx` | 不适用 | `stablyai/orca` 公开定位含终端/多 Agent 工作台；本地未克隆 |
 | 受控 Shell/命令执行工具 | 待实现 | `crates/pixh-tool-broker/src/lib.rs` 无 shell 执行工具；Track 6 `crates/language-service/src/stdio_host.rs` 显式禁止 `sh`/`bash`/`cmd`/`powershell` | `lib/chat-shell-block.ts`、`lib/windows-bash-fallback.ts` | 不适用 | `earendil-works/pi` 公开基线含 bash 执行工具；本地未克隆 |
-| 无 Shell 直接子进程启动（沙盒原语） | 已实现（LSP 专用） | `crates/language-service/src/stdio_host.rs`（`env_clear()` + 显式 allowlist + 禁 symlink + `Drop` 强杀回收） | `src-tauri/crates/language-service/`（无真实 `stdio_host`） | 无 | 安全增强，非通用终端替代 |
+| 无 Shell 直接子进程启动（非 OS 沙盒） | 部分实现（LSP 原语） | `crates/language-service/src/stdio_host.rs`（`env_clear()` + 调用方指定环境 + 路径末端 symlink 检查；Linux 候选采用有界非阻塞双向管道和未回收首进程的自有进程组终止；完整进程树隔离未证明） | `src-tauri/crates/language-service/`（无真实 `stdio_host`） | 无 | 非通用终端替代；不得视为不可信程序的权限隔离 |
 
 ### 3. 会话 / 聊天 (Sessions/Chat)
 
@@ -97,7 +97,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 插件清单契约与能力声明 | 已实现 | `crates/plugin-contract/src/manifest.rs`、`schema.rs`、`tests/contract_invariants.rs` | `src-tauri/crates/plugin-contract/` | 不适用 | 强 schema 与能力边界声明 |
 | Ed25519 签名包校验与防回滚存储 | 已实现 | `crates/plugin-package/src/package.rs`、`catalog.rs`、`store.rs`、`tests/package_store.rs` | `src-tauri/crates/plugin-package/` | 不适用 | 拒绝篡改包、未受信签名者与降级 |
-| 审核态生命周期（发现/权限 diff/安装/禁用/重开/升级/回滚/卸载） | 已实现（Linux PTY） | `crates/plugin-manager/src/lib.rs`（`ManagerAction`: `Install`/`Update`/`Disable`/`ReopenInactive`/`Remove`/`Rollback`）、`tests/terminal_confirmation.rs`、`tests/lifecycle_e2e.rs`（Track 6 新增） | `lib/plugin-marketplace.ts`、`lib/plugin-marketplace.test.mjs` | 不适用 | 非 Linux 明确返回 `ManagerError::UnsupportedPlatform`，待补 Windows/macOS 原生确认 UI |
+| 审核态生命周期（发现/权限 diff/安装/禁用/重开/升级/回滚/卸载） | 部分实现（Linux 管理库及合成 PTY 测试） | `crates/plugin-manager/src/lib.rs`（`ManagerAction`: `Install`/`Update`/`Disable`/`ReopenInactive`/`Remove`/`Rollback`）、`tests/terminal_confirmation.rs`、`tests/lifecycle_e2e.rs`（Track 6 新增） | `lib/plugin-marketplace.ts`、`lib/plugin-marketplace.test.mjs` | 不适用 | 非 Linux 明确返回 `ManagerError::UnsupportedPlatform`，待补 Windows/macOS 原生确认 UI |
 | 插件市场在线浏览与远程下载 | 待实现 | `crates/plugin-manager/src/lib.rs` 显式无网络下载 | `lib/plugin-marketplace.ts` | 不适用 | 离线签名包优先 |
 | WASM 运行时执行与 `Enable`/`Activate` | 有意替代（含理由） | `crates/plugin-manager/src/lib.rs` 顶部注释明确 “zero WASM execution ... no `Enable` or `Activate` operation”（Wave 1 先固化供应链与审核边界，避免未审计沙盒执行） | `lib/plugin-marketplace.ts` | 不适用 | Wave 2 需独立评审 Wasmtime/fuel/memory 沙盒后再开放执行 |
 
@@ -107,8 +107,8 @@
 | --- | --- | --- | --- | --- | --- |
 | 有界 LSP 3.17 帧编解码与 JSON-RPC 分类 | 已实现 | `crates/language-service/src/lib.rs`、`jsonrpc.rs` | `src-tauri/crates/language-service/src/lib.rs`、`jsonrpc.rs` | 不适用 | 畸形流终态拒绝，禁重新同步 |
 | 生命周期 Tracker、文档同步与位置编码 | 已实现 | `crates/language-service/src/lifecycle.rs`、`documents.rs`、`positions.rs`、`query.rs`、`connection.rs` | `src-tauri/crates/language-service/src/{lifecycle,documents,positions,query,connection}.rs` | 不适用 | 支持 UTF-8/16/32 与 14 种只读查询 |
-| 沙盒化真实子进程 Stdio 宿主 (`LspClient`) | 已实现（Track 6 新增） | `crates/language-service/src/stdio_host.rs`、`crates/language-service/tests/stdio_host.rs`（`env_clear` + allowlist + 禁 shell/symlink/NUL + 诊断队列 + `Drop` 强杀回收） | `src-tauri/crates/language-service/` 无此模块 | 不适用 | 相比参考实现补齐了真实 OS stdio 管道与僵尸进程回收保证 |
-| 内置语言服务器探测/管理与编辑器 UI | 待实现 | `apps/desktop/` 尚未接入 LSP 诊断/跳转/悬停 UI | 未接入完整编辑器 LSP UI | 不适用 | Wave 2 接入 Tauri IPC 与前端面板 |
+| 真实子进程 Stdio 宿主 (`LspClient`) | 部分实现（Track 6 新增） | `crates/language-service/src/stdio_host.rs`、`crates/language-service/tests/stdio_host.rs`（清理环境、禁部分 shell 名称/末端 symlink/NUL、诊断队列；Linux 后续 QA 候选增加写入/读取绝对超时和进程组清理；未做 OS 隔离，其他平台暂拒绝，逃离进程组的后代不在保证内） | `src-tauri/crates/language-service/` 无此模块 | 不适用 | 合成子进程新增阻塞输入、帧洪泛、畸形 JSON、保留 stdout 的同组后代测试；实际候选 CI 证据仍需核验，不证明任意敌对程序隔离或逃离进程组的后代回收 |
+| 内置语言服务器探测/管理与编辑器 UI | 待实现 | `apps/desktop/` 尚未接入 LSP 诊断/跳转/悬停 UI | 未接入完整编辑器 LSP UI | 不适用 | 仅在可信程序选择、权限隔离和有界生命周期验收后接入 Tauri 的受控所有者入口及前端；禁止渲染器任意启动 |
 
 ### 9. 设置 (Settings)
 
@@ -125,7 +125,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 发布身份一致性与包校验工具 | 已实现 | `release/identity.json`、`crates/pixh-package/src/lib.rs`、`crates/pixh-package/src/bin/verify-candidate.rs`、`release/verify_detached_signature.py` | `lib/app-updates.ts` | `crates/hint-core/src/integrity.rs` | Cargo 版本 Drift 单测拦截 |
 | 离线加密交接、签名与回滚脚本 | 已实现（离线工具） | `release/encrypted_handoff.py`、`release/sign_verified_candidate.py`、`release/publisher_rollback.py`、`release/staging_install_preflight.py` | 无同级别多阶段密文交接脚本 | `crates/hint-core/src/update.rs` | 安全标准高于普通桌面工具 |
-| 正式代码签名 / macOS 公证 / 线上更新端点 | 待实现 | `release/identity.json` 中 `publication.state: "disabled"`、`updateEndpoint: null`、`updaterPublicKey: null`、`signingEnabled: false` | `lib/desktop-updater.ts`、`components/AppUpdatesSection.tsx` | `crates/hint-core/src/update.rs`、`src/UpdateGate.test.tsx` | 需所有者配置独立签名证书与更新公钥 |
+| 正式代码签名 / macOS 公证 / 线上更新端点 | 待实现 | `release/identity.json` 中 `publication.state: "disabled"`、`updateEndpoint: null`、`updaterPublicKey: null`、`signingEnabled: false` | `lib/desktop-updater.ts`、`components/AppUpdatesSection.tsx` | `crates/hint-core/src/update.rs`、`src/UpdateGate.test.tsx` | v1.0.2 已有 Tauri 分离签名并独立核验；OS 签名/公证和自动更新仍未验证，需另行明确授权及配置 |
 
 ### 11. 4 平台交付 (4-Platform Delivery)
 
@@ -142,6 +142,6 @@
 
 1. **P0 — 默认桌面主流程闭环**：在正常启动路径中安全集成 `native-model-runtime`（含首启配置、Anthropic `x-api-key` 策略接入、模型列表发现、流式发送/取消/恢复），避免仅靠隔离演练二进制验证。
 2. **P0 — 4 平台权限一致性**：将 `windows_ntfs.rs` 与 `darwin_rehearsal.rs` 推进到正式 `ProjectGrant`；为 `plugin-manager` 增加 Windows/macOS 原生确认通道（不再返回 `UnsupportedPlatform`）。
-3. **P1 — LSP 与工具链产品化**：将 Track 6 的 `language_service::stdio_host::LspClient` 经由 Tauri IPC 暴露给编辑器/工作台 UI，并补齐受控文件编辑（带 diff 确认）与可审计 MCP 客户端。
-4. **P1 — 正式发布门禁**：配置独立代码签名/公证秘钥与 `release/identity.json` 更新公钥/端点，完成 v1.0.2 四平台签名交付与自动更新 E2E（严禁覆盖 v1.0.1 tag/assets）。
+3. **P1 — LSP 与工具链产品化**：先完成 Track 6 的 `language_service::stdio_host::LspClient` 可信程序身份、OS 权限隔离、阻塞管道超时和子进程树回收验收，再经受控原生所有者入口接入编辑器/工作台 UI（不开放渲染器任意启动），并补齐受控文件编辑（带 diff 确认）与可审计 MCP 客户端。
+4. **P1 — 正式发布门禁**：保留现有 v1.0.1/v1.0.2 直到下一次四平台真实同安装包验收及签名证据完成；v1.0.2 已公开 Tauri 分离签名，并非 OS 代码签名或公证。新发布与清理旧版本严格遵循所有者明确授权，自动更新另行验收。。
 5. **P2 — 体验增强**：会话分支树导航、上下文压缩、受控终端面板、团队泳道与 fallback 链、WASM 沙盒执行器（独立安全评审后启用）。

@@ -8,6 +8,8 @@ license.workspace = true
 
 [features]
 team-execution-product = ["team-execution-rehearsal", "provider-profile-metadata"]
+# Non-default typed wave admission rehearsal; no native IPC or transport.
+team-execution-wave-rehearsal = ["team-execution-product", "pixh-provider/persisted-activation"]
 team-execution-rehearsal = []
 tool-execution-rehearsal = ["team-execution-rehearsal", "dep:pixh-tool-broker"]
 project-tool-product = ["team-execution-product", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol"]

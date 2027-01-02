@@ -628,14 +628,14 @@ impl Root {
         self.read_text_bounded_with_identity(components, max_bytes, None)
     }
 
-    // Private fixture callers can also require the exact original
-    // synthetic regular file stamp at the actual data-open boundary.
-    // Ordinary reads keep their existing path/root policy and cap.
+    // Callers that previously inspected a file (private fixture or bounded
+    // search) can require its exact original stamp at the actual data-open
+    // boundary. Ordinary reads retain their existing path/root policy.
     fn read_text_bounded_with_identity(
         &self,
         components: &[String],
         max_bytes: usize,
-        expected_fixture: Option<Stamp>,
+        expected_stamp: Option<Stamp>,
     ) -> Result<TextFile, Error> {
         if max_bytes == 0 || max_bytes > MAX_TEXT_BYTES {
             return Err(Error::TooLarge);
@@ -653,12 +653,12 @@ impl Root {
         if target_meta.nlink() != 1 {
             return Err(Error::UnsafePath);
         }
+        let stamp = Stamp::from(&target_meta);
+        if expected_stamp.is_some_and(|expected| expected != stamp) {
+            return Err(Error::Changed);
+        }
         if target_meta.len() > max_bytes as u64 {
             return Err(Error::TooLarge);
-        }
-        let stamp = Stamp::from(&target_meta);
-        if expected_fixture.is_some_and(|expected| expected != stamp) {
-            return Err(Error::Changed);
         }
         // Read exactly the O_PATH-verified regular inode, not a mutable path.
         // /proc/self/fd is a kernel magiclink for this retained own descriptor;
@@ -716,11 +716,12 @@ impl Root {
             query,
             matches: Vec::new(),
             files_scanned: 0,
+            entries_scanned: 0,
             truncated: false,
             excluded: 0,
         };
         let mut current_components = root_components.to_vec();
-        search_dir(directory, &mut current_components, 0, &mut state)?;
+        search_dir(self, directory, &mut current_components, 0, &mut state)?;
         if Stamp::from(&metadata(&target)?) != stamp {
             return Err(Error::Changed);
         }
@@ -735,6 +736,25 @@ impl Root {
 }
 
 fn search_dir(
+    root: &Root,
+    directory: File,
+    current_components: &mut Vec<String>,
+    depth: usize,
+    state: &mut SearchState<'_>,
+) -> Result<(), Error> {
+    // A held nested descriptor may have been moved outside the selected
+    // root even though the outer root stamp itself has not changed. Verify
+    // the complete current relative path before traversing and again on
+    // every successful return (including a truncated result).
+    let relative = relative_name(current_components)?;
+    let stamp = Stamp::from(&metadata(&directory)?);
+    root.verify_same_path(&relative, stamp)?;
+    search_dir_inner(root, directory, current_components, depth, state)?;
+    root.verify_same_path(&relative, stamp)
+}
+
+fn search_dir_inner(
+    root: &Root,
     directory: File,
     current_components: &mut Vec<String>,
     depth: usize,
@@ -742,16 +762,18 @@ fn search_dir(
 ) -> Result<(), Error> {
     let mut cursor = Directory::new(directory)?;
     let mut names = Vec::new();
-    let mut scanned = 0;
     while let Some(name) = cursor.next_name()? {
         if name == b"." || name == b".." {
             continue;
         }
-        scanned += 1;
-        if scanned > MAX_SCAN_ENTRIES {
+        // Charge every raw non-dot directory entry globally, including
+        // directories, excluded names, symlinks and unreadable entries.
+        // A tree with no eligible regular files cannot evade this budget.
+        if state.entries_scanned >= MAX_SCAN_ENTRIES {
             state.truncated = true;
             break;
         }
+        state.entries_scanned += 1;
         names.push(name);
     }
     names.sort_unstable();
@@ -817,7 +839,7 @@ fn search_dir(
                 return Err(Error::Changed);
             }
             current_components.push(name.to_owned());
-            let res = search_dir(sub_dir, current_components, depth + 1, state);
+            let res = search_dir(root, sub_dir, current_components, depth + 1, state);
             current_components.pop();
             res?;
         } else if child_meta.is_file() {
@@ -830,49 +852,38 @@ fn search_dir(
                 return Ok(());
             }
             state.files_scanned += 1;
-            let file = match reopen_regular(&child) {
-                Ok(f) => f,
-                Err(Error::UnsafePath) => {
-                    state.excluded += 1;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if Stamp::from(&metadata(&file)?) != child_stamp {
-                return Err(Error::Changed);
-            }
-            let mut bytes = Vec::with_capacity(child_stamp.len as usize);
-            (&file)
-                .take(MAX_TEXT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(classify)?;
-            if bytes.len() > MAX_TEXT_BYTES {
-                state.excluded += 1;
-                continue;
-            }
-            if bytes.len() as u64 != child_stamp.len
-                || Stamp::from(&metadata(&file)?) != child_stamp
-                || Stamp::from(&metadata(&child)?) != child_stamp
-            {
-                return Err(Error::Changed);
-            }
-            if bytes.contains(&0) {
-                state.excluded += 1;
-                continue;
-            }
-            let Ok(text) = String::from_utf8(bytes) else {
-                state.excluded += 1;
-                continue;
-            };
             current_components.push(name.to_owned());
-            find_matches_in_text(
+            // Reuse the existing handle-relative read kernel. It verifies
+            // the complete grant-relative path and original inspected stamp
+            // before data open, then the held inode, read length and full
+            // path after IO. A moved/replaced nested parent therefore
+            // cannot contribute any returned bytes or search excerpts.
+            let read = root.read_text_bounded_with_identity(
                 current_components,
-                &text,
-                state.query,
-                &mut state.matches,
-                &mut state.truncated,
+                MAX_TEXT_BYTES,
+                Some(child_stamp),
             );
+            let outcome = match read {
+                Ok(text) => {
+                    find_matches_in_text(
+                        current_components,
+                        &text.text,
+                        state.query,
+                        &mut state.matches,
+                        &mut state.truncated,
+                    );
+                    Ok(())
+                }
+                Err(Error::NonText) => {
+                    state.excluded += 1;
+                    Ok(())
+                }
+                // Initial metadata already excluded oversized files. A
+                // later size/identity/path failure is not a safe skip.
+                Err(error) => Err(error),
+            };
             current_components.pop();
+            outcome?;
         } else {
             state.excluded += 1;
         }
@@ -884,6 +895,7 @@ struct SearchState<'a> {
     query: &'a SearchQuery,
     matches: Vec<SearchMatch>,
     files_scanned: usize,
+    entries_scanned: usize,
     truncated: bool,
     excluded: usize,
 }
@@ -1038,6 +1050,112 @@ mod tests {
         fs::create_dir(&child).unwrap();
         fs::write(child.join("data.txt"), "replacement").unwrap();
         assert_eq!(root.verify_same_path(&relative, stamp), Err(Error::Changed));
+    }
+
+    #[test]
+    fn search_refuses_moved_nested_descriptor_before_reading_content() {
+        let path = std::env::temp_dir().join(format!(
+            "pixh-search-nested-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        let project = scratch.0.join("project");
+        let child = project.join("parent/child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("data.txt"), "original").unwrap();
+        let root = Root::open(&project).unwrap();
+        let root_stamp = Stamp::from(&metadata(&root.owned).unwrap());
+        let mut components = vec!["parent".into(), "child".into()];
+        let relative = relative_name(&components).unwrap();
+        let directory = open_relative(&root.owned, &relative, DIR_FLAGS, CHILD_RESOLVE).unwrap();
+        let mut file_components = components.clone();
+        file_components.push("data.txt".into());
+        let file_relative = relative_name(&file_components).unwrap();
+        let held_file = root.path_handle(&file_relative).unwrap();
+        let expected_file = Stamp::from(&metadata(&held_file).unwrap());
+
+        // Neither operation changes the outer project directory entry set.
+        // The formerly owned nested descriptor is now outside the grant.
+        fs::rename(&child, scratch.0.join("moved")).unwrap();
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("data.txt"), "replacement").unwrap();
+        assert_eq!(Stamp::from(&metadata(&root.owned).unwrap()), root_stamp);
+        let query = SearchQuery {
+            pattern: "original".into(),
+            case_sensitive: true,
+            max_matches: 2,
+            max_depth: 2,
+        };
+        let mut state = SearchState {
+            query: &query,
+            matches: Vec::new(),
+            files_scanned: 0,
+            entries_scanned: 0,
+            truncated: false,
+            excluded: 0,
+        };
+        #[cfg(feature = "live-grant-observation")]
+        let attempts = DATA_OPEN_ATTEMPTS.with(|n| n.get());
+        assert_eq!(
+            search_dir(&root, directory, &mut components, 1, &mut state),
+            Err(Error::Changed)
+        );
+        assert!(state.matches.is_empty());
+        assert_eq!(state.files_scanned, 0);
+        assert!(matches!(
+            root.read_text_bounded_with_identity(
+                &file_components,
+                MAX_TEXT_BYTES,
+                Some(expected_file)
+            ),
+            Err(Error::Changed)
+        ));
+        #[cfg(feature = "live-grant-observation")]
+        DATA_OPEN_ATTEMPTS.with(|n| assert_eq!(n.get(), attempts));
+    }
+
+    #[test]
+    fn search_budget_counts_raw_entries_across_recursive_directories() {
+        let path = std::env::temp_dir().join(format!(
+            "pixh-search-global-budget-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        let scratch = Scratch(path);
+        fs::create_dir_all(scratch.0.join("a/empty")).unwrap();
+        fs::create_dir(scratch.0.join("b")).unwrap();
+        fs::write(scratch.0.join("b/data.txt"), "hit").unwrap();
+        let root = Root::open(&scratch.0).unwrap();
+        let query = SearchQuery {
+            pattern: "hit".into(),
+            case_sensitive: true,
+            max_matches: 2,
+            max_depth: 0,
+        };
+        // Seed exactly one remaining raw-entry unit rather than creating
+        // thousands of unnecessary fixture files. Even a directory entry
+        // with no eligible file consumes that last unit.
+        let mut state = SearchState {
+            query: &query,
+            matches: Vec::new(),
+            files_scanned: 0,
+            entries_scanned: MAX_SCAN_ENTRIES - 1,
+            truncated: false,
+            excluded: 0,
+        };
+        for name in ["a", "b"] {
+            let mut components = vec![name.to_owned()];
+            let relative = relative_name(&components).unwrap();
+            let dir = open_relative(&root.owned, &relative, DIR_FLAGS, CHILD_RESOLVE).unwrap();
+            search_dir(&root, dir, &mut components, 0, &mut state).unwrap();
+        }
+        assert_eq!(state.entries_scanned, MAX_SCAN_ENTRIES);
+        assert!(state.truncated);
+        assert_eq!(state.files_scanned, 0);
+        assert!(state.matches.is_empty());
     }
 
     #[test]

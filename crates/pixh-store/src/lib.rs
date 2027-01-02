@@ -9903,6 +9903,9 @@ mod tests {
         assert_eq!(store.head.entries, head.entries + 1);
     }
 
+    #[cfg(feature = "team-execution-wave-rehearsal")]
+    mod team_wave_tests;
+
     #[cfg(feature = "team-execution-product")]
     #[test]
     fn product_team_admission_checks_config_and_only_live_fence_may_end() {
@@ -10566,3 +10569,5 @@ pub use team_member_profile::TeamMemberProfileBinding;
 
 #[cfg(feature = "team-execution-product")]
 pub use service::{TeamExecutionSetupState, TeamMemberProfilePreview, TeamMemberProfileRequest};
+#[cfg(feature = "team-execution-wave-rehearsal")]
+pub use service::{TeamWaveAdmission, TeamWaveArm, TeamWaveEntry};

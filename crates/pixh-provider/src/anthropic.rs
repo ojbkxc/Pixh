@@ -161,7 +161,8 @@ pub fn request_body(
         } else {
             Role::Assistant
         };
-        if message.role != expected || message.text.trim().is_empty() {
+        if message.role != expected || message.text.trim().is_empty() || message.text.contains('\0')
+        {
             return Err(Error::InvalidEvent);
         }
         total = total.checked_add(message.text.len()).ok_or(Error::Limit)?;
@@ -191,6 +192,66 @@ pub fn request_body(
     Ok(body)
 }
 
+/// Validate a raw low-level transport call against the same text-only
+/// canonical request builder. Exact bytes reject duplicate/unknown members,
+/// tools, arbitrary instructions, NULs and noncanonical serialization.
+pub(crate) fn validate_request_bytes(bytes: &[u8]) -> Result<(), Error> {
+    if bytes.is_empty() || bytes.len() > MAX_REQUEST_BYTES {
+        return Err(Error::Limit);
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| Error::InvalidJson)?;
+    let object = value
+        .as_object()
+        .filter(|o| o.len() == 4)
+        .ok_or(Error::InvalidEvent)?;
+    let model = ModelId::new(
+        object
+            .get("model")
+            .and_then(Value::as_str)
+            .ok_or(Error::InvalidEvent)?,
+    )
+    .map_err(|_| Error::InvalidEvent)?;
+    let max_tokens = object
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::InvalidEvent)?;
+    if object.get("stream").and_then(Value::as_bool) != Some(true) {
+        return Err(Error::InvalidEvent);
+    }
+    let rows = object
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|m| m.len() <= MAX_MESSAGES)
+        .ok_or(Error::InvalidEvent)?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = row
+            .as_object()
+            .filter(|o| o.len() == 2)
+            .ok_or(Error::InvalidEvent)?;
+        let role = match row.get("role").and_then(Value::as_str) {
+            Some("user") => Role::User,
+            Some("assistant") => Role::Assistant,
+            _ => return Err(Error::InvalidEvent),
+        };
+        let text = row
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or(Error::InvalidEvent)?;
+        messages.push(Message { role, text });
+    }
+    let rebuilt = request_body(&model, &messages, max_tokens)?;
+    if serde_json::to_vec(&rebuilt).map_err(|_| Error::InvalidEvent)? != bytes {
+        return Err(Error::InvalidEvent);
+    }
+    Ok(())
+}
+
+/// Raw upstream usage fields, not a computed bill or total input count.
+/// Anthropic cache-read/cache-creation input counters are separate and not
+/// represented here. Never map input_tokens to an OpenAI total or invent
+/// absent token counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -233,6 +294,7 @@ pub struct Decoder {
     block: Option<Block>,
     next_index: u64,
     finish: Option<Finish>,
+    delta_started: bool,
     usage: Option<Usage>,
     text_bytes: usize,
     nonblank: bool,
@@ -248,6 +310,7 @@ impl Default for Decoder {
             block: None,
             next_index: 0,
             finish: None,
+            delta_started: false,
             usage: None,
             text_bytes: 0,
             nonblank: false,
@@ -323,6 +386,9 @@ impl Decoder {
     }
 
     fn text(&mut self, text: &str) -> Result<Option<Event>, Error> {
+        if text.contains('\0') {
+            return Err(Error::InvalidEvent);
+        }
         self.text_bytes = self
             .text_bytes
             .checked_add(text.len())
@@ -368,6 +434,7 @@ impl Decoder {
                         .is_some_and(Vec::is_empty)
                     || !message.get("stop_reason").is_some_and(Value::is_null)
                     || message.get("stop_sequence").is_some_and(|v| !v.is_null())
+                    || message.get("stop_details").is_some_and(|v| !v.is_null())
                     || message
                         .get("model")
                         .and_then(Value::as_str)
@@ -384,7 +451,10 @@ impl Decoder {
                 Ok(None)
             }
             "content_block_start"
-                if self.started && self.block.is_none() && self.finish.is_none() =>
+                if self.started
+                    && self.block.is_none()
+                    && self.finish.is_none()
+                    && !self.delta_started =>
             {
                 self.check_index(&value)?;
                 if self.next_index >= MAX_BLOCKS {
@@ -411,6 +481,12 @@ impl Decoder {
                 if self.started && self.block.is_some() && self.finish.is_none() =>
             {
                 self.check_index(&value)?;
+                if value
+                    .get("replayed")
+                    .is_some_and(|v| v.as_bool() != Some(false))
+                {
+                    return Err(Error::Unsupported);
+                }
                 let delta = value.get("delta").ok_or(Error::InvalidEvent)?;
                 match (self.block, kind(delta)?) {
                     (Some(Block::Text), "text_delta") => self.text(string(delta, "text")?),
@@ -429,6 +505,14 @@ impl Decoder {
                 if self.started && self.block.is_some() && self.finish.is_none() =>
             {
                 self.check_index(&value)?;
+                // Resumable/incomplete content was not authorized. It cannot
+                // silently become a completed answer.
+                if value
+                    .get("incomplete")
+                    .is_some_and(|v| v.as_bool() != Some(false))
+                {
+                    return Err(Error::Incomplete);
+                }
                 self.block = None;
                 self.next_index += 1;
                 Ok(None)
@@ -436,7 +520,7 @@ impl Decoder {
             "message_delta" if self.started && self.block.is_none() && self.finish.is_none() => {
                 let delta = value.get("delta").ok_or(Error::InvalidEvent)?;
                 let reason = delta.get("stop_reason").ok_or(Error::InvalidEvent)?;
-                let finish = if reason.is_null() {
+                let mut finish = if reason.is_null() {
                     None
                 } else {
                     Some(match reason.as_str().ok_or(Error::InvalidEvent)? {
@@ -448,6 +532,15 @@ impl Decoder {
                 };
                 if delta.get("stop_sequence").is_some_and(|v| !v.is_null()) {
                     return Err(Error::Unsupported);
+                }
+                // Messages refusals may carry private stop details. Never
+                // expose them or treat a conflicting refusal marker as success.
+                if let Some(details) = delta.get("stop_details").filter(|v| !v.is_null()) {
+                    match details.get("type").and_then(Value::as_str) {
+                        Some("refusal") => finish = Some(Finish::Refusal),
+                        Some("max_tokens") if finish == Some(Finish::Length) => {}
+                        _ => return Err(Error::Unsupported),
+                    }
                 }
                 let usage = value.get("usage").ok_or(Error::InvalidEvent)?;
                 let previous = self.usage.ok_or(Error::InvalidEvent)?;
@@ -465,6 +558,7 @@ impl Decoder {
                     ..previous
                 });
                 self.finish = finish;
+                self.delta_started = true;
                 Ok(None)
             }
             "message_stop" if self.started && self.block.is_none() => {
@@ -565,6 +659,84 @@ mod tests {
         assert_eq!(request_body(&m, &rows, 0), Err(Error::InvalidEvent));
         assert_eq!(KEY_HEADER, "x-api-key");
     }
+    #[test]
+    fn exact_raw_text_only_request_rejects_hidden_tools_and_noncanonical_members() {
+        let m = ModelId::new("fixture-model").unwrap();
+        let turns = [Message {
+            role: Role::User,
+            text: "fixture",
+        }];
+        let request = request_body(&m, &turns, 32).unwrap();
+        let bytes = serde_json::to_vec(&request).unwrap();
+        assert_eq!(validate_request_bytes(&bytes), Ok(()));
+        let mut hidden = request.clone();
+        hidden["tools"] = json!([]);
+        assert!(validate_request_bytes(&serde_json::to_vec(&hidden).unwrap()).is_err());
+        let raw = br#"{"max_tokens":32,"messages":[{"content":"fixture","role":"user","role":"assistant"}],"model":"fixture-model","stream":true}"#;
+        assert!(validate_request_bytes(raw).is_err());
+        let nul = [Message {
+            role: Role::User,
+            text: "a\0b",
+        }];
+        assert_eq!(request_body(&m, &nul, 32), Err(Error::InvalidEvent));
+    }
+
+    #[test]
+    fn refuses_inconsistent_refusal_partial_blocks_replay_and_nul() {
+        let mut d = Decoder::new();
+        start(&mut d);
+        text(&mut d, 0, "partial");
+        send(&mut d,"message_delta",json!({"delta":{"stop_reason":"end_turn","stop_details":{"type":"refusal","explanation":"private"}},"usage":{"output_tokens":7}})).unwrap();
+        assert_eq!(send(&mut d, "message_stop", json!({})), Err(Error::Refused));
+        assert_eq!(d.verified_usage(), None);
+
+        for (kind, payload, error) in [
+            (
+                "content_block_stop",
+                json!({"index":0,"incomplete":true}),
+                Error::Incomplete,
+            ),
+            (
+                "content_block_delta",
+                json!({"index":0,"replayed":true,"delta":{"type":"text_delta","text":"replayed"}}),
+                Error::Unsupported,
+            ),
+            (
+                "content_block_delta",
+                json!({"index":0,"delta":{"type":"text_delta","text":"bad\0text"}}),
+                Error::InvalidEvent,
+            ),
+        ] {
+            let mut d = Decoder::new();
+            start(&mut d);
+            send(
+                &mut d,
+                "content_block_start",
+                json!({"index":0,"content_block":{"type":"text","text":""}}),
+            )
+            .unwrap();
+            assert_eq!(send(&mut d, kind, payload), Err(error));
+            assert_eq!(d.verified_usage(), None);
+        }
+        let mut d = Decoder::new();
+        start(&mut d);
+        text(&mut d, 0, "ok");
+        send(
+            &mut d,
+            "message_delta",
+            json!({"delta":{"stop_reason":null},"usage":{"output_tokens":5}}),
+        )
+        .unwrap();
+        assert_eq!(
+            send(
+                &mut d,
+                "content_block_start",
+                json!({"index":1,"content_block":{"type":"text","text":"late"}})
+            ),
+            Err(Error::InvalidEvent)
+        );
+    }
+
     #[test]
     fn unicode_and_multiple_blocks_requires_terminal_and_eof() {
         let mut d = Decoder::new();

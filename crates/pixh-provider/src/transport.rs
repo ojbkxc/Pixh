@@ -499,6 +499,10 @@ impl Transport {
         if prepared_bytes.is_empty() || prepared_bytes.len() > MAX_REQUEST_BYTES {
             return Err(Failure::before(FailureKind::InvalidRequest));
         }
+        // Low-level legacy callers cannot bypass the exact text-only body
+        // grammar with arbitrary JSON. Native typed plans use these bytes.
+        crate::anthropic::validate_request_bytes(&prepared_bytes)
+            .map_err(|_| Failure::before(FailureKind::InvalidRequest))?;
         let key = anthropic_key_header(api_key)?;
         let builder = self
             .post_sse(endpoint, prepared_bytes)

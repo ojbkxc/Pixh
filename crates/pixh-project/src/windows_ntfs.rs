@@ -407,7 +407,7 @@ pub(crate) mod read_list {
     /// Sealed by crate-private constructors. The existing fixture has no
     /// policy; the scoped owned grant must check actual owner/DACL on every
     /// handle, including reopened data, before and after content/metadata IO.
-    pub(crate) trait CustodyPolicy {
+    pub(crate) trait CustodyPolicy: Send + Sync {
         fn verify(&self, handle: &OwnedHandle, anchor: bool) -> Result<()>;
     }
 
@@ -425,6 +425,18 @@ pub(crate) mod read_list {
             }
         }
         Ok(before)
+    }
+
+    pub(crate) fn verify_owned_anchor(
+        h: &OwnedHandle,
+        volume: u64,
+        policy: Option<&dyn CustodyPolicy>,
+    ) -> Result<FileIdInfo> {
+        let observed = checked_stamp(h, volume, policy, true)?;
+        if !observed.directory {
+            return Err(Refusal::Unsafe);
+        }
+        Ok(observed.id)
     }
 
     struct Held {
@@ -449,10 +461,7 @@ pub(crate) mod read_list {
             volume: u64,
             custody: Option<Box<dyn CustodyPolicy>>,
         ) -> Result<Self> {
-            let a = checked_stamp(&anchor, volume, custody.as_deref(), true)?;
-            if !a.directory {
-                return Err(Refusal::Unsafe);
-            }
+            let anchor_id = verify_owned_anchor(&anchor, volume, custody.as_deref())?;
             let h = relative(&anchor, root_name, false, custody.is_some())?;
             let s = checked_stamp(&h, volume, custody.as_deref(), false)?;
             if !s.directory {
@@ -460,7 +469,7 @@ pub(crate) mod read_list {
             }
             let result = Self {
                 anchor,
-                anchor_id: a.id,
+                anchor_id,
                 root: Held { h, stamp: s },
                 volume,
                 root_name: root_name.to_owned(),

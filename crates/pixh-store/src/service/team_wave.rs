@@ -1,0 +1,424 @@
+//! Explicit non-default native wave admission foundation. Same CatalogActor,
+//! old queue/arm/settlement records and sole allocator. No provider poll,
+//! renderer command, automatic dependency dispatch or replay in this module.
+use super::*;
+use pixh_provider::registry::execution::PreparedExecution;
+
+const MAX_WAVE: usize = 6;
+
+pub struct TeamWaveEntry {
+    pub task: pixh_team::TaskId,
+    pub configured: TeamMemberProfileBinding,
+    pub prepared: PreparedExecution,
+}
+
+pub struct TeamWaveAdmission {
+    revision: u64,
+    arms: Vec<TeamWaveArm>,
+}
+impl TeamWaveAdmission {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn into_arms(self) -> Vec<TeamWaveArm> {
+        self.arms
+    }
+}
+
+// Move-only: the original provider-owned preparation remains sealed until
+// an actual native worker is integrated. No constructor or transport accessor.
+pub struct TeamWaveArm {
+    token: WaveToken,
+    receipt: CommitReceipt,
+    _prepared: PreparedExecution,
+}
+impl TeamWaveArm {
+    pub fn target(&self) -> TeamFencedTarget {
+        self.token.target
+    }
+    pub fn revision(&self) -> u64 {
+        self.receipt.revision
+    }
+}
+
+pub(super) struct WaveToken {
+    actor: Arc<()>,
+    wave: Arc<()>,
+    target: TeamFencedTarget,
+}
+impl WaveToken {
+    fn retained(&self) -> Self {
+        Self {
+            actor: self.actor.clone(),
+            wave: self.wave.clone(),
+            target: self.target,
+        }
+    }
+}
+
+struct Planned {
+    task: TeamTaskExpectation,
+    selection: ModelSelection,
+    request_sha256: [u8; 32],
+    prepared: PreparedExecution,
+    expected: u64,
+    binding: TeamExecutionBinding,
+    arm: TeamArmRecord,
+    target: TeamFencedTarget,
+}
+
+impl HostService {
+    pub(super) fn admit_team_wave(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+    ) -> Result<TeamWaveAdmission, StoreError> {
+        self.admit_team_wave_internal(auth, scope, expected, entries, None)
+    }
+
+    pub(super) fn admit_team_wave_internal(
+        &mut self,
+        auth: &HostAuthority,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+        #[cfg(test)] fail_after: Option<usize>,
+        #[cfg(not(test))] _fail_after: Option<usize>,
+    ) -> Result<TeamWaveAdmission, StoreError> {
+        self.team_authority(auth)?;
+        self.model_runtime_authority(auth)?;
+        if !self.team_execution_enabled
+            || self.live_team_target.is_some()
+            || schema_version(&self.store.conn)? != TEAM_QUEUE_VERSION
+            || entries.is_empty()
+            || entries.len() > MAX_WAVE
+            || self.store.state.desks.values().any(|desk| {
+                desk.workspace
+                    .list()
+                    .any(|run| run.phase != RunPhase::Closed)
+            })
+        {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
+        let snapshot = self.team_read(auth, scope, expected)?;
+        let profiles = self.team_member_profiles(auth, scope, expected)?;
+        let profile = entries[0].configured.profile;
+        let profile_catalog_revision = entries[0].configured.provider_catalog_revision;
+        let metadata =
+            self.actor_enabled_provider_metadata(auth, profile_catalog_revision, profile)?;
+        let mut ids = std::collections::BTreeSet::new();
+        let mut plans = Vec::with_capacity(entries.len());
+        // Preflight every exact existing record on a cloned authoritative
+        // projection before the first write. Queue/arm proposals do not use
+        // the request ID to generate state: the sole real store allocates IDs.
+        let preflight_id = RequestId::new(1).ok_or(StoreError::CorruptState)?;
+        let mut simulation = self.store.state.clone();
+        for entry in entries {
+            if !ids.insert(entry.task)
+                || entry.configured.scope != scope
+                || entry.configured.profile != profile
+                || entry.configured.provider_catalog_revision != profile_catalog_revision
+                || entry.configured.model != metadata.model()
+                || !profiles.contains(&entry.configured)
+            {
+                return Err(StoreError::RequestConflict);
+            }
+            let context = team_dispatch::team_request_context(
+                &snapshot,
+                scope,
+                entry.task,
+                expected,
+                |id| self.team_execution_read_owned(auth, scope, expected, id),
+            )?;
+            if context.task.member != entry.configured.member
+                || context.task.member_revision != entry.configured.member_revision
+                || entry.prepared.profile_version().id().get() != profile.id
+                || entry.prepared.profile_version().revision() != profile.revision
+                || entry.prepared.model().as_str() != metadata.model()
+                || entry.prepared.context_sha256() != context.digest
+            {
+                return Err(StoreError::RequestConflict);
+            }
+            let request = serde_json::json!({"model":metadata.model(),"stream":true,"n":1,
+                "messages":[{"role":"user","content":context.text}]});
+            let bytes = serde_json::to_vec(&request).map_err(|_| StoreError::Bound)?;
+            let request_sha256: [u8; 32] = Sha256::digest(bytes).into();
+            if request_sha256 != entry.prepared.request_sha256() {
+                return Err(StoreError::RequestConflict);
+            }
+            let selection = ModelSelection {
+                profile_id: profile.id,
+                profile_revision: profile.revision,
+                model: metadata.model().to_owned(),
+                context_sha256: context.digest,
+            };
+            let stage_revision = simulation.revision;
+            let record = simulation.team_queue_record(
+                stage_revision,
+                context.task.clone(),
+                selection.clone(),
+                request_sha256,
+            )?;
+            let Record::TeamQueue(write) = &record else {
+                return Err(StoreError::CorruptState);
+            };
+            let binding = write.binding.clone();
+            let queued = simulation.propose(preflight_id, &record)?;
+            if !queued.changed || queued.intent.is_some() {
+                return Err(StoreError::CorruptState);
+            }
+            simulation = queued.next;
+            let desk = simulation
+                .desks
+                .get(&scope.workspace)
+                .ok_or(StoreError::CorruptState)?;
+            let arm = TeamArmRecord {
+                key: binding.key,
+                task: binding.task.task,
+                approval_revision: simulation.revision,
+                workspace_revision: desk.workspace.revision(),
+                selection_sha256: binding.selection_sha256(),
+                request_sha256: binding.request_sha256,
+            };
+            let armed = simulation.propose(preflight_id, &Record::TeamArm(arm))?;
+            let Some(Intent::Launch { key, fence }) = armed.intent else {
+                return Err(StoreError::CorruptState);
+            };
+            if !armed.changed || key != binding.key {
+                return Err(StoreError::CorruptState);
+            }
+            let target = TeamFencedTarget::from_binding(&binding, fence);
+            simulation = armed.next;
+            plans.push(Planned {
+                task: context.task,
+                selection,
+                request_sha256,
+                prepared: entry.prepared,
+                expected: stage_revision,
+                binding,
+                arm,
+                target,
+            });
+        }
+        // Actual old records, serialized by the same actor. A partial failure
+        // deliberately releases no launch/prepared receipts to the worker.
+        // Existing prior-startup cohort recovers any durable partial arms.
+        let wave = Arc::new(());
+        let result: Result<_, StoreError> = (|| {
+            let mut targets = BTreeMap::new();
+            let mut arms = Vec::with_capacity(plans.len());
+            for plan in plans {
+                let (queued, binding) = self.team_queue_owned(
+                    auth,
+                    plan.expected,
+                    plan.task,
+                    plan.selection,
+                    plan.request_sha256,
+                )?;
+                if binding != plan.binding || queued.revision != plan.arm.approval_revision {
+                    return Err(StoreError::CorruptState);
+                }
+                let receipt = self.team_arm_owned(queued.revision, plan.arm)?;
+                if receipt.intent
+                    != Some(Intent::Launch {
+                        key: plan.target.key,
+                        fence: plan.target.fence,
+                    })
+                    || targets.insert(plan.target.key, plan.target).is_some()
+                {
+                    return Err(StoreError::CorruptState);
+                }
+                arms.push(TeamWaveArm {
+                    token: WaveToken {
+                        actor: self.identity.clone(),
+                        wave: wave.clone(),
+                        target: plan.target,
+                    },
+                    receipt,
+                    _prepared: plan.prepared,
+                });
+                #[cfg(test)]
+                if fail_after == Some(arms.len()) {
+                    return Err(StoreError::OutcomeUnknown);
+                }
+            }
+            let (durable, head) = reconstruct(&self.store.conn)?;
+            if durable != simulation || durable != self.store.state || head != self.store.head {
+                return Err(StoreError::CorruptState);
+            }
+            for arm in &arms {
+                let current = self
+                    .team_execution_read_owned(
+                        auth,
+                        scope,
+                        durable.revision,
+                        arm.token.target.task,
+                    )?
+                    .ok_or(StoreError::CorruptState)?;
+                if current.binding.key != arm.token.target.key
+                    || current.run.phase != RunPhase::DispatchUncertain
+                    || current.run.fence != Some(arm.token.target.fence)
+                    || current.run.cancel_requested
+                    || current.result.is_some()
+                {
+                    return Err(StoreError::CorruptState);
+                }
+            }
+            self.live_team_target = LiveTeamTargets::Wave {
+                identity: wave,
+                targets,
+            };
+            Ok(TeamWaveAdmission {
+                revision: durable.revision,
+                arms,
+            })
+        })();
+        result.map_err(|_| {
+            self.store.poisoned = true;
+            StoreError::OutcomeUnknown
+        })
+    }
+
+    pub(super) fn settle_team_wave(
+        &mut self,
+        auth: &HostAuthority,
+        expected: u64,
+        token: WaveToken,
+        cancel: bool,
+    ) -> Result<CommitReceipt, StoreError> {
+        self.team_authority(auth)?;
+        self.model_runtime_authority(auth)?;
+        let LiveTeamTargets::Wave { identity, targets } = &self.live_team_target else {
+            return Err(StoreError::CapabilitiesDisabled);
+        };
+        if !Arc::ptr_eq(&token.actor, &self.identity)
+            || !Arc::ptr_eq(&token.wave, identity)
+            || targets.get(&token.target.key) != Some(&token.target)
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        let settlement = if cancel {
+            TeamSettlement::Cancel {
+                target: token.target,
+            }
+        } else {
+            // No completion ingress in this stage. Closing an armed target is
+            // deliberately conservative and never grants review or dependency.
+            TeamSettlement::End {
+                target: token.target,
+                reason: ModelEndReason::RemoteOutcomeUnknown,
+            }
+        };
+        let receipt = self.store.execute(
+            None,
+            expected,
+            |_| Ok(Record::TeamSettlement(settlement)),
+            true,
+        )?;
+        let verified = (|| {
+            if receipt.disposition != Disposition::Committed
+                || receipt.intent.is_some()
+                || expected.checked_add(1) != Some(receipt.revision)
+            {
+                return Err(StoreError::CorruptState);
+            }
+            let scope = pixh_team::Scope {
+                workspace: token.target.key.workspace,
+                epoch: token.target.key.epoch,
+            };
+            let current = self
+                .team_execution_read_owned(auth, scope, receipt.revision, token.target.task)?
+                .ok_or(StoreError::CorruptState)?;
+            if current.binding.key != token.target.key
+                || current.run.fence != Some(token.target.fence)
+                || current.result.is_some()
+                || current.run.result_id.is_some()
+                || if cancel {
+                    current.run.phase != RunPhase::DispatchUncertain
+                        || !current.run.cancel_requested
+                } else {
+                    current.run.phase != RunPhase::Closed
+                        || current.termination != Some(ModelEndReason::RemoteOutcomeUnknown)
+                }
+            {
+                return Err(StoreError::CorruptState);
+            }
+            let (durable, head) = reconstruct(&self.store.conn)?;
+            if durable != self.store.state || head != self.store.head {
+                return Err(StoreError::CorruptState);
+            }
+            Ok(())
+        })();
+        if verified.is_err() {
+            self.store.poisoned = true;
+            return Err(StoreError::OutcomeUnknown);
+        }
+        if !cancel {
+            let LiveTeamTargets::Wave { targets, .. } = &mut self.live_team_target else {
+                return Err(StoreError::OutcomeUnknown);
+            };
+            targets.remove(&token.target.key);
+            if targets.is_empty() {
+                self.live_team_target = LiveTeamTargets::None;
+            }
+        }
+        Ok(receipt)
+    }
+}
+
+impl CatalogActor {
+    /// Only the explicitly enabled native rehearsal feature exposes this typed
+    /// boundary. No renderer registration or automatic startup activation.
+    pub fn admit_team_wave(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+    ) -> Result<TeamWaveAdmission, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::AdmitTeamWave(scope, expected, entries, tx))?;
+        receive(rx)
+    }
+    #[cfg(test)]
+    pub(crate) fn admit_team_wave_partial_fixture(
+        &self,
+        scope: pixh_team::Scope,
+        expected: u64,
+        entries: Vec<TeamWaveEntry>,
+    ) -> Result<TeamWaveAdmission, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::AdmitTeamWaveTestFailure(
+            scope, expected, entries, tx,
+        ))?;
+        receive(rx)
+    }
+    pub fn cancel_team_wave_arm(
+        &self,
+        expected: u64,
+        arm: &TeamWaveArm,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::SettleTeamWave(
+            expected,
+            arm.token.retained(),
+            true,
+            tx,
+        ))?;
+        receive(rx)
+    }
+    pub fn close_team_wave_arm_unknown(
+        &self,
+        expected: u64,
+        arm: TeamWaveArm,
+    ) -> Result<CommitReceipt, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let TeamWaveArm {
+            token, _prepared, ..
+        } = arm;
+        drop(_prepared);
+        self.send(Message::SettleTeamWave(expected, token, false, tx))?;
+        receive(rx)
+    }
+}
