@@ -1,12 +1,13 @@
 """Offline diagnostic/argument contracts. Never runs sudo, a GUI or a provider."""
 from contextlib import redirect_stdout
 import io
+import http.client
 import os
 import subprocess
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch,Mock
 
 import team_execution_linux_launch as launcher
 import team_execution_installed_linux as driver
@@ -194,6 +195,40 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"^team-ui-check-source-context-command-rustc$"):
                 driver.environment_preflight()
             check.assert_not_called()
+
+    def test_post_environment_errors_preserve_nearest_fixed_scope(self):
+        for stage,exc,expected in (
+            ("native-driver-owner",FileNotFoundError("private pid/path"),"team-ui-check-native-driver-owner-missing-file"),
+            ("webdriver-session",http.client.RemoteDisconnected("raw private body"),"team-ui-check-webdriver-session-webdriver-http"),
+            ("native-dialog-owner",subprocess.CalledProcessError(1,["wmctrl","raw private window"],output=b"secret"),"team-ui-check-native-dialog-owner-command-wmctrl"),
+            ("product-owner",PermissionError("private process"),"team-ui-check-product-owner-permission"),
+            ("atspi-bus",TypeError("private type"),"team-ui-check-atspi-bus-type"),
+            ("ui-click",ValueError("webdriver-click-visible-nav-team-hidden"),"webdriver-click-visible-nav-team-hidden"),
+            ("normal-exit",subprocess.TimeoutExpired(["private-command"],1),"team-ui-check-normal-exit-timeout"),
+            ("process-cleanup",ProcessLookupError("private pid"),"team-ui-check-process-cleanup-os"),
+        ):
+            with self.subTest(stage=stage),self.assertRaises(ValueError) as cm:
+                with driver.environment_check("fixture-start"):
+                    with driver.environment_check(stage):
+                        raise exc
+            self.assertEqual(str(cm.exception),expected)
+            self.assertEqual(driver.refusal_code(cm.exception),expected)
+            with self.assertRaisesRegex(ValueError,"^team-ui-launch-refused-environment-verified-"+expected+"$"):
+                launcher.stage_result(markers(launcher.STAGES,
+                    ("PIXH_INSTALLED_TEAM_EXECUTION_REFUSED "+expected+"\n").encode()),1)
+
+    def test_real_exercise_early_focus_and_click_failure_are_separate(self):
+        client=Mock();dialogs=Mock();fixture=Mock();fixture.counts.return_value=(0,0)
+        dialogs.focus.side_effect=subprocess.CalledProcessError(1,["xdotool","private-id"])
+        with self.assertRaisesRegex(ValueError,"^team-ui-check-ui-focus-command-xdotool$"):
+            driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock())
+        client.click.assert_not_called()
+        dialogs.focus.side_effect=None
+        client.click.side_effect=http.client.RemoteDisconnected("private remote body")
+        with self.assertRaisesRegex(ValueError,"^team-ui-check-ui-click-webdriver-http$"):
+            driver.exercise(client,dialogs,fixture,Path("/not-used"),Mock())
+        client.click.assert_called_once()
+        fixture.authorize_once.assert_not_called()
 
     def test_driver_environment_preflight_never_launches_application(self):
         with patch.object(driver,"verify_isolated_rustc") as compiler,patch.object(driver,"source_context",return_value=CTX), \

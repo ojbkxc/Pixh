@@ -73,6 +73,51 @@ class WindowsPreflightPolicyTests(unittest.TestCase):
         self.assertIn("does not enable model runtime",p.expected_body(7))
         with self.assertRaises(ValueError):p.expected_body(True)
 
+    def test_session_timeout_75_only_for_single_start_request(self):
+        import contextlib,io
+        native=Path("/owned/pixh.exe")
+        client=p.Client(native)
+        with patch.object(p.http.client,"HTTPConnection") as connect:
+            conn=connect.return_value
+            conn.getresponse.side_effect=TimeoutError("private-secret")
+            with contextlib.redirect_stdout(io.StringIO()) as output,self.assertRaisesRegex(ValueError,"win-team-session-http-timeout"):
+                client.start("159.0.4402.78")
+            self.assertEqual(connect.call_args.kwargs["timeout"],75)
+            self.assertEqual(conn.request.call_count,1)
+            self.assertEqual(conn.close.call_count,1)
+            self.assertIn("SESSION_REFUSED=HTTP_TIMEOUT",output.getvalue())
+            self.assertNotIn("private-secret",output.getvalue())
+            self.assertFalse(client.ready())
+            self.assertEqual(connect.call_args.kwargs["timeout"],25)
+
+    def test_session_error_only_fixed_categories(self):
+        import json
+        for message,expected in (("DevToolsActivePort file doesn't exist private-secret","DEVTOOLS_ACTIVE_PORT_ABSENT"),
+                                 ("failed to start private-secret","BROWSER_START_FAILED"),
+                                 ("private-secret","SESSION_NOT_CREATED")):
+            raw=json.dumps({"value":{"error":"session not created","message":message}}).encode()
+            self.assertEqual(p.classify_session_error(raw),expected)
+            self.assertNotIn("private-secret",p.classify_session_error(raw))
+        self.assertEqual(p.classify_session_error(b"private-secret"),"INVALID_JSON")
+
+    def test_failed_work_preserves_primary_refusal_without_recursive_delete(self):
+        import contextlib,io,tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            temp=Path(td).resolve()
+            identity=lambda path,target:(path.stat().st_ino,target)
+            with patch("shutil.rmtree") as delete,contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(ValueError,"primary-refusal"):
+                    with p.owned_work(temp,identity,delete) as work:
+                        raise ValueError("primary-refusal")
+                delete.assert_not_called()
+            self.assertTrue(work.is_dir())
+            self.assertIn("PRESERVED_AFTER_REFUSAL",output.getvalue())
+            with patch("shutil.rmtree") as remove:
+                with p.owned_work(temp,identity,remove) as clean:
+                    observed=identity(clean,p.TARGET)
+                remove.assert_called_once_with(clean,p.TARGET,observed)
+
     def test_reported_driver_version_failure_diagnostic_no_raw_output(self):
         import contextlib,io
         version="159.0.4402.78"

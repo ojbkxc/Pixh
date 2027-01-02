@@ -7,6 +7,7 @@ while the exact package is installed. No standalone install/uninstall.
 """
 from contextlib import closing,contextmanager
 import json
+import http.client
 import os
 from pathlib import Path
 import re
@@ -95,16 +96,26 @@ def exercise(client,dialogs,fixture,root,recheck):
             if authorize is not None:fixture.authorize_once(authorize)
         return check
     def click(selector):
-        dialogs.focus(dialogs.main);client.click(selector,recheck)
+        with environment_check("ui-focus"):
+            dialogs.focus(dialogs.main)
+        with environment_check("ui-click"):
+            client.click(selector,recheck)
     def enter(selector,value):
-        dialogs.focus(dialogs.main);client.enter(selector,value,recheck)
+        with environment_check("ui-focus"):
+            dialogs.focus(dialogs.main)
+        with environment_check("ui-enter"):
+            client.enter(selector,value,recheck)
     def choose(selector,value,label):
-        dialogs.focus(dialogs.main)
-        client.select(selector,selector+' option[value="'+str(value)+'"]',str(value),label,recheck)
+        with environment_check("ui-focus"):
+            dialogs.focus(dialogs.main)
+        with environment_check("ui-select"):
+            client.select(selector,selector+' option[value="'+str(value)+'"]',str(value),label,recheck)
     def wait_text(selector,*parts):
-        wait_for(lambda:content_contains(client,selector,parts),"team-ui-visible-readback")
+        with environment_check("ui-readback"):
+            wait_for(lambda:content_contains(client,selector,parts),"team-ui-visible-readback")
     def decision(title,button,body,count,authorize=None):
-        dialogs.decision(title,button,body,before(count,authorize))
+        with environment_check("ui-dialog"):
+            dialogs.decision(title,button,body,before(count,authorize))
     recheck();counts(0)
     click(TEAM);click("#team-setup-refresh")
     rev=revision(root);click("#team-setup-enable")
@@ -219,7 +230,11 @@ def refusal_code(exc):
 
 @contextmanager
 def environment_check(stage):
-    require(stage in ("rustc","source-context","namespace","display","tools","gi","listeners"),
+    require(stage in ("rustc","source-context","namespace","display","tools","gi","listeners",
+        "profile-prep","window-manager","fixture-start","driver-start","native-driver-owner",
+        "webdriver-ready","webdriver-session","product-child","product-owner","native-dialog-owner",
+        "atspi-bus","exercise","ui-focus","ui-click","ui-enter","ui-select","ui-readback","ui-dialog",
+        "normal-exit","driver-exit","durable-readback","reopen","profile-cleanup","process-cleanup","final-bytes"),
             "team-ui-check-stage")
     try:
         yield
@@ -231,12 +246,17 @@ def environment_check(stage):
             # Only identify a reviewed fixed executable, never argv or output.
             cmd=exc.cmd
             name=cmd[0] if isinstance(cmd,(list,tuple)) and cmd and type(cmd[0]) is str else None
-            category="command-"+name if name in ("git","rustc","ip","gdbus","ss","dpkg","dpkg-query") else "command"
+            category="command-"+name if name in ("git","rustc","ip","gdbus","ss","dpkg","dpkg-query","wmctrl","xdotool","xprop","xwininfo","openbox") else "command"
         elif isinstance(exc,FileNotFoundError):category="missing-file"
         elif isinstance(exc,PermissionError):category="permission"
         elif isinstance(exc,ImportError):category="import"
         elif isinstance(exc,KeyError):category="missing-field"
         elif isinstance(exc,subprocess.TimeoutExpired):category="timeout"
+        elif isinstance(exc,http.client.HTTPException):category="webdriver-http"
+        elif isinstance(exc,sqlite3.Error):category="sqlite"
+        elif isinstance(exc,TimeoutError):category="timeout"
+        elif isinstance(exc,TypeError):category="type"
+        elif isinstance(exc,AttributeError):category="attribute"
         elif isinstance(exc,ValueError):category="invalid-value"
         elif isinstance(exc,OSError):category="os"
         else:category="unexpected"
@@ -294,85 +314,106 @@ def run_installed(native,installer):
     raw=receipt_path(context).read_bytes();build=json.loads(raw)
     require(build==build_record(context,build["baselineNativeSha256"],native),"team-ui-build-receipt")
     namespace,display_pid,driver,webkit,tools,Atspi=native_environment(context)
-    enable_linux_subreaper()
+    with environment_check("profile-prep"):
+        enable_linux_subreaper()
     app_names={"PATH","LANG","LC_ALL","DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","USER","LOGNAME"}
     app_env={k:v for k,v in os.environ.items() if k in app_names}
-    with tempfile.TemporaryDirectory(prefix="pixh-installed-team-",dir=temp) as tmp:
-        work=Path(tmp).resolve(strict=True)
-        root=fresh_profile("linux-x64",work,"com.ojbkxc.pixh",app_env)
-        app_env["DBUS_SYSTEM_BUS_ADDRESS"]="unix:path="+str(work/"no-system-bus")
-        wm=subprocess.Popen(["openbox"],cwd=work,env=app_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    with environment_check("profile-cleanup"), tempfile.TemporaryDirectory(prefix="pixh-installed-team-",dir=temp) as tmp:
+        with environment_check("profile-prep"):
+            work=Path(tmp).resolve(strict=True)
+            root=fresh_profile("linux-x64",work,"com.ojbkxc.pixh",app_env)
+            app_env["DBUS_SYSTEM_BUS_ADDRESS"]="unix:path="+str(work/"no-system-bus")
+        with environment_check("window-manager"):
+            wm=subprocess.Popen(["openbox"],cwd=work,env=app_env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         proc=None
         try:
-            time.sleep(1);require(wm.poll() is None,"team-ui-window-manager")
-            process_isolated(wm.pid,namespace,app_env)
-            listeners({})
-            with serve(lambda:verify_namespace(os.environ)) as fixture:
-                listeners({PORT:os.getpid()})
-                proc=subprocess.Popen([str(driver),"--port",str(DRIVER_PORT),"--native-port",str(NATIVE_PORT),
-                    "--native-host","127.0.0.1","--native-driver",str(webkit)],cwd=work,env=app_env,
-                    start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                native_pid,native_stamp=wait_for(lambda:owned_child(proc.pid,webkit,work,namespace,proc.pid),"team-ui-webkit-child")
-                client=WebDriver(native)
-                def ready():
-                    try:return client.ready()
-                    except (OSError,ValueError):return False
-                wait_for(ready,"team-ui-driver-ready")
-                listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,PORT:os.getpid()})
-                client.start()
-                product_pid,stamp=wait_for(lambda:owned_child(native_pid,native,work,namespace,proc.pid),"team-ui-product-child")
-                inspector=exact_inspector(product_pid)
+            with environment_check("window-manager"):
+                time.sleep(1);require(wm.poll() is None,"team-ui-window-manager")
+                process_isolated(wm.pid,namespace,app_env)
+                listeners({})
+            with environment_check("fixture-start"), serve(lambda:verify_namespace(os.environ)) as fixture:
+                with environment_check("fixture-start"):
+                    listeners({PORT:os.getpid()})
+                with environment_check("driver-start"):
+                    proc=subprocess.Popen([str(driver),"--port",str(DRIVER_PORT),"--native-port",str(NATIVE_PORT),
+                        "--native-host","127.0.0.1","--native-driver",str(webkit)],cwd=work,env=app_env,
+                        start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                with environment_check("native-driver-owner"):
+                    native_pid,native_stamp=wait_for(lambda:owned_child(proc.pid,webkit,work,namespace,proc.pid),"team-ui-webkit-child")
+                with environment_check("webdriver-ready"):
+                    client=WebDriver(native)
+                    def ready():
+                        try:return client.ready()
+                        except (OSError,ValueError):return False
+                    wait_for(ready,"team-ui-driver-ready")
+                    listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,PORT:os.getpid()})
+                with environment_check("webdriver-session"):
+                    client.start()
+                with environment_check("product-child"):
+                    product_pid,stamp=wait_for(lambda:owned_child(native_pid,native,work,namespace,proc.pid),"team-ui-product-child")
+                    inspector=exact_inspector(product_pid)
                 def recheck():
-                    require(proc.poll() is None and owned_child(proc.pid,webkit,work,namespace,proc.pid)==(native_pid,native_stamp)
-                            and owned_child(native_pid,native,work,namespace,proc.pid)==(product_pid,stamp)
-                            and verify_namespace(os.environ)==namespace and private_display(os.environ,namespace)==display_pid
-                            and file_digest(native)==native_digest and file_digest(installer)==asset,"team-ui-ownership-changed")
-                    for pid in (proc.pid,native_pid,product_pid):process_isolated(pid,namespace,app_env)
-                    listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,inspector:product_pid,PORT:os.getpid()})
-                recheck();window=client.window();dialogs=NativeDialogs(Atspi,product_pid,recheck)
-                # Verify the AT-SPI accessibility bus itself belongs to the
-                # same no-egress namespace before authorizing any modal.
-                address=command("gdbus","call","--session","--dest","org.a11y.Bus",
-                    "--object-path","/org/a11y/bus","--method","org.a11y.Bus.GetAddress").decode()
-                m=re.fullmatch(r"\('([^']+)',\)\s*",address)
-                require(m is not None and m.group(1).startswith("unix:"),"team-ui-atspi-address")
-                out=command("gdbus","call","--address",m.group(1),"--dest","org.freedesktop.DBus",
-                    "--object-path","/org/freedesktop/DBus","--method",
-                    "org.freedesktop.DBus.GetConnectionUnixProcessID","org.freedesktop.DBus").decode()
-                m=re.fullmatch(r"\(uint32 ([1-9]\d*),\)\s*",out);require(m is not None,"team-ui-atspi-bus")
-                process_isolated(int(m.group(1)),namespace)
-                tasks,member,run,result=exercise(client,dialogs,fixture,root,recheck)
-                recheck();require(client.window()==window,"team-ui-window-changed")
-                observed=cleanup_identity(root,"linux-x64")
-                pidfd=os.pidfd_open(product_pid)
-                try:
-                    linux_close(product_pid,"Pixh")
-                    require(bool(select.select([pidfd],[],[],25)[0]),"team-ui-app-exit")
-                finally:os.close(pidfd)
-                wait_for(lambda:not Path(f"/proc/{product_pid}").exists(),"team-ui-app-reap")
-                proc.terminate();require(proc.wait(timeout=15)==0,"team-ui-driver-exit")
-                quiescent,_=wait_linux_group_quiescent(proc.pid);require(quiescent,"team-ui-driver-cleanup")
-                listeners({PORT:os.getpid()})
-                require(fixture.counts()==(2,0),"team-ui-request-count")
-                durable=readback(root,tasks,member,fixture.posts)
-                require(durable[tasks[0]][:2]==(run,result),"team-ui-review-durable")
-                prior=profile_identity(root)
-                # Reopen exact installed executable directly (no driver or
-                # setup approval): no active runtime, no replay; verify exit
-                # and durable evidence unchanged, not a simulated UI state.
-                launch_once(native,"linux-x64",work,app_env,"Pixh")
-                require(profile_identity(root)==prior and readback(root,tasks,member,fixture.posts)==durable
-                        and fixture.counts()==(2,0),"team-ui-reopen-no-replay")
-            listeners({})
-            require(cleanup_identity(root,"linux-x64")==observed,"team-ui-profile-identity")
-            remove_owned_profile(root,"linux-x64",observed)
+                    with environment_check("product-owner"):
+                        require(proc.poll() is None and owned_child(proc.pid,webkit,work,namespace,proc.pid)==(native_pid,native_stamp)
+                                and owned_child(native_pid,native,work,namespace,proc.pid)==(product_pid,stamp)
+                                and verify_namespace(os.environ)==namespace and private_display(os.environ,namespace)==display_pid
+                                and file_digest(native)==native_digest and file_digest(installer)==asset,"team-ui-ownership-changed")
+                        for pid in (proc.pid,native_pid,product_pid):process_isolated(pid,namespace,app_env)
+                        listeners({DRIVER_PORT:proc.pid,NATIVE_PORT:native_pid,inspector:product_pid,PORT:os.getpid()})
+                with environment_check("native-dialog-owner"):
+                    recheck();window=client.window();dialogs=NativeDialogs(Atspi,product_pid,recheck)
+                with environment_check("atspi-bus"):
+                    # Verify the AT-SPI accessibility bus itself belongs to the
+                    # same no-egress namespace before authorizing any modal.
+                    address=command("gdbus","call","--session","--dest","org.a11y.Bus",
+                        "--object-path","/org/a11y/bus","--method","org.a11y.Bus.GetAddress").decode()
+                    m=re.fullmatch(r"\('([^']+)',\)\s*",address)
+                    require(m is not None and m.group(1).startswith("unix:"),"team-ui-atspi-address")
+                    out=command("gdbus","call","--address",m.group(1),"--dest","org.freedesktop.DBus",
+                        "--object-path","/org/freedesktop/DBus","--method",
+                        "org.freedesktop.DBus.GetConnectionUnixProcessID","org.freedesktop.DBus").decode()
+                    m=re.fullmatch(r"\(uint32 ([1-9]\d*),\)\s*",out);require(m is not None,"team-ui-atspi-bus")
+                    process_isolated(int(m.group(1)),namespace)
+                with environment_check("exercise"):
+                    tasks,member,run,result=exercise(client,dialogs,fixture,root,recheck)
+                with environment_check("normal-exit"):
+                    recheck();require(client.window()==window,"team-ui-window-changed")
+                    observed=cleanup_identity(root,"linux-x64")
+                    pidfd=os.pidfd_open(product_pid)
+                    try:
+                        linux_close(product_pid,"Pixh")
+                        require(bool(select.select([pidfd],[],[],25)[0]),"team-ui-app-exit")
+                    finally:os.close(pidfd)
+                    wait_for(lambda:not Path(f"/proc/{product_pid}").exists(),"team-ui-app-reap")
+                with environment_check("driver-exit"):
+                    proc.terminate();require(proc.wait(timeout=15)==0,"team-ui-driver-exit")
+                    quiescent,_=wait_linux_group_quiescent(proc.pid);require(quiescent,"team-ui-driver-cleanup")
+                    listeners({PORT:os.getpid()})
+                with environment_check("durable-readback"):
+                    require(fixture.counts()==(2,0),"team-ui-request-count")
+                    durable=readback(root,tasks,member,fixture.posts)
+                    require(durable[tasks[0]][:2]==(run,result),"team-ui-review-durable")
+                    prior=profile_identity(root)
+                with environment_check("reopen"):
+                    # Reopen exact installed executable directly (no driver or
+                    # setup approval): no active runtime, no replay; verify exit
+                    # and durable evidence unchanged, not a simulated UI state.
+                    launch_once(native,"linux-x64",work,app_env,"Pixh")
+                    require(profile_identity(root)==prior and readback(root,tasks,member,fixture.posts)==durable
+                            and fixture.counts()==(2,0),"team-ui-reopen-no-replay")
+            with environment_check("profile-cleanup"):
+                listeners({})
+                require(cleanup_identity(root,"linux-x64")==observed,"team-ui-profile-identity")
+                remove_owned_profile(root,"linux-x64",observed)
         finally:
-            if proc is not None and proc.poll() is None:
-                os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=10);wait_linux_group_quiescent(proc.pid)
-            if wm.poll() is None:wm.terminate();wm.wait(timeout=10)
-    require(file_digest(native)==native_digest and file_digest(installer)==asset
-            and receipt_path(context).read_bytes()==raw and exact_tools(os.environ)[2]==tools,
-            "team-ui-final-bytes")
+            with environment_check("process-cleanup"):
+                if proc is not None and proc.poll() is None:
+                    os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=10);wait_linux_group_quiescent(proc.pid)
+                if wm.poll() is None:wm.terminate();wm.wait(timeout=10)
+    with environment_check("final-bytes"):
+        require(file_digest(native)==native_digest and file_digest(installer)==asset
+                and receipt_path(context).read_bytes()==raw and exact_tools(os.environ)[2]==tools,
+                "team-ui-final-bytes")
     return {"schema":"pixh-installed-team-execution-loopback-v1",**{k:context[k] for k in
             ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256","entrypoint")},
             "nativeSha256":native_digest[1],"assetSha256":asset[1],"buildReceiptSha256":sha(canonical(build)),

@@ -5,6 +5,7 @@ no isolation/signing/release proof. Future reviewed installer-owner hook only.
 """
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import ctypes
 import hashlib
 import http.client
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -22,6 +24,7 @@ TARGET = "windows-x64"
 INTENT = "verify-windows-installed-team-modal-denial-preflight-v1"
 PORT = 4444
 MAX_RESPONSE = 128 * 1024
+SESSION_START_TIMEOUT = 75
 MAX_DRIVER = 64 * 1024 * 1024
 HELPER = Path(__file__).with_name("team_execution_windows_probe.ps1")
 SIGNATURE_HELPER = Path(__file__).with_name("team_execution_windows_signature.ps1")
@@ -164,19 +167,60 @@ def wait_for(probe,code,seconds=20):
     raise ValueError(code)
 
 
+def classify_session_error(raw):
+    """Only fixed categories from the bounded driver's own W3C response."""
+    try:doc=json.loads(raw,object_pairs_hook=unique)
+    except (ValueError,UnicodeError):return "INVALID_JSON"
+    value=doc.get("value") if type(doc) is dict else None
+    if type(value) is not dict:return "INVALID_ENVELOPE"
+    error=value.get("error");message=value.get("message")
+    if error!="session not created":return "OTHER_ERROR"
+    if type(message) is not str:return "SESSION_NOT_CREATED"
+    for phrase,category in (("DevToolsActivePort file doesn't exist","DEVTOOLS_ACTIVE_PORT_ABSENT"),
+                            ("DevToolsActivePort file does not exist","DEVTOOLS_ACTIVE_PORT_ABSENT"),
+                            ("chrome not reachable","BROWSER_NOT_REACHABLE"),
+                            ("failed to start","BROWSER_START_FAILED")):
+        if phrase in message:return category
+    return "SESSION_NOT_CREATED"
+
+
+@contextmanager
+def owned_work(temp,identity,remove):
+    """No implicit recursive cleanup on failed ownership or incomplete launch."""
+    work=Path(tempfile.mkdtemp(prefix="pixh-win-team-preflight-",dir=temp)).resolve(strict=True)
+    observed=identity(work,TARGET)
+    try:
+        yield work
+    except BaseException:
+        print("PIXH_WINDOWS_TEAM_WORK_PRESERVED_AFTER_REFUSAL",flush=True)
+        raise
+    else:
+        # Caller returned only after verified children exited and profile removed.
+        remove(work,TARGET,observed)
+
+
 class Client:
     def __init__(self,native):self.native=native;self.session=None;self.action=None
     def request(self,method,path,body=None):
         require(permitted(method,path,body,self.native,self.session,self.action),"win-team-driver-command")
-        conn=http.client.HTTPConnection("127.0.0.1",PORT,timeout=25)
+        start=method=="POST" and path=="/session"
+        conn=http.client.HTTPConnection("127.0.0.1",PORT,timeout=SESSION_START_TIMEOUT if start else 25)
         try:
             conn.request(method,path,body=None if body is None else json.dumps(body).encode(),
                          headers={"Content-Type":"application/json","Connection":"close"})
             response=conn.getresponse();raw=response.read(MAX_RESPONSE+1)
+            if start and response.status!=200:
+                category=classify_session_error(raw) if len(raw)<=MAX_RESPONSE else "OVERSIZED"
+                print("PIXH_WINDOWS_TEAM_SESSION_REFUSED="+category,flush=True)
             require(response.status==200 and len(raw)<=MAX_RESPONSE,"win-team-driver-http")
             doc=json.loads(raw,object_pairs_hook=unique)
             require(type(doc) is dict and set(doc)=={"value"},"win-team-driver-envelope")
             return doc["value"]
+        except TimeoutError:
+            if start:
+                print("PIXH_WINDOWS_TEAM_SESSION_REFUSED=HTTP_TIMEOUT",flush=True)
+                raise ValueError("win-team-session-http-timeout") from None
+            raise
         finally:conn.close()
     def ready(self):
         try:
@@ -400,8 +444,8 @@ def run_installed_preflight(native,installer,*,intent):
     raw=receipt_path(context).read_bytes();require(0<len(raw)<=8192,"win-team-build-receipt")
     build=json.loads(raw,object_pairs_hook=unique);require(build==build_record(context,build["baselineNativeSha256"],native),"win-team-build-receipt")
     native_digest=file_digest(native);asset=file_digest(installer)
-    with tempfile.TemporaryDirectory(prefix="pixh-win-team-preflight-",dir=temp) as td:
-        work=Path(td).resolve(strict=True);env=safe_environment(os.environ,work)
+    with owned_work(temp,cleanup_identity,remove_owned_profile) as work:
+        env=safe_environment(os.environ,work)
         root=fresh_profile(TARGET,work,"com.ojbkxc.pixh",env)
         driver,version,manifest=guarded_driver(temp,context,env);driver_digest=file_digest(driver)
         proc=None;leases={};clean=False;observations=[];seen={};fact_lock=threading.RLock()
@@ -430,7 +474,10 @@ def run_installed_preflight(native,installer,*,intent):
                 except ValueError as exc:
                     if str(exc)=="win-team-driver-listener":return False
                     raise
-            wait_for(ready,"win-team-driver-ready");client.start(version)
+            wait_for(ready,"win-team-driver-ready")
+            print("PIXH_WINDOWS_TEAM_SESSION_BEGIN",flush=True)
+            client.start(version)
+            print("PIXH_WINDOWS_TEAM_SESSION_CREATED",flush=True)
             def child():
                 rows=facts();matches=[r for r in rows.values() if r["pid"]!=proc.pid and Path(r["image"]).resolve(strict=True)==native]
                 require(len(matches)<=1,"win-team-product-child-ambiguity")
@@ -495,9 +542,18 @@ def run_installed_preflight(native,installer,*,intent):
             windows_installed_view(native.parent,key,views,context["version"])
             require(file_digest(native)==native_digest and file_digest(installer)==asset,"win-team-final-bytes")
         finally:
-            for lease in reversed(list(leases.values())):lease.close()
-            if proc is not None and proc.poll() is None:proc.terminate();proc.wait(timeout=15)
-            # Failed runs retain unverified profile; owner must fail disposable job.
+            # Only the directly owned Popen process may be terminated on a
+            # failed startup. Never terminate unverified descendants; preserve
+            # the original refusal and leave their scratch to the disposable VM.
+            active_error=sys.exc_info()[0] is not None
+            try:
+                if proc is not None and proc.poll() is None:proc.terminate();proc.wait(timeout=15)
+            except (OSError,subprocess.TimeoutExpired):
+                if not active_error:raise
+                print("PIXH_WINDOWS_TEAM_OWNED_DRIVER_CLEANUP_REFUSED",flush=True)
+            finally:
+                for lease in reversed(list(leases.values())):lease.close()
+            # Failed runs retain unverified profile AND scratch.
         require(clean,"win-team-preflight-incomplete")
     return {"schema":"pixh-windows-installed-team-modal-denial-preflight-v1",
             **{k:context[k] for k in ("sourceCommit","sourceTree","target","runId","runAttempt","features","overlaySha256")},
