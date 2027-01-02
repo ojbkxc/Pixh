@@ -370,6 +370,18 @@ def main():
         payload, _, notice_result = inspect_package_payload(
             candidate, work, ident, platform, notice_plan,
             expected_digest=before, copy_app=args.normal_launch)
+        if args.team_execution_acceptance:
+            from private_product_build import source_context, receipt_path
+            from team_execution_acceptance import snapshot_native_for_startup, build_record
+            from sign_verified_candidate import read_small
+            startup_context=source_context(platform)
+            startup_build_path=receipt_path(startup_context)
+            startup_build_raw=read_small(startup_build_path,8192)
+            require(json.loads(startup_build_raw)==product and file_digest(native)==before,
+                    "candidate-startup-build-custody")
+            startup_native=snapshot_native_for_startup(work,payload,before)
+            require(build_record(startup_context,product["baselineNativeSha256"],startup_native)==product,
+                    "candidate-startup-snapshot-build")
         record = {"schemaVersion":1,"version":ident["version"],"tag":"v"+ident["version"],"sourceCommit":source,"target":platform,"asset":asset_name,"bytes":size,"sha256":digest}
         manifest = work / "candidate.json"
         manifest.write_text(json.dumps(record, separators=(",",":")),encoding="utf-8")
@@ -415,10 +427,14 @@ def main():
             if args.team_execution_acceptance:
                 # Separate opt-in startup/setup evidence, never an exportable
                 # candidate receipt pair and never full execution acceptance.
-                from private_product_build import source_context
                 from team_execution_acceptance import verify_installed_startup
-                acceptance=verify_installed_startup(source_context(platform),product,
-                        candidate_receipt,installed,candidate,native)
+                require(source_context(platform)==startup_context and read_small(startup_build_path,8192)==startup_build_raw
+                        and file_digest(native)==before and file_digest(payload)==before,
+                        "candidate-startup-held-custody")
+                acceptance=verify_installed_startup(startup_context,product,
+                        candidate_receipt,installed,candidate,startup_native)
+                require(read_small(startup_build_path,8192)==startup_build_raw and file_digest(native)==before
+                        and file_digest(payload)==before,"candidate-startup-held-custody")
                 print(json.dumps(acceptance,separators=(",",":")))
                 if args.team_execution_loopback:
                     from team_execution_linux_launch import validate

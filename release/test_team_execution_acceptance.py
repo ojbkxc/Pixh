@@ -270,6 +270,40 @@ class Tests(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(ValueError):
                 gate.admit(env,{**event,key:value},checkout,identity,raw,tracked)
 
+    def test_startup_snapshot_exclusive_same_byte_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            work=Path(td).resolve();payload=work/"pixh";payload.write_bytes(b"synthetic native bytes")
+            expected=gate.digest(payload,gate.MAX_BINARY)
+            snapshot=gate.snapshot_native_for_startup(work,payload,expected)
+            self.assertEqual(gate.digest(snapshot,gate.MAX_BINARY),expected)
+            self.assertFalse(os.path.samestat(payload.stat(),snapshot.stat()))
+            with self.assertRaises(FileExistsError):gate.snapshot_native_for_startup(work,payload,expected)
+            self.assertEqual(snapshot.read_bytes(),b"synthetic native bytes")
+            payload.write_bytes(b"changed")
+            with self.assertRaises(ValueError):gate.snapshot_native_for_startup(work,payload,expected)
+
+    def test_startup_snapshot_rejects_hardlinked_payload(self):
+        with tempfile.TemporaryDirectory() as td:
+            work=Path(td).resolve();payload=work/"pixh";payload.write_bytes(b"synthetic")
+            expected=gate.digest(payload,gate.MAX_BINARY)
+            alias=work/"alias";os.link(payload,alias)
+            from sign_verified_candidate import SigningError
+            with self.assertRaises(SigningError):gate.snapshot_native_for_startup(work,alias,expected)
+            self.assertFalse((work/"team-execution-native-snapshot").exists())
+
+    def test_startup_snapshot_rejects_symlink_and_outside_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            temp=Path(td).resolve();work=temp/"work";work.mkdir()
+            outside=temp/"outside";outside.write_bytes(b"synthetic")
+            expected=gate.digest(outside,gate.MAX_BINARY)
+            with self.assertRaises(ValueError):gate.snapshot_native_for_startup(work,outside,expected)
+            alias=work/"alias"
+            try:alias.symlink_to(outside)
+            except OSError:self.skipTest("symlink unavailable on host")
+            from sign_verified_candidate import SigningError
+            with self.assertRaises(SigningError):gate.snapshot_native_for_startup(work,alias,expected)
+            self.assertFalse((work/"team-execution-native-snapshot").exists())
+
     def test_actual_local_bytes_install_receipt_cannot_claim_execution(self):
         ctx=gate.admit(*self.context())
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,6 +8,11 @@ Synthetic test receipts exercise only this predicate.
 """
 from __future__ import annotations
 
+import hashlib
+import os
+from pathlib import Path
+import stat
+
 
 from product_build_policy import (
     TEAM_EXECUTION_ACCEPTANCE_INTENT as INTENT,
@@ -17,7 +22,7 @@ from reset_candidate_policy import (
     REPO, REPO_ID, OWNER, OWNER_ID, OID, SHA, ID, matches, require, canonical, sha,
     no_secret_env,
 )
-from sign_verified_candidate import digest
+from sign_verified_candidate import digest, regular
 from target_policy import POLICY, ARTIFACT_EXTENSIONS
 
 WORKFLOW = "Pixh private native team execution acceptance"
@@ -146,6 +151,45 @@ def build_record_from_digest(context,baseline_native_sha,observed):
 
 def build_record(context,baseline_native_sha,native):
     return build_record_from_digest(context,baseline_native_sha,digest(native,MAX_BINARY))
+
+
+def snapshot_native_for_startup(work,payload,expected):
+    """Exclusive, never-executed independent copy of the inspected payload.
+
+    The Cargo output may be a legitimate hardlink. It is NOT used as the
+    aggregate's owned regular artifact: the existing source build gate binds
+    its exact digest, and this extracted payload must independently satisfy
+    the signer's unchanged single-link custody predicate before copying.
+    """
+    work,payload=Path(work),Path(payload)
+    meta=work.lstat()
+    require(work.is_absolute() and work.resolve(strict=True)==work and stat.S_ISDIR(meta.st_mode)
+            and not getattr(meta,"st_file_attributes",0)&0x400
+            and payload.is_relative_to(work) and payload!=work,
+            "team-execution-acceptance-snapshot-root")
+    dest=work/"team-execution-native-snapshot"
+    require(type(expected) is tuple and len(expected)==2 and type(expected[0]) is int
+            and 0<expected[0]<=MAX_BINARY and matches(SHA,expected[1]),
+            "team-execution-acceptance-snapshot-digest")
+    require(digest(payload,MAX_BINARY)==expected,"team-execution-acceptance-snapshot-source")
+    before=regular(payload)
+    require(not getattr(before,"st_file_attributes",0)&0x400,"team-execution-acceptance-snapshot-source")
+    measured=hashlib.sha256();total=0
+    with payload.open("rb") as source,dest.open("xb") as target:
+        opened=os.fstat(source.fileno())
+        require(os.path.samestat(before,opened) and opened.st_nlink==1,
+                "team-execution-acceptance-snapshot-source")
+        while chunk:=source.read(1024*1024):
+            total+=len(chunk);require(total<=expected[0],"team-execution-acceptance-snapshot-size")
+            measured.update(chunk);target.write(chunk)
+        after=os.fstat(source.fileno())
+    require(os.path.samestat(after,regular(payload)) and
+            (opened.st_size,opened.st_mtime_ns,opened.st_ctime_ns)==
+            (after.st_size,after.st_mtime_ns,after.st_ctime_ns) and
+            (total,measured.hexdigest())==expected and digest(payload,MAX_BINARY)==expected
+            and digest(dest,MAX_BINARY)==expected and not os.path.samestat(before,regular(dest)),
+            "team-execution-acceptance-snapshot-readback")
+    return dest
 
 
 def verify_installed_startup(context,build,extracted,installed,installer,native):
