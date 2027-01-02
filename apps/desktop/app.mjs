@@ -1357,6 +1357,8 @@ function createProviderView(){
       message=result.status==="enabled"?"原生模型服务已启用。":"未批准启用模型服务。";return next;
     },{mutation:true,label:"启用模型服务"});
   };
+  // A draft key belongs to the destination where it was entered.
+  endpoint.oninput=()=>{keyInput.value=""};
   transport.onchange=()=>{
     // No automatic inference or reuse of an address/key across transport modes.
     endpoint.value="";keyInput.value="";mode.value=localChoice()?"anonymous":"bearer-required";

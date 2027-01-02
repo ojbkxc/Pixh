@@ -388,14 +388,14 @@
               <input id="provider-model" maxlength="128" autocomplete="off" required>
               <label id="provider-mode-label" for="provider-mode">认证方式</label>
               <select id="provider-mode"><option value="bearer-required">Bearer API Key</option><option value="anonymous">无需密钥</option></select>
-              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显）</label>
+              <label id="provider-key-label" for="provider-key">API Key（仅写入，不回显。修改服务地址后需重新输入）</label>
               <input id="provider-key" type="password" maxlength="8192" autocomplete="off" required>
               <button id="provider-create-submit" type="submit">确认并创建模型配置</button>
             </form>
             <form id="provider-activate">
               <label for="provider-choice">启用已有模型配置</label>
               <select id="provider-choice"></select>
-              <label id="provider-activate-key-label" for="provider-activate-key">API Key（仅写入，不回显）</label>
+              <label id="provider-activate-key-label" for="provider-activate-key">API Key（仅写入，不回显。修改服务地址后需重新输入）</label>
               <input id="provider-activate-key" type="password" maxlength="8192" autocomplete="off">
               <button id="provider-activate-submit" type="submit">确认并启用</button>
             </form>

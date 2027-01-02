@@ -489,6 +489,19 @@ function providerWorkbench(initialSnapshot,initialMetadata,scenario){
   return {nodes,scope,calls,cleared,render,create};
 }
 
+test("editing a provider URL discards its draft key without changing the activation form",()=>{
+  const {nodes,calls}=providerWorkbench(snapshot,ready,"denied");
+  const endpoint=nodes.get("provider-endpoint"),key=nodes.get("provider-key");
+  const activation=nodes.get("provider-activate-key");
+  key.value="synthetic-create";
+  activation.value="synthetic-existing";
+  endpoint.value="https://other.invalid/v1/chat/completions";
+  endpoint.oninput();
+  assert.equal(key.value,"");
+  assert.equal(activation.value,"synthetic-existing");
+  assert.deepEqual(calls,[]);
+});
+
 test("settings never permits profile changes from cached active metadata with unavailable or stopped snapshot",async()=>{
   const w=providerWorkbench(snapshot,ready,"denied");
   for(const s of [null,stopped(2),{...snapshot,capabilities:{...snapshot.capabilities,modelSetup:false}}]){
