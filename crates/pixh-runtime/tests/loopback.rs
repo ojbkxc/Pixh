@@ -1243,7 +1243,7 @@ fn persisted_actor_lifecycle(v7: bool) {
         #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-model")))]
         unreachable!("test-only feature")
     } else {
-        (actor, None)
+        (actor, None::<Vec<u8>>)
     };
     let listen = listener();
     let endpoint = format!(
@@ -2376,7 +2376,7 @@ fn product_team_worker_lifecycle(v7: bool) {
         #[cfg(not(all(target_os = "linux", feature = "native-project-storage-ordinary-team")))]
         unreachable!("test-only feature")
     } else {
-        (actor, None)
+        (actor, None::<Vec<u8>>)
     };
     let actor = Arc::new(actor);
     actor.enable_team_execution(revision).unwrap();
