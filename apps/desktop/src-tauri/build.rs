@@ -124,6 +124,7 @@ fn main() {
             "select_workspace",
             "read_transcript",
             "append_user_message",
+            "read_transcript_window",
             "get_provider_profiles",
             "get_purge_settings",
             "set_purge_settings",

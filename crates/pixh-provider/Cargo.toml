@@ -8,8 +8,10 @@ license.workspace = true
 
 [features]
 persisted-activation = []
+project-tool-response = ["dep:serde"]
 
 [dependencies]
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }

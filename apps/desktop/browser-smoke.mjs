@@ -1101,6 +1101,7 @@ try{
       assert.equal(await page.locator("#transcript-input").inputValue(),"");
       // Closing the disclosure drops preview bytes (not simply hides them).
       await page.locator("#project-files-summary").click();
+      await page.waitForFunction(()=>document.getElementById("project-preview-body").textContent==="",null,{timeout:3000});
       assert.equal(await page.locator("#project-preview-body").textContent(),"");
       await page.locator("#project-files-summary").click();
     }
@@ -1111,5 +1112,87 @@ try{
     assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes("fixture")),false);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic scoped read-only project PASS",width,stale);
+  }
+  // Genuine bounded renderer windows against a synthetic native projection
+  // with >10k real fixture rows. No provider/network or actual native call.
+  for(const [width,stale] of [[1280,false],[390,false],[320,true]]){
+    const context=await browser.newContext({viewport:{width,height:844}});
+    await context.addInitScript(()=>{
+      const snap={schema:1,revision:10020,workspaces:[{id:"1",workspaceEpoch:"7",title:"Long history"}],selectedWorkspaceId:"1",runs:[],
+        capabilities:{runtime:true,teams:false,workspaces:true,transcript:true,modelSetup:true,modelDisconnect:true,transcriptWindow:true}};
+      const rows=Array.from({length:10003},(_,i)=>{const n=i+3;return {id:String(n),revision:n,role:n===10004?"assistant":"user",replyTo:n===10004?"3":null,text:"Fixture history "+n}});
+      const calls=[];let run=null;
+      window.__tail={calls,stale:false,finish(){
+        if(!run||run.phase!=="dispatch-uncertain")throw Error("no admitted run");
+        snap.revision++;const id=String(snap.revision);
+        rows.push({id,revision:snap.revision,role:"assistant",replyTo:run.userMessageId,text:"Actual fixture tail reply"});
+        run={...run,revision:snap.revision,phase:"closed",resultMessageId:id};snap.runs[0].phase="closed";
+      }};
+      const scope=()=>({workspaceId:"1",workspaceEpoch:"7",revision:snap.revision});
+      const check=p=>{if(p.workspaceId!=="1"||p.workspaceEpoch!=="7"||p.expectedRevision!==snap.revision)throw Error("wrong scope/revision")};
+      window.pixhHost={invoke:async(c,p)=>{
+        calls.push({c,p});if(c==="get_snapshot")return structuredClone(snap);
+        if(c==="get_provider_profiles")return {runtimeEnabled:true,transcriptBody:true,sessionUncertain:false,catalogRevision:3,
+          profiles:[{id:"10",revision:3,model:"fixture-model",mode:"anonymous",state:"enabled",credentialStatus:"anonymous"}],activeProfileId:"10",activeProfileRevision:3};
+        if(c==="get_purge_settings")return {settings:{enabled:false,presetPosition:"head",presetText:"",rewriteRules:[]}};
+        if(c==="read_transcript_window"){
+          check(p);if(p.limit!==100||Object.keys(p).length!==5)throw Error("bad window");
+          const end=p.beforeRevision===null?rows.length:rows.findIndex(e=>e.revision===p.beforeRevision);
+          if(end<0)throw Error("missing cursor");
+          const start=Math.max(0,end-100),entries=rows.slice(start,end),ids=new Set(entries.map(e=>e.id));
+          const refs=entries.filter(e=>e.replyTo&&!ids.has(e.replyTo)).map(e=>{const r=rows.find(x=>x.id===e.replyTo);return {id:r.id,revision:r.revision}});
+          const {id,revision}=rows.at(-1),value={...scope(),entries,previousBeforeRevision:start?entries[0].revision:null,tail:{id,revision},priorUserRefs:refs};
+          if(window.__tail.stale&&p.beforeRevision!==null)value.revision++;
+          return structuredClone(value);
+        }
+        if(c==="read_model_run_status"){check(p);return run&&run.userMessageId===p.userMessageId?{...run,revision:snap.revision}:null}
+        if(c==="append_user_message"){
+          check(p);if(p.text!=="Continue from verified newest window")throw Error("wrong draft");
+          snap.revision++;const id=String(snap.revision);
+          rows.push({id,revision:snap.revision,role:"user",replyTo:null,text:p.text});
+          return {...scope(),messageId:id};
+        }
+        if(c==="send_model_message"){
+          check(p);if(p.userMessageId!==rows.at(-1).id||p.profileId!=="10"||p.profileRevision!==3||run)throw Error("wrong model binding");
+          snap.revision++;run={...scope(),userMessageId:p.userMessageId,runId:"20000",phase:"dispatch-uncertain",cancelRequested:false,termination:null,resultMessageId:null,profileId:"10",profileRevision:3};
+          snap.runs=[{id:"20000",workspaceId:"1",workspaceEpoch:"7",phase:"dispatch-uncertain",cancelRequested:false,resultState:"none"}];
+          return {status:"admitted",runId:run.runId,userMessageId:run.userMessageId,revision:snap.revision};
+        }
+        throw Error("unexpected command "+c);
+      }};
+    });
+    const page=await context.newPage(),errs=[],foreign=[];
+    page.on("pageerror",()=>errs.push("page-error"));await page.route("**/*",route=>{if(new URL(route.request().url()).origin!==origin){foreign.push("unexpected-origin");return route.abort()}return route.continue()});
+    await page.goto(origin);await page.getByText("原生记录已核验。发送模型需原生确认。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#transcript-entries article").count(),100);
+    assert.equal(await page.locator("#transcript-input").isEnabled(),true);
+    assert.equal(await page.locator("#transcript-entries").getByText("Fixture history 3",{exact:true}).count(),0);
+    await page.locator("#transcript-input").fill("Continue from verified newest window");
+    await page.evaluate(stale=>window.__tail.stale=stale,stale);
+    await page.locator("#transcript-more").click();
+    if(stale){
+      await page.getByText("原生状态未确认，请读取原生记录。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-input").isDisabled(),true);
+      await page.locator("#transcript-refresh").click();
+    }else{
+      await page.getByText("正在查看较早记录；返回最新记录后可继续对话，草稿保留。",{exact:true}).waitFor();
+      assert.equal(await page.locator("#transcript-input").isDisabled(),true);
+      assert.equal(await page.locator("#transcript-entries article").count(),100);
+      await page.locator("#transcript-latest").click();
+    }
+    await page.getByText("原生记录已核验。发送模型需原生确认。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#transcript-input").inputValue(),"Continue from verified newest window");
+    await page.locator("#model-send").click();await page.getByText("已提交模型，等待真实回复…",{exact:true}).waitFor();
+    await page.evaluate(()=>window.__tail.finish());
+    await page.getByText("已核验原生模型回复。",{exact:true}).waitFor();
+    assert.equal(await page.locator("#transcript-entries article").last().evaluate(e=>e.firstChild.textContent),"Actual fixture tail reply");
+    assert.equal(await page.locator("#transcript-entries article").count(),100);
+    assert.equal(await page.locator("#transcript-input").inputValue(),"");
+    const calls=await page.evaluate(()=>window.__tail.calls);
+    assert.deepEqual(calls.filter(({c})=>["append_user_message","send_model_message"].includes(c)).map(({c})=>c),["append_user_message","send_model_message"]);
+    assert.equal(calls.some(({c})=>c==="read_transcript"),false);
+    assert.equal(calls.filter(({c,p})=>c==="read_transcript_window"&&p.beforeRevision!==null).length,1);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errs,[]);assert.deepEqual(foreign,[]);await context.close();console.log("PIXH synthetic bounded native transcript window PASS",width,stale);
   }
 }finally{await browser?.close();await new Promise(ok=>server.close(ok))}

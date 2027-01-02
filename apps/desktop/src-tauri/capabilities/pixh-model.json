@@ -3,6 +3,7 @@
   "description": "Explicit native model setup, consent, scoped readback and cancellation.",
   "windows": ["main"],
   "permissions": [
+    "allow-read-transcript-window",
     "allow-get-provider-profiles",
     "allow-get-purge-settings",
     "allow-set-purge-settings",

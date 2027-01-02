@@ -5,6 +5,8 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 use sse::{Framer, NameMode};
+#[cfg(feature = "project-tool-response")]
+pub mod project_tool;
 mod sse;
 
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -196,14 +198,35 @@ fn dispatch(
     }
 
     let value: Value = serde_json::from_slice(data).map_err(|_| DecodeError::InvalidJson)?;
+    dispatch_value(
+        &value,
+        choice_state,
+        usage_state,
+        response_id_state,
+        model_state,
+        emit,
+    )
+}
+
+// Shared OpenAI chunk validation. The ordinary text decoder retains its
+// original parser; the opt-in tool decoder checks duplicate raw JSON fields
+// before passing the same validated Value through this exact path.
+fn dispatch_value(
+    value: &Value,
+    choice_state: &mut BTreeMap<u32, bool>,
+    usage_state: &mut bool,
+    response_id_state: &mut Option<String>,
+    model_state: &mut Option<String>,
+    emit: &mut impl FnMut(Event),
+) -> Result<bool, DecodeError> {
     let object = value.as_object().ok_or(DecodeError::InvalidChunk)?;
     if object.get("error").is_some_and(|v| !v.is_null()) {
         return Err(DecodeError::ProviderError);
     }
     // Some compatible endpoints omit metadata on usage or delta records.
     // When present it must identify one response for the entire stream.
-    let response_id = optional_str(&value, "id")?;
-    let model = optional_str(&value, "model")?;
+    let response_id = optional_str(value, "id")?;
+    let model = optional_str(value, "model")?;
     for (prior, current) in [
         (response_id_state.as_deref(), response_id),
         (model_state.as_deref(), model),

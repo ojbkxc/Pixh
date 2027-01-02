@@ -1304,7 +1304,7 @@ function createPurgeView(){
 /** Authoritative native records; drafts stay in memory and are never migrated
  * into or read from the existing browser local-note store. */
 function createTranscriptView(){
-  const panel=$("native-chat"),input=$("transcript-input"),refresh=$("transcript-refresh"),more=$("transcript-more"),save=$("transcript-save"),reconcile=$("transcript-reconcile"),
+  const panel=$("native-chat"),input=$("transcript-input"),refresh=$("transcript-refresh"),more=$("transcript-more"),latestButton=$("transcript-latest"),save=$("transcript-save"),reconcile=$("transcript-reconcile"),
     send=$("model-send"),cancelModel=$("model-cancel"),checkModelButton=$("model-check"),
     openModelSettings=$("model-open-settings"),openWorkspaces=$("model-open-workspaces");
   const states=new Map();let shownKey=null,loaded=null,rendered=null,focusIntent=null,modelTimer=null,renderedRecovery=null;
@@ -1317,6 +1317,8 @@ function createTranscriptView(){
   const currentScope=()=>transcriptScope(snapshot);
   const draft=key=>{if(!states.has(key))states.set(key,{text:"",pending:null,model:null,recoveryUnknown:false,recovery:null,recoveryPending:null,recoveryMessage:"",recoveryPage:0});return states.get(key)};
   const currentLoaded=()=>loaded&&loaded.key===shownKey&&loaded.revision===snapshot?.revision;
+  const latestLoaded=rows=>!!rows&&(rows.window===true?rows.latest===true:rows.next===null);
+  const windowEnabled=s=>s?.capabilities?.transcriptWindow===true;
   const recoveryEnabled=s=>s?.capabilities?.modelRecovery===true&&!s.capabilities.runtime;
   const requiresRecovery=s=>recoveryEnabled(s)&&(providers===null||providers===undefined||body(s));
   const freshRecovery=(s,box)=>!!box?.recovery&&box.recovery.revision===s?.revision;
@@ -1370,6 +1372,22 @@ function createTranscriptView(){
     }
     loaded={key,revision:s.revision,entries,next:page.nextAfterRevision};
   }
+  function acceptWindow(s,scope,before,page){
+    // History browsing never establishes the current tail or clears a
+    // possibly admitted draft; use latest only for append/model readback.
+    if(before===null)acceptPage(s,scope,[],{entries:page.entries,nextAfterRevision:null});
+    else loaded={key:keyOf(scope),revision:s.revision,entries:page.entries,next:null};
+    loaded={...loaded,window:true,latest:before===null,older:page.previousBeforeRevision,tail:page.tail};
+  }
+  async function loadLatest(s,scope){
+    if(windowEnabled(s)){
+      const page=await bridge.readTranscriptWindow(s,null,100,body(s));
+      acceptWindow(s,scope,null,page);
+    }else{
+      const page=await bridge.readTranscript(s,0,100,[],body(s));
+      acceptPage(s,scope,[],page);
+    }
+  }
   function update(){
     const scope=currentScope(),key=keyOf(scope);
     if(shownKey!==key){shownKey=key;if(loaded?.key!==key)loaded=null;rendered=undefined;}
@@ -1379,7 +1397,7 @@ function createTranscriptView(){
     panel.setAttribute("data-empty", String(!loaded?.entries.length));
     $("transcript-scope").textContent=scope?scope.title+" · #"+scope.id:"原生工作区记录";
     panel.setAttribute("aria-busy",String(bridgeBusy));
-    const fresh=currentLoaded(),tail=fresh&&loaded.next===null;
+    const fresh=currentLoaded(),tail=fresh&&latestLoaded(loaded);
     let status;
     if(!bridge)status="未连接原生服务。本地记录仍可独立使用。";
     else if(bridgeBusy)status="等待原生服务…";
@@ -1388,7 +1406,7 @@ function createTranscriptView(){
     else if(!scope)status="尚未选择原生工作区，请到团队任务中创建或选择。";
     else if(box.pending)status=box.pending.receipt?"原生提交回执已取得，记录尚待核验。仅可读取，不会重发。":"保存结果未确认。请读取原生记录并人工核对，不会重发。";
     else if(!fresh)status="原生记录尚未读取或版本已变更，请读取当前记录。";
-    else if(!tail)status="仍有后续记录，请加载到末尾后保存。";
+    else if(!tail)status=loaded.window===true?"正在查看较早记录；返回最新记录后可继续对话，草稿保留。":"仍有后续记录，请加载到末尾后保存。";
     else status=loaded.entries.length?
       (snapshot.capabilities.modelSetup===true&&body()?"原生记录已核验。发送模型需原生确认。":"原生记录已核验。不会调用模型。"):
       "此工作区尚无原生记录。";
@@ -1432,8 +1450,12 @@ function createTranscriptView(){
     cancelModel.hidden=!(snapshot?.capabilities.runtime===true&&modelState?.status?.phase==="dispatch-uncertain"&&!modelState.status.cancelRequested&&!modelState.cancelRequested&&!modelState.cancelUnknown&&modelState.status.revision===snapshot?.revision);
     cancelModel.disabled=bridgeBusy||bridgeUncertain||cancelModel.hidden;
     refresh.disabled=!bridge||bridgeBusy;
-    more.hidden=!fresh||loaded.next===null;
-    more.disabled=bridgeBusy||loaded?.entries.length>=10000;
+    const windowed=loaded?.window===true;
+    more.textContent=windowed?"查看更早记录":"加载后续记录";
+    more.hidden=!fresh||(windowed?loaded.older===null:loaded.next===null);
+    more.disabled=bridgeBusy||(windowed?(!!box?.pending||waiting(modelState)):loaded?.entries.length>=10000);
+    latestButton.hidden=!fresh||!windowed||loaded.latest===true;
+    latestButton.disabled=bridgeBusy;
     reconcile.hidden=!(box?.pending&&tail&&!bridgeBusy);
     // A deliberate reset discards the unknown draft, never resends it.
     if(rendered!==loaded){
@@ -1451,7 +1473,8 @@ function createTranscriptView(){
         });
         entries.append(item);
       }
-      if (follow) entries.scrollTop = entries.scrollHeight;
+      if(loaded?.window===true)entries.scrollTop=loaded.latest?entries.scrollHeight:0;
+      else if (follow) entries.scrollTop = entries.scrollHeight;
       rendered=loaded;
     }
     if(active&&!bridgeBusy&&focusIntent){
@@ -1479,29 +1502,35 @@ function createTranscriptView(){
     let result=find(known);
     // Advance the authoritative scoped transcript even on a failed/cancelled
     // model outcome; this unlocks ordinary editing at the actual current revision.
-    if(loaded?.revision!==fresh.revision||loaded?.key!==keyOf(scope)||(!status.termination&&!result)){
-      const after=known.at(-1)?.revision??0;
-      if(known.length>=10000)throw Error("model transcript history bound");
-      const page=await bridge.readTranscript(fresh,after,Math.min(100,10000-known.length),known,body(fresh));
-      acceptPage(fresh,scope,known,page);
+    if(loaded?.revision!==fresh.revision||loaded?.key!==keyOf(scope)||(windowEnabled(fresh)&&!latestLoaded(loaded))||(!status.termination&&!result)){
+      if(windowEnabled(fresh))await loadLatest(fresh,scope);
+      else{
+        const after=known.at(-1)?.revision??0;
+        if(known.length>=10000)throw Error("model transcript history bound");
+        const page=await bridge.readTranscript(fresh,after,Math.min(100,10000-known.length),known,body(fresh));
+        acceptPage(fresh,scope,known,page);
+      }
       result=find(loaded.entries);
     }
     if(status.termination!==null){m.state=status.termination;await readProviders(fresh);return}
-    if(!result&&loaded.next===null)throw Error("model reply missing");
+    if(!result&&latestLoaded(loaded))throw Error("model reply missing");
     if(result){
       if(result.role!=="assistant"||result.replyTo!==m.userMessageId||result.revision>fresh.revision)throw Error("model reply mismatch");
       m.state="completed";await readProviders(fresh);
     }
   }
   async function restoreModelFromTail(fresh,scope,box){
-    if(recoveryEnabled(fresh)||box.model||!fresh.capabilities.modelSetup||!body(fresh)||loaded?.next!==null)return;
+    if(recoveryEnabled(fresh)||box.model||!fresh.capabilities.modelSetup||!body(fresh)||!latestLoaded(loaded))return;
     box.recoveryUnknown=false;
-    const last=loaded.entries.filter(e=>e.role==="user").at(-1);
-    if(!last)return;
+    const tail=loaded.window===true?loaded.entries.at(-1):null;
+    // The actual newest assistant may refer to an earlier user outside this
+    // window. Use its native-validated reply identity, never a guessed row.
+    const userId=loaded.window===true?(tail?.role==="user"?tail.id:tail?.replyTo):loaded.entries.filter(e=>e.role==="user").at(-1)?.id;
+    if(!userId)return;
     try{
-      const status=await bridge.readModelRunStatus(fresh,last.id);
+      const status=await bridge.readModelRunStatus(fresh,userId);
       if(status){
-        box.model={userMessageId:last.id,profileId:status.profileId,profileRevision:status.profileRevision,runId:status.runId,state:"admitted",status,polls:0,cancelRequested:false,cancelUnknown:false};
+        box.model={userMessageId:userId,profileId:status.profileId,profileRevision:status.profileRevision,runId:status.runId,state:"admitted",status,polls:0,cancelRequested:false,cancelUnknown:false};
         await readModel(fresh,scope,box.model);
       }
     }catch{if(box.model){box.model.status=null;box.model.state="unknown"}else box.recoveryUnknown=true}
@@ -1539,7 +1568,7 @@ function createTranscriptView(){
       if(box.recoveryPending||box.recoveryUnknown)throw Error("prior closure unconfirmed");
       // Re-read the transcript at its new revision, never manufacture a row.
       // Closure proof remains true even if this independent read is unavailable.
-      try{const page=await bridge.readTranscript(fresh,0,100,[],body(fresh));acceptPage(fresh,nextScope,[],page)}catch{loaded=null}
+      try{await loadLatest(fresh,nextScope)}catch{loaded=null}
       return fresh;
     },{mutation:true,label:"结束本地模型任务"});
   }
@@ -1563,19 +1592,32 @@ function createTranscriptView(){
     if(!waiting(box?.model)||recoveryEnabled(fresh))await readProviders(fresh);
     if(scope){
       await readRecovery(fresh,scope,box);
-      const page=await bridge.readTranscript(fresh,0,100,[],body(fresh));acceptPage(fresh,scope,[],page);
+      await loadLatest(fresh,scope);
       if(!recoveryEnabled(fresh)&&box.model&&waiting(box.model)){try{await readModel(fresh,scope,box.model)}catch{box.model.status=null;box.model.state="unknown"}}
       else await restoreModelFromTail(fresh,scope,box);
     }
     return fresh;
   });
-  more.onclick=()=>{const s=snapshot,scope=currentScope(),known=loaded;if(!scope||!currentLoaded()||known.next===null||bridgeBusy||known.entries.length>=10000)return;
+  more.onclick=()=>{
+    const s=snapshot,scope=currentScope(),known=loaded;
+    if(!scope||!currentLoaded()||bridgeBusy)return;
+    if(known.window===true){
+      const box=draft(keyOf(scope));
+      if(known.older===null||box.pending||waiting(box.model))return;
+      return nativeOperation(async()=>{
+        const page=await bridge.readTranscriptWindow(s,known.older,100,body(s));
+        if(JSON.stringify(page.tail)!==JSON.stringify(known.tail))throw Error("transcript tail identity changed");
+        acceptWindow(s,scope,known.older,page);return s;
+      });
+    }
+    if(known.next===null||known.entries.length>=10000)return;
     return nativeOperation(async()=>{const page=await bridge.readTranscript(s,known.next,Math.min(100,10000-known.entries.length),known.entries,body(s));acceptPage(s,scope,known.entries,page);await restoreModelFromTail(s,scope,draft(keyOf(scope)));return s});
   };
+  latestButton.onclick=()=>{if(!latestButton.hidden&&!latestButton.disabled)return refresh.onclick()};
   input.oninput=()=>{if(shownKey&&!input.disabled){draft(shownKey).text=input.value;update()}};
   function submit(toModel){
     const s=snapshot,scope=currentScope(),known=loaded,selected=providers,profile=activeModelProfile(selected);
-    if(!scope||!currentLoaded()||known.next!==null||bridgeBusy||bridgeUncertain||save.disabled||(toModel&&(!profile||send.disabled)))return;
+    if(!scope||!currentLoaded()||!latestLoaded(known)||bridgeBusy||bridgeUncertain||save.disabled||(toModel&&(!profile||send.disabled)))return;
     const box=draft(keyOf(scope));if(box.pending||waiting(box.model))return;
     let text;try{text=transcriptText(box.text,body())}catch{return}
     return nativeOperation(async()=>{
@@ -1583,12 +1625,15 @@ function createTranscriptView(){
       const receipt=await bridge.appendUserMessage(s,text,body());box.pending.receipt=receipt;
       const fresh=await bridge.snapshot(),nextScope=transcriptScope(fresh);
       if(keyOf(nextScope)!==keyOf(scope)||fresh.revision<receipt.revision)throw Error("transcript scope or revision changed");
-      const prior=known.entries,after=prior.at(-1)?.revision??0;
-      const page=await bridge.readTranscript(fresh,after,100,prior,body());
-      acceptPage(fresh,scope,prior,page);
+      if(windowEnabled(fresh))await loadLatest(fresh,scope);
+      else{
+        const prior=known.entries,after=prior.at(-1)?.revision??0;
+        const page=await bridge.readTranscript(fresh,after,100,prior,body());
+        acceptPage(fresh,scope,prior,page);
+      }
       if(!toModel)return fresh;
       // Never send until this exact new user row has been read back.
-      if(box.pending||loaded.next!==null||!loaded.entries.some(e=>e.id===receipt.messageId&&e.revision===receipt.revision&&e.role==="user"&&e.replyTo===null&&e.text===text))throw Error("user record unconfirmed");
+      if(box.pending||!latestLoaded(loaded)||(loaded.window===true&&(loaded.tail?.id!==receipt.messageId||loaded.tail.revision!==receipt.revision))||!loaded.entries.some(e=>e.id===receipt.messageId&&e.revision===receipt.revision&&e.role==="user"&&e.replyTo===null&&e.text===text))throw Error("user record unconfirmed");
       const m={userMessageId:receipt.messageId,profileId:profile.id,profileRevision:profile.revision,runId:null,state:"requesting",status:null,polls:0,cancelRequested:false,cancelUnknown:false};
       box.model=m;
       try{

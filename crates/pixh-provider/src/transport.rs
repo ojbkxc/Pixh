@@ -74,6 +74,8 @@ pub enum FailureKind {
     Decode(DecodeError),
     #[cfg(test)]
     AnthropicDecode(crate::anthropic::Error),
+    #[cfg(all(test, feature = "project-tool-response"))]
+    ProjectToolDecode(crate::project_tool::Error),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +289,19 @@ impl BodyDecoder for crate::anthropic::StreamingDecoder {
     }
 }
 
+#[cfg(all(test, feature = "project-tool-response"))]
+impl BodyDecoder for crate::project_tool::ProjectToolDecoder {
+    type Event = ();
+    fn feed_body(&mut self, chunk: &[u8], _emit: impl FnMut(())) -> Result<(), FailureKind> {
+        self.feed(chunk).map_err(FailureKind::ProjectToolDecode)
+    }
+    fn finish_body(&mut self) -> Result<(), FailureKind> {
+        self.check_eof().map_err(FailureKind::ProjectToolDecode)
+    }
+    fn cancel_body(&mut self) {
+        self.cancel();
+    }
+}
 impl Transport {
     pub fn new(timeouts: Timeouts) -> Result<Self, Failure> {
         Self::with_resolver(timeouts, PublicResolver::system())
@@ -416,6 +431,35 @@ impl Transport {
         })
     }
 
+    /// Test-only anonymous literal-loopback request. No product registry,
+    /// arbitrary request, credential, local IO, or external dispatch API.
+    #[cfg(all(test, feature = "project-tool-response"))]
+    pub(crate) async fn stream_project_tool_fixture(
+        &self,
+        endpoint: &Endpoint,
+        cancellation: &Cancellation,
+    ) -> Result<crate::project_tool::ParsedCall, Failure> {
+        if cancellation.is_cancelled() {
+            return Err(Failure::before(FailureKind::Cancelled));
+        }
+        Endpoint::loopback_http(endpoint.canonical_url().as_str())?;
+        if endpoint.canonical_url().path() != "/v1/chat/completions" {
+            return Err(Failure::before(FailureKind::InvalidEndpoint));
+        }
+        let body = request_bytes(&project_tool_fixture_request())?;
+        let mut decoder = crate::project_tool::ProjectToolDecoder::new();
+        self.drive_body(
+            self.post_sse(endpoint, body),
+            cancellation,
+            &mut decoder,
+            |_| {},
+        )
+        .await?;
+        decoder
+            .finish()
+            .map_err(|error| Failure::after(FailureKind::ProjectToolDecode(error)))
+    }
+
     async fn drive_body<D: BodyDecoder>(
         &self,
         builder: reqwest::RequestBuilder,
@@ -508,6 +552,18 @@ async fn wait<T>(
             Failure::after(kind)
         }),
     }
+}
+
+/// Fixed synthetic request only. The later native registry must separately
+/// validate and approve exact tool definitions before production transport.
+#[cfg(all(test, feature = "project-tool-response"))]
+fn project_tool_fixture_request() -> Value {
+    let schema = serde_json::json!({"type":"object","properties":{"components":{"type":"array","items":{"type":"string"},"maxItems":16}},"required":["components"],"additionalProperties":false});
+    let tools=["pixh_project_list","pixh_project_read_text"].into_iter().map(|name|
+        serde_json::json!({"type":"function","function":{"name":name,"parameters":schema.clone()}})
+    ).collect::<Vec<_>>();
+    serde_json::json!({"model":"fixture","messages":[{"role":"user","content":"Fixed synthetic project tool request"}],
+        "stream":true,"n":1,"tools":tools,"parallel_tool_calls":false})
 }
 
 #[cfg(test)]

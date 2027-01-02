@@ -1880,7 +1880,7 @@ mod transcript;
 pub use transcript::{
     MAX_REPLY_BODY_BYTES, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_PAGE_TEXT_BYTES,
     MAX_TRANSCRIPT_TEXT_BYTES, MAX_USER_BODY_BYTES, TranscriptEntry, TranscriptPage,
-    TranscriptRead, TranscriptScope,
+    TranscriptRead, TranscriptReference, TranscriptScope, TranscriptWindow, TranscriptWindowRead,
 };
 mod team;
 pub use pixh_team as team_domain;
@@ -2186,6 +2186,51 @@ mod tests {
             after_revision,
             limit,
         }
+    }
+
+    #[test]
+    fn actor_window_readback_preserves_append_revision_and_selection() {
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Desk", 1)
+            .unwrap();
+        let revision = actor.select_workspace(1, Some(wid(1))).unwrap();
+        let scope = transcript_scope(1, 1);
+        let receipt = actor
+            .append_user_message_local(revision, scope, "first")
+            .unwrap();
+        let read = TranscriptWindowRead {
+            scope,
+            expected_revision: receipt.revision,
+            before_revision: None,
+            limit: 100,
+        };
+        let page = actor.read_transcript_window(read).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, receipt.request_id.get().to_string());
+        assert_eq!(page.tail.as_ref().unwrap().revision, receipt.revision);
+        assert_eq!(page.entries[0].text, "first");
+        assert_eq!(actor.snapshot().unwrap().revision, receipt.revision);
+        let next = actor
+            .append_user_message_local(receipt.revision, scope, "second")
+            .unwrap();
+        assert!(matches!(
+            actor.read_transcript_window(read),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert_eq!(
+            actor
+                .read_transcript_window(TranscriptWindowRead {
+                    expected_revision: next.revision,
+                    ..read
+                })
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        actor.shutdown().unwrap();
     }
 
     #[test]

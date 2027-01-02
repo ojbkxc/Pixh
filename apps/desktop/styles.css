@@ -568,7 +568,7 @@ section {
 #transcript-status { margin: 8px 0 18px; }
 #transcript-count { font-size: 0.75rem; flex: 1 1 200px; }
 #transcript-input { resize: vertical; }
-#transcript-more { align-self: center; margin-bottom: 12px; }
+#transcript-more, #transcript-latest { align-self: center; margin-bottom: 12px; }
 .model-actions { margin: 14px 0; }
 #native-chat[data-empty="true"] .welcome { padding-top: 12px; }
 #native-chat[data-empty="true"] .model-actions { margin-bottom: auto; padding-bottom: clamp(8px, 10vh, 96px); }

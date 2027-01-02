@@ -1651,6 +1651,14 @@ impl HostService {
         self.verify_authority(auth)?;
         transcript::page(&self.store.state, read)
     }
+    fn transcript_window(
+        &self,
+        auth: &HostAuthority,
+        read: TranscriptWindowRead,
+    ) -> Result<TranscriptWindow, StoreError> {
+        self.verify_authority(auth)?;
+        transcript::window(&self.store.state, read)
+    }
     pub fn into_profile(self) -> HostProfile {
         self.store.into_profile()
     }
@@ -1776,6 +1784,10 @@ enum Message {
     TranscriptRead(
         TranscriptRead,
         SyncSender<Result<TranscriptPage, StoreError>>,
+    ),
+    TranscriptWindowRead(
+        TranscriptWindowRead,
+        SyncSender<Result<TranscriptWindow, StoreError>>,
     ),
     ModelContext(
         TranscriptScope,
@@ -2234,6 +2246,9 @@ impl CatalogActor {
                                 }
                                 Message::TranscriptRead(read, reply) => {
                                     let _ = reply.send(service.transcript(&auth, read));
+                                }
+                                Message::TranscriptWindowRead(read, reply) => {
+                                    let _ = reply.send(service.transcript_window(&auth, read));
                                 }
                                 Message::ModelContext(scope, user, rev, reply) => {
                                     let _ =
@@ -2888,6 +2903,14 @@ impl CatalogActor {
     pub fn read_transcript(&self, read: TranscriptRead) -> Result<TranscriptPage, StoreError> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Message::TranscriptRead(read, tx))?;
+        receive(rx)
+    }
+    pub fn read_transcript_window(
+        &self,
+        read: TranscriptWindowRead,
+    ) -> Result<TranscriptWindow, StoreError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Message::TranscriptWindowRead(read, tx))?;
         receive(rx)
     }
     /// Trusted native read-only context preparation. No endpoint/key access.

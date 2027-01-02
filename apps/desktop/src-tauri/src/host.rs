@@ -8,6 +8,8 @@ use pixh_store::{
     Disposition, MAX_TRANSCRIPT_PAGE, MAX_TRANSCRIPT_TEXT_BYTES, TranscriptPage, TranscriptRead,
     TranscriptScope,
 };
+#[cfg(feature = "native-model-runtime")]
+use pixh_store::{TranscriptWindow, TranscriptWindowRead};
 #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 use serde::Serialize;
 use std::{fs, io, path::Path, sync::Arc};
@@ -183,6 +185,13 @@ impl NativeHost {
         }
         #[cfg(feature = "native-model-runtime")]
         if capabilities
+            .insert("transcriptWindow".to_owned(), serde_json::Value::Bool(true))
+            .is_some()
+        {
+            return Err("native snapshot capability collision");
+        }
+        #[cfg(feature = "native-model-runtime")]
+        if capabilities
             .insert("modelSetup".to_owned(), serde_json::Value::Bool(true))
             .is_some()
         {
@@ -293,6 +302,33 @@ impl NativeHost {
                     scope,
                     expected_revision: revision,
                     after_revision,
+                    limit,
+                })
+                .map_err(|_| "native transcript unavailable; refresh state")
+        })
+    }
+
+    #[cfg(feature = "native-model-runtime")]
+    pub(crate) fn read_transcript_window(
+        &self,
+        workspace: &str,
+        epoch: &str,
+        revision: u64,
+        before_revision: Option<u64>,
+        limit: usize,
+    ) -> Result<TranscriptWindow, &'static str> {
+        if before_revision.is_some_and(|cursor| cursor == 0 || cursor > revision)
+            || !(1..=MAX_TRANSCRIPT_PAGE).contains(&limit)
+        {
+            return Err("native transcript cursor refused");
+        }
+        let scope = self.selected_transcript_scope(workspace, epoch, revision)?;
+        self.with_catalog(|catalog| {
+            catalog
+                .read_transcript_window(TranscriptWindowRead {
+                    scope,
+                    expected_revision: revision,
+                    before_revision,
                     limit,
                 })
                 .map_err(|_| "native transcript unavailable; refresh state")
@@ -704,6 +740,11 @@ mod tests {
             .remove("transcript");
         #[cfg(feature = "native-model-runtime")]
         {
+            assert_eq!(wire["capabilities"]["transcriptWindow"], true);
+            restored["capabilities"]
+                .as_object_mut()
+                .unwrap()
+                .remove("transcriptWindow");
             assert_eq!(wire["capabilities"]["modelSetup"], true);
             restored["capabilities"]
                 .as_object_mut()
@@ -730,6 +771,8 @@ mod tests {
                 .unwrap()
                 .remove("modelProfileLifecycle");
         }
+        #[cfg(not(feature = "native-model-runtime"))]
+        assert!(wire["capabilities"].get("transcriptWindow").is_none());
         #[cfg(not(feature = "native-model-runtime"))]
         assert!(wire["capabilities"].get("modelLocalTransport").is_none());
         #[cfg(not(feature = "native-model-runtime"))]

@@ -170,6 +170,59 @@ async fn read_transcript(
     .await
     .map_err(|_| "native transcript unavailable")?
 }
+#[cfg(feature = "native-model-runtime")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TranscriptWindowPayload {
+    workspace_id: String,
+    workspace_epoch: String,
+    expected_revision: u64,
+    before_revision: Option<u64>,
+    limit: usize,
+}
+
+#[cfg(feature = "native-model-runtime")]
+#[tauri::command]
+async fn read_transcript_window(
+    window: WebviewWindow,
+    host: State<'_, NativeHost>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<pixh_store::TranscriptWindow, &'static str> {
+    if !allowed_main(&window) {
+        return Err("native request refused");
+    }
+    let tauri::ipc::InvokeBody::Json(value) = request.body() else {
+        return Err("native transcript cursor refused");
+    };
+    let object = value
+        .as_object()
+        .ok_or("native transcript cursor refused")?;
+    let keys = [
+        "workspaceId",
+        "workspaceEpoch",
+        "expectedRevision",
+        "beforeRevision",
+        "limit",
+    ];
+    if object.len() != keys.len() || keys.iter().any(|key| !object.contains_key(*key)) {
+        return Err("native transcript cursor refused");
+    }
+    let payload: TranscriptWindowPayload =
+        serde_json::from_value(value.clone()).map_err(|_| "native transcript cursor refused")?;
+    let host = host.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        host.read_transcript_window(
+            &payload.workspace_id,
+            &payload.workspace_epoch,
+            payload.expected_revision,
+            payload.before_revision,
+            payload.limit,
+        )
+    })
+    .await
+    .map_err(|_| "native transcript unavailable")?
+}
+
 #[cfg(any(not(feature = "native-smoke"), feature = "native-transcript-smoke"))]
 #[tauri::command]
 async fn append_user_message(
@@ -217,6 +270,7 @@ const BRIDGE: &str = r#"(() => {
 fn model_bridge() -> String {
     const TAIL: &str = "command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] : null;";
     let replacement = r#"command === 'append_user_message' ? ['workspaceId','workspaceEpoch','expectedRevision','text'] :
+                command === 'read_transcript_window' ? ['workspaceId','workspaceEpoch','expectedRevision','beforeRevision','limit'] :
                 command === 'get_provider_profiles' ? [] :
                 command === 'get_purge_settings' ? [] :
                 command === 'set_purge_settings' ? ['settings'] :
@@ -326,6 +380,7 @@ fn main() {
         select_workspace,
         read_transcript,
         append_user_message,
+        read_transcript_window,
         model_host::get_provider_profiles,
         model_host::get_purge_settings,
         model_host::set_purge_settings,

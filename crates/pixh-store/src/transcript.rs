@@ -1,7 +1,7 @@
 //! Durable text only. No provider, send, dispatch, or renderer authority.
 use super::*;
 use serde::Serialize;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A message is bounded by UTF-8 bytes, not characters. Never truncate.
 pub const MAX_TRANSCRIPT_TEXT_BYTES: usize = 2000;
@@ -234,6 +234,37 @@ pub struct TranscriptRead {
     pub limit: usize,
 }
 
+/// Bounded authoritative transcript window. The prior references contain
+/// only IDs/revisions of actual earlier user rows, never their text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptReference {
+    pub id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptWindow {
+    pub workspace_id: String,
+    pub workspace_epoch: String,
+    pub revision: u64,
+    pub entries: Vec<TranscriptEntry>,
+    pub previous_before_revision: Option<u64>,
+    pub tail: Option<TranscriptReference>,
+    pub prior_user_refs: Vec<TranscriptReference>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptWindowRead {
+    pub scope: TranscriptScope,
+    pub expected_revision: u64,
+    /// None means latest; otherwise an actual message revision in this
+    /// selected scope, exclusive.
+    pub before_revision: Option<u64>,
+    pub limit: usize,
+}
+
 pub(super) type Transcript = Vec<Arc<TranscriptEntry>>;
 
 fn desk(catalog: &Catalog, scope: TranscriptScope) -> Result<&Desk, StoreError> {
@@ -350,9 +381,278 @@ pub(super) fn page(catalog: &Catalog, read: TranscriptRead) -> Result<Transcript
     })
 }
 
+fn reference(entry: &TranscriptEntry) -> TranscriptReference {
+    TranscriptReference {
+        id: entry.id.clone(),
+        revision: entry.revision,
+    }
+}
+
+/// Selected-scope window, same authoritative projection as forward reads.
+/// No schema or context/admission mutation. A split assistant reply edge
+/// gets the actual older user identity only, not an invented or hidden body.
+pub(super) fn window(
+    catalog: &Catalog,
+    read: TranscriptWindowRead,
+) -> Result<TranscriptWindow, StoreError> {
+    if !(1..=MAX_TRANSCRIPT_PAGE).contains(&read.limit) {
+        return Err(StoreError::InvalidInput);
+    }
+    if read.expected_revision != catalog.revision {
+        return Err(StoreError::RevisionConflict);
+    }
+    let source = desk(catalog, read.scope)?;
+    if catalog.selected != Some(read.scope.workspace) {
+        return Err(StoreError::Core(CoreError::ScopeMismatch));
+    }
+    let end = match read.before_revision {
+        None => source.transcript.len(),
+        Some(cursor) => source
+            .transcript
+            .binary_search_by_key(&cursor, |entry| entry.revision)
+            .map_err(|_| StoreError::InvalidInput)?,
+    };
+    let mut start = end;
+    let mut bytes = 0usize;
+    for entry in source.transcript[..end].iter().rev().take(read.limit) {
+        let total = bytes
+            .checked_add(entry.text.len())
+            .ok_or(StoreError::CorruptState)?;
+        if total > MAX_TRANSCRIPT_PAGE_TEXT_BYTES {
+            break;
+        }
+        bytes = total;
+        start -= 1;
+    }
+    if start == end && end != 0 {
+        return Err(StoreError::CorruptState);
+    }
+    let rows = &source.transcript[start..end];
+    let mut users = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let mut replied = BTreeSet::new();
+    let mut needed = BTreeSet::new();
+    for entry in rows {
+        if !ids.insert(entry.id.as_str()) {
+            return Err(StoreError::CorruptState);
+        }
+        match (entry.role, entry.reply_to.as_deref()) {
+            ("user", None) => {
+                users.insert(entry.id.as_str());
+            }
+            ("assistant", Some(reply)) if replied.insert(reply) => {
+                if !users.contains(reply) {
+                    needed.insert(reply);
+                }
+            }
+            _ => return Err(StoreError::CorruptState),
+        }
+    }
+    // A referenced same-window row must precede its assistant. Never
+    // reinterpret a late or non-user row as an external witness.
+    if needed.iter().any(|id| ids.contains(id)) {
+        return Err(StoreError::CorruptState);
+    }
+    let mut prior_user_refs = Vec::new();
+    if !needed.is_empty() {
+        for entry in source.transcript[..start].iter().rev() {
+            if needed.remove(entry.id.as_str()) {
+                if entry.role != "user" || entry.reply_to.is_some() {
+                    return Err(StoreError::CorruptState);
+                }
+                prior_user_refs.push(reference(entry));
+                if needed.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !needed.is_empty() {
+            return Err(StoreError::CorruptState);
+        }
+        prior_user_refs.reverse();
+    }
+    Ok(TranscriptWindow {
+        workspace_id: read.scope.workspace.get().to_string(),
+        workspace_epoch: read.scope.epoch.get().to_string(),
+        revision: catalog.revision,
+        entries: rows.iter().map(|entry| entry.as_ref().clone()).collect(),
+        previous_before_revision: if start > 0 {
+            rows.first().map(|entry| entry.revision)
+        } else {
+            None
+        },
+        tail: source.transcript.last().map(|entry| reference(entry)),
+        prior_user_refs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn window_fixture() -> (Catalog, TranscriptScope) {
+        let scope = TranscriptScope {
+            workspace: WorkspaceId::new(1).unwrap(),
+            epoch: WorkspaceEpoch::new(7).unwrap(),
+        };
+        let catalog = Catalog::default()
+            .propose(
+                RequestId::new(1).unwrap(),
+                &Record::Create {
+                    workspace: scope.workspace,
+                    epoch: scope.epoch,
+                    capacity: 1,
+                    title: "Fixture".into(),
+                },
+            )
+            .unwrap()
+            .next;
+        let catalog = catalog
+            .propose(
+                RequestId::new(2).unwrap(),
+                &Record::Select(Some(scope.workspace)),
+            )
+            .unwrap()
+            .next;
+        (catalog, scope)
+    }
+
+    #[test]
+    fn latest_transcript_window_handles_large_history_and_split_reply_edges() {
+        let (mut catalog, scope) = window_fixture();
+        let read = |revision, before_revision, limit| TranscriptWindowRead {
+            scope,
+            expected_revision: revision,
+            before_revision,
+            limit,
+        };
+        let empty = window(&catalog, read(catalog.revision, None, 100)).unwrap();
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.tail, None);
+        assert_eq!(empty.previous_before_revision, None);
+        // Synthetic authoritative projection, no 10k SQLite writes or
+        // repeated Catalog cloning. Last assistant points well outside the
+        // latest page; exact context hashing must not change after reading.
+        let desk = catalog.desks.get_mut(&scope.workspace).unwrap();
+        for n in 3..=10_005 {
+            desk.transcript.push(Arc::new(TranscriptEntry {
+                id: n.to_string(),
+                revision: n,
+                role: if n == 10_004 { "assistant" } else { "user" },
+                reply_to: (n == 10_004).then(|| "3".into()),
+                text: format!("row {n}"),
+            }));
+        }
+        catalog.revision = 10_010;
+        let before = model::context(
+            &catalog,
+            scope,
+            RequestId::new(10_005).unwrap(),
+            catalog.revision,
+        )
+        .unwrap();
+        let latest = window(&catalog, read(catalog.revision, None, 100)).unwrap();
+        assert_eq!(latest.entries.len(), 100);
+        assert_eq!(latest.tail.as_ref().unwrap().id, "10005");
+        assert_eq!(latest.tail.as_ref().unwrap().revision, 10_005);
+        assert_eq!(latest.revision, 10_010);
+        assert_eq!(
+            latest.prior_user_refs,
+            vec![TranscriptReference {
+                id: "3".into(),
+                revision: 3
+            }]
+        );
+        let cursor = latest.previous_before_revision.unwrap();
+        assert_eq!(cursor, latest.entries[0].revision);
+        let prior = window(&catalog, read(catalog.revision, Some(cursor), 100)).unwrap();
+        assert_eq!(prior.entries.len(), 100);
+        assert_eq!(prior.entries.last().unwrap().revision + 1, cursor);
+        assert_eq!(prior.tail, latest.tail);
+        assert!(prior.prior_user_refs.is_empty());
+        assert_eq!(
+            window(&catalog, read(catalog.revision, Some(3), 100))
+                .unwrap()
+                .entries
+                .len(),
+            0
+        );
+        assert!(matches!(
+            window(&catalog, read(catalog.revision - 1, None, 100)),
+            Err(StoreError::RevisionConflict)
+        ));
+        assert!(matches!(
+            window(&catalog, read(catalog.revision, Some(10_009), 100)),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(matches!(
+            window(&catalog, read(catalog.revision, None, 101)),
+            Err(StoreError::InvalidInput)
+        ));
+        let after = model::context(
+            &catalog,
+            scope,
+            RequestId::new(10_005).unwrap(),
+            catalog.revision,
+        )
+        .unwrap();
+        assert_eq!(after, before);
+        // Missing witness, even though newest rows remain unchanged.
+        catalog
+            .desks
+            .get_mut(&scope.workspace)
+            .unwrap()
+            .transcript
+            .remove(0);
+        assert!(matches!(
+            window(&catalog, read(catalog.revision, None, 100)),
+            Err(StoreError::CorruptState)
+        ));
+    }
+
+    #[test]
+    fn transcript_window_budget_and_selected_scope_are_strict() {
+        let (mut catalog, scope) = window_fixture();
+        let desk = catalog.desks.get_mut(&scope.workspace).unwrap();
+        for n in 3..=24 {
+            desk.transcript.push(Arc::new(TranscriptEntry {
+                id: n.to_string(),
+                revision: n,
+                role: "user",
+                reply_to: None,
+                text: "x".repeat(MAX_USER_BODY_BYTES),
+            }));
+        }
+        catalog.revision = 30;
+        let read = TranscriptWindowRead {
+            scope,
+            expected_revision: 30,
+            before_revision: None,
+            limit: 100,
+        };
+        let latest = window(&catalog, read).unwrap();
+        assert_eq!(
+            latest.entries.len(),
+            MAX_TRANSCRIPT_PAGE_TEXT_BYTES / MAX_USER_BODY_BYTES
+        );
+        assert_eq!(latest.previous_before_revision, Some(9));
+        assert_eq!(latest.entries.last().unwrap().id, "24");
+        let prior = window(
+            &catalog,
+            TranscriptWindowRead {
+                before_revision: latest.previous_before_revision,
+                ..read
+            },
+        )
+        .unwrap();
+        assert_eq!(prior.entries.len(), 6);
+        assert_eq!(prior.previous_before_revision, None);
+        catalog.selected = None;
+        assert!(matches!(
+            window(&catalog, read),
+            Err(StoreError::Core(CoreError::ScopeMismatch))
+        ));
+    }
 
     #[test]
     fn cached_body_read_preserves_length_conversion_error_priority() {
