@@ -947,7 +947,8 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
 
     def test_windows_cleanup_preferences_uuid_unlink_race(self):
         for name in ("Preferences4bb2d939-ac7d-4559-9c20-2e98926399c5.tmp",
-                     "Preferences.bak70b0548f-f501-45af-a1b6-5481d7ef3823.tmp"):
+                     "Preferences.bak70b0548f-f501-45af-a1b6-5481d7ef3823.tmp",
+                     "Secure Preferences.bak12345678-1234-1234-1234-123456789abc.tmp"):
             with self.subTest(name=name):
                 with tempfile.TemporaryDirectory() as tmp:
                     root=Path(tmp).resolve()/"owned"
@@ -1012,6 +1013,52 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
             self.assertEqual(replacement.read_bytes(),b"keep replacement")
             self.assertTrue(old.is_dir())
             self.assertEqual(sentinel.read_bytes(),b"keep")
+
+    def test_windows_cleanup_secure_preferences_backup_identity_and_reappearance_refused(self):
+        name="Secure Preferences.bak12345678-1234-1234-1234-123456789abc.tmp"
+        for mode in ("present","foreign","mismatched","wrong-error","reappeared","replaced-parent","replaced-root"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                base=Path(tmp).resolve()
+                root=base/"owned"
+                leaf=root/"EBWebView"/"Default"/name
+                leaf.parent.mkdir(parents=True)
+                foreign=base/"foreign"/"EBWebView"/"Default"/name
+                foreign.parent.mkdir(parents=True)
+                sentinel=foreign.parent/"untouched"
+                sentinel.write_bytes(b"foreign")
+                if mode=="present":
+                    leaf.write_bytes(b"present")
+                observed=normal.cleanup_identity(root,"windows-x64")
+                error=self.vanished(foreign if mode in ("foreign","mismatched") else leaf,
+                                    code=3 if mode=="wrong-error" else 2)
+                def raced(_,*,onerror):
+                    path=foreign if mode=="foreign" else leaf
+                    onerror(os.unlink,str(path),(type(error),error,None))
+                def mutate(_):
+                    if mode=="reappeared":
+                        leaf.write_bytes(b"replacement")
+                    elif mode in ("replaced-parent","replaced-root"):
+                        replaced=leaf.parent if mode=="replaced-parent" else root
+                        replaced.rename(replaced.with_name("displaced"))
+                        leaf.parent.mkdir(parents=True)
+                        leaf.write_bytes(b"replacement")
+                with self.windows_creation_identity_fixture(), \
+                     patch.object(normal.shutil,"rmtree",side_effect=raced) as remove, \
+                     patch.object(normal.time,"sleep",side_effect=mutate) as sleep:
+                    if mode in ("reappeared","replaced-parent","replaced-root"):
+                        with self.assertRaisesRegex(ValueError,"profile-cleanup-(descendant-changed|identity)"):
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        sleep.assert_called_once_with(0.2)
+                        self.assertEqual(leaf.read_bytes(),b"replacement")
+                    else:
+                        with self.assertRaises(FileNotFoundError):
+                            normal.remove_owned_profile(root,"windows-x64",observed)
+                        sleep.assert_not_called()
+                        if mode=="present":
+                            self.assertEqual(leaf.read_bytes(),b"present")
+                    self.assertEqual(remove.call_count,1)
+                self.assertEqual(sentinel.read_bytes(),b"foreign")
+                self.assertTrue(root.exists())
 
     def test_windows_cleanup_local_state_uuid_unlink_race(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1119,6 +1166,21 @@ class NormalLaunchBoundaryTests(unittest.TestCase):
                 root/"EBWebView"/"Default"/"Network"/("Preferences.bak"+uuid+".tmp"),
                 root/"EBWebView"/"Profile 1"/("Preferences.bak"+uuid+".tmp"),
                 root/"EBWebView"/("Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/"Secure Preferences",
+                root/"EBWebView"/"Default"/"Secure Preferences.bak",
+                root/"EBWebView"/"Default"/"Secure Preferences.bak.tmp",
+                root/"EBWebView"/"Default"/("Secure Preferences"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("Secure Preferences.bak-"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("Secure Preferences.bak"+uuid+".tmp-wal"),
+                root/"EBWebView"/"Default"/("Secure Preferences.bak"+uuid+".db"),
+                root/"EBWebView"/"Default"/"Secure Preferences.baknot-a-uuid.tmp",
+                root/"EBWebView"/"Default"/("Insecure Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/("SecurePreferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/"Cache"/("Secure Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/"Network"/("Secure Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Default"/"IndexedDB"/("Secure Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/"Profile 1"/("Secure Preferences.bak"+uuid+".tmp"),
+                root/"EBWebView"/("Secure Preferences.bak"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/("Other"+uuid+".tmp"),
                 root/"EBWebView"/"Default"/("Preferences"+uuid+".tmp-wal"),
                 root/"EBWebView"/"Default"/("bookmarkmergedsurfaceordering"+uuid+".tmp-wal"),

@@ -10,6 +10,7 @@ license.workspace = true
 team-execution-product = ["team-execution-rehearsal", "provider-profile-metadata"]
 team-execution-rehearsal = []
 tool-execution-rehearsal = ["team-execution-rehearsal", "dep:pixh-tool-broker"]
+project-tool-product = ["team-execution-product", "dep:pixh-tool-broker", "pixh-tool-broker/project-tool-protocol"]
 provider-profile-metadata = ["dep:pixh-provider", "dep:url"]
 
 [dependencies]

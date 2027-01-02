@@ -345,3 +345,30 @@ fn json_projection_escapes_special_characters_and_formats_all_states() {
     assert!(json.contains("\"selectedWorkspaceId\":null"));
     assert!(json.contains("\"capabilities\":{\"runtime\":false,\"teams\":true}"));
 }
+
+#[cfg(feature = "project-tool-product")]
+#[test]
+fn inactive_project_schema_is_refused_by_ordinary_non_test_library() {
+    use pixh_store::CatalogActor;
+    let scratch = Scratch::new();
+    let root = scratch.app_root();
+    let profile = HostProfile::open(&root).unwrap();
+    let db = profile.root().join("catalog-v2.sqlite3");
+    let actor = CatalogActor::open_with_body_storage(profile, HostCapabilities::default()).unwrap();
+    actor.shutdown().unwrap();
+    // v3 and the proposed v7 have identical SQL tables. Alter only a
+    // disposable fixture's codec marker; ordinary feature-on opening must
+    // still refuse, before mutating any profile bytes or creating a backup.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.pragma_update(None, "user_version", 7).unwrap();
+    drop(conn);
+    let bytes = fs::read(&db).unwrap();
+    assert!(matches!(
+        CatalogActor::open(
+            HostProfile::open(&root).unwrap(),
+            HostCapabilities::default()
+        ),
+        Err(HostError::UnsupportedSchema)
+    ));
+    assert_eq!(fs::read(&db).unwrap(), bytes);
+}

@@ -28,6 +28,8 @@ const TEAM_VERSION: i64 = 4;
 const TEAM_QUEUE_VERSION: i64 = 5;
 #[cfg(feature = "tool-execution-rehearsal")]
 const TOOL_FIXTURE_VERSION: i64 = 6;
+#[cfg(feature = "project-tool-product")]
+const PRODUCT_TOOL_VERSION: i64 = 7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenMode {
     Ordinary,
@@ -37,8 +39,14 @@ enum OpenMode {
     TeamQueue,
     #[cfg(feature = "tool-execution-rehearsal")]
     ToolFixture,
+    #[cfg(all(test, feature = "project-tool-product"))]
+    ProjectToolProduct,
 }
 fn has_team_schema(version: i64) -> bool {
+    #[cfg(feature = "project-tool-product")]
+    if version == PRODUCT_TOOL_VERSION {
+        return true;
+    }
     #[cfg(feature = "tool-execution-rehearsal")]
     if version == TOOL_FIXTURE_VERSION {
         return true;
@@ -51,6 +59,10 @@ fn has_team_schema(version: i64) -> bool {
 }
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 fn has_team_queue_schema(version: i64) -> bool {
+    #[cfg(feature = "project-tool-product")]
+    if version == PRODUCT_TOOL_VERSION {
+        return true;
+    }
     #[cfg(feature = "tool-execution-rehearsal")]
     if version == TOOL_FIXTURE_VERSION {
         return true;
@@ -469,7 +481,27 @@ fn stage_tool_fixture_migration(tx: &Transaction<'_>) -> Result<(), StoreError> 
     }
     Ok(())
 }
+#[cfg(all(test, feature = "project-tool-product"))]
+fn stage_project_tool_product_migration(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    if schema_version(tx)? != TEAM_QUEUE_VERSION {
+        return Err(StoreError::MigrationRequired);
+    }
+    verify_schema(tx, TEAM_QUEUE_VERSION)?;
+    check_health(tx)?;
+    let (before, head) = reconstruct(tx)?;
+    tx.pragma_update(None, "user_version", PRODUCT_TOOL_VERSION)?;
+    verify_schema(tx, PRODUCT_TOOL_VERSION)?;
+    let (after, after_head) = reconstruct(tx)?;
+    if before != after || head != after_head {
+        return Err(StoreError::CorruptState);
+    }
+    Ok(())
+}
 fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
+    #[cfg(all(test, feature = "project-tool-product"))]
+    if mode == OpenMode::ProjectToolProduct {
+        return Err(StoreError::InvalidInput);
+    }
     #[cfg(feature = "tool-execution-rehearsal")]
     if mode == OpenMode::ToolFixture {
         return Err(StoreError::InvalidInput);
@@ -480,6 +512,12 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
     }
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // The v7 codec can compile, but no normal application lease may open it
+    // until the dedicated live authority/settlement path has been reviewed.
+    #[cfg(all(not(test), feature = "project-tool-product"))]
+    if version == PRODUCT_TOOL_VERSION {
+        return Err(StoreError::UnsupportedSchema);
+    }
     let initialize = app == 0 && version == 0 && schema_objects(conn)?.is_empty();
     if !initialize {
         if app != APP_ID || !known_schema(version) {
@@ -538,6 +576,8 @@ fn setup(conn: &mut Connection, mode: OpenMode) -> Result<(), StoreError> {
                 OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
                 #[cfg(feature = "tool-execution-rehearsal")]
                 OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
+                #[cfg(all(test, feature = "project-tool-product"))]
+                OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
             },
         )?;
         tx.commit()?;
@@ -579,6 +619,8 @@ struct Desk {
     member_profiles: BTreeMap<pixh_team::MemberId, team_member_profile::TeamMemberProfileBinding>,
     #[cfg(feature = "tool-execution-rehearsal")]
     tool_fixtures: BTreeMap<RunId, tool_fixture::Binding>,
+    #[cfg(feature = "project-tool-product")]
+    project_runs: BTreeMap<RunId, project_queue::HistoricalProjectMode>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Catalog {
@@ -606,6 +648,8 @@ enum Record {
     Team(team::TeamWrite),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamQueue(team_dispatch::QueueRecord),
+    #[cfg(feature = "project-tool-product")]
+    ProjectTeamQueue(project_queue::QueueRecord),
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     TeamArm(team_dispatch::ArmRecord),
     #[cfg(feature = "team-execution-product")]
@@ -691,6 +735,8 @@ fn encode_record(record: &Record) -> Vec<u8> {
         Record::Team(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamQueue(write) => write.encode(&mut out),
+        #[cfg(feature = "project-tool-product")]
+        Record::ProjectTeamQueue(write) => write.encode(&mut out),
         #[cfg(any(test, feature = "team-execution-rehearsal"))]
         Record::TeamArm(write) => write.encode(&mut out),
         #[cfg(feature = "team-execution-product")]
@@ -790,6 +836,10 @@ fn decode_record(
         18..=22 if version == TOOL_FIXTURE_VERSION => {
             Record::ToolFixture(tool_fixture::Write::decode(raw, conn, request)?)
         }
+        #[cfg(feature = "project-tool-product")]
+        23 if version == PRODUCT_TOOL_VERSION => {
+            Record::ProjectTeamQueue(project_queue::QueueRecord::decode(raw)?)
+        }
         _ => return Err(StoreError::CorruptState),
     };
     if encode_record(&record) != raw {
@@ -803,6 +853,51 @@ struct Proposal {
     intent: Option<Intent>,
 }
 impl Catalog {
+    #[cfg(any(test, feature = "team-execution-rehearsal"))]
+    fn apply_team_queue(&mut self, write: &team_dispatch::QueueRecord) -> Result<(), StoreError> {
+        let key = write.binding.key;
+        if self.selected != Some(key.workspace)
+            || write.binding.authorized_revision != self.revision
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        // Reuse the sole global allocator, and ensure a replay cannot
+        // insert an arbitrary/future/colliding run ID.
+        let expected = self.local_queue(key.workspace, key.epoch)?;
+        if expected
+            != (Record::Core {
+                workspace_revision: write.workspace_revision,
+                command: Command::Queue(key),
+            })
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        if self
+            .desks
+            .values()
+            .map(|d| d.workspace.list().count())
+            .sum::<usize>()
+            >= MAX_RUNS
+        {
+            return Err(StoreError::Bound);
+        }
+        let desk = self
+            .desks
+            .get_mut(&key.workspace)
+            .ok_or(StoreError::WorkspaceNotFound)?;
+        let (bindings, workspace) = desk.team_runs.propose_queue(
+            &desk.team,
+            &desk.workspace,
+            self.revision,
+            write.binding.authorized_revision,
+            write.workspace_revision,
+            write.binding.clone(),
+        )?;
+        desk.team_runs = bindings;
+        desk.workspace = workspace;
+        Ok(())
+    }
+
     fn propose(&self, request: RequestId, record: &Record) -> Result<Proposal, StoreError> {
         let mut next = self.clone();
         let mut intent = None;
@@ -838,6 +933,8 @@ impl Catalog {
                         member_profiles: BTreeMap::new(),
                         #[cfg(feature = "tool-execution-rehearsal")]
                         tool_fixtures: BTreeMap::new(),
+                        #[cfg(feature = "project-tool-product")]
+                        project_runs: BTreeMap::new(),
                         team: pixh_team::TeamCatalog::new(pixh_team::Scope {
                             workspace: *workspace,
                             epoch: *epoch,
@@ -902,48 +999,9 @@ impl Catalog {
                 changed = team::apply(&mut next, write)?;
             }
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
-            Record::TeamQueue(write) => {
-                let key = write.binding.key;
-                if next.selected != Some(key.workspace)
-                    || write.binding.authorized_revision != next.revision
-                {
-                    return Err(StoreError::RevisionConflict);
-                }
-                // Reuse the sole global allocator, and ensure a replay cannot
-                // insert an arbitrary/future/colliding run ID.
-                let expected = next.local_queue(key.workspace, key.epoch)?;
-                if expected
-                    != (Record::Core {
-                        workspace_revision: write.workspace_revision,
-                        command: Command::Queue(key),
-                    })
-                {
-                    return Err(StoreError::InvalidInput);
-                }
-                if next
-                    .desks
-                    .values()
-                    .map(|d| d.workspace.list().count())
-                    .sum::<usize>()
-                    >= MAX_RUNS
-                {
-                    return Err(StoreError::Bound);
-                }
-                let desk = next
-                    .desks
-                    .get_mut(&key.workspace)
-                    .ok_or(StoreError::WorkspaceNotFound)?;
-                let (bindings, workspace) = desk.team_runs.propose_queue(
-                    &desk.team,
-                    &desk.workspace,
-                    next.revision,
-                    write.binding.authorized_revision,
-                    write.workspace_revision,
-                    write.binding.clone(),
-                )?;
-                desk.team_runs = bindings;
-                desk.workspace = workspace;
-            }
+            Record::TeamQueue(write) => next.apply_team_queue(write)?,
+            #[cfg(feature = "project-tool-product")]
+            Record::ProjectTeamQueue(write) => project_queue::apply(&mut next, write)?,
             #[cfg(feature = "team-execution-product")]
             Record::TeamMemberProfile(write) => team_member_profile::apply(&mut next, write)?,
             #[cfg(any(test, feature = "team-execution-rehearsal"))]
@@ -956,6 +1014,10 @@ impl Catalog {
                     .desks
                     .get_mut(&key.workspace)
                     .ok_or(StoreError::WorkspaceNotFound)?;
+                #[cfg(feature = "project-tool-product")]
+                if desk.project_runs.contains_key(&key.run) {
+                    return Err(StoreError::CapabilitiesDisabled);
+                }
                 desk.team_runs
                     .settle(&mut desk.workspace, request, record)?;
             }
@@ -968,6 +1030,11 @@ impl Catalog {
                     .desks
                     .get_mut(&record.key.workspace)
                     .ok_or(StoreError::WorkspaceNotFound)?;
+                #[cfg(feature = "project-tool-product")]
+                if desk.project_runs.contains_key(&record.key.run) {
+                    // Generic text-only arm cannot activate historical project mode.
+                    return Err(StoreError::CapabilitiesDisabled);
+                }
                 let (workspace, launch) = desk.team_runs.propose_arm(
                     &desk.team,
                     &desk.workspace,
@@ -1317,6 +1384,21 @@ fn plan_tx(
     {
         return Err(StoreError::MigrationRequired);
     }
+    #[cfg(all(test, feature = "project-tool-product"))]
+    let project_queue_cancel = version == PRODUCT_TOOL_VERSION
+        && matches!(&record, Record::TeamQueueCancel { key, .. }
+            if state.desks.get(&key.workspace).is_some_and(|desk| desk.project_runs.contains_key(&key.run)));
+    #[cfg(all(
+        any(test, feature = "team-execution-rehearsal"),
+        not(all(test, feature = "project-tool-product"))
+    ))]
+    let project_queue_cancel = false;
+    #[cfg(feature = "project-tool-product")]
+    if matches!(record, Record::ProjectTeamQueue(_))
+        && (version != PRODUCT_TOOL_VERSION || !cfg!(test))
+    {
+        return Err(StoreError::MigrationRequired);
+    }
     #[cfg(any(test, feature = "team-execution-rehearsal"))]
     if matches!(
         record,
@@ -1325,6 +1407,7 @@ fn plan_tx(
             | Record::TeamArm(_)
             | Record::TeamSettlement(_)
     ) && version != TEAM_QUEUE_VERSION
+        && !project_queue_cancel
     {
         return Err(StoreError::MigrationRequired);
     }
@@ -1476,6 +1559,8 @@ const PRE_TEAM_QUEUE_V4_BACKUP: &str = "catalog-v4.pre-team-queue-backup.sqlite3
 const PRE_TOOL_FIXTURE_V4_BACKUP: &str = "catalog-v4.pre-tool-fixture-backup.sqlite3";
 #[cfg(feature = "tool-execution-rehearsal")]
 const PRE_TOOL_FIXTURE_V5_BACKUP: &str = "catalog-v5.pre-tool-fixture-backup.sqlite3";
+#[cfg(all(test, feature = "project-tool-product"))]
+const PRE_PROJECT_TOOL_V5_BACKUP: &str = "catalog-v5.pre-project-tool-product-backup.sqlite3";
 
 fn no_backup_sidecars(path: &Path) -> Result<(), StoreError> {
     let name = path
@@ -1747,6 +1832,8 @@ impl CatalogStore {
             OpenMode::TeamQueue => TEAM_QUEUE_VERSION,
             #[cfg(feature = "tool-execution-rehearsal")]
             OpenMode::ToolFixture => TOOL_FIXTURE_VERSION,
+            #[cfg(all(test, feature = "project-tool-product"))]
+            OpenMode::ProjectToolProduct => PRODUCT_TOOL_VERSION,
             OpenMode::Ordinary => return Err(StoreError::InvalidInput),
         };
         self.available()?;
@@ -1794,6 +1881,10 @@ impl CatalogStore {
                     (OpenMode::ToolFixture, TEAM_VERSION) => PRE_TOOL_FIXTURE_V4_BACKUP,
                     #[cfg(feature = "tool-execution-rehearsal")]
                     (OpenMode::ToolFixture, TEAM_QUEUE_VERSION) => PRE_TOOL_FIXTURE_V5_BACKUP,
+                    #[cfg(all(test, feature = "project-tool-product"))]
+                    (OpenMode::ProjectToolProduct, TEAM_QUEUE_VERSION) => {
+                        PRE_PROJECT_TOOL_V5_BACKUP
+                    }
                     _ => return Err(StoreError::UnsupportedSchema),
                 };
                 verified_schema_backup(root, &before, head, version, backup_name)?;
@@ -1810,6 +1901,10 @@ impl CatalogStore {
                 #[cfg(feature = "tool-execution-rehearsal")]
                 if target == OpenMode::ToolFixture {
                     stage_tool_fixture_migration(&tx)?;
+                }
+                #[cfg(all(test, feature = "project-tool-product"))]
+                if target == OpenMode::ProjectToolProduct {
+                    stage_project_tool_product_migration(&tx)?;
                 }
                 let (after, after_head) = reconstruct(&tx)?;
                 if after != before || after_head != head || schema_version(&tx)? != target_version {
@@ -5549,6 +5644,438 @@ mod tests {
         (actor, binding, record)
     }
 
+    #[cfg(not(feature = "project-tool-product"))]
+    #[test]
+    fn old_reader_does_not_recognize_project_schema() {
+        assert!(!known_schema(7));
+        assert!(!has_body_schema(7));
+        let scratch = Scratch::new();
+        let store = scratch.store();
+        store.conn.pragma_update(None, "user_version", 7).unwrap();
+        let root = store.profile.root().to_owned();
+        drop(store);
+        let bytes = fs::read(root.join(DB)).unwrap();
+        assert!(matches!(
+            CatalogStore::open(scratch.profile()),
+            Err(StoreError::UnsupportedSchema)
+        ));
+        assert_eq!(fs::read(root.join(DB)).unwrap(), bytes);
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_queue_v7_migration_codec_and_replay_are_one_record() {
+        use pixh_team::{Command as T, Scope, TaskKind};
+        use pixh_tool_broker::durable::ProjectFact;
+        let scratch = Scratch::new();
+        let (actor, old_binding, _) = staged_team_arm_queue(&scratch);
+        actor.team_queue_cancel_fixture(6, old_binding.key).unwrap();
+        let scope = Scope {
+            workspace: wid(1),
+            epoch: epoch(1),
+        };
+        actor
+            .append_user_message_body_local(
+                7,
+                TranscriptScope {
+                    workspace: scope.workspace,
+                    epoch: scope.epoch,
+                },
+                &"legacy retained body ".repeat(200),
+            )
+            .unwrap();
+        let created = actor
+            .mutate_team(
+                scope,
+                8,
+                TeamAction::CreateTask {
+                    kind: TaskKind::PlannedExecution,
+                    title: "Project fixture task".into(),
+                    description: "Synthetic project mode, no live grant".into(),
+                    dependencies: vec![],
+                },
+            )
+            .unwrap();
+        let task = created
+            .snapshot
+            .tasks
+            .iter()
+            .find(|t| t.task.title == "Project fixture task")
+            .unwrap()
+            .task
+            .clone();
+        let member = old_binding.task.member;
+        actor
+            .mutate_team(
+                scope,
+                9,
+                TeamAction::Change(T::Assign {
+                    task: task.id,
+                    expected_assignment_revision: task.assignment_revision,
+                    member: Some(member),
+                }),
+            )
+            .unwrap();
+        actor.shutdown().unwrap();
+
+        let mut store = scratch.store();
+        // A prior, ordinary tag17 fact is required. The private fixture has
+        // no provider or project access; these are historical typed records.
+        store
+            .execute(
+                None,
+                10,
+                |_| {
+                    Ok(Record::TeamMemberProfile(team_member_profile::Write {
+                        expected_binding_revision: None,
+                        binding: team_member_profile::TeamMemberProfileBinding {
+                            scope,
+                            member,
+                            member_revision: old_binding.task.member_revision,
+                            binding_revision: 11,
+                            provider_catalog_revision: 1,
+                            profile: ProviderVersion { id: 1, revision: 1 },
+                            model: "fixture-model".into(),
+                        },
+                    }))
+                },
+                true,
+            )
+            .unwrap();
+        let snapshot = store.state.desks[&wid(1)].team.read(scope, 11, 11).unwrap();
+        let task = &snapshot
+            .tasks
+            .iter()
+            .find(|t| t.task.id == task.id)
+            .unwrap()
+            .task;
+        let Record::TeamQueue(queue) = store
+            .state
+            .team_queue_record(
+                11,
+                team_dispatch::TaskExpectation {
+                    scope,
+                    task: task.id,
+                    task_revision: task.modified_revision,
+                    assignment_revision: task.assignment_revision,
+                    dependency_revision: task.dependency_revision,
+                    member,
+                    member_revision: old_binding.task.member_revision,
+                },
+                old_binding.selection.clone(),
+                [9; 32],
+            )
+            .unwrap()
+        else {
+            panic!("fixture queue")
+        };
+        let binding = queue.binding.clone();
+        let write = project_queue::QueueRecord {
+            queue,
+            mode: project_queue::HistoricalProjectMode {
+                member_binding_revision: 11,
+                grant: ProjectFact {
+                    grant_id: 77,
+                    revision: 2,
+                    scope_sha256: [7; 32],
+                },
+            },
+        };
+        let record = Record::ProjectTeamQueue(write.clone());
+        let raw = encode_record(&record);
+        assert_eq!(raw[0], 23);
+        assert_eq!(raw[1], 10);
+        assert_eq!(project_queue::QueueRecord::decode(&raw).unwrap(), write);
+        for end in 0..raw.len() {
+            assert!(project_queue::QueueRecord::decode(&raw[..end]).is_err());
+        }
+        let mut extra = raw.clone();
+        extra.push(0);
+        assert!(project_queue::QueueRecord::decode(&extra).is_err());
+        for version in [VERSION, BODY_VERSION, TEAM_VERSION, TEAM_QUEUE_VERSION, 6] {
+            assert!(decode_record(&raw, &store.state, &store.conn, rid(90), version).is_err());
+        }
+        for tag in 24..=30 {
+            let mut unimplemented = raw.clone();
+            unimplemented[0] = tag;
+            assert!(
+                decode_record(
+                    &unimplemented,
+                    &store.state,
+                    &store.conn,
+                    rid(90),
+                    PRODUCT_TOOL_VERSION
+                )
+                .is_err()
+            );
+        }
+        for field in 0..4 {
+            let mut invalid = write.clone();
+            match field {
+                0 => invalid.mode.grant.grant_id = 0,
+                1 => invalid.mode.grant.revision = MAX_REV + 1,
+                2 => invalid.mode.grant.scope_sha256 = [0; 32],
+                _ => invalid.queue.binding.request_sha256 = [0; 32],
+            }
+            assert!(
+                project_queue::QueueRecord::decode(&encode_record(&Record::ProjectTeamQueue(
+                    invalid
+                )))
+                .is_err()
+            );
+        }
+        let before = store.state.clone();
+        let head = store.head;
+        let root = store.profile.root().to_owned();
+        assert!(matches!(
+            store.execute(Some(rid(90)), 11, |_| Ok(record.clone()), true),
+            Err(StoreError::MigrationRequired)
+        ));
+        assert_eq!(store.state, before);
+        assert_eq!(store.head, head);
+        let bytes = fs::read(root.join(DB)).unwrap();
+        store
+            .enable_catalog_schema(11, OpenMode::ProjectToolProduct)
+            .unwrap();
+        assert_eq!(schema_version(&store.conn).unwrap(), PRODUCT_TOOL_VERSION);
+        assert_eq!(store.state, before);
+        assert_eq!(store.head, head);
+        assert_eq!(
+            fs::read(root.join(PRE_PROJECT_TOOL_V5_BACKUP)).unwrap(),
+            bytes
+        );
+        assert!(store.state.desks[&wid(1)].project_runs.is_empty());
+
+        let mut wrong_prior = write.clone();
+        wrong_prior.mode.member_binding_revision -= 1;
+        assert!(matches!(
+            store
+                .state
+                .propose(rid(90), &Record::ProjectTeamQueue(wrong_prior)),
+            Err(StoreError::InvalidInput)
+        ));
+        // Actual staged write is rolled back before the sole committed request.
+        {
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let staged = plan_tx(
+                &tx,
+                &store.state,
+                store.head,
+                Some(rid(90)),
+                11,
+                |_| Ok(record.clone()),
+                true,
+            )
+            .unwrap();
+            assert!(matches!(staged, Plan::New(_)));
+            tx.rollback().unwrap();
+        }
+        let (rolled_back, rolled_head) = reconstruct(&store.conn).unwrap();
+        assert_eq!(rolled_back, before);
+        assert_eq!(rolled_head, head);
+        let receipt = store
+            .execute(Some(rid(90)), 11, |_| Ok(record.clone()), true)
+            .unwrap();
+        assert_eq!(receipt.revision, 12);
+        assert!(receipt.intent.is_none());
+        assert_eq!(store.head.entries, head.entries + 1);
+        let desk = &store.state.desks[&wid(1)];
+        assert_eq!(desk.project_runs.get(&binding.key.run), Some(&write.mode));
+        assert!(!desk.project_runs.contains_key(&old_binding.key.run));
+        assert_eq!(desk.team_runs.get(binding.task.task), Some(&binding));
+        let queued = desk.workspace.get(binding.key).unwrap();
+        assert_eq!(queued.phase, RunPhase::Queued);
+        assert!(queued.fence.is_none() && queued.result_id.is_none());
+
+        let arm = team_dispatch::ArmRecord {
+            key: binding.key,
+            task: binding.task.task,
+            approval_revision: 12,
+            workspace_revision: desk.workspace.revision(),
+            selection_sha256: binding.selection.digest(),
+            request_sha256: binding.request_sha256,
+        };
+        assert!(matches!(
+            store.state.propose(rid(91), &Record::TeamArm(arm)),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let target = team_dispatch::FencedTarget::from_binding(
+            &binding,
+            pixh_core::DispatchFence::from_persisted(1).unwrap(),
+        );
+        assert!(matches!(
+            store.state.propose(
+                rid(91),
+                &Record::TeamSettlement(team_dispatch::Settlement::End {
+                    target,
+                    reason: ModelEndReason::RemoteOutcomeUnknown
+                })
+            ),
+            Err(StoreError::CapabilitiesDisabled)
+        ));
+        let after = store.state.clone();
+        let after_head = store.head;
+        drop(store);
+        let mut store = scratch.store();
+        assert_eq!(store.state, after);
+        assert_eq!(store.head, after_head);
+        let same = store
+            .execute(Some(rid(90)), 11, |_| Ok(record), true)
+            .unwrap();
+        assert_eq!(same.disposition, Disposition::AlreadyCommitted);
+        assert!(same.intent.is_none());
+        let workspace_revision = store.state.desks[&wid(1)].workspace.revision();
+        let cancel = store
+            .execute(
+                None,
+                12,
+                |_| {
+                    Ok(Record::TeamQueueCancel {
+                        workspace_revision,
+                        key: binding.key,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(cancel.revision, 13);
+        assert!(cancel.intent.is_none());
+        let desk = &store.state.desks[&wid(1)];
+        assert_eq!(
+            desk.workspace.get(binding.key).unwrap().phase,
+            RunPhase::Closed
+        );
+        assert_eq!(desk.project_runs.get(&binding.key.run), Some(&write.mode));
+        let final_state = store.state.clone();
+        let final_head = store.head;
+        drop(store);
+        let store = scratch.store();
+        assert_eq!(store.state, final_state);
+        assert_eq!(store.head, final_head);
+        assert_eq!(
+            fs::read(root.join(PRE_PROJECT_TOOL_V5_BACKUP)).unwrap(),
+            bytes
+        );
+    }
+
+    #[cfg(feature = "project-tool-product")]
+    #[test]
+    fn private_project_schema_refuses_legacy_jump_nonclosed_and_foreign_backup() {
+        // Unsupported versions cannot silently chain migrations.
+        for mode in [OpenMode::Ordinary, OpenMode::Body, OpenMode::Team] {
+            let scratch = Scratch::new();
+            let mut store = CatalogStore::open_version(scratch.profile(), mode).unwrap();
+            let version = schema_version(&store.conn).unwrap();
+            let root = store.profile.root().to_owned();
+            let bytes = fs::read(root.join(DB)).unwrap();
+            assert!(matches!(
+                store.enable_catalog_schema(0, OpenMode::ProjectToolProduct),
+                Err(StoreError::UnsupportedSchema)
+            ));
+            drop(store);
+            let store = scratch.store();
+            assert_eq!(schema_version(&store.conn).unwrap(), version);
+            assert_eq!(fs::read(root.join(DB)).unwrap(), bytes);
+            assert!(!root.join(PRE_PROJECT_TOOL_V5_BACKUP).exists());
+        }
+        let scratch = Scratch::new();
+        let (actor, binding, _) = staged_team_arm_queue(&scratch);
+        actor.shutdown().unwrap();
+        let mut store = scratch.store();
+        let root = store.profile.root().to_owned();
+        assert!(matches!(
+            store.enable_catalog_schema(6, OpenMode::ProjectToolProduct),
+            Err(StoreError::Unavailable)
+        ));
+        assert!(!root.join(PRE_PROJECT_TOOL_V5_BACKUP).exists());
+        let workspace_revision = store.state.desks[&wid(1)].workspace.revision();
+        store
+            .execute(
+                None,
+                6,
+                |_| {
+                    Ok(Record::TeamQueueCancel {
+                        workspace_revision,
+                        key: binding.key,
+                    })
+                },
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.enable_catalog_schema(6, OpenMode::ProjectToolProduct),
+            Err(StoreError::RevisionConflict)
+        ));
+        fs::write(root.join(PRE_PROJECT_TOOL_V5_BACKUP), b"foreign").unwrap();
+        let before = store.state.clone();
+        let head = store.head;
+        assert!(matches!(
+            store.enable_catalog_schema(7, OpenMode::ProjectToolProduct),
+            Err(StoreError::UnsafeStore)
+        ));
+        assert!(matches!(store.available(), Err(StoreError::Unavailable)));
+        drop(store);
+        let store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), TEAM_QUEUE_VERSION);
+        assert_eq!(store.state, before);
+        assert_eq!(store.head, head);
+        assert_eq!(
+            fs::read(root.join(PRE_PROJECT_TOOL_V5_BACKUP)).unwrap(),
+            b"foreign"
+        );
+    }
+
+    #[cfg(all(feature = "project-tool-product", feature = "tool-execution-rehearsal"))]
+    #[test]
+    fn private_project_schema_never_converts_v6_fixture_or_downgrades_v7() {
+        let scratch = Scratch::new();
+        let actor = setup_tool_fixture_actor(&scratch, true);
+        actor.shutdown().unwrap();
+        let mut store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), TOOL_FIXTURE_VERSION);
+        assert!(matches!(
+            store.enable_catalog_schema(2, OpenMode::ProjectToolProduct),
+            Err(StoreError::UnsupportedSchema)
+        ));
+        drop(store);
+        let store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), TOOL_FIXTURE_VERSION);
+        drop(store);
+
+        let scratch = Scratch::new();
+        let actor = CatalogActor::open(scratch.profile(), HostCapabilities::default()).unwrap();
+        actor
+            .create_workspace(0, wid(1), epoch(1), "Private", 2)
+            .unwrap();
+        actor.select_workspace(1, Some(wid(1))).unwrap();
+        actor.enable_team_catalog(2).unwrap();
+        actor.enable_team_queue_fixture(2).unwrap();
+        actor.shutdown().unwrap();
+        let mut store = scratch.store();
+        store
+            .enable_catalog_schema(2, OpenMode::ProjectToolProduct)
+            .unwrap();
+        assert!(matches!(
+            store.enable_catalog_schema(2, OpenMode::ToolFixture),
+            Err(StoreError::UnsupportedSchema)
+        ));
+        drop(store);
+        let mut store = scratch.store();
+        assert_eq!(schema_version(&store.conn).unwrap(), PRODUCT_TOOL_VERSION);
+        assert!(matches!(
+            store.enable_catalog_schema(2, OpenMode::TeamQueue),
+            Err(StoreError::UnsupportedSchema)
+        ));
+        drop(store);
+        assert_eq!(
+            schema_version(&scratch.store().conn).unwrap(),
+            PRODUCT_TOOL_VERSION
+        );
+    }
+
     #[test]
     fn staged_team_arm_actor_fresh_commit_only_and_no_restart_replay() {
         let scratch = Scratch::new();
@@ -6297,6 +6824,8 @@ mod tests {
     }
 }
 
+#[cfg(feature = "project-tool-product")]
+mod project_queue;
 #[cfg(any(test, feature = "team-execution-rehearsal"))]
 mod team_dispatch;
 #[cfg(feature = "tool-execution-rehearsal")]

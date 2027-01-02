@@ -222,6 +222,8 @@ impl HostService {
             OpenMode::TeamQueue => return Err(StoreError::InvalidInput),
             #[cfg(feature = "tool-execution-rehearsal")]
             OpenMode::ToolFixture => return Err(StoreError::InvalidInput),
+            #[cfg(all(test, feature = "project-tool-product"))]
+            OpenMode::ProjectToolProduct => return Err(StoreError::InvalidInput),
         };
         #[cfg(feature = "tool-execution-rehearsal")]
         if schema_version(&store.conn)? == TOOL_FIXTURE_VERSION && capabilities.runtime {
