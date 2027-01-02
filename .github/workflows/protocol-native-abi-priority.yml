@@ -1,0 +1,60 @@
+name: Pixh private protocol ABI priority verification
+on:
+  push:
+    branches: [private-protocol/native-abi-v1]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/private-protocol/native-abi-v1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: pixh-private-protocol-abi-linux
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact source and native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/private-protocol/native-abi-v1
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 9038228d1740d7a27a13e969f32c7b9e9fc4301b
+          git rev-parse HEAD^{tree}
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          test -z "${TAURI_CONFIG+x}"
+      - name: Install Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Compile and test explicit protocol mode without publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TAURI_CONFIG="$(cat apps/desktop/src-tauri/tauri.model-protocol-overlay.json)"
+          cargo clippy --locked -p pixh-desktop --features native-anthropic-model-runtime,tauri/custom-protocol --all-targets -- -D warnings
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          cargo test --locked -p pixh-desktop --features native-anthropic-model-runtime,tauri/custom-protocol --all-targets --color never | tee "$log"
+          grep -F 'explicit_protocol_host_reopens_history_without_legacy_model_or_provider_access ... ok' "$log"
+          grep -F 'protocol_native_consent_text_refuses_wrong_mode_and_names_actual_protocol ... ok' "$log"
+          cargo build --locked -p pixh-desktop --features native-anthropic-model-runtime,tauri/custom-protocol --bin pixh
+      - name: Verify real local TLS worker effects and exact test counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in real_owned_tls_worker_approved_admission_one_post_durable_reply_and_reopen real_owned_tls_worker_new_user_after_denial_sends_both_original_rows_once; do
+            exact="worker::protocol_worker::tests::$name"
+            result="$(cargo test --locked -p pixh-runtime --features native-protocol-worker-tls-fixture --lib --color never -- --exact "$exact")"
+            printf '%s\n' "$result"
+            printf '%s\n' "$result" | grep -Fx "test $exact ... ok"
+            printf '%s\n' "$result" | grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;'
+          done
