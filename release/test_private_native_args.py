@@ -40,7 +40,7 @@ class NativeCandidateArgumentTests(unittest.TestCase):
         script = candidate_script()
         self.assertIn("set -euo pipefail\nset --\n", script)
         self.assertIn(
-            'if [[ "$GITHUB_REF" == refs/heads/release-candidate/* ]]; then\n'
+            'if [[ "$GITHUB_REF" == refs/heads/release-candidate/* || ( "$GITHUB_REF" == refs/heads/main && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${PIXH_MAIN_INSTALL:-}" == yes ) ]]; then\n'
             '  export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1\n'
             '  set -- --system-install\n'
             'fi\n',
@@ -72,12 +72,16 @@ class NativeCandidateArgumentTests(unittest.TestCase):
                 ("macOS", "macos-x64"),
                 ("macOS", "macos-arm64"),
             ):
-                for ref, is_candidate in (
-                    ("refs/heads/main", False),
-                    ("refs/heads/release-candidate/exact", True),
-                    ("refs/heads/release-candidate", False),
-                    ("refs/heads/release-candidate-lookalike/exact", False),
-                    ("refs/tags/release-candidate/exact", False),
+                for ref, event, flag, is_candidate in (
+                    ("refs/heads/main", "push", "no", False),
+                    ("refs/heads/release-candidate/exact", "push", "no", True),
+                    ("refs/heads/release-candidate", "push", "no", False),
+                    ("refs/heads/release-candidate-lookalike/exact", "push", "no", False),
+                    ("refs/tags/release-candidate/exact", "push", "no", False),
+                    ("refs/heads/main", "workflow_dispatch", "yes", True),
+                    ("refs/heads/main", "workflow_dispatch", "no", False),
+                    ("refs/heads/main", "push", "yes", False),
+                    ("refs/heads/other", "workflow_dispatch", "yes", False),
                 ):
                     with self.subTest(runner=runner, platform=platform, ref=ref):
                         env = os.environ.copy()
@@ -87,7 +91,7 @@ class NativeCandidateArgumentTests(unittest.TestCase):
                             PATH=str(tmp) + os.pathsep + env.get("PATH", os.defpath),
                             RUNNER_OS=runner,
                             PIXH_TARGET_PLATFORM=platform,
-                            GITHUB_REF=ref,
+                            GITHUB_REF=ref, GITHUB_EVENT_NAME=event, PIXH_MAIN_INSTALL=flag,
                         )
                         observed = subprocess.run(
                             [BASH, "--noprofile", "--norc", str(script), "--system-install", "untrusted inherited argument"],

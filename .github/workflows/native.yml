@@ -18,6 +18,12 @@ on:
       - 'scripts/rust_dependency_notices.py'
       - '.github/workflows/native.yml'
   workflow_dispatch:
+    inputs:
+      verify_install:
+        description: Install, launch and remove the candidate on disposable main runners
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
   actions: read
@@ -203,11 +209,12 @@ jobs:
         shell: bash
         env:
           PIXH_TARGET_PLATFORM: ${{ matrix.platform }}
+          PIXH_MAIN_INSTALL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.verify_install && 'yes' || 'no' }}
           PIXH_PRIVATE_JOB_CONTEXT: ${{ steps.private_job_context.outputs.context }}
         run: |
           set -euo pipefail
           set --
-          if [[ "$GITHUB_REF" == refs/heads/release-candidate/* ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/release-candidate/* || ( "$GITHUB_REF" == refs/heads/main && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${PIXH_MAIN_INSTALL:-}" == yes ) ]]; then
             export PIXH_ALLOW_DISPOSABLE_SYSTEM_INSTALL=1
             set -- --system-install
           fi
