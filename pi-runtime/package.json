@@ -1,0 +1,26 @@
+{
+  "name": "@pixh/pi-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Exact upstream pi SDK pins for Pixh. Product code lives outside this package.",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "probe": "node probe.mjs",
+    "upstream:check": "node scripts/upstream.mjs --check",
+    "upstream:update": "node scripts/upstream.mjs --update"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-codemode": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-mcp": "1.12.0",
+    "@earendil-works/pi-schema": "1.12.0",
+    "@earendil-works/pi-telemetry": "1.12.0",
+    "@earendil-works/pi-tui": "1.12.0"
+  }
+}
