@@ -22,6 +22,9 @@ std::thread_local! {
     static DATA_OPEN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "private-linux-project-read-fixture")]
+pub(super) mod owned_read_fixture;
+
 const NO_XDEV: u64 = 0x01;
 const NO_MAGICLINKS: u64 = 0x02;
 const NO_SYMLINKS: u64 = 0x04;
@@ -620,6 +623,18 @@ impl Root {
         components: &[String],
         max_bytes: usize,
     ) -> Result<TextFile, Error> {
+        self.read_text_bounded_with_identity(components, max_bytes, None)
+    }
+
+    // Private fixture callers can also require the exact original
+    // synthetic regular file stamp at the actual data-open boundary.
+    // Ordinary reads keep their existing path/root policy and cap.
+    fn read_text_bounded_with_identity(
+        &self,
+        components: &[String],
+        max_bytes: usize,
+        expected_fixture: Option<Stamp>,
+    ) -> Result<TextFile, Error> {
         if max_bytes == 0 || max_bytes > MAX_TEXT_BYTES {
             return Err(Error::TooLarge);
         }
@@ -640,6 +655,9 @@ impl Root {
             return Err(Error::TooLarge);
         }
         let stamp = Stamp::from(&target_meta);
+        if expected_fixture.is_some_and(|expected| expected != stamp) {
+            return Err(Error::Changed);
+        }
         // Read exactly the O_PATH-verified regular inode, not a mutable path.
         // /proc/self/fd is a kernel magiclink for this retained own descriptor;
         // no project/renderer string enters this trusted reopening path.

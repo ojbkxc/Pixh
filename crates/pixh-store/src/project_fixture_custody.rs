@@ -63,10 +63,26 @@ pub(super) struct FixtureCustody {
     root: DirectoryIdentity,
     profile: DirectoryIdentity,
     destination: String,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    local_read: bool,
 }
 impl FixtureCustody {
     /// Root is generated internally, never supplied by runtime/renderer.
     pub(super) fn create(destination: &str) -> Result<(Arc<Self>, HostProfile), StoreError> {
+        Self::create_mode(destination, false)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    pub(super) fn create_local_read(
+        destination: &str,
+    ) -> Result<(Arc<Self>, HostProfile), StoreError> {
+        Self::create_mode(destination, true)
+    }
+    fn create_mode(
+        destination: &str,
+        local_read: bool,
+    ) -> Result<(Arc<Self>, HostProfile), StoreError> {
+        #[cfg(not(feature = "project-local-read-e2e-rehearsal"))]
+        let _ = local_read;
         let parent = Path::new(ROOT_PARENT);
         let m = fs::symlink_metadata(parent)?;
         if !m.is_dir()
@@ -110,6 +126,8 @@ impl FixtureCustody {
             root,
             profile: identity,
             destination: destination.to_owned(),
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            local_read,
         });
         custody.check(profile.root())?;
         Ok((custody, profile))
@@ -121,6 +139,10 @@ impl FixtureCustody {
             return Err(StoreError::UnsafeStore);
         }
         Ok(())
+    }
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    pub(super) fn local_read(&self) -> bool {
+        self.local_read
     }
     pub(super) fn destination(&self) -> &str {
         &self.destination

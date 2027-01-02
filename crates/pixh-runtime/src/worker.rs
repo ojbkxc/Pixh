@@ -191,9 +191,28 @@ pub struct ProjectInitialFixtureRunTicket {
     pub revision: u64,
     completion: sync::Receiver<Result<ProjectInitialFixtureReadback, RuntimeError>>,
     acknowledgement: Option<tokio::sync::oneshot::Sender<()>>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    local_review: Option<sync::Receiver<initial_fixture::ProjectFixtureLocalReview>>,
 }
 #[cfg(all(target_os = "linux", feature = "native-project-initial-e2e-rehearsal"))]
 impl ProjectInitialFixtureRunTicket {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    pub fn local_review(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<initial_fixture::ProjectFixtureLocalReview, WorkerError> {
+        self.local_review
+            .take()
+            .ok_or(WorkerError::Inactive)?
+            .recv_timeout(timeout)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
     // Only the trusted handle, after actually receiving the private ticket,
     // may signal the worker to poll the one-shot provider future.
     fn acknowledge(mut self) -> Result<Self, WorkerError> {
@@ -1285,11 +1304,26 @@ async fn execute_project_initial_fixture_owned(
 ) -> bool {
     let (completion_tx, completion) = sync::sync_channel(1);
     let (acknowledgement, acknowledged) = tokio::sync::oneshot::channel();
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    let (local_review_tx, local_review) = if run.local_read_rehearsal() {
+        let (tx, rx) = sync::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let ticket = ProjectInitialFixtureRunTicket {
         key: run.key(),
         revision: run.revision(),
         completion,
         acknowledgement: Some(acknowledgement),
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-local-read-e2e-rehearsal"
+        ))]
+        local_review,
     };
     // The buffered reply is not proof of receipt. Only positive one-shot
     // ACK from the trusted handle authorizes the first poll. Timeout/drop
@@ -1313,6 +1347,19 @@ async fn execute_project_initial_fixture_owned(
         return closing || *stop.borrow();
     }
     let cancellation = Cancellation::new();
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    let execution = run.execute(
+        actor,
+        registry,
+        authority,
+        transport,
+        &cancellation,
+        local_review_tx,
+    );
+    #[cfg(not(feature = "native-project-local-read-e2e-rehearsal"))]
     let execution = run.execute(actor, registry, authority, transport, &cancellation);
     tokio::pin!(execution);
     let mut closing = false;

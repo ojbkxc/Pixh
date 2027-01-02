@@ -129,7 +129,10 @@ impl ResultRecord {
         }
         Ok(Self { result, bytes })
     }
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", feature = "project-local-read-e2e-rehearsal")
+    ))]
     pub(super) fn from_output(
         header: Header,
         admission_sha256: [u8; 32],

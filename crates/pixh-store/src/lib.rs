@@ -1389,9 +1389,19 @@ enum CatalogWriteMode {
     Ordinary,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     InitialFixture,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    LocalReadFixture,
 }
 impl CatalogWriteMode {
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    fn local_read_fixture(self) -> bool {
+        matches!(self, Self::LocalReadFixture)
+    }
     fn initial_fixture(self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+        if self.local_read_fixture() {
+            return true;
+        }
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         if matches!(self, Self::InitialFixture) {
             return true;
@@ -1496,7 +1506,29 @@ impl CatalogWriteMode {
             Record::ProjectStep(
                 project_steps::Write::Arm(_) | project_steps::Write::Requested(_),
             ) => version == PRODUCT_TOOL_VERSION,
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::Admit(_)) => {
+                self.local_read_fixture() && version == PRODUCT_TOOL_VERSION && state.revision == 9
+            }
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            Record::ProjectStep(project_steps::Write::LocalResult(_)) => {
+                self.local_read_fixture() && version == PRODUCT_TOOL_VERSION && state.revision == 10
+            }
             Record::ProjectStep(project_steps::Write::Close(c)) => {
+                #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+                if self.local_read_fixture() && version == PRODUCT_TOOL_VERSION {
+                    use pixh_tool_broker::project_protocol::CloseReason::*;
+                    return if matches!(
+                        (state.revision, c.reason),
+                        (9, DeniedBeforeAdmission)
+                            | (10, LocalNotAttempted | LocalOutcomeUnknown)
+                            | (11, DisclosureDenied)
+                    ) {
+                        Ok(())
+                    } else {
+                        Err(StoreError::CapabilitiesDisabled)
+                    };
+                }
                 version == PRODUCT_TOOL_VERSION
                     && c.reason
                         == pixh_tool_broker::project_protocol::CloseReason::DeniedBeforeAdmission
@@ -2021,6 +2053,10 @@ impl CatalogStore {
         #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
         if let Some(custody) = self.initial_fixture.as_ref() {
             custody.check(self.profile.root())?;
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            if custody.local_read() {
+                return Ok(CatalogWriteMode::LocalReadFixture);
+            }
             return Ok(CatalogWriteMode::InitialFixture);
         }
         Ok(CatalogWriteMode::Ordinary)
@@ -10152,6 +10188,10 @@ pub use service::{
     ConsumedProjectInitialArm, FreshProjectInitialArm, PrivateProjectFixtureRuntimeLease,
     PrivateProjectFixtureSetup, PrivateProjectInitialFixture, ProjectInitialFixtureOutcome,
     ProjectInitialFixtureTicket,
+};
+#[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+pub use service::{
+    ProjectLocalFixtureChallenge, ProjectLocalFixtureDecision, ProjectLocalReadOutcome,
 };
 #[cfg(feature = "project-tool-product")]
 mod project_prior;

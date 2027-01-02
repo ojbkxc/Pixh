@@ -11,6 +11,7 @@ description = "Read-only, scope-bound native project grants with handle-relative
 private-windows-project-rehearsal = []
 private-macos-project-rehearsal = []
 live-grant-observation = ["dep:sha2"]
+private-linux-project-read-fixture = ["live-grant-observation"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.192"

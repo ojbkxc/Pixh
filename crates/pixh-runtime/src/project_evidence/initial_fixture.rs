@@ -135,13 +135,54 @@ pub struct ProjectInitialFixtureReadback {
     pub verified_posts: Option<u8>,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-local-read-e2e-rehearsal"
+))]
+/// Synthetic local review only; a separate actual positive acknowledgement
+/// can authorize the single fixed file read, never disclosure/second POST.
+pub struct ProjectFixtureLocalReview {
+    pub key: RunKey,
+    pub revision: u64,
+    pub call_sha256: [u8; 32],
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+#[cfg(all(
+    target_os = "linux",
+    feature = "native-project-local-read-e2e-rehearsal"
+))]
+impl ProjectFixtureLocalReview {
+    pub fn approve_fixture_read_and_deny_disclosure(self) -> Result<(), WorkerError> {
+        self.reply
+            .send(true)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+    pub fn deny_fixture_read(self) -> Result<(), WorkerError> {
+        self.reply
+            .send(false)
+            .map_err(|_| WorkerError::OutcomeUnknown)
+    }
+}
+
 pub(crate) struct ActiveInitialFixture {
     fixture: OwnedInitialLoopbackFixture,
     consumed: ConsumedProjectInitialArm,
     historical: InitialProjectRequest,
     expected: InitialBinding,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    local_read_rehearsal: bool,
 }
 impl ActiveInitialFixture {
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    pub(crate) fn local_read_rehearsal(&self) -> bool {
+        self.local_read_rehearsal
+    }
     pub(crate) fn key(&self) -> RunKey {
         self.consumed.key()
     }
@@ -171,6 +212,11 @@ impl ActiveInitialFixture {
         authority: &ProjectProviderAuthority,
         transport: &Transport,
         cancellation: &Cancellation,
+        #[cfg(all(
+            target_os = "linux",
+            feature = "native-project-local-read-e2e-rehearsal"
+        ))]
+        local_review: Option<std::sync::mpsc::SyncSender<ProjectFixtureLocalReview>>,
     ) -> Result<ProjectInitialFixtureReadback, RuntimeError> {
         let (ticket, preparation) = self.consumed.into_dispatch();
         let before = (|| {
@@ -234,6 +280,49 @@ impl ActiveInitialFixture {
                 );
                 match evidence {
                     Ok(evidence) => {
+                        #[cfg(all(
+                            target_os = "linux",
+                            feature = "native-project-local-read-e2e-rehearsal"
+                        ))]
+                        let outcome = if self.local_read_rehearsal {
+                            let challenge =
+                                actor.request_project_local_fixture(ticket, evidence)?;
+                            let (reply, mut decision) = tokio::sync::oneshot::channel();
+                            let review = ProjectFixtureLocalReview {
+                                key: challenge.key(),
+                                revision: challenge.revision(),
+                                call_sha256: challenge.call_sha256(),
+                                reply,
+                            };
+                            let delivered = local_review.is_some_and(|tx| tx.send(review).is_ok());
+                            let allowed = if delivered && !cancellation.is_cancelled() {
+                                let wait = async {
+                                    loop {
+                                        if cancellation.is_cancelled() {
+                                            return false;
+                                        }
+                                        tokio::select! { biased;
+                                            choice=&mut decision=>return choice.unwrap_or(false),
+                                            _=tokio::time::sleep(std::time::Duration::from_millis(25))=>{},
+                                        }
+                                    }
+                                };
+                                tokio::time::timeout(std::time::Duration::from_secs(5), wait)
+                                    .await
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            let decision = if allowed && !cancellation.is_cancelled() {
+                                challenge.approve_fixture_read()
+                            } else {
+                                challenge.deny_fixture_read()
+                            };
+                            actor.decide_project_local_fixture(decision, cancellation.clone())?
+                        } else {
+                            actor.finish_project_initial_fixture(ticket, evidence)?
+                        };
+                        #[cfg(not(feature = "native-project-local-read-e2e-rehearsal"))]
                         let outcome = actor.finish_project_initial_fixture(ticket, evidence)?;
                         Ok(ProjectInitialFixtureReadback {
                             outcome,
@@ -352,6 +441,11 @@ pub(crate) fn admit(
             consumed,
             historical,
             expected,
+            #[cfg(all(
+                target_os = "linux",
+                feature = "native-project-local-read-e2e-rehearsal"
+            ))]
+            local_read_rehearsal: setup.local_read_rehearsal,
         }),
         Err(error) => {
             fixture
@@ -405,6 +499,123 @@ mod tests {
         worker.shutdown().unwrap();
         fixture.verify_closed(read.outcome).unwrap();
         fixture.finish().unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    #[test]
+    fn actual_local_read_needs_separate_decision_and_never_discloses() {
+        for approve in [true, false] {
+            let socket = OwnedInitialLoopbackFixture::bind().unwrap();
+            let observer = socket.observer();
+            let mut fixture = PrivateProjectInitialFixture::new_local_read(&socket).unwrap();
+            let lease = fixture.take_runtime_lease().unwrap();
+            let mut worker = PrivateInitialFixtureWorker::activate(lease, timeouts()).unwrap();
+            let revision = worker.revision();
+            let mut ticket = worker.run(socket, revision).unwrap();
+            let review = ticket.local_review(Duration::from_secs(10)).unwrap();
+            assert_eq!(review.key, ticket.key);
+            assert_eq!(review.revision, revision + 3);
+            assert_eq!(fixture.current_revision().unwrap(), revision + 3);
+            assert_eq!(
+                observer.observation(),
+                InitialFixtureObservation::OnePostVerified
+            );
+            if approve {
+                review.approve_fixture_read_and_deny_disclosure().unwrap();
+            } else {
+                review.deny_fixture_read().unwrap();
+            }
+            let read = ticket.wait(Duration::from_secs(10)).unwrap();
+            assert_eq!(read.verified_posts, Some(1));
+            assert_eq!(read.outcome.requested_revision, Some(revision + 3));
+            if approve {
+                let local = read.outcome.local.unwrap();
+                assert_eq!(local.admission_revision, revision + 4);
+                assert_eq!(local.result_revision, Some(revision + 5));
+                assert!(local.output.is_some());
+                assert_eq!(read.outcome.closed_revision, revision + 6);
+            } else {
+                assert!(read.outcome.local.is_none());
+                assert_eq!(read.outcome.closed_revision, revision + 4);
+            }
+            assert_eq!(
+                read.outcome.termination,
+                pixh_store::ModelEndReason::RemoteOutcomeUnknown
+            );
+            worker.shutdown().unwrap();
+            fixture.verify_closed(read.outcome).unwrap();
+            assert_eq!(fixture.read_closed().unwrap(), read.outcome);
+            fixture.finish().unwrap();
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "native-project-local-read-e2e-rehearsal"
+    ))]
+    #[test]
+    fn actual_missing_local_review_or_worker_stop_never_admits_a_read() {
+        // Dropped actual prompt, unpolled local-review receiver through its
+        // deadline, and shutdown while an actual positive decision is held.
+        for disposition in 0..3 {
+            let socket = OwnedInitialLoopbackFixture::bind().unwrap();
+            let observer = socket.observer();
+            let mut fixture = PrivateProjectInitialFixture::new_local_read(&socket).unwrap();
+            let lease = fixture.take_runtime_lease().unwrap();
+            let mut worker =
+                Some(PrivateInitialFixtureWorker::activate(lease, timeouts()).unwrap());
+            let revision = worker.as_ref().unwrap().revision();
+            let mut ticket = worker.as_mut().unwrap().run(socket, revision).unwrap();
+            let key = ticket.key;
+            if disposition == 1 {
+                // Keep the receiver alive but never poll it. The actual
+                // terminal readback below independently proves Requested
+                // preceded the bounded denial, even on a slow runner.
+            } else {
+                let review = ticket.local_review(Duration::from_secs(10)).unwrap();
+                assert_eq!(review.key, key);
+                assert_eq!(review.revision, revision + 3);
+                assert_eq!(fixture.current_revision().unwrap(), revision + 3);
+                assert_eq!(
+                    observer.observation(),
+                    InitialFixtureObservation::OnePostVerified
+                );
+                if disposition == 0 {
+                    drop(review);
+                } else {
+                    worker.take().unwrap().shutdown().unwrap();
+                    // A late affirmative choice cannot revive the closed
+                    // worker or the consumed actor-local review slot.
+                    assert!(review.approve_fixture_read_and_deny_disclosure().is_err());
+                }
+            }
+            let read = ticket.wait(Duration::from_secs(10)).unwrap();
+            assert_eq!(read.verified_posts, Some(1));
+            assert_eq!(
+                observer.observation(),
+                InitialFixtureObservation::OnePostVerified
+            );
+            assert_eq!(read.outcome.key, key);
+            assert_eq!(read.outcome.requested_revision, Some(revision + 3));
+            assert_eq!(read.outcome.closed_revision, revision + 4);
+            assert!(read.outcome.local.is_none());
+            assert_eq!(
+                read.outcome.termination,
+                pixh_store::ModelEndReason::RemoteOutcomeUnknown
+            );
+            if let Some(worker) = worker {
+                worker.shutdown().unwrap();
+            }
+            // This exact durable verification also requires absent local
+            // admission, output/body reference, and disclosure, not just
+            // an in-memory completion signal.
+            fixture.verify_closed(read.outcome).unwrap();
+            assert_eq!(fixture.read_closed().unwrap(), read.outcome);
+            fixture.finish().unwrap();
+        }
     }
 
     #[test]

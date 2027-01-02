@@ -20,6 +20,8 @@ pub struct PrivateProjectFixtureSetup {
     pub revision: u64,
     pub profile: ProviderVersion,
     pub provider_catalog_revision: u64,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    pub local_read_rehearsal: bool,
 }
 
 pub struct PrivateProjectInitialFixture {
@@ -131,6 +133,17 @@ impl PrivateProjectInitialFixture {
     /// metadata for the provider-owned listener. No user input or dispatch.
     pub fn new(endpoint: &OwnedInitialLoopbackFixture) -> Result<Self, StoreError> {
         let (custody, profile) = FixtureCustody::create(endpoint.destination())?;
+        Self::with_custody(custody, profile)
+    }
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    pub fn new_local_read(endpoint: &OwnedInitialLoopbackFixture) -> Result<Self, StoreError> {
+        let (custody, profile) = FixtureCustody::create_local_read(endpoint.destination())?;
+        Self::with_custody(custody, profile)
+    }
+    fn with_custody(
+        custody: Arc<FixtureCustody>,
+        profile: HostProfile,
+    ) -> Result<Self, StoreError> {
         let actor_custody = Arc::clone(&custody);
         let actor = match CatalogActor::open_mode_with_bootstrap(
             profile,
@@ -271,6 +284,8 @@ impl PrivateProjectInitialFixture {
             revision: 5,
             profile: enabled.version,
             provider_catalog_revision: enabled.catalog_revision,
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            local_read_rehearsal: self.custody.local_read(),
         })
     }
     pub fn setup(&self) -> Result<PrivateProjectFixtureSetup, StoreError> {

@@ -17,6 +17,15 @@ use pixh_provider::{
 };
 use pixh_team::{Scope, TaskId};
 use pixh_tool_broker::{durable::ProjectFact, project_protocol::Stage};
+#[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+#[path = "project_local_fixture.rs"]
+mod project_local_fixture;
+#[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+pub(super) use project_local_fixture::LiveProjectLocalFixture;
+#[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+pub use project_local_fixture::{
+    ProjectLocalFixtureChallenge, ProjectLocalFixtureDecision, ProjectLocalReadOutcome,
+};
 
 /// Move-only actor-issued proof. Neither a CommitReceipt constructed by a
 /// caller nor re-reading a historical armed run can create this object.
@@ -87,6 +96,8 @@ pub struct ProjectInitialFixtureOutcome {
     pub closed_revision: u64,
     pub call_sha256: Option<[u8; 32]>,
     pub termination: ModelEndReason,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    pub local: Option<ProjectLocalReadOutcome>,
 }
 
 fn fresh_receipt(receipt: CommitReceipt, expected: u64) -> bool {
@@ -291,13 +302,20 @@ impl HostService {
         ] {
             h.update(n.to_le_bytes());
         }
+        let grant = ProjectFact {
+            grant_id: 1,
+            revision: expected,
+            scope_sha256: h.finalize().into(),
+        };
+        #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+        let grant = if self.store.write_mode()?.local_read_fixture() {
+            self.acquire_local_fixture_grant(scope, expected)?
+        } else {
+            grant
+        };
         let mode = project_queue::HistoricalProjectMode {
             member_binding_revision: configured.binding_revision,
-            grant: ProjectFact {
-                grant_id: 1,
-                revision: expected,
-                scope_sha256: h.finalize().into(),
-            },
+            grant,
         };
         let Record::TeamQueue(queue) = self.store.state.team_queue_record(
             expected,
@@ -582,6 +600,10 @@ impl HostService {
         evidence: VerifiedInitialToolRequest,
     ) -> Result<ProjectInitialFixtureOutcome, StoreError> {
         use pixh_tool_broker::project_protocol::{Close, CloseReason, Header};
+        #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+        if self.store.write_mode()?.local_read_fixture() {
+            return Err(StoreError::CapabilitiesDisabled);
+        }
         let live = self.take_live_initial_fixture(auth, ticket)?;
         let result = (|| {
             if !evidence.matches_preparation_witness(&live.witness) {
@@ -650,6 +672,8 @@ impl HostService {
                 closed_revision: closed.revision,
                 call_sha256: Some(call_sha256),
                 termination: ModelEndReason::RemoteOutcomeUnknown,
+                #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+                local: None,
             })
         })();
         match result {
@@ -677,6 +701,10 @@ impl HostService {
             || outcome.termination != ModelEndReason::RemoteOutcomeUnknown
         {
             return Err(StoreError::RequestConflict);
+        }
+        #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+        if outcome.local.is_some() {
+            return self.verify_project_local_outcome(outcome);
         }
         let desk = self
             .store
@@ -767,6 +795,14 @@ impl HostService {
                 Some(armed.checked_add(1).ok_or(StoreError::Bound)?)
             }
             Some(Terminal::Closed(CloseReason::ObservedStopUnknown)) => None,
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            Some(Terminal::Closed(
+                CloseReason::LocalNotAttempted
+                | CloseReason::LocalOutcomeUnknown
+                | CloseReason::DisclosureDenied,
+            )) => {
+                return self.read_project_local_outcome(auth, key);
+            }
             _ => return Err(StoreError::InvalidInput),
         };
         let outcome = ProjectInitialFixtureOutcome {
@@ -776,6 +812,8 @@ impl HostService {
             closed_revision: state.revision,
             call_sha256: project.ledger.call().map(|call| call.wire_sha256),
             termination: ModelEndReason::RemoteOutcomeUnknown,
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            local: None,
         };
         self.verify_project_initial_fixture_outcome(auth, outcome)?;
         Ok(outcome)
@@ -822,6 +860,10 @@ impl HostService {
             if !fresh_receipt(closed, latched.revision) {
                 return Err(StoreError::OutcomeUnknown);
             }
+            #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+            if self.store.write_mode()?.local_read_fixture() {
+                self.finish_local_fixture_root()?;
+            }
             self.fixture_closed_readback(&live, closed.revision, CloseReason::ObservedStopUnknown)?;
             Ok(ProjectInitialFixtureOutcome {
                 key: live.binding.key,
@@ -830,6 +872,8 @@ impl HostService {
                 closed_revision: closed.revision,
                 call_sha256: None,
                 termination: ModelEndReason::RemoteOutcomeUnknown,
+                #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+                local: None,
             })
         })();
         match result {

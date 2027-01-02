@@ -8,6 +8,8 @@ use std::path::Path;
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::ProtectedRootPolicy;
+#[cfg(all(target_os = "linux", feature = "private-linux-project-read-fixture"))]
+pub use linux::owned_read_fixture::{FIXTURE_PROJECT_TEXT, OwnedProjectReadFixture};
 #[cfg(all(test, target_os = "macos", feature = "private-macos-project-rehearsal"))]
 mod darwin_rehearsal;
 

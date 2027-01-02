@@ -26,6 +26,10 @@ pub use project_initial_actor::{
     ConsumedProjectInitialArm, FreshProjectInitialArm, ProjectInitialFixtureOutcome,
     ProjectInitialFixtureTicket,
 };
+#[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+pub use project_initial_actor::{
+    ProjectLocalFixtureChallenge, ProjectLocalFixtureDecision, ProjectLocalReadOutcome,
+};
 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
 pub use project_initial_fixture::{
     PrivateProjectFixtureRuntimeLease, PrivateProjectFixtureSetup, PrivateProjectInitialFixture,
@@ -218,6 +222,10 @@ pub struct HostService {
     ordinary_v7_fixture: bool,
     #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
     live_project_initial_fixture: Option<project_initial_actor::LiveProjectInitialFixture>,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    live_project_local_fixture: Option<project_initial_actor::LiveProjectLocalFixture>,
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    local_fixture_root: Option<pixh_project::OwnedProjectReadFixture>,
     #[cfg(feature = "tool-execution-rehearsal")]
     prior_tool_fixtures: BTreeMap<RunKey, tool_fixture::Binding>,
     /// Only admissions reconstructed at ordinary startup with runtime off.
@@ -377,6 +385,10 @@ impl HostService {
                 ordinary_v7_fixture: false,
                 #[cfg(all(target_os = "linux", feature = "project-initial-e2e-rehearsal"))]
                 live_project_initial_fixture: None,
+                #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+                live_project_local_fixture: None,
+                #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+                local_fixture_root: None,
                 #[cfg(feature = "tool-execution-rehearsal")]
                 prior_tool_fixtures,
                 #[cfg(feature = "provider-profile-metadata")]
@@ -2269,6 +2281,18 @@ enum Message {
         Box<pixh_provider::registry::project_evidence::owned_loopback_fixture::InitialFixtureStopEvidence>,
         SyncSender<Result<project_initial_actor::ProjectInitialFixtureOutcome, StoreError>>,
     ),
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    RequestProjectLocalFixture(
+        Box<ProjectInitialFixtureTicket>,
+        Box<pixh_provider::registry::project_evidence::VerifiedInitialToolRequest>,
+        SyncSender<Result<ProjectLocalFixtureChallenge,StoreError>>,
+    ),
+    #[cfg(all(target_os = "linux", feature = "project-local-read-e2e-rehearsal"))]
+    DecideProjectLocalFixture(
+        Box<ProjectLocalFixtureDecision>,
+        pixh_provider::transport::Cancellation,
+        SyncSender<Result<ProjectInitialFixtureOutcome,StoreError>>,
+    ),
     #[cfg(all(test, feature = "project-tool-product"))]
     PriorProjectCandidates(
         pixh_team::Scope,
@@ -2638,6 +2662,31 @@ impl CatalogActor {
                                         service
                                             .abort_project_initial_fixture(&auth, *ticket, *stop),
                                     );
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-local-read-e2e-rehearsal"
+                                ))]
+                                Message::RequestProjectLocalFixture(ticket, evidence, reply) => {
+                                    let _ =
+                                        reply.send(service.request_project_local_fixture(
+                                            &auth, *ticket, *evidence,
+                                        ));
+                                }
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    feature = "project-local-read-e2e-rehearsal"
+                                ))]
+                                Message::DecideProjectLocalFixture(
+                                    decision,
+                                    cancellation,
+                                    reply,
+                                ) => {
+                                    let _ = reply.send(service.decide_project_local_fixture(
+                                        &auth,
+                                        *decision,
+                                        cancellation,
+                                    ));
                                 }
                                 #[cfg(all(test, feature = "project-tool-product"))]
                                 Message::PriorProjectCandidates(scope, expected, reply) => {

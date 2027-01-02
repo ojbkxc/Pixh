@@ -11,125 +11,29 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         fs::{OpenOptionsExt, symlink_dir, symlink_file},
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-type Handle = *mut c_void;
-const FILE_READ_DATA: u32 = 1;
-const FILE_READ_ATTRIBUTES: u32 = 0x80;
-const SYNCHRONIZE: u32 = 0x0010_0000;
-const FILE_SHARE_READ: u32 = 1;
-const FILE_OPEN: u32 = 1;
-const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
-const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_TYPE_DISK: u32 = 1;
-const OBJ_CASE_INSENSITIVE: u32 = 0x40;
-const STATUS_PENDING: i32 = 0x103;
+#[path = "../src/windows_ntfs.rs"]
+mod windows_ntfs;
+use windows_ntfs::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_TYPE_DISK, FileAttributeTagInfo,
+    FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, GetFileType,
+    GetVolumeInformationByHandleW, Handle, component, native_open,
+};
+
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000000C;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x000900A4;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
 
-#[repr(C)]
-struct UnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
-}
-
-#[repr(C)]
-struct ObjectAttributes {
-    length: u32,
-    root_directory: Handle,
-    object_name: *mut UnicodeString,
-    attributes: u32,
-    security_descriptor: *mut c_void,
-    security_quality_of_service: *mut c_void,
-}
-
-// IO_STATUS_BLOCK first field is a union of NTSTATUS and PVOID, followed
-// by ULONG_PTR Information. Never interpret the inactive union member.
-#[repr(C)]
-union StatusOrPointer {
-    status: i32,
-    pointer: *mut c_void,
-}
-#[repr(C)]
-struct IoStatusBlock {
-    status: StatusOrPointer,
-    information: usize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FileAttributeTagInfo {
-    attributes: u32,
-    tag: u32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FileStandardInfo {
-    allocation_size: i64,
-    end_of_file: i64,
-    links: u32,
-    delete_pending: u8,
-    directory: u8,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdInfo {
-    volume: u64,
-    id: [u8; 16],
-}
-const _: () = {
-    assert!(size_of::<FileAttributeTagInfo>() == 8);
-    assert!(size_of::<FileStandardInfo>() == 24);
-    assert!(size_of::<FileIdInfo>() == 24);
-    assert!(size_of::<IoStatusBlock>() == 2 * size_of::<usize>());
-};
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtCreateFile(
-        handle: *mut Handle,
-        access: u32,
-        attributes: *mut ObjectAttributes,
-        status: *mut IoStatusBlock,
-        allocation: *const i64,
-        file_attributes: u32,
-        sharing: u32,
-        disposition: u32,
-        options: u32,
-        ea_buffer: *const c_void,
-        ea_length: u32,
-    ) -> i32;
-}
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetFileInformationByHandleEx(
-        handle: Handle,
-        class: i32,
-        output: *mut c_void,
-        size: u32,
-    ) -> i32;
-    fn GetFileType(handle: Handle) -> u32;
-    fn GetVolumeInformationByHandleW(
-        handle: Handle,
-        volume_name: *mut u16,
-        volume_name_size: u32,
-        serial: *mut u32,
-        max_component: *mut u32,
-        flags: *mut u32,
-        fs_name: *mut u16,
-        fs_name_size: u32,
-    ) -> i32;
     fn DeviceIoControl(
         handle: Handle,
         code: u32,
@@ -140,61 +44,6 @@ unsafe extern "system" {
         returned: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
-}
-
-fn native_open(
-    parent: Option<&OwnedHandle>,
-    mut name: Vec<u16>,
-    data: bool,
-) -> Result<OwnedHandle, i32> {
-    assert!(!name.contains(&0));
-    let length = u16::try_from(name.len() * 2).unwrap();
-    let mut name = UnicodeString {
-        length,
-        maximum_length: length,
-        buffer: name.as_mut_ptr(),
-    };
-    let mut attrs = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: parent.map_or(null_mut(), |h| h.as_raw_handle()),
-        object_name: &mut name,
-        attributes: OBJ_CASE_INSENSITIVE,
-        security_descriptor: null_mut(),
-        security_quality_of_service: null_mut(),
-    };
-    let mut raw: Handle = null_mut();
-    let mut status = IoStatusBlock {
-        status: StatusOrPointer {
-            pointer: null_mut(),
-        },
-        information: 0,
-    };
-    // Synchronous relative open; no create/write rights and no directory
-    // option combination that the published user-mode contract omits.
-    let result = unsafe {
-        NtCreateFile(
-            &mut raw,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE | if data { FILE_READ_DATA } else { 0 },
-            &mut attrs,
-            &mut status,
-            null(),
-            0,
-            FILE_SHARE_READ,
-            FILE_OPEN,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
-            null(),
-            0,
-        )
-    };
-    assert_ne!(result, STATUS_PENDING, "synchronous API returned pending");
-    if result < 0 {
-        return Err(result);
-    }
-    assert!(
-        !raw.is_null() && raw as isize != -1,
-        "invalid successful handle"
-    );
-    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 fn info<T: Copy>(handle: &OwnedHandle, class: i32) -> T {
@@ -237,24 +86,6 @@ fn safe(handle: &OwnedHandle, volume: u64, directory: bool) -> bool {
         && identity(handle).volume == volume
 }
 
-fn component(name: &str) -> Option<Vec<u16>> {
-    // Narrow test vocabulary only, not the production crate path policy.
-    if name.is_empty()
-        || name.len() > 64
-        || name.starts_with('.')
-        || name.ends_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        || ["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"]
-            .iter()
-            .any(|x| name.split('.').next().unwrap().eq_ignore_ascii_case(x))
-    {
-        None
-    } else {
-        Some(name.encode_utf16().collect())
-    }
-}
 fn child(parent: &OwnedHandle, name: &str, data: bool) -> Option<OwnedHandle> {
     native_open(Some(parent), component(name)?, data).ok()
 }

@@ -115,7 +115,8 @@ fn stamp(file: &File) -> Result<Stamp, Error> {
         return Err(classify());
     }
     // SAFETY: the successful stat call initialized the typed structure.
-    Ok(Stamp::read(unsafe { &raw.assume_init() }))
+    let raw = unsafe { raw.assume_init() };
+    Ok(Stamp::read(&raw))
 }
 
 fn stamp_at(fd: libc::c_int, name: &CString) -> Result<Stamp, Error> {
@@ -134,7 +135,8 @@ fn stamp_at(fd: libc::c_int, name: &CString) -> Result<Stamp, Error> {
         return Err(classify());
     }
     // SAFETY: the successful stat call initialized the typed structure.
-    Ok(Stamp::read(unsafe { &raw.assume_init() }))
+    let raw = unsafe { raw.assume_init() };
+    Ok(Stamp::read(&raw))
 }
 
 #[derive(Debug, PartialEq, Eq)]

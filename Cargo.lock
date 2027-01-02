@@ -2504,6 +2504,7 @@ version = "1.0.2"
 dependencies = [
  "pixh-core",
  "pixh-host",
+ "pixh-project",
  "pixh-provider",
  "pixh-team",
  "pixh-tool-broker",
