@@ -32,32 +32,43 @@ private func owned(_ element: AXUIElement, _ pid: pid_t) -> Bool {
     var actual: pid_t = 0
     return AXUIElementGetPid(element, &actual) == .success && actual == pid
 }
-private func children(_ element: AXUIElement) -> [AXUIElement]? {
+// Split the historical stage 24 refusal into fixed subconditions only.
+// No foreign node attributes, raw AX error values or tree contents are emitted.
+private func children(_ element: AXUIElement) -> [AXUIElement] {
     var value: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
-    if status == .success { return value as? [AXUIElement] }
+    if status == .success {
+        guard let next = value as? [AXUIElement] else { refuse(49) }
+        return next
+    }
     // A missing attribute is a leaf only when the known attribute inventory
     // confirms absence. Permission/timeout/malformed data never proves it.
     if status == .attributeUnsupported || status == .noValue {
         var names: CFArray?
-        guard AXUIElementCopyAttributeNames(element, &names) == .success,
-              let names = names as? [String], !names.contains(kAXChildrenAttribute)
-        else { return nil }
+        require(AXUIElementCopyAttributeNames(element, &names) == .success, 50)
+        guard let names = names as? [String] else { refuse(51) }
+        require(!names.contains(kAXChildrenAttribute), 52)
         return []
     }
-    return nil
+    if status == .cannotComplete { refuse(53) }
+    if status == .invalidUIElement { refuse(54) }
+    refuse(55)
 }
-private func tree(_ root: AXUIElement, _ pid: pid_t) -> [AXUIElement]? {
+private func tree(_ root: AXUIElement, _ pid: pid_t) -> [AXUIElement] {
     var stack: [(AXUIElement, Int)] = [(root, 0)]
     var result: [AXUIElement] = []
     let deadline = ProcessInfo.processInfo.systemUptime + 10
     while let (node, depth) = stack.popLast() {
-        guard ProcessInfo.processInfo.systemUptime < deadline,
-              depth <= 24, result.count < 512, owned(node, pid),
-              let next = children(node), next.count <= 256
-        else { return nil }
+        require(ProcessInfo.processInfo.systemUptime < deadline, 44)
+        require(depth <= 24, 45)
+        require(result.count < 512, 46)
+        var actual: pid_t = 0
+        require(AXUIElementGetPid(node, &actual) == .success, 47)
+        require(actual == pid, 48)
         // A remote WebKit accessibility node of unproven owner refuses.
         // No global system tree or other process is inspected.
+        let next = children(node)
+        require(next.count <= 256, 56)
         result.append(node)
         for child in next.reversed() { stack.append((child, depth + 1)) }
     }
@@ -193,7 +204,7 @@ private func main() {
           text(main, kAXTitleAttribute) == "Pixh",
           flag(main, kAXMinimizedAttribute) == false
     else { refuse(23) }
-    guard let nodes = tree(main, pid) else { refuse(24) }
+    let nodes = tree(main, pid)
     require(nodes.filter { text($0, kAXRoleAttribute) == "AXWebArea" }.count == 1, 25)
     require(!nodes.contains { text($0, kAXRoleAttribute) == kAXSheetRole }, 26)
     require(uniquelyExposedButton(nodes, "团队任务"), 27)
