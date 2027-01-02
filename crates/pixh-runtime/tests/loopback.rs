@@ -722,6 +722,54 @@ fn worker_timeouts() -> Timeouts {
 
 #[cfg(feature = "native-worker")]
 #[test]
+fn ticket_streams_only_visible_text_before_durable_completion() {
+    use pixh_runtime::worker::NativeRuntimeWorker;
+    use std::sync::Arc;
+    let scratch = Scratch::new();
+    let (actor, user) = initialize(&scratch);
+    let actor = Arc::new(actor);
+    let listen = listener();
+    let (registry, profile) = profile(&listen);
+    let (go, resume) = mpsc::sync_channel(1);
+    let task = serve_once(&listen, move |mut socket| {
+        assert_eq!(read_post(&mut socket), fixed_request());
+        let head = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\",\"reasoning_content\":\"private\"}}]}\n\n";
+        let tail = full_response("，世界");
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{head}", head.len()+tail.len()).unwrap();
+        socket.flush().unwrap();
+        resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        socket.write_all(tail.as_bytes()).unwrap();
+    });
+    let worker = NativeRuntimeWorker::start(actor.clone(), registry, worker_timeouts()).unwrap();
+    let handle = worker.handle();
+    let context = actor.read_model_context(scope(), user, 2).unwrap();
+    let ticket = handle
+        .start_run(handle.confirmed_by_host(scope(), user, 2, context.sha256, profile.version))
+        .unwrap();
+    let start = Instant::now();
+    while ticket.preview().is_none() && start.elapsed() < Duration::from_secs(4) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ticket.preview().as_deref(), Some("你好"));
+    assert_eq!(actor.snapshot().unwrap().revision, 3);
+    go.send(()).unwrap();
+    ticket.wait(Duration::from_secs(10)).unwrap();
+    let page = actor
+        .read_transcript(TranscriptRead {
+            scope: scope(),
+            expected_revision: 4,
+            after_revision: 0,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[1].text, "你好，世界");
+    worker.shutdown().unwrap();
+    task.join().unwrap();
+}
+
+#[cfg(feature = "native-worker")]
+#[test]
 fn threaded_worker_actual_post_result_and_real_join_releases_profile() {
     use pixh_runtime::worker::{NativeRuntimeWorker, WorkerError};
     use std::sync::Arc;
