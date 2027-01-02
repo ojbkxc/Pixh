@@ -8,6 +8,7 @@ pub mod jsonrpc;
 pub mod lifecycle;
 pub mod positions;
 pub mod query;
+pub mod stdio_host;
 #[cfg(feature = "synthetic-stdio")]
 pub mod synthetic_stdio;
 
