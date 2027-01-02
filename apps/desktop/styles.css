@@ -1697,21 +1697,216 @@ details[open] summary svg { transform: rotate(180deg); }
 #native-lsp-hover-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24rem; overflow: auto; padding: 12px; border: 1px solid var(--separator); border-radius: 10px; }
 #native-lsp-line,#native-lsp-character { max-width: 100%; }
 
-#pi-dialog {
-  width: min(740px,94vw); max-height: 90dvh; padding: clamp(14px,3vw,24px);
-  color: var(--text); background: var(--surface); border: 1px solid var(--line);
-  border-radius: 20px; overflow-wrap: anywhere;
+/* A local pi session stays separate from model provider credentials. */
+#settings > .settings-card:nth-child(1 of .settings-card:not([hidden])) {
+  padding-top: 0;
+  border-top: 0;
 }
-#pi-dialog[open] {display:flex; flex-direction:column; gap:12px}
-#pi-dialog::backdrop {background:#0006}
-#pi-dialog h2, #pi-dialog p {margin:0}
-#pi-dialog h2 {font-size:1.1rem}
-#pi-close {flex:none}
-#pi-dialog input, #pi-dialog textarea {width:100%; margin:8px 0; padding:10px; font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:10px}
-#pi-log {overflow:auto; overscroll-behavior:contain}
-#pi-log:not(:empty) {min-height:80px; height:42dvh}
-#pi-log article {padding:10px; border-bottom:1px solid var(--separator)}
-#pi-log p {white-space:pre-wrap; line-height:1.6}
-#pi-status, #pi-tools, #pi-log strong {font-size:.84rem; color:var(--muted)}
-#pi-tools {overflow:auto; max-height:18dvh}
-#pi-send {float:right}
+#pi-card, .provider-actions, #pi-open {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#pi-card, .provider-actions { flex-wrap: wrap; }
+#pi-card { gap: 14px; }
+#pi-card > div { flex: 1 1 280px; }
+#pi-card h2 { margin-bottom: 6px; }
+#pi-card p, #pi-card button, #settings .provider-actions button { margin: 0; }
+#pi-open { background: var(--bubble); border-color: transparent; font-weight: 500; }
+#pi-open:hover { background: var(--hover); }
+#pi-open svg { width: 18px; }
+
+#pi-dialog {
+  --inset: clamp(16px, 3vw, 24px);
+  width: min(460px, calc(100vw - 28px));
+  max-width: none;
+  max-height: calc(100dvh - 28px);
+  padding: var(--inset);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--separator);
+  border-radius: 22px;
+  box-shadow: 0 18px 64px #0002;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+#pi-dialog[open] { display: flex; flex-direction: column; }
+#pi-dialog[data-connected] {
+  width: min(760px, calc(100vw - 32px));
+  height: min(780px, 90dvh);
+  padding-block: 16px;
+}
+#pi-dialog::backdrop { background: #0005; }
+#pi-dialog h2, #pi-dialog p { margin: 0; }
+#pi-dialog h2 { font-size: 1.0625rem; font-weight: 600; }
+.pi-heading, .pi-actions, .pi-actions button, #pi-close {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pi-heading, #pi-tools, #pi-compose { flex: none; }
+.pi-heading { gap: 12px; }
+.pi-heading > svg {
+  width: 40px;
+  height: 40px;
+  padding: 9px;
+  background: var(--bubble);
+  border-radius: 12px;
+}
+.pi-heading > div { min-width: 0; flex: 1; }
+#pi-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#pi-close {
+  flex: none;
+  color: var(--muted);
+  font-size: .8125rem;
+  border: 0;
+  padding-inline: 10px;
+  justify-content: center;
+}
+#pi-close:hover { color: var(--text); }
+#pi-dialog:not([data-connected]) #pi-close { width: 40px; border-radius: 50%; }
+#pi-dialog:not([data-connected]) #pi-close span,
+#pi-dialog[data-connected] #pi-close svg { display: none; }
+#pi-status, #pi-privacy, #pi-tools { color: var(--muted); font-size: .8125rem; }
+#pi-status:not(:empty) { margin-top: 2px; }
+#pi-status[data-state="warning"] { color: var(--badge-warn-fg); }
+#pi-status[data-state="error"] { color: var(--danger); }
+#pi-status[data-state="ready"]::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: .16em;
+  background: var(--badge-ok-fg);
+}
+#pi-connect { margin-top: 18px; }
+#pi-instructions { line-height: 1.8; }
+#pi-instructions code { background: var(--bubble); border-radius: 5px; padding: 2px 5px; }
+#pi-connect label { margin-top: 20px; }
+#pi-link { font-size: 1rem; }
+#pi-link:focus, #pi-compose:focus-within {
+  outline: none;
+  border-color: var(--field);
+  box-shadow: 0 0 0 2px var(--bubble);
+}
+#pi-connect #pi-privacy { margin: 10px 0 20px; }
+#pi-connect button { width: 100%; min-height: 44px; }
+#pi-tools { border-bottom: 1px solid var(--separator); }
+#pi-tools summary {
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  min-height: 40px;
+  background: transparent;
+}
+#pi-tools summary:hover { color: var(--text); }
+#pi-tools summary svg { width: 16px; }
+#pi-tool-count { border-radius: 8px; padding-inline: 7px; background: var(--bubble); }
+.pi-details { overflow-y: auto; max-height: min(14dvh, 108px); padding-bottom: 10px; }
+#pi-model { color: var(--text); }
+#pi-tools #pi-tool-list { margin-top: 4px; }
+#pi-thread { position: relative; flex: 1; min-height: 72px; }
+#pi-log {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-block: 18px;
+  line-height: 1.7;
+  font-size: 1rem;
+}
+#pi-log:focus-visible, .pi-details:focus-visible { outline-offset: -2px; }
+#pi-log article + article { margin-top: 18px; }
+#pi-log strong { display: block; color: var(--muted); font-size: .8125rem; font-weight: 500; }
+#pi-log article p { white-space: pre-wrap; }
+#pi-log .pi-user {
+  width: fit-content;
+  max-width: 86%;
+  margin-left: auto;
+  padding: 10px 16px;
+  border-radius: 18px;
+  background: var(--bubble);
+}
+#pi-log .pi-reply strong {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 4px;
+  color: var(--text);
+  font-size: .9375rem;
+  font-weight: 600;
+}
+#pi-log .pi-reply strong::before {
+  content: "";
+  width: 22px;
+  height: 22px;
+  background: url("./pixh.png") center / contain no-repeat;
+}
+#pi-log .pi-event { padding-left: 12px; border-left: 2px solid var(--line); font-size: .875rem; }
+#pi-log .pi-empty { text-align: center; margin: 6vh 0 0; color: var(--muted); font-size: .875rem; }
+.pi-empty::before {
+  content: "";
+  display: block;
+  margin-bottom: 12px;
+  height: clamp(40px, 8vh, 70px);
+  background: url("./pixh.png") center / contain no-repeat;
+}
+#pi-latest { position: absolute; bottom: 2px; left: 50%; transform: translateX(-50%); }
+#pi-compose {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+#pi-text {
+  display: block;
+  outline: none;
+  border: 0;
+  background: transparent;
+  resize: none;
+  font-size: 1rem;
+  line-height: 1.55;
+  min-height: 3.1em;
+  max-height: 18dvh;
+  padding: 0 4px;
+  margin-bottom: 8px;
+}
+.pi-actions { justify-content: space-between; }
+.pi-actions > div { color: var(--muted); font-size: .75rem; padding-left: 4px; }
+.pi-actions button { flex: none; font-size: .875rem; border-radius: 24px; }
+.pi-actions svg { width: 17px; height: 17px; }
+@media (max-width: 720px), (pointer: coarse) {
+  #pi-tools summary, #pi-close, #pi-connect button { min-height: 48px; }
+  #pi-dialog:not([data-connected]) #pi-close { width: 48px; }
+  .pi-actions kbd { display: none; }
+}
+@media (max-width: 540px) {
+  #pi-dialog[data-connected] {
+    --inset: 12px;
+    width: 100%;
+    height: 100dvh;
+    max-height: none;
+    padding-block: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-bottom));
+    border: 0;
+    border-radius: 0;
+  }
+  #pi-dialog[data-connected] .pi-heading > svg { display: none; }
+  #pi-close { padding-inline: 6px; }
+  #pi-compose { padding: 10px; }
+  .pi-actions button { padding-inline: 12px; }
+}
+@media (max-height: 540px) {
+  #pi-dialog[data-connected] { padding-block: 8px; }
+  .pi-details { max-height: 12dvh; }
+  #pi-log { padding-block: 8px; }
+  #pi-log .pi-empty { margin-top: 0; }
+  .pi-empty::before, .pi-actions kbd { display: none; }
+  #pi-text { min-height: 1.55em; max-height: 11dvh; }
+}
+@media (min-width: 541px) and (max-height: 540px) {
+  #pi-dialog[data-connected] { height: calc(100dvh - 12px); }
+}

@@ -2850,13 +2850,15 @@ try{
           ...(localEnabled?{transport:"public-https"}:{})}],
       };
       const calls = [];
-      window.__presetFixture = {calls};
+      window.__presetFixture = {calls, pi: {
+        revision:"a".repeat(64), provider:"fixture", model:"demo",
+        tools:["read"], busy:false, pending:false, rows:[{label:"pi",text:"<img src=x>"}], partial:"",
+      }};
       window.pixhHost = {
         invoke: async (c, p) => {
           calls.push({c, p: structuredClone(p)});
           if (c === "pi_session_request") {
-            if (p.action==="read") return {revision:"a".repeat(64),provider:"fixture",model:"demo",
-              tools:["read"],busy:false,pending:false,rows:[{label:"pi",text:"<img src=x>"}],partial:""};
+            if (p.action==="read") return structuredClone(window.__presetFixture.pi);
             return {accepted:true};
           }
           if (c === "get_snapshot") return structuredClone(snap);
@@ -2901,6 +2903,20 @@ try{
     assert.equal(await page.locator('[data-provider-preset="ollama"]').isHidden(), !localEnabled);
     assert.equal(await page.locator('[data-provider-preset="lmstudio"]').isHidden(), !localEnabled);
     assert.equal(await page.locator("#pi-open").isVisible(),localEnabled);
+    await page.click("#command-palette-open");
+    await page.fill("#command-query","连接本机 pi");
+    assert.equal(await page.locator("#command-results [role=option]").count(),localEnabled ? 1 : 0);
+    if(localEnabled){
+      await page.press("#command-query","Enter");
+      await page.locator("#pi-link").waitFor();
+      assert.ok(await page.locator("#pi-link").evaluate(el=>document.activeElement===el));
+      await page.press("#pi-link","Escape");
+      await page.locator("#pi-dialog").waitFor({state:"hidden"});
+    }else{
+      await page.press("#command-query","Escape");
+      assert.ok(await page.locator("#command-palette").isHidden());
+    }
+    assert.ok(await page.evaluate(()=>!window.__presetFixture.calls.some(x=>x.c==="pi_session_request")));
     if(localEnabled){
       const secret="b".repeat(64);
       await page.click("#pi-open");
@@ -2914,8 +2930,45 @@ try{
       await page.press("#pi-text","Control+Enter");
       await page.waitForFunction(()=>document.getElementById("pi-text").value==="");
       assert.equal(await page.evaluate(()=>window.__presetFixture.calls.filter(x=>x.c==="pi_session_request"&&x.p.action==="send").length),1);
+      // A long model name and expanded tools must not push the session controls off screen.
+      await page.setViewportSize({width:320,height:480});
+      await page.evaluate(()=>{
+        Object.assign(window.__presetFixture.pi,{
+          revision:"c".repeat(64),model:"model-".repeat(25),busy:true,
+          tools:Array.from({length:80},(_,i)=>"tool-"+i),
+          rows:Array.from({length:24},(_,i)=>({label:i%2?"pi":"你",text:"row "+i})),partial:"part one",
+        });
+      });
+      await page.locator("#pi-stop:enabled").waitFor();
+      await page.click("#pi-tools summary");
+      assert.ok(await page.locator("#pi-dialog").evaluate(el=>
+        el.scrollWidth<=el.clientWidth && el.scrollHeight<=el.clientHeight &&
+        document.getElementById("pi-stop").getBoundingClientRect().bottom<=innerHeight &&
+        document.getElementById("pi-log").clientHeight>0));
+      assert.equal(await page.locator("#pi-tool-count").textContent(),"80");
+      assert.equal(await page.locator("#pi-model").textContent(),"fixture / "+"model-".repeat(25));
+      // Only the streaming row changes while the reader is looking at older messages.
+      const log=page.locator("#pi-log");
+      await page.waitForFunction(()=>{
+        const el=document.getElementById("pi-log");
+        return el.scrollTop>0 && el.scrollHeight-el.clientHeight-el.scrollTop<2;
+      });
+      const first=await log.locator("article").first().elementHandle();
+      await log.evaluate(el=>{el.scrollTop=0});
+      await page.locator("#pi-latest").waitFor();
+      await page.evaluate(()=>{window.__presetFixture.pi.partial="part two"});
+      await log.getByText("part two",{exact:true}).waitFor();
+      assert.ok(await first.evaluate(el=>el.isConnected));
+      assert.equal(await log.evaluate(el=>el.scrollTop),0);
+      await page.click("#pi-latest");
+      await page.locator("#pi-latest").waitFor({state:"hidden"});
+      await page.click("#pi-stop");
+      assert.equal(await page.evaluate(()=>window.__presetFixture.calls.filter(x=>x.c==="pi_session_request"&&x.p.action==="stop").length),1);
       await page.click("#pi-close");
       await page.waitForFunction(()=>!document.getElementById("pi-log").childElementCount);
+      assert.equal(await page.locator("#pi-model").textContent(),"");
+      assert.equal(await page.locator("#pi-title").getAttribute("title"),null);
+      await page.setViewportSize({width,height:760});
       assert.equal(await page.evaluate(key=>JSON.stringify(localStorage).includes(key),secret),false);
     }
     // Manual destination changes clear a key typed for the previous host.

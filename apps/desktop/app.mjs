@@ -1016,6 +1016,8 @@ function createCommandPalette(){
     add("view:native","工作区对话","页面",openNativeChatPage,"workspace chat");
     add("view:team","团队任务","页面",()=>show("team"),"team tasks");
     add("view:settings","设置","页面",()=>show("settings"),"settings");
+    if(snapshot?.capabilities?.piSession===true)
+      add("view:pi","连接本机 pi","快捷操作",()=>$("pi-open").click(),"本机终端 pi session");
     if(native)add("view:models","模型配置","页面",()=>{show("settings");if(typeof syncSettingsStatus==="function")syncSettingsStatus("providers");$("provider-refresh").focus()},"model provider");
     if(snapshot?.capabilities?.teamSetup===true)add("view:team-setup","原生团队设置","页面",()=>{show("team");$("team-setup-refresh").focus()},"team setup");
     if(nativeAvailable())for(const w of snapshot.workspaces){
@@ -1099,6 +1101,8 @@ function createCommandPalette(){
   query.oninput=()=>{selected=null;update()};
   query.onkeydown=e=>{
     if(e.isComposing)return;
+    // A populated search input otherwise consumes Escape before the dialog.
+    if(e.key==="Escape"){e.preventDefault();e.stopPropagation();close();return}
     if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();choose(e.key==="ArrowDown"?1:-1)}
     else if(e.key==="Enter"){e.preventDefault();if(selected!==null)pick(selected)}
   };
@@ -3680,10 +3684,10 @@ if (!bridge) {
   $("native-welcome").textContent = "工作区对话";
   $("offline-help").hidden = false;
 }
-function setupScrollBottom(list, button) {
+function setupScrollBottom(list, button, threshold = 120) {
   const sync = () => {
     const distance = list.scrollHeight - list.scrollTop - list.clientHeight;
-    button.hidden = !list.childElementCount || list.clientHeight <= 0 || distance <= 120;
+    button.hidden = !list.childElementCount || list.clientHeight <= 0 || distance <= threshold;
   };
   button.onclick = () => {
     list.scrollTop = list.scrollHeight;
@@ -4578,6 +4582,7 @@ function setupSettingsCategories() {
   // configured, or currently available to execute. Never conflate these.
   const capabilityItems = [
     ["modelSetup", "模型配置管理", "支持"],
+    ["piSession", "本机 pi 会话", "支持 · 需私密链接"],
     ["runtime", "模型运行时", "已启用"],
     ["modelDisconnect", "会话断开与密钥清理", "支持"],
     ["modelLocalTransport", "本机回环 HTTP（匿名）", "支持"],
@@ -4737,55 +4742,117 @@ function setupPiSession() {
   const modal=$("pi-dialog"), connect=$("pi-connect"), compose=$("pi-compose");
   const field=$("pi-link"), draft=$("pi-text"), log=$("pi-log"), status=$("pi-status");
   const send=$("pi-send"), stop=$("pi-stop"), tools=$("pi-tools");
+  const title=$("pi-title"), close=$("pi-close"), thread=$("pi-thread");
+  const followThreshold=64;
+  const latest=$("pi-latest"), syncLatest=setupScrollBottom(log,latest,followThreshold);
   let link="", current=null, generation=0, timer, notice="";
-  function clear() {
+  let following=true;
+
+  function report(message,state=""){
+    if(status.textContent!==message)status.textContent=message;
+    status.dataset.state=state;
+  }
+  function clear(){
     generation++;
     clearTimeout(timer);
-    link=field.value=draft.value=notice=status.textContent=$("pi-tool-list").textContent="";
+    link=field.value=draft.value=notice="";
+    draft.style.height="";
     current=null;
+    following=true;
+    delete modal.dataset.connected;
+    close.setAttribute("aria-label","关闭");
+    title.textContent="连接本机 pi";
+    title.removeAttribute("title");
+    $("pi-tool-list").textContent=$("pi-tool-count").textContent=$("pi-model").textContent="";
+    report("");
     log.replaceChildren();
-    compose.hidden=tools.hidden=true;
+    compose.hidden=tools.hidden=thread.hidden=latest.hidden=true;
     tools.open=false;
     connect.hidden=false;
-    $("pi-title").textContent="本机 pi";
   }
   function controls(){
     send.disabled=!current?.model||current.busy||current.pending||!draft.value.trim();
     stop.disabled=!current?.busy||current.pending;
+    if(current){
+      stop.hidden=!current.busy;
+      send.hidden=current.busy;
+    }
   }
-  function render(result){
-    const follow=log.scrollHeight-log.clientHeight-log.scrollTop<72;
+
+  // Keep the reading position stable while a reply streams or the composer grows.
+  log.addEventListener("scroll",()=>{
+    following=log.scrollHeight-log.clientHeight-log.scrollTop<=followThreshold;
+  },{passive:true});
+  function alignLog(){
+    if(thread.hidden)return;
+    if(following)log.scrollTop=log.scrollHeight;
+    syncLatest();
+  }
+  if(typeof ResizeObserver==="function")new ResizeObserver(alignLog).observe(log);
+
+  function renderLog(result){
     const rows=result.partial?[...result.rows,{label:"pi · 正在生成",text:result.partial}]:result.rows;
-    if(!current||current.revision!==result.revision||current.partial!==result.partial){
-      log.replaceChildren();
-      for(const row of rows){
-        const item=el("article");
-        item.append(el("strong",row.label),el("p",row.text));
+    if(!rows.length){
+      log.replaceChildren(el("p","当前分支暂无可显示的消息。","pi-empty"));
+      return;
+    }
+    // Reuse settled messages so partial text updates do not clear their selection.
+    if(log.firstElementChild?.classList.contains("pi-empty"))log.replaceChildren();
+    for(const [i,row] of rows.entries()){
+      let item=log.children[i];
+      if(!item){
+        item=el("article");
+        item.append(el("strong"),el("p"));
         log.append(item);
       }
-      if(!rows.length)log.append(el("p","当前分支暂无可显示的消息。"));
-      if(follow)log.scrollTop=log.scrollHeight;
+      const [label,body]=item.children;
+      if(label.textContent!==row.label || !item.className){
+        item.className=row.label==="你"?"pi-user":row.label==="pi"||row.label==="pi · 正在生成"?"pi-reply":"pi-event";
+        label.textContent=row.label;
+        label.classList.toggle("sr-only",row.label==="你");
+      }
+      if(body.textContent!==row.text)body.textContent=row.text;
     }
+    while(log.childElementCount>rows.length)log.lastElementChild.remove();
+  }
+
+  function render(result){
+    const first=compose.hidden;
+    if(first){
+      modal.dataset.connected="";
+      close.setAttribute("aria-label","断开并关闭");
+      tools.hidden=thread.hidden=compose.hidden=false;
+    }
+    if(!current||current.provider!==result.provider||current.model!==result.model){
+      const model=[result.provider,result.model].filter(Boolean).join(" / ")||"本机 pi";
+      title.textContent=title.title=$("pi-model").textContent=model;
+    }
+    if(!current||current.tools.length!==result.tools.length||result.tools.some((name,i)=>name!==current.tools[i])){
+      $("pi-tool-count").textContent=String(result.tools.length);
+      $("pi-tool-list").textContent=result.tools.join("、")||"工具已关闭";
+    }
+    if(!current||current.revision!==result.revision||current.partial!==result.partial)renderLog(result);
     current=result;
-    $("pi-title").textContent=[result.provider,result.model].filter(Boolean).join(" / ")||"本机 pi";
-    $("pi-tool-list").textContent=result.tools.join("、")||"工具已关闭";
-    tools.hidden=compose.hidden=false;
-    status.textContent=notice||(result.pending?"等待终端确认":result.busy?"pi 正在运行…":result.model?"已连接 · 仅显示近期记录":"请在 pi 终端选择模型");
+    if(notice)report(notice,"warning");
+    else if(result.pending)report("等待终端确认","warning");
+    else if(result.busy)report("pi 正在运行…","ready");
+    else if(result.model)report("已连接 · 仅显示近期记录","ready");
+    else report("请在 pi 终端选择模型","warning");
     controls();
+    alignLog();
+    if(first)draft.focus();
   }
   async function refresh(id){
     if(id!==generation||!modal.open||!link)return;
     try{
       const data=await bridge.piSession(snapshot,link,"read");
       if(id!==generation||!modal.open)return;
-      const first=compose.hidden;
       render(data);
-      if(first)draft.focus();
       timer=setTimeout(()=>refresh(id),data.busy?400:1500);
     }catch{
       if(id!==generation)return;
       clear();
-      status.textContent="连接失败或已断开。请在原 pi 会话中重新运行 /pixh 并粘贴链接。";
+      report("连接失败或已断开。请在原 pi 会话中重新运行 /pixh 并粘贴链接。","error");
       field.focus();
     }
   }
@@ -4795,11 +4862,14 @@ function setupPiSession() {
     clearTimeout(timer);
     current=null;
     controls();
-    status.textContent="请在 pi 终端核对并确认。";
+    report("请在 pi 终端核对并确认。","warning");
     try{
       await bridge.piSession(snapshot,link,action,expected,text);
       if(id!==generation)return;
-      if(text!==null&&draft.value===text)draft.value="";
+      if(text!==null&&draft.value===text){
+        draft.value="";
+        draft.style.height="";
+      }
       notice="";
     }catch{
       if(id!==generation)return;
@@ -4819,10 +4889,15 @@ function setupPiSession() {
     field.value="";
     if(!link)return;
     connect.hidden=true;
-    status.textContent="正在核对本机 pi 会话…";
+    report("正在核对本机 pi 会话…");
     refresh(++generation);
   };
-  draft.oninput=()=>{notice="";controls()};
+  draft.oninput=()=>{
+    notice="";
+    draft.style.height="";
+    if(draft.value)draft.style.height=draft.scrollHeight+"px";
+    controls();
+  };
   compose.onsubmit=e=>{e.preventDefault();act("send")};
   stop.onclick=()=>act("stop");
   modal.onkeydown=e=>{
@@ -4832,7 +4907,7 @@ function setupPiSession() {
       if(!e.repeat)act("send");
     }
   };
-  $("pi-close").onclick=()=>modal.close();
+  close.onclick=()=>modal.close();
   modal.onclose=clear;
   window.addEventListener("pagehide",()=>{modal.close();clear()});
 }
